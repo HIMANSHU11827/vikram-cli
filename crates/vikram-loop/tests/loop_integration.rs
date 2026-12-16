@@ -369,6 +369,7 @@ async fn test_1_streaming_tool_execution_overlap_and_mutating_serialization() {
         stamps: &stamps,
         lease: &lease,
         approvals: None,
+        permissions: vikram_loop::PermissionPosture::Bypass, // mechanics test: posture must not gate
         hooks: &[],
         cancel: &cancel,
         max_output_tokens: 512,
@@ -438,7 +439,8 @@ async fn test_2_shell_sibling_abort_cancels_slow_sibling_immediately() {
         lease,
         parent_cancel.clone(),
         8,
-    );
+    )
+    .with_permissions(vikram_loop::PermissionPosture::Bypass); // mechanics test: posture must not gate
 
     let start = Instant::now();
     executor
@@ -477,6 +479,321 @@ async fn test_2_shell_sibling_abort_cancels_slow_sibling_immediately() {
     );
 
     store.shutdown().await.unwrap();
+}
+
+async fn posture_shell_executor(
+    posture: vikram_loop::PermissionPosture,
+    session_id: &str,
+) -> (
+    StreamingToolExecutor,
+    Arc<Notify>,
+    KernelStore,
+    EventBus,
+    TempDir,
+) {
+    posture_shell_executor_with(posture, session_id, vikram_loop::SessionApprovals::new()).await
+}
+
+async fn posture_shell_executor_with(
+    posture: vikram_loop::PermissionPosture,
+    session_id: &str,
+    approvals: vikram_loop::SessionApprovals,
+) -> (
+    StreamingToolExecutor,
+    Arc<Notify>,
+    KernelStore,
+    EventBus,
+    TempDir,
+) {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let started = Arc::new(Notify::new());
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ShellTestTool {
+        name: "shell.echo".into(),
+        delay: Duration::from_millis(1),
+        should_fail: false,
+        started_notify: Some(Arc::clone(&started)),
+    }));
+    let lease = permissive_lease(dir.path().to_path_buf());
+    let executor = StreamingToolExecutor::new(
+        session_id,
+        1,
+        1,
+        dir.path().to_path_buf(),
+        registry,
+        store.clone(),
+        bus.clone(),
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        lease,
+        CancellationToken::new(),
+        8,
+    )
+    .with_approvals(approvals)
+    .with_permissions(posture);
+    (executor, started, store, bus, dir)
+}
+
+enum PostureCall {
+    Ran(Vec<vikram_loop::ExecutedToolResult>),
+    Asked {
+        store: KernelStore,
+        request_id: String,
+        preview: String,
+        finishing: tokio::task::JoinHandle<Vec<vikram_loop::ExecutedToolResult>>,
+    },
+}
+
+impl PostureCall {
+    async fn decide(self, decision: ApprovalDecision) -> Vec<vikram_loop::ExecutedToolResult> {
+        match self {
+            PostureCall::Ran(results) => results,
+            PostureCall::Asked {
+                store,
+                request_id,
+                finishing,
+                ..
+            } => {
+                store
+                    .resolve_awakeable(
+                        &request_id,
+                        serde_json::to_value(decision).unwrap(),
+                        vikram_kernel::now_ms(),
+                    )
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(2), finishing)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        }
+    }
+}
+
+async fn run_posture_shell(
+    approvals: &vikram_loop::SessionApprovals,
+    session_id: &str,
+    id: &str,
+    command: &str,
+) -> PostureCall {
+    let (mut executor, _started, store, bus, _dir) = posture_shell_executor_with(
+        vikram_loop::PermissionPosture::AcceptEdits,
+        session_id,
+        approvals.clone(),
+    )
+    .await;
+    let mut rx = bus.subscribe();
+    executor
+        .enqueue(ToolCall {
+            id: id.into(),
+            name: "shell.echo".into(),
+            arguments: serde_json::json!({ "command": command }),
+        })
+        .await;
+    let finishing = tokio::spawn(async move { executor.finish_all().await });
+    match timeout(
+        Duration::from_millis(200),
+        next_approval_request_id(&mut rx),
+    )
+    .await
+    {
+        Ok((request_id, _, preview)) => PostureCall::Asked {
+            store,
+            request_id,
+            preview,
+            finishing,
+        },
+        Err(_) => {
+            let results = timeout(Duration::from_secs(2), finishing)
+                .await
+                .unwrap()
+                .unwrap();
+            PostureCall::Ran(results)
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_approval_covers_the_tool_but_the_destructive_floor_only_its_exact_action() {
+    let approvals = vikram_loop::SessionApprovals::new();
+
+    // 1. The operator answers "session" for the safe command `echo hi`.
+    let first = run_posture_shell(&approvals, "ses-scope", "sc1", "echo hi").await;
+    assert!(matches!(first, PostureCall::Asked { .. }));
+    let results = first.decide(ApprovalDecision::AllowSession).await;
+    assert!(!results[0].aborted && !results[0].output.is_error);
+
+    // 2. Another ordinary command of the same tool runs without asking (v1 parity).
+    let second = run_posture_shell(&approvals, "ses-scope", "sc2", "echo bye").await;
+    match second {
+        PostureCall::Ran(results) => assert!(!results[0].aborted && !results[0].output.is_error),
+        PostureCall::Asked { preview, .. } => {
+            panic!("ordinary shell command should be covered by the session answer: {preview}")
+        }
+    }
+
+    // 3. A destructive command still asks even though the tool is session-approved...
+    let third = run_posture_shell(&approvals, "ses-scope", "sc3", "rm -rf build").await;
+    let preview = match &third {
+        PostureCall::Asked { preview, .. } => preview.clone(),
+        PostureCall::Ran(_) => panic!("destructive command must not run silently"),
+    };
+    assert!(preview.contains("rm -rf build"), "{preview}");
+    let results = third.decide(ApprovalDecision::AllowSession).await;
+    assert!(!results[0].aborted && !results[0].output.is_error);
+
+    // 4. ...the one exact destructive action answered for the session now runs...
+    let fourth = run_posture_shell(&approvals, "ses-scope", "sc4", "rm -rf build").await;
+    match fourth {
+        PostureCall::Ran(results) => assert!(!results[0].aborted && !results[0].output.is_error),
+        PostureCall::Asked { preview, .. } => {
+            panic!("the answered destructive action should not re-ask: {preview}")
+        }
+    }
+
+    // 5. ...and a different destructive action asks again.
+    let fifth = run_posture_shell(&approvals, "ses-scope", "sc5", "rm -rf dist").await;
+    match fifth {
+        PostureCall::Asked { preview, .. } => {
+            assert!(preview.contains("rm -rf dist"), "{preview}");
+        }
+        PostureCall::Ran(_) => panic!("a different destructive action must ask again"),
+    }
+}
+
+#[tokio::test]
+async fn permission_posture_denies_asks_and_bounds_bypass() {
+    // Plan refuses a shell call before the tool runs.
+    {
+        let (mut executor, started, _store, _bus, _dir) =
+            posture_shell_executor(vikram_loop::PermissionPosture::Plan, "ses-posture-plan").await;
+        executor
+            .enqueue(ToolCall {
+                id: "p1".into(),
+                name: "shell.echo".into(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            })
+            .await;
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .unwrap();
+        assert!(results[0].aborted, "plan must refuse the shell call");
+        assert!(
+            results[0].output.text.contains("plan mode is read-only"),
+            "{}",
+            results[0].output.text
+        );
+        assert!(
+            timeout(Duration::from_millis(50), started.notified())
+                .await
+                .is_err(),
+            "the tool must not have started"
+        );
+    }
+
+    // Accept edit asks before shell; approving once runs it.
+    {
+        let (mut executor, started, store, bus, _dir) = posture_shell_executor(
+            vikram_loop::PermissionPosture::AcceptEdits,
+            "ses-posture-ask",
+        )
+        .await;
+        let mut rx = bus.subscribe();
+        executor
+            .enqueue(ToolCall {
+                id: "p2".into(),
+                name: "shell.echo".into(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            })
+            .await;
+        let finishing = tokio::spawn(async move { executor.finish_all().await });
+        let (request_id, tool, preview) =
+            timeout(Duration::from_secs(2), next_approval_request_id(&mut rx))
+                .await
+                .unwrap();
+        assert_eq!(tool, "shell.echo");
+        assert!(preview.contains("echo hi"), "{preview}");
+        assert!(
+            timeout(Duration::from_millis(50), started.notified())
+                .await
+                .is_err(),
+            "the tool must wait for approval"
+        );
+        store
+            .resolve_awakeable(
+                &request_id,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+        let results = timeout(Duration::from_secs(2), finishing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!results[0].aborted && !results[0].output.is_error);
+        timeout(Duration::from_millis(50), started.notified())
+            .await
+            .unwrap();
+    }
+
+    // Bypass runs an ordinary shell command without asking...
+    {
+        let (mut executor, started, _store, _bus, _dir) =
+            posture_shell_executor(vikram_loop::PermissionPosture::Bypass, "ses-posture-bypass")
+                .await;
+        executor
+            .enqueue(ToolCall {
+                id: "p3".into(),
+                name: "shell.echo".into(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            })
+            .await;
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .unwrap();
+        assert!(!results[0].aborted && !results[0].output.is_error);
+        timeout(Duration::from_millis(50), started.notified())
+            .await
+            .unwrap();
+    }
+
+    // ...but bypass still cannot run a hardline command.
+    {
+        let (mut executor, started, _store, _bus, _dir) = posture_shell_executor(
+            vikram_loop::PermissionPosture::Bypass,
+            "ses-posture-hardline",
+        )
+        .await;
+        executor
+            .enqueue(ToolCall {
+                id: "p4".into(),
+                name: "shell.echo".into(),
+                arguments: serde_json::json!({"command": "rm -rf /"}),
+            })
+            .await;
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .unwrap();
+        assert!(
+            results[0].aborted,
+            "hardline must be refused even under bypass"
+        );
+        assert!(
+            results[0].output.text.contains("hardline"),
+            "{}",
+            results[0].output.text
+        );
+        assert!(
+            timeout(Duration::from_millis(50), started.notified())
+                .await
+                .is_err(),
+            "the tool must not have started"
+        );
+    }
 }
 
 #[tokio::test]

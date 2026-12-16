@@ -1239,7 +1239,10 @@ pub(crate) async fn process_approvals_op_from_store(
                     .get("tool")
                     .and_then(|v| v.as_str())
                     .unwrap_or_else(|| t.id.strip_prefix("approval_rule:").unwrap_or(&t.id));
-                lines.push(format!("  - {tool} (id: {})", t.id));
+                match t.payload.get("preview").and_then(|v| v.as_str()) {
+                    Some(preview) => lines.push(format!("  - {tool}: {preview} (id: {})", t.id)),
+                    None => lines.push(format!("  - {tool} (id: {})", t.id)),
+                }
             }
             state.push_notice(lines.join("\n"), false);
         }

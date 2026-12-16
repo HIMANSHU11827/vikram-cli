@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
 use vikram_loop::{
-    ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, PathLockTable, Provider,
-    SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner,
+    ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
+    Provider, SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner,
 };
 use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
 use vikram_providers::{
@@ -67,6 +67,8 @@ pub struct RuntimeOptions {
     pub model: Option<String>,
     pub sandbox: SandboxProfile,
     pub allow_code_mode: bool,
+    /// Permission posture for turns built on this runtime. Independent of confinement.
+    pub permissions: PermissionPosture,
     /// Optional explicit `$VIKRAM_HOME` override (`None` = resolve from env / `~/.vikram`).
     pub vikram_home: Option<PathBuf>,
 }
@@ -79,6 +81,7 @@ impl RuntimeOptions {
             model: None,
             sandbox: SandboxProfile::default(),
             allow_code_mode: false,
+            permissions: PermissionPosture::default(),
             vikram_home: None,
         }
     }
@@ -100,6 +103,7 @@ pub struct AppRuntime {
     pub lease: CapabilityLease,
     pub sandbox: SandboxProfile,
     pub allow_code_mode: bool,
+    pub permissions: PermissionPosture,
 }
 
 impl AppRuntime {
@@ -150,6 +154,7 @@ impl AppRuntime {
             lease,
             sandbox: opts.sandbox,
             allow_code_mode: opts.allow_code_mode,
+            permissions: opts.permissions,
         })
     }
 

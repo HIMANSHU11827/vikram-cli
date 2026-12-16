@@ -595,6 +595,7 @@ pub async fn run_app_prompt_with_images(
 ) -> Result<()> {
     let policy = TurnPolicyConfig {
         max_steps,
+        permissions: app.permissions,
         ..TurnPolicyConfig::default()
     };
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
@@ -659,6 +660,7 @@ pub async fn run_prompt(
 ) -> Result<()> {
     let policy = TurnPolicyConfig {
         max_steps,
+        permissions: rt.permissions,
         ..TurnPolicyConfig::default()
     };
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
@@ -717,6 +719,7 @@ pub async fn run_prompt(
 pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
     let policy = TurnPolicyConfig {
         max_steps,
+        permissions: app.permissions,
         ..TurnPolicyConfig::default()
     };
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = Some(std::sync::Arc::new(
@@ -2300,6 +2303,15 @@ pub fn config_set(home: &Path, key: &str, value: &str) -> Result<()> {
         }
         println!("  takes effect on the next run");
     }
+    if key == settings::PERMISSIONS_KEY {
+        if written.as_str() == Some("bypass") {
+            println!(
+                "  warning: bypass approves everything without asking, destructive \
+                 commands included (only the hardline floor is refused)"
+            );
+        }
+        println!("  takes effect on the next run");
+    }
     Ok(())
 }
 
@@ -2311,6 +2323,15 @@ pub fn config_list(home: &Path) -> Result<()> {
     }
     for (key, value) in &entries {
         println!("{key} = {}", render_setting(value));
+    }
+    if !entries
+        .iter()
+        .any(|(key, _)| key == settings::PERMISSIONS_KEY)
+    {
+        println!(
+            "note: `permissions` is unset — the first interactive run asks once, and \
+             non-interactive runs use the built-in `accept edit` default"
+        );
     }
     if !entries
         .iter()
@@ -2663,32 +2684,50 @@ pub async fn approvals_list(data_dir: &Path) -> Result<()> {
                 .get("created_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(tuple.created_ms);
-            println!("{tool}\tcreated_ms={created_ms}");
+            match tuple.payload.get("preview").and_then(|v| v.as_str()) {
+                Some(preview) => println!("{tool}\t{preview}\tcreated_ms={created_ms}"),
+                None => println!("{tool}\tcreated_ms={created_ms}"),
+            }
         }
     }
     let _ = store.shutdown().await;
     Ok(())
 }
 
-/// Revokes a permanent `AllowAlways` approval rule for `tool`.
+/// Revokes every permanent `AllowAlways` approval rule for `tool` (or one rule by its id).
+///
+/// Rules are scoped to one exact action, so a tool may have several; revoking the tool retires
+/// all of them. Passing a full rule id (`approval_rule:<tool>:<action>`) retires just that one.
 pub async fn approvals_revoke(data_dir: &Path, tool: &str) -> Result<()> {
     let clean = tool.trim();
     if clean.is_empty() {
         return Err(OsError::Config("tool name must not be empty".to_owned()));
     }
     let store = open_kernel_store(data_dir).await?;
-    store
-        .put_tuple(BlackboardTuple {
-            id: format!("approval_rule:{clean}"),
-            space: "approval_rules".to_owned(),
-            kind: "tool".to_owned(),
-            payload: serde_json::json!({ "tool": clean, "revoked": true }),
-            owner: "cli".to_owned(),
-            expires_ms: 0,
-            created_ms: now_ms(),
-        })
-        .await?;
-    println!("revoked permanent approval rule for `{clean}`");
+    let tuples = store.query_tuples("approval_rules", None, now_ms()).await?;
+    let legacy_id = format!("approval_rule:{clean}");
+    let mut revoked = 0usize;
+    for mut tuple in tuples {
+        let matches_tool = tuple.payload.get("tool").and_then(|v| v.as_str()) == Some(clean);
+        if matches_tool || tuple.id == legacy_id || tuple.id == clean {
+            let tool_name = tuple
+                .payload
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or(clean)
+                .to_owned();
+            tuple.kind = "tool".to_owned();
+            tuple.payload = serde_json::json!({ "tool": tool_name, "revoked": true });
+            tuple.expires_ms = 0;
+            store.put_tuple(tuple).await?;
+            revoked += 1;
+        }
+    }
+    if revoked == 0 {
+        println!("no active permanent approval rule found for `{clean}`");
+    } else {
+        println!("revoked {revoked} permanent approval rule(s) for `{clean}`");
+    }
     let _ = store.shutdown().await;
     Ok(())
 }

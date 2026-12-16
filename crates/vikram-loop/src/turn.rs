@@ -317,6 +317,7 @@ pub async fn run_turn_with_approvals(
             stamps: &ctx.stamps,
             lease: &ctx.lease,
             approvals: Some(&approvals),
+            permissions: ctx.config.permissions,
             hooks: &ctx.config.hooks,
             cancel: &ctx.cancel,
             max_output_tokens: ctx.config.max_output_tokens,

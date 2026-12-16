@@ -10,8 +10,8 @@ use tracing::debug;
 use uuid::Uuid;
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, TurnOutcome};
 use vikram_loop::{
-    ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PromptCacheGuard,
-    Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
+    ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
+    PromptCacheGuard, Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
 };
 use vikram_tools::{FsReadTool, SearchGlobTool, SearchGrepTool};
 
@@ -95,6 +95,9 @@ impl AdversarialVerifier {
             max_steps: 8,
             max_vetoes: 0,
             strict_completion: false,
+            // The verifier is the harness's own trusted check on a read-only toolset; there
+            // is nobody to ask inside its turn. The hardline floor still applies.
+            permissions: PermissionPosture::Bypass,
             ..Default::default()
         };
 

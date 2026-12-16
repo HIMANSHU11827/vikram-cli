@@ -98,9 +98,14 @@ pub struct PermissionRequest {
     pub tool: String,
     pub class: ActionClass,
     pub danger: Danger,
-    /// An operator-saved rule, a session approval, or a persisted `always` decision covers this
-    /// exact request.
+    /// An operator answer for this **exact action** — a session decision or a persisted `always`
+    /// rule whose [`action_key`] matches this call. Only this lifts the destructive floor; a
+    /// rule saved for a whole tool never does.
     pub listed: bool,
+    /// A legacy whole-tool rule (`{"tool": …}` tuples written before rules carried an action,
+    /// or a tool-wide session approval). It answers the posture's ordinary questions but is
+    /// deliberately not enough for [`Danger::Destructive`].
+    pub tool_listed: bool,
 }
 
 impl PermissionRequest {
@@ -110,6 +115,7 @@ impl PermissionRequest {
             class,
             danger: Danger::Safe,
             listed: false,
+            tool_listed: false,
         }
     }
 
@@ -122,6 +128,31 @@ impl PermissionRequest {
         self.listed = listed;
         self
     }
+
+    pub fn tool_listed(mut self, tool_listed: bool) -> Self {
+        self.tool_listed = tool_listed;
+        self
+    }
+}
+
+/// The identity of one exact tool call, used to scope session and saved approvals.
+///
+/// A saved answer applies to the action itself, not to the tool as a whole, so approving
+/// `git status` never silently approves `git push --force`. The key is a SHA-256 over the tool
+/// name and the canonical (key-sorted) JSON arguments, so it is stable across processes and
+/// safe to store in a blackboard tuple.
+pub fn action_key(tool: &str, args: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::to_string(args).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(tool.as_bytes());
+    hasher.update([0x1f]);
+    hasher.update(canonical.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// What the session should do with one call.
@@ -282,7 +313,7 @@ impl PermissionPosture {
             Self::AllowList => Verdict::Ask,
             Self::Plan | Self::Unattended | Self::Bypass => unreachable!("handled above"),
         };
-        match (decision, request.listed) {
+        match (decision, request.listed || request.tool_listed) {
             (Verdict::Ask, true) => Verdict::Allow,
             _ => decision,
         }
@@ -788,5 +819,48 @@ mod tests {
     fn a_sibling_directory_is_not_mistaken_for_a_system_directory() {
         // `/usrx` must not match `/usr`; only a real path component may.
         assert_eq!(classify_command("rm -rf /usrx/build"), Danger::Destructive);
+    }
+
+    #[test]
+    fn a_whole_tool_rule_answers_a_shell_prompt_but_not_a_destructive_one() {
+        let p = PermissionPosture::AcceptEdits;
+        assert_eq!(p.judge(&shell().tool_listed(true)), Verdict::Allow);
+        assert_eq!(
+            p.judge(&shell().danger(Danger::Destructive).tool_listed(true)),
+            Verdict::Ask,
+            "a whole-tool rule must not lift the destructive floor"
+        );
+        assert_eq!(
+            p.judge(
+                &shell()
+                    .danger(Danger::Destructive)
+                    .tool_listed(true)
+                    .listed(true)
+            ),
+            Verdict::Allow,
+            "an exact-action answer does lift it"
+        );
+    }
+
+    #[test]
+    fn action_keys_are_stable_and_scoped_to_the_exact_call() {
+        let status = serde_json::json!({"command": "git status"});
+        let push = serde_json::json!({"command": "git push --force"});
+        let reordered = serde_json::json!({"b": 2, "a": 1});
+        let same_order = serde_json::json!({"a": 1, "b": 2});
+        assert_eq!(
+            action_key("shell.run", &status),
+            action_key("shell.run", &serde_json::json!({"command": "git status"}))
+        );
+        assert_ne!(
+            action_key("shell.run", &status),
+            action_key("shell.run", &push)
+        );
+        assert_ne!(
+            action_key("shell.run", &status),
+            action_key("shell.other", &status)
+        );
+        assert_eq!(action_key("t", &reordered), action_key("t", &same_order));
+        assert_eq!(action_key("shell.run", &status).len(), 64);
     }
 }

@@ -3,6 +3,7 @@
 use crate::LoopError;
 use crate::context::{ContextAssembler, PromptCacheGuard, VolatileContext};
 use crate::locks::{FileStampTracker, PathLockTable};
+use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::{ChatMessage, Provider, ProviderEvent, StopReason, ToolCall};
 use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
@@ -44,6 +45,8 @@ pub struct StepParams<'a> {
     pub stamps: &'a Arc<FileStampTracker>,
     pub lease: &'a CapabilityLease,
     pub approvals: Option<&'a SessionApprovals>,
+    /// Whether calls run without a human. Independent of the confinement mode.
+    pub permissions: PermissionPosture,
     pub hooks: &'a [Arc<dyn LoopHook>],
     pub cancel: &'a CancellationToken,
     pub max_output_tokens: u32,
@@ -110,6 +113,7 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
     if let Some(approvals) = params.approvals {
         executor = executor.with_approvals(approvals.clone());
     }
+    executor = executor.with_permissions(params.permissions);
     if let Some(belief) = params.belief {
         executor = executor.with_belief(belief.clone());
     }

@@ -42,6 +42,13 @@ struct Cli {
     #[arg(long, global = true)]
     confinement: Option<String>,
 
+    /// Permission posture: ask | accept edit | plan | auto | unattended | bypass | allow list.
+    /// Overrides `$VIKRAM_HOME/config.json`. Independent of confinement: this decides whether
+    /// actions are put to you first, not where commands may run. If nothing is saved yet, the
+    /// first run that executes commands asks once and remembers the answer.
+    #[arg(long, global = true)]
+    permissions: Option<String>,
+
     /// Enable the `code.execute` Code Mode tool (runs model-written scripts).
     #[arg(long, global = true)]
     allow_code_mode: bool,
@@ -228,6 +235,10 @@ enum Command {
         limit: usize,
     },
 
+    /// Run first-time setup: choose the confinement mode and permission posture (asked once,
+    /// saved to config.json; change either later with `config set`).
+    Setup,
+
     /// Scaffold AGENTS.md and .vikram/commands/review.md in a project directory.
     Init {
         /// Target directory (defaults to `--workspace`).
@@ -252,7 +263,7 @@ enum Command {
         cmd: ApprovalsCommand,
     },
 
-    /// Read or change `$VIKRAM_HOME/config.json` (confinement mode, sandbox profile).
+    /// Read or change `$VIKRAM_HOME/config.json` (confinement mode, sandbox profile, permissions).
     Config {
         #[command(subcommand)]
         cmd: ConfigCommand,
@@ -273,14 +284,15 @@ enum MemoryCommand {
 enum ConfigCommand {
     /// Print one setting.
     Get {
-        /// `confinement` or `sandbox`.
+        /// `confinement`, `sandbox`, or `permissions`.
         key: String,
     },
     /// Change one setting, e.g. `config set confinement sandbox`.
     Set {
-        /// `confinement` or `sandbox`.
+        /// `confinement`, `sandbox`, or `permissions`.
         key: String,
-        /// `none|sandbox|docker` for confinement, `off|build|strict` for sandbox.
+        /// `none|sandbox|docker` for confinement, `off|build|strict` for sandbox,
+        /// posture names for permissions.
         value: String,
     },
     /// List every setting stored in `config.json`.
@@ -546,6 +558,25 @@ async fn main() {
     if runs_agent {
         vikram_os::settings::announce_default(&resolution);
     }
+
+    // Same one-time-question treatment for the permission posture. The two resolutions are
+    // independent: neither reads the other.
+    let permissions_resolution = match vikram_os::settings::resolve_permissions(
+        cli.permissions.as_deref(),
+        home.as_deref(),
+        runs_agent,
+    ) {
+        Ok(resolution) => resolution,
+        Err(err) => exit_with(vikram_os::OsError::Config(err)),
+    };
+    let permissions = permissions_resolution.posture;
+    if runs_agent {
+        vikram_os::settings::announce_default_permissions(&permissions_resolution);
+    }
+    let base_policy = TurnPolicyConfig {
+        permissions,
+        ..TurnPolicyConfig::default()
+    };
     let requested_profile = match parse_sandbox_profile(&cli.sandbox) {
         Ok(profile) => profile,
         Err(err) => exit_with(err),
@@ -578,7 +609,7 @@ async fn main() {
                 std::sync::Arc::clone(&swappable) as std::sync::Arc<dyn vikram_loop::Provider>,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
@@ -617,7 +648,7 @@ async fn main() {
                 provider,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 (!no_verify).then(|| {
                     std::sync::Arc::new(CargoCheckRunner::new(sandbox))
                         as std::sync::Arc<dyn vikram_loop::VerifyRunner>
@@ -656,7 +687,7 @@ async fn main() {
                 provider,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
@@ -685,7 +716,7 @@ async fn main() {
                 provider,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
@@ -714,7 +745,7 @@ async fn main() {
                 provider,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
@@ -743,7 +774,7 @@ async fn main() {
                 provider,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
@@ -774,7 +805,7 @@ async fn main() {
                 provider,
                 sandbox,
                 cli.allow_code_mode,
-                TurnPolicyConfig::default(),
+                base_policy.clone(),
                 Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
@@ -830,6 +861,34 @@ async fn main() {
             let mut stdout = std::io::stdout().lock();
             if let Err(err) = vikram_os::settings::onboard(
                 cli.confinement.as_deref(),
+                home.as_deref(),
+                &mut stdin,
+                &mut stdout,
+            ) {
+                exit_with(vikram_os::OsError::Config(err));
+            }
+            if let Err(err) = vikram_os::settings::onboard_permissions(
+                cli.permissions.as_deref(),
+                home.as_deref(),
+                &mut stdin,
+                &mut stdout,
+            ) {
+                exit_with(vikram_os::OsError::Config(err));
+            }
+        }
+        Command::Setup => {
+            let mut stdin = std::io::stdin().lock();
+            let mut stdout = std::io::stdout().lock();
+            if let Err(err) = vikram_os::settings::onboard(
+                cli.confinement.as_deref(),
+                home.as_deref(),
+                &mut stdin,
+                &mut stdout,
+            ) {
+                exit_with(vikram_os::OsError::Config(err));
+            }
+            if let Err(err) = vikram_os::settings::onboard_permissions(
+                cli.permissions.as_deref(),
                 home.as_deref(),
                 &mut stdin,
                 &mut stdout,
@@ -918,7 +977,7 @@ async fn main() {
                     provider,
                     sandbox,
                     cli.allow_code_mode,
-                    TurnPolicyConfig::default(),
+                    base_policy.clone(),
                     Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
                 )
                 .await
@@ -993,6 +1052,7 @@ async fn main() {
             };
             opts.sandbox = sandbox;
             opts.allow_code_mode = cli.allow_code_mode;
+            opts.permissions = permissions;
 
             let runtime = match AppRuntime::open(opts).await {
                 Ok(runtime) => runtime,
@@ -1001,6 +1061,8 @@ async fn main() {
 
             let result = match other_cmd {
                 Command::Doctor { .. } => commands::doctor_with_fixes(&runtime, &pre_fixes).await,
+                // handled by the setup arm above; unreachable here
+                Command::Setup => Ok(()),
                 // handled by the full-run VikramOsApp path above; unreachable here
                 Command::Subagent { .. } => Ok(()),
                 Command::Bot { cmd } => match cmd {

@@ -53,6 +53,7 @@ async fn build_runtime(
         lease,
         sandbox: SandboxProfile::Off,
         allow_code_mode: false,
+        permissions: Default::default(),
     }
 }
 

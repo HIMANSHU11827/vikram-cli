@@ -1,6 +1,6 @@
 # VIKRAM-OS v2: Confinement Modes Design
 
-> **Status:** Proposed — approved by user 2026-12-15 (`none | sandbox | docker`), awaiting implementation
+> **Status:** Approved by user 2026-12-15 (`none | sandbox | docker`); confinement + permission axis implemented, docker backend pending
 > **Branch:** `v2/agent-loop-redesign`
 > **Supersedes:** the single `--sandbox strict|build|off` flag as the *only* isolation control (it is retained as the policy profile inside `sandbox` mode)
 
@@ -68,10 +68,62 @@ The existing `--sandbox strict|build|off` is retained unchanged as the **policy 
 
 | Axis | Values | Question |
 |---|---|---|
-| **Execution** | `none`, `sandbox`, `docker` | Where does it run, and what can it reach? |
-| **Approval** | `auto`, `ask`, `deny` | Who signs off before it runs? |
+| **Execution (confinement)** | `none`, `sandbox`, `docker` | Where does it run, and what can it reach? |
+| **Approval (permission posture)** | `ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list` | Who signs off before it runs? |
 
-They compose deliberately: `none + ask` (OpenCode-like interactive), `sandbox + auto` (today's default), `docker + auto` (unattended CI). Approval is a **floor-raiser, never a floor-lowerer**: no allow-rule can override the deny floor.
+The axes are **fully independent** (user decision, 2026-12-15): the posture never implies a
+confinement mode and the confinement mode never implies a posture. Changing one never changes
+the other. Isolation is never a substitute for a prompt — Hermes skips command approval inside
+its container backend and Claude Code auto-allows sandboxed Bash by default
+(`autoAllowBashIfSandboxed`); both couplings are deliberately rejected here. Approval can only
+*add* a prompt; it can never widen what the kernel allows.
+
+The posture (`crates/vikram-loop/src/permissions.rs`, seven values inherited from v1 minus
+`auto safe`, whose one distinguishing job moved into the shared floor):
+
+| posture | reads | writes | shell | delegate |
+|---|---|---|---|---|
+| `ask` | run | ask | ask | ask |
+| `accept edit` (default) | run | run | ask | ask |
+| `plan` | run | refuse | refuse | refuse |
+| `auto` | run | run | run | run |
+| `unattended` | run | refuse | refuse | refuse |
+| `bypass` | run | run | run | run |
+| `allow list` | ask | ask | ask | ask |
+
+The floor has two tiers and outranks the table:
+
+- **`Danger::Hardline`** (`rm -rf /` and system dirs, `mkfs`, `dd` to a device, fork bombs,
+  shutdown/reboot) is refused by *every* posture including `bypass`, and no saved rule can
+  approve it. Claude Code's engine has the same shape (deny and safety-check asks sit above
+  bypass); ours additionally refuses rather than asks.
+- **`Danger::Destructive`** (recursive delete, `git push`, history rewrite, pipe-to-shell,
+  `sudo …`) is never taken silently on a posture default, but an operator's explicit saved
+  answer for that exact command stands — otherwise operators abandon the posture for `bypass`.
+  Lifting the destructive floor therefore requires an answer scoped to the **exact action**,
+  keyed `sha256(tool, canonical args)` (`permissions::action_key`): approving `git status`
+  never silently approves `git push --force`, while a repeated `rm -rf build` does not
+  re-ask. Session and `always` answers still cover the whole tool for ordinary asks (v1
+  parity); `always` persists two tuples — `approval_rule:{tool}` (ordinary, tool-wide) and
+  `approval_rule:{tool}:{action}` (exact floor lift, carrying the `preview`) — and the
+  executor consults tool-wide approval only when `danger != Destructive`. Legacy whole-tool
+  tuples (`{"tool": …}`) hydrate as tool-wide ordinary answers and cannot lift the floor;
+  `approvals list` shows the saved preview and `approvals revoke <tool>` retires every rule
+  for that tool.
+
+`plan` and `unattended` *deny* rather than ask (Claude Code's `dontAsk` is the same idea as a
+post-pass), so no saved rule can widen either. Headless worker turns (subagent, bot, hive
+verifier) run `bypass` internally because the spawn itself was already judged by the caller's
+posture; the hardline floor and confinement still apply inside the worker.
+
+Resolution mirrors confinement exactly, as an independent key: `--permissions` →
+`VIKRAM_PERMISSIONS` → `config.json` `permissions` → one-time prompt → default `accept edit`.
+Invalid values are hard errors. `vikram-os setup` asks both axes (confinement first, then
+posture; `bypass` and `none` require the word typed back); the first run of an agent command
+asks whatever is still unconfigured; non-TTY runs take the defaults, say so, and persist
+nothing. Switch later with `config set permissions …`. OpenCode has no confinement axis at all
+(commands run with full host authority behind a permission lattice); its settle-only fallback
+layer for saved approvals is noted for the v1-parity approvals port.
 
 ### 3.3 Mode specifications
 
@@ -102,7 +154,7 @@ All process spawns go through one gate function (`require_enforced` + `wrap_comm
 
 The scan is **function-level**, not file-level: `crates/vikram-os/tests/spawn_gate_coverage.rs` parses each file with `syn` and checks every function body. A file with one gated spawner and one ungated spawner fails, which is what the file-level draft missed — `tools/git.rs` passed the file scan while eight of its nine git tools ran `git` on the host. Remaining debt is recorded in `PENDING_GATE` by `path::fn` with a reason; an entry whose function becomes gated, renamed, or deleted fails the test as stale.
 
-Gated today: `tools/shell.rs`, `tools/process.rs`, `tools/git.rs` (all six git tools through one `run_git`), `tools/verify.rs` (three git probes), `tools/doc.rs`, `os/verify.rs` (`CargoCheckRunner`), `os/commands.rs`, `os/mcp_client.rs` (`spawn_stdio_server`). Ungated: `tools/browser.rs`, `tools/computer.rs`, `tools/lsp.rs`, `tools/media.rs`, `vikram-mcp/client.rs` (v1-only crate, v2 does not link it), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`.
+Gated today: `tools/shell.rs`, `tools/process.rs`, `tools/git.rs` (all six git tools through one `run_git`), `tools/verify.rs` (three git probes), `tools/doc.rs`, `tools/lsp.rs`, `os/verify.rs` (`CargoCheckRunner`), `os/commands.rs`, `os/mcp_client.rs` (`spawn_stdio_server`), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`. Ungated: `tools/browser.rs`, `tools/computer.rs`, `tools/media.rs`, `vikram-mcp/client.rs` (v1-only crate, v2 does not link it).
 
 **Stdio is configured after the wrap, never before.** `wrap_command_enforced` rebuilds the `Command` via `rewrap`, and `std::process::Command` exposes getters for program, args, env and cwd but *not* for stdio. Anything piped before the wrap is silently dropped and the child inherits the runtime's own descriptors. The failure is quiet, not loud: a wrapped `unzip` exited 0 with an empty capture, and a wrapped MCP server would have spoken to the terminal instead of its JSON-RPC pipe. A second mechanical test, `every_wrapped_command_configures_stdio_after_the_wrap`, fails the build on the wrong order; it was verified by temporarily reintroducing the bug.
 
@@ -121,8 +173,9 @@ Skipped verification is never a pass: `VerifyRunner` returning `passed && skippe
 | D3 | Network default | Off; widened per-tool by lease |
 | D4 | Docker image | Ship a default; override with `--confinement-image` |
 | D5 | Docker resource caps | 2 GB memory, 2 CPUs, 256 pids |
-| D6 | Approval axis naming | `auto \| ask \| deny` |
+| D6 | Approval axis naming | ~~`auto \| ask \| deny`~~ superseded by D8: seven v1 postures |
 | D7 | Verification under `strict` | Refuse before the spawn and name `--sandbox build`; never escalate the profile silently |
+| D8 | Permission axis (2026-12-15) | Seven postures `ask, accept edit, plan, auto, unattended, bypass, allow list` (default `accept edit`); `auto safe` dropped into the shared two-tier floor; axes fully independent; `vikram-os setup` + first-run ask both axes; headless worker turns run `bypass` internally (spawn already judged) |
 
 ## 5. What v1 keeps (no regressions)
 

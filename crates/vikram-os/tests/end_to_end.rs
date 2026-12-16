@@ -23,8 +23,9 @@ use vikram_hive::{
 };
 use vikram_kernel::{DeliveryMode, EventMsg, Op, Submission, TokenUsage, TurnOutcome, now_ms};
 use vikram_loop::{
-    CompletionRequest, FileStampTracker, PathLockTable, Provider, ProviderError, ProviderEvent,
-    ProviderStream, Role, StopReason, StreamingToolExecutor, ToolCall, TurnPolicyConfig,
+    CompletionRequest, FileStampTracker, PathLockTable, PermissionPosture, Provider, ProviderError,
+    ProviderEvent, ProviderStream, Role, StopReason, StreamingToolExecutor, ToolCall,
+    TurnPolicyConfig,
 };
 use vikram_memory::{CandidateSkill, HoldoutCase, ReplaySkillEvaluator, SkillDecision};
 use vikram_os::VikramOsApp;
@@ -219,13 +220,19 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
 
     // Use verify_runner = None so StopChain's UnverifiedEdits gate triggers on Round 2 before
     // `shell.run` `cargo test` sets `verified_pass = true` in Round 3.
+    // The scripted provider issues `shell.run`, which the default `accept edit` posture asks
+    // about; this test has no approval surface, so give it an explicit hands-off posture.
+    let policy = TurnPolicyConfig {
+        permissions: PermissionPosture::Bypass,
+        ..TurnPolicyConfig::default()
+    };
     let app = VikramOsApp::open_with_options(
         ws.path(),
         data.path(),
         provider.clone(),
         SandboxProfile::Off,
         false,
-        TurnPolicyConfig::default(),
+        policy.clone(),
         None,
     )
     .await
@@ -370,7 +377,7 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
         provider,
         SandboxProfile::Off,
         false,
-        TurnPolicyConfig::default(),
+        policy.clone(),
         None,
     )
     .await

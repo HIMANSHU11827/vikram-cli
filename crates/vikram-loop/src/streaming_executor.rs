@@ -2,6 +2,10 @@
 //! sibling shell cancellation, capability enforcement, and durable effect-log replay.
 
 use crate::locks::{FileStampTracker, PathLockTable};
+use crate::permissions::{
+    ActionClass, Danger, PermissionPosture, PermissionRequest, Verdict, action_key,
+    classify_command,
+};
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::ToolCall;
 use crate::tool::{
@@ -127,6 +131,7 @@ pub struct StreamingToolExecutor {
     stamps: Arc<FileStampTracker>,
     lease: CapabilityLease,
     approvals: SessionApprovals,
+    permissions: PermissionPosture,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
     parent_cancel: CancellationToken,
@@ -169,6 +174,7 @@ impl StreamingToolExecutor {
             stamps,
             lease,
             approvals: SessionApprovals::new(),
+            permissions: PermissionPosture::default(),
             belief: None,
             hooks: Vec::new(),
             parent_cancel,
@@ -184,6 +190,11 @@ impl StreamingToolExecutor {
 
     pub fn with_approvals(mut self, approvals: SessionApprovals) -> Self {
         self.approvals = approvals;
+        self
+    }
+
+    pub fn with_permissions(mut self, permissions: PermissionPosture) -> Self {
+        self.permissions = permissions;
         self
     }
 
@@ -244,6 +255,7 @@ impl StreamingToolExecutor {
         let stamps = self.stamps.clone();
         let lease = self.lease.clone();
         let approvals = self.approvals.clone();
+        let permissions = self.permissions;
         let belief = self.belief.clone();
         let hooks = self.hooks.clone();
         let shell_abort = self.shell_abort.clone();
@@ -272,6 +284,7 @@ impl StreamingToolExecutor {
                 stamps,
                 lease,
                 approvals,
+                permissions,
                 belief,
                 hooks,
             )
@@ -430,6 +443,7 @@ async fn execute_task(
     stamps: Arc<FileStampTracker>,
     lease: CapabilityLease,
     approvals: SessionApprovals,
+    permissions: PermissionPosture,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
 ) -> ExecutedToolResult {
@@ -572,7 +586,37 @@ async fn execute_task(
     let _active_guard =
         ActiveToolGuard::enter(belief.clone(), session_id.clone(), epoch, call.name.clone());
 
-    let initial_pre_approved = approvals.is_approved(&call.name).await;
+    // Saved answers are scoped to the exact action, so approving `git status` never silently
+    // approves `git push --force`. Legacy whole-tool rules still answer ordinary asks (they are
+    // reported separately) but deliberately cannot lift the destructive floor.
+    let action = action_key(&call.name, &call.arguments);
+    let action_approved = approvals.is_action_approved(&action).await;
+    let tool_approved = approvals.is_tool_approved(&call.name).await;
+    // The permission posture, judged independently of confinement: a denial ends this call
+    // here; an ask is fed into the same approval flow a tool raises itself, so the
+    // once/session/always handling stays in one place.
+    let request = permission_request_for(
+        &call,
+        effect_class,
+        is_shell,
+        action_approved,
+        tool_approved,
+    );
+    // A whole-tool approval answers ordinary asks only: it never settles a destructive one,
+    // which needs the operator's answer for that exact action.
+    let initial_pre_approved =
+        action_approved || (tool_approved && request.danger != Danger::Destructive);
+    let posture_preview = match permissions.judge(&request) {
+        Verdict::Allow => None,
+        Verdict::Ask => Some(posture_preview_for(&call)),
+        Verdict::Deny(reason) => {
+            return abort_result(&call, &session_id, epoch, &bus, reason).await;
+        }
+    };
+    // An unattended posture that allowed the call also answers for the tool, so a tool does
+    // not re-ask the question the posture already settled.
+    let posture_pre_approved =
+        initial_pre_approved || (posture_preview.is_none() && permissions.is_unattended());
     let ctx = ToolContext {
         session_id: session_id.clone(),
         step_seq,
@@ -582,13 +626,20 @@ async fn execute_task(
         locks,
         stamps,
         lease: lease.clone(),
-        pre_approved: initial_pre_approved,
+        pre_approved: posture_pre_approved,
     };
 
     let started = Instant::now();
-    let exec_result = tokio::select! {
-        _ = task_cancel.cancelled() => Err(ToolError::Cancelled),
-        res = tool.execute(call.arguments.clone(), ctx.clone()) => res,
+    let exec_result = match &posture_preview {
+        Some(preview) => Err(ToolError::ApprovalRequired {
+            preview: preview.clone(),
+        }),
+        None => {
+            tokio::select! {
+                _ = task_cancel.cancelled() => Err(ToolError::Cancelled),
+                res = tool.execute(call.arguments.clone(), ctx.clone()) => res,
+            }
+        }
     };
 
     let mut output = match exec_result {
@@ -611,7 +662,10 @@ async fn execute_task(
                 ToolOutput::error(format!(
                     "approval still required after pre-approval: {preview}"
                 ))
-            } else if approvals.is_approved(&call.name).await {
+            } else if approvals.is_action_approved(&action).await
+                || (request.danger != Danger::Destructive
+                    && approvals.is_tool_approved(&call.name).await)
+            {
                 let mut approved_ctx = ctx.clone();
                 approved_ctx.pre_approved = true;
                 match run_with_cancel(&*tool, &call, approved_ctx, &task_cancel).await {
@@ -779,6 +833,48 @@ async fn execute_task(
     }
 }
 
+/// Builds the posture's view of one call. Delegation is recognised by tool name because the
+/// `Tool` trait has no delegate flag; `bot.list`/`hive.status` stay reads via their effect class.
+fn permission_request_for(
+    call: &ToolCall,
+    effect_class: ToolEffectClass,
+    is_shell: bool,
+    listed: bool,
+    tool_listed: bool,
+) -> PermissionRequest {
+    let class = match call.name.as_str() {
+        "subagent.spawn" | "bot.run" | "hive.message" => ActionClass::Delegate,
+        _ => ActionClass::of(is_shell, effect_class),
+    };
+    let danger = if is_shell {
+        classify_command(
+            call.arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        )
+    } else {
+        Danger::Safe
+    };
+    PermissionRequest::new(call.name.clone(), class)
+        .danger(danger)
+        .listed(listed)
+        .tool_listed(tool_listed)
+}
+
+fn posture_preview_for(call: &ToolCall) -> String {
+    let text = call
+        .arguments
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format_tool_input_preview(&call.name, &call.arguments)
+                .unwrap_or_else(|| call.name.clone())
+        });
+    truncate_chars(&text, 300).to_owned()
+}
+
 async fn run_with_cancel(
     tool: &dyn Tool,
     call: &ToolCall,
@@ -885,16 +981,23 @@ async fn resolve_tool_approval(
     let decision: ApprovalDecision = serde_json::from_value(payload)
         .map_err(|e| ApprovalOutcome::Failed(format!("invalid approval decision: {e}")))?;
 
+    // "For the session" and "always" both cover the tool for ordinary asks (v1 parity) and the
+    // exact action the operator saw for the destructive floor: the exact-action key is what the
+    // executor checks before lifting that floor, so approving `git status` never silently
+    // approves `git push --force`, while a repeated `rm -rf build` does not re-ask.
+    let action = action_key(&call.name, &call.arguments);
     match decision {
         ApprovalDecision::AllowOnce => Ok(None),
         ApprovalDecision::AllowSession => {
-            approvals.approve_session(&call.name).await;
+            approvals.approve_action(&action).await;
+            approvals.approve_tool(&call.name).await;
             Ok(None)
         }
         ApprovalDecision::AllowAlways => {
-            approvals.approve_session(&call.name).await;
+            approvals.approve_action(&action).await;
+            approvals.approve_tool(&call.name).await;
             let created = now_ms();
-            let tuple = BlackboardTuple {
+            let tool_rule = BlackboardTuple {
                 id: format!("approval_rule:{}", call.name),
                 space: "approval_rules".to_owned(),
                 kind: "tool".to_owned(),
@@ -906,8 +1009,24 @@ async fn resolve_tool_approval(
                 expires_ms: i64::MAX as u64,
                 created_ms: created,
             };
-            if let Err(err) = store.put_tuple(tuple).await {
-                warn!(tool = %call.name, error = %err, "failed to persist AllowAlways approval rule");
+            let action_rule = BlackboardTuple {
+                id: format!("approval_rule:{}:{}", call.name, action),
+                space: "approval_rules".to_owned(),
+                kind: "action".to_owned(),
+                payload: serde_json::json!({
+                    "tool": call.name,
+                    "action": action,
+                    "preview": truncate_chars(preview, 200),
+                    "created_ms": created,
+                }),
+                owner: session_id.to_owned(),
+                expires_ms: i64::MAX as u64,
+                created_ms: created,
+            };
+            for tuple in [tool_rule, action_rule] {
+                if let Err(err) = store.put_tuple(tuple).await {
+                    warn!(tool = %call.name, error = %err, "failed to persist AllowAlways approval rule");
+                }
             }
             Ok(None)
         }

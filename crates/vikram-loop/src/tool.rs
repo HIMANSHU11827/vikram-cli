@@ -67,9 +67,14 @@ pub struct ToolContext {
     pub pre_approved: bool,
 }
 
-/// Scoped per-session store of `AllowSession` tool approvals (zero `OnceLock`).
+/// Scoped per-session store of `AllowSession` approvals, keyed by exact action
+/// ([`crate::permissions::action_key`]) plus legacy whole-tool rules loaded from the store.
 #[derive(Clone, Default, Debug)]
 pub struct SessionApprovals {
+    /// Exact-action keys ([`crate::permissions::action_key`]) approved for this session.
+    approved_actions: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    /// Legacy whole-tool rules (`{"tool": …}` tuples hydrated from the store). They answer the
+    /// posture's ordinary asks but never lift the destructive floor.
     approved_tools: Arc<tokio::sync::RwLock<HashSet<String>>>,
 }
 
@@ -78,19 +83,34 @@ impl SessionApprovals {
         Self::default()
     }
 
-    pub async fn is_approved(&self, tool: &str) -> bool {
+    /// Whether this exact action was answered for the session.
+    pub async fn is_action_approved(&self, action: &str) -> bool {
+        let guard = self.approved_actions.read().await;
+        guard.contains(action)
+    }
+
+    /// Whether a whole-tool rule covers this tool (legacy tuples only).
+    pub async fn is_tool_approved(&self, tool: &str) -> bool {
         let guard = self.approved_tools.read().await;
         guard.contains(tool)
     }
 
-    pub async fn approve_session(&self, tool: impl Into<String>) {
+    /// Records a session answer for one exact action.
+    pub async fn approve_action(&self, action: impl Into<String>) {
+        let mut guard = self.approved_actions.write().await;
+        guard.insert(action.into());
+    }
+
+    /// Records a legacy whole-tool rule loaded from the store.
+    pub async fn approve_tool(&self, tool: impl Into<String>) {
         let mut guard = self.approved_tools.write().await;
         guard.insert(tool.into());
     }
 
     pub async fn list_session_tools(&self) -> Vec<String> {
-        let guard = self.approved_tools.read().await;
-        guard.iter().cloned().collect()
+        let actions = self.approved_actions.read().await;
+        let tools = self.approved_tools.read().await;
+        actions.iter().chain(tools.iter()).cloned().collect()
     }
 }
 

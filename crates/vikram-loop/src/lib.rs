@@ -6,6 +6,7 @@ pub mod context;
 pub mod coordinator;
 pub mod locks;
 pub mod permissions;
+pub use permissions::PermissionPosture;
 pub mod policy;
 pub mod provider;
 pub mod step;

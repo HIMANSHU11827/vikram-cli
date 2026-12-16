@@ -18,8 +18,8 @@ use vikram_kernel::{
 };
 use vikram_loop::{
     AskUserTool, ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, LoopHook,
-    PathLockTable, PendingQuestionRegistry, Provider, SessionCoordinator, ToolRegistry,
-    TurnPolicyConfig, VerifyRunner, load_instruction_ladder,
+    PathLockTable, PendingQuestionRegistry, PermissionPosture, Provider, SessionCoordinator,
+    ToolRegistry, TurnPolicyConfig, VerifyRunner, load_instruction_ladder,
 };
 use vikram_memory::MemoryFabric;
 use vikram_presence::{GumStore, PetStateMachine, ReflexRouter, TalkerEngine};
@@ -69,6 +69,7 @@ pub struct VikramOsApp {
     pub gateway_state: GatewayState,
     pub provider: Arc<dyn Provider>,
     pub sandbox_profile: SandboxProfile,
+    pub permissions: PermissionPosture,
     submit_tx: mpsc::Sender<Submission>,
     cron_notify: Arc<Notify>,
     forwarder_cancel: CancellationToken,
@@ -108,6 +109,7 @@ impl VikramOsApp {
     ) -> Result<Self> {
         let workspace_root = canonicalize_dir(workspace_root.as_ref())?;
         let data_dir_ref = data_dir.as_ref();
+        let permissions = policy.permissions;
         tokio::fs::create_dir_all(data_dir_ref).await?;
         let data_dir =
             std::fs::canonicalize(data_dir_ref).unwrap_or_else(|_| data_dir_ref.to_path_buf());
@@ -371,6 +373,7 @@ impl VikramOsApp {
             gateway_state,
             provider,
             sandbox_profile,
+            permissions,
             submit_tx,
             cron_notify,
             forwarder_cancel,

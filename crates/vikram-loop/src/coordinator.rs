@@ -595,8 +595,10 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                 ctrl.approvals.clone()
             };
             for tuple in tuples {
-                if let Some(tool) = tuple.payload.get("tool").and_then(|v| v.as_str()) {
-                    approvals.approve_session(tool).await;
+                if let Some(action) = tuple.payload.get("action").and_then(|v| v.as_str()) {
+                    approvals.approve_action(action).await;
+                } else if let Some(tool) = tuple.payload.get("tool").and_then(|v| v.as_str()) {
+                    approvals.approve_tool(tool).await;
                 }
             }
         }

@@ -4,9 +4,14 @@
 //! server, and MCP server is allowed to touch, so it is treated as a setting the operator
 //! must consciously make:
 //!
-//! 1. **asked once** — `vikram-os init`, or the first run that would execute commands;
+//! 1. **asked once** — `vikram-os setup` (or `init`), or the first run that would execute
+//!    commands;
 //! 2. **persisted** — so the answer survives restarts instead of resetting to a default;
 //! 3. **switchable** — `vikram-os config set confinement <none|sandbox|docker>` any time;
+//!
+//! The permission posture — whether an action is put to the operator before it runs — gets
+//! exactly the same treatment under its own key. The two axes are independent: neither
+//! answer is ever derived from the other.
 //! 4. **never silently defaulted when asking was possible** — a non-interactive run states
 //!    which default it used and how to change it.
 //!
@@ -18,6 +23,7 @@ use crate::runtime::{parse_confinement, parse_sandbox_profile};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use vikram_loop::PermissionPosture;
 use vikram_sandbox::ConfinementMode;
 
 /// Key holding the confinement mode in `config.json`.
@@ -29,8 +35,17 @@ pub const SANDBOX_KEY: &str = "sandbox";
 /// Environment override, consulted after `--confinement` and before `config.json`.
 pub const CONFINEMENT_ENV: &str = "VIKRAM_CONFINEMENT";
 
+/// Key holding the permission posture in `config.json`.
+pub const PERMISSIONS_KEY: &str = "permissions";
+
+/// Environment override for the posture, consulted after `--permissions`.
+pub const PERMISSIONS_ENV: &str = "VIKRAM_PERMISSIONS";
+
 /// The keys `vikram config set` will write. Anything else is a typo, not an extension point.
-pub const KNOWN_KEYS: &[&str] = &[CONFINEMENT_KEY, SANDBOX_KEY];
+pub const KNOWN_KEYS: &[&str] = &[CONFINEMENT_KEY, SANDBOX_KEY, PERMISSIONS_KEY];
+
+/// Every posture name, for error messages.
+const POSTURE_NAMES: &str = "ask|accept edit|plan|auto|unattended|bypass|allow list";
 
 /// Whether the Docker backend exists in this build.
 ///
@@ -57,10 +72,10 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, flag: &'static str, env: &'static str) -> &'static str {
         match self {
-            Source::Flag => "--confinement",
-            Source::Env => CONFINEMENT_ENV,
+            Source::Flag => flag,
+            Source::Env => env,
             Source::Config => "config.json",
             Source::Prompt => "your answer (saved to config.json)",
             Source::Default => "built-in default",
@@ -160,6 +175,30 @@ pub fn configured_confinement(home: &Path) -> Result<Option<ConfinementMode>, St
     }
 }
 
+/// The persisted permission posture, if one was chosen.
+///
+/// Same rule as confinement: an invalid persisted value is a hard error with the fix
+/// named, never a silent fallback to the default posture.
+pub fn configured_permissions(home: &Path) -> Result<Option<PermissionPosture>, String> {
+    let doc = read_document(home)?;
+    match doc.get(PERMISSIONS_KEY) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(None),
+        Some(Value::String(raw)) => PermissionPosture::parse(raw).map(Some).ok_or_else(|| {
+            format!(
+                "invalid `{PERMISSIONS_KEY}` value `{raw}` in {} (expected one of \
+                 {POSTURE_NAMES}). Fix it with `vikram-os config set permissions \
+                 <{POSTURE_NAMES}>`.",
+                config_path(home).display()
+            )
+        }),
+        Some(other) => Err(format!(
+            "`{PERMISSIONS_KEY}` in {} must be a string, found {other}",
+            config_path(home).display()
+        )),
+    }
+}
+
 /// Rejects a mode this build cannot honour instead of accepting it and failing later.
 fn ensure_supported(mode: ConfinementMode) -> Result<(), String> {
     if mode == ConfinementMode::Docker && !DOCKER_IMPLEMENTED {
@@ -185,6 +224,12 @@ pub fn set(home: &Path, key: &str, raw_value: &str) -> Result<Value, String> {
         SANDBOX_KEY => {
             let profile = parse_sandbox_profile(raw_value.trim()).map_err(|err| err.to_string())?;
             json!(profile.as_str())
+        }
+        PERMISSIONS_KEY => {
+            let posture = PermissionPosture::parse(raw_value).ok_or_else(|| {
+                format!("invalid permissions value `{raw_value}` (expected one of {POSTURE_NAMES})")
+            })?;
+            json!(posture.as_str())
         }
         other => {
             return Err(format!(
@@ -255,13 +300,13 @@ pub fn resolve_with(
             source: Source::Env,
         });
     }
-    if let Some(home) = home {
-        if let Some(mode) = configured_confinement(home)? {
-            return Ok(Resolution {
-                mode,
-                source: Source::Config,
-            });
-        }
+    if let Some(home) = home
+        && let Some(mode) = configured_confinement(home)?
+    {
+        return Ok(Resolution {
+            mode,
+            source: Source::Config,
+        });
     }
     if allow_prompt && interactive() {
         let stdin = std::io::stdin();
@@ -269,10 +314,10 @@ pub fn resolve_with(
         let mut input = stdin.lock();
         let mut out = stdout.lock();
         if let Some(mode) = prompt(&mut input, &mut out).map_err(|err| err.to_string())? {
-            if let Some(home) = home {
-                if let Err(err) = persist(home, mode) {
-                    let _ = writeln!(out, "warning: could not save the choice: {err}");
-                }
+            if let Some(home) = home
+                && let Err(err) = persist(home, mode)
+            {
+                let _ = writeln!(out, "warning: could not save the choice: {err}");
             }
             return Ok(Resolution {
                 mode,
@@ -306,6 +351,109 @@ pub fn announce_default(resolution: &Resolution) {
         "note: no confinement mode is configured — using `{}` (built-in default). \
          Choose with `vikram-os config set confinement <none|sandbox|docker>`.",
         resolution.mode.as_str()
+    );
+}
+
+/// The posture this process will use, and the reason it is that posture.
+#[derive(Clone, Copy, Debug)]
+pub struct PermissionResolution {
+    pub posture: PermissionPosture,
+    pub source: Source,
+}
+
+/// Resolves the permission posture for this process.
+///
+/// Order: `--permissions`, `VIKRAM_PERMISSIONS`, `config.json`, the one-time prompt (only
+/// when `allow_prompt` and both streams are terminals), then the default. Independent of
+/// confinement by construction: nothing here reads the confinement resolution.
+pub fn resolve_permissions(
+    flag: Option<&str>,
+    home: Option<&Path>,
+    allow_prompt: bool,
+) -> Result<PermissionResolution, String> {
+    resolve_permissions_with(
+        flag,
+        non_empty_env(PERMISSIONS_ENV).as_deref(),
+        home,
+        allow_prompt,
+    )
+}
+
+/// [`resolve_permissions`] with the environment value injected, so precedence is testable
+/// without mutating the test process's environment.
+pub fn resolve_permissions_with(
+    flag: Option<&str>,
+    env: Option<&str>,
+    home: Option<&Path>,
+    allow_prompt: bool,
+) -> Result<PermissionResolution, String> {
+    if let Some(raw) = flag.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let posture = PermissionPosture::parse(raw).ok_or_else(|| {
+            format!("invalid --permissions value `{raw}` (expected one of {POSTURE_NAMES})")
+        })?;
+        return Ok(PermissionResolution {
+            posture,
+            source: Source::Flag,
+        });
+    }
+    if let Some(raw) = env.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let posture = PermissionPosture::parse(raw).ok_or_else(|| {
+            format!("invalid {PERMISSIONS_ENV} value `{raw}` (expected one of {POSTURE_NAMES})")
+        })?;
+        return Ok(PermissionResolution {
+            posture,
+            source: Source::Env,
+        });
+    }
+    if let Some(home) = home
+        && let Some(posture) = configured_permissions(home)?
+    {
+        return Ok(PermissionResolution {
+            posture,
+            source: Source::Config,
+        });
+    }
+    if allow_prompt && interactive() {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut input = stdin.lock();
+        let mut out = stdout.lock();
+        if let Some(posture) =
+            prompt_permissions(&mut input, &mut out).map_err(|err| err.to_string())?
+        {
+            if let Some(home) = home
+                && let Err(err) = persist_permissions(home, posture)
+            {
+                let _ = writeln!(out, "warning: could not save the choice: {err}");
+            }
+            return Ok(PermissionResolution {
+                posture,
+                source: Source::Prompt,
+            });
+        }
+    }
+    Ok(PermissionResolution {
+        posture: PermissionPosture::default(),
+        source: Source::Default,
+    })
+}
+
+/// Saves a posture the user just chose, preserving unrelated keys.
+pub fn persist_permissions(home: &Path, posture: PermissionPosture) -> Result<(), String> {
+    let mut doc = read_document(home)?;
+    doc.insert(PERMISSIONS_KEY.to_owned(), json!(posture.as_str()));
+    write_document(home, &doc)
+}
+
+/// One-line note so a defaulted posture is never silently applied.
+pub fn announce_default_permissions(resolution: &PermissionResolution) {
+    if resolution.source != Source::Default {
+        return;
+    }
+    eprintln!(
+        "note: no permission posture is configured — using `{}` (built-in default). \
+         Choose with `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+        resolution.posture.as_str()
     );
 }
 
@@ -426,6 +574,180 @@ fn read_line(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
     }
 }
 
+/// The one-time posture question: seven postures in plain language, with `bypass`
+/// requiring the word typed back, like `none` in [`prompt`].
+///
+/// Returns `Ok(None)` on end of input, so a pipe that closes early falls back to the
+/// default instead of hanging or looping forever.
+pub fn prompt_permissions(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> std::io::Result<Option<PermissionPosture>> {
+    writeln!(
+        out,
+        "Vikram also asks before acting. Choose its permission posture — how often it must\n\
+         check with you before edits, commands, and delegating work:\n"
+    )?;
+    writeln!(
+        out,
+        "  1) ask\n\
+         \x20    Reads run freely. Everything else waits for your decision.\n\
+         \x20  2) accept edit  (recommended)\n\
+         \x20    File edits run without asking; shell commands and delegating\n\
+         \x20    to sub-agents still wait for your decision.\n\
+         \x20  3) plan\n\
+         \x20    Read-only: edits and commands are refused outright, not deferred.\n\
+         \x20  4) auto\n\
+         \x20    Nothing asks — except destructive commands (`rm -rf`, `git push`, …),\n\
+         \x20    which always stop for a decision first.\n\
+         \x20  5) unattended\n\
+         \x20    For cron and CI: anything that would need a human is refused.\n\
+         \x20  6) bypass\n\
+         \x20    Never ask, destructive commands included. Only the hardline floor\n\
+         \x20    (`rm -rf /`, `mkfs`, fork bombs) is refused. Throwaway setups only.\n\
+         \x20  7) allow list\n\
+         \x20    Ask for everything, even reads, until a saved rule covers it.\n"
+    )?;
+    writeln!(
+        out,
+        "This is independent of confinement: confinement decides where commands may run,\n\
+         the posture decides whether they are put to you first. Change either later with\n\
+         `vikram-os config set permissions <{POSTURE_NAMES}>`.\n"
+    )?;
+
+    loop {
+        write!(
+            out,
+            "Permission posture [1-7 or name] (default 2=accept edit): "
+        )?;
+        out.flush()?;
+        let Some(answer) = read_line(input)? else {
+            return Ok(None);
+        };
+        let choice = answer.trim().to_ascii_lowercase();
+        let posture = if choice.is_empty() {
+            Some(PermissionPosture::AcceptEdits)
+        } else if let Ok(index) = choice.parse::<usize>() {
+            PermissionPosture::ALL.get(index.wrapping_sub(1)).copied()
+        } else {
+            PermissionPosture::parse(&choice)
+        };
+        match posture {
+            None => {
+                writeln!(
+                    out,
+                    "`{}` is not one of the seven postures; enter a number 1-7 or a name \
+                     ({POSTURE_NAMES}).",
+                    answer.trim()
+                )?;
+            }
+            Some(PermissionPosture::Bypass) => {
+                writeln!(
+                    out,
+                    "\n`bypass` approves everything without asking, including destructive\n\
+                     commands. Type `bypass` to confirm, or press Enter to go back:"
+                )?;
+                let Some(confirm) = read_line(input)? else {
+                    return Ok(None);
+                };
+                if confirm.trim().eq_ignore_ascii_case("bypass") {
+                    return Ok(Some(PermissionPosture::Bypass));
+                }
+                writeln!(out, "not confirmed — nothing changed.\n")?;
+            }
+            Some(posture) => return Ok(Some(posture)),
+        }
+    }
+}
+
+/// Entry point for the posture half of `vikram-os setup`/`init`.
+///
+/// Mirrors [`onboard`]: reports an existing choice instead of asking again, saves an
+/// explicit `--permissions`/`VIKRAM_PERMISSIONS` answer, and only asks when nothing is
+/// configured and a human is present.
+pub fn onboard_permissions(
+    flag: Option<&str>,
+    home: Option<&Path>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<PermissionResolution, String> {
+    if let Some(home) = home
+        && let Some(posture) = configured_permissions(home)?
+    {
+        writeln!(
+            out,
+            "\npermissions: `{}` (from {}). Change it with \
+             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+            posture.as_str(),
+            Source::Config.label("--permissions", PERMISSIONS_ENV)
+        )
+        .map_err(|err| err.to_string())?;
+        return Ok(PermissionResolution {
+            posture,
+            source: Source::Config,
+        });
+    }
+
+    let explicit = flag
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_env(PERMISSIONS_ENV));
+    if let Some(raw) = explicit {
+        let posture = PermissionPosture::parse(&raw).ok_or_else(|| {
+            format!("invalid permissions value `{raw}` (expected one of {POSTURE_NAMES})")
+        })?;
+        if let Some(home) = home {
+            persist_permissions(home, posture)
+                .map_err(|err| format!("failed saving permissions: {err}"))?;
+        }
+        writeln!(
+            out,
+            "\npermissions: `{}` (saved to config.json). Change it with \
+             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+            posture.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+        return Ok(PermissionResolution {
+            posture,
+            source: Source::Flag,
+        });
+    }
+
+    if interactive()
+        && let Some(posture) = prompt_permissions(input, out).map_err(|err| err.to_string())?
+    {
+        if let Some(home) = home {
+            persist_permissions(home, posture)
+                .map_err(|err| format!("failed saving permissions: {err}"))?;
+        }
+        writeln!(
+            out,
+            "\npermissions: `{}` (saved to config.json). Change it with \
+             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+            posture.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+        return Ok(PermissionResolution {
+            posture,
+            source: Source::Prompt,
+        });
+    }
+
+    let resolution = PermissionResolution {
+        posture: PermissionPosture::default(),
+        source: Source::Default,
+    };
+    writeln!(
+        out,
+        "\npermissions: `{}` (built-in default; nothing was saved because no terminal was \
+         available to ask). Set it with `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+        resolution.posture.as_str()
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(resolution)
+}
+
 /// Entry point for `vikram-os init`.
 ///
 /// Reports an existing choice instead of asking again, persists an explicit
@@ -437,21 +759,21 @@ pub fn onboard(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Resolution, String> {
-    if let Some(home) = home {
-        if let Some(mode) = configured_confinement(home)? {
-            writeln!(
-                out,
-                "\nconfinement: `{}` (from {}). Change it with \
-                 `vikram-os config set confinement <none|sandbox|docker>`.",
-                mode.as_str(),
-                Source::Config.label()
-            )
-            .map_err(|err| err.to_string())?;
-            return Ok(Resolution {
-                mode,
-                source: Source::Config,
-            });
-        }
+    if let Some(home) = home
+        && let Some(mode) = configured_confinement(home)?
+    {
+        writeln!(
+            out,
+            "\nconfinement: `{}` (from {}). Change it with \
+             `vikram-os config set confinement <none|sandbox|docker>`.",
+            mode.as_str(),
+            Source::Config.label("--confinement", CONFINEMENT_ENV)
+        )
+        .map_err(|err| err.to_string())?;
+        return Ok(Resolution {
+            mode,
+            source: Source::Config,
+        });
     }
 
     // An explicit flag or environment value is an answer: save it so the next run inherits it.
@@ -479,23 +801,23 @@ pub fn onboard(
         });
     }
 
-    if interactive() {
-        if let Some(mode) = prompt(input, out).map_err(|err| err.to_string())? {
-            if let Some(home) = home {
-                persist(home, mode).map_err(|err| format!("failed saving confinement: {err}"))?;
-            }
-            writeln!(
-                out,
-                "\nconfinement: `{}` (saved to config.json). Change it with \
-                 `vikram-os config set confinement <none|sandbox|docker>`.",
-                mode.as_str()
-            )
-            .map_err(|err| err.to_string())?;
-            return Ok(Resolution {
-                mode,
-                source: Source::Prompt,
-            });
+    if interactive()
+        && let Some(mode) = prompt(input, out).map_err(|err| err.to_string())?
+    {
+        if let Some(home) = home {
+            persist(home, mode).map_err(|err| format!("failed saving confinement: {err}"))?;
         }
+        writeln!(
+            out,
+            "\nconfinement: `{}` (saved to config.json). Change it with \
+             `vikram-os config set confinement <none|sandbox|docker>`.",
+            mode.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+        return Ok(Resolution {
+            mode,
+            source: Source::Prompt,
+        });
     }
 
     let resolution = default_resolution();
@@ -726,5 +1048,157 @@ mod tests {
         assert!(!config_path(dir.path()).exists());
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("built-in default"), "{text}");
+    }
+
+    #[test]
+    fn setting_permissions_preserves_confinement_and_provider() {
+        let dir = home_with(
+            r#"{
+                "confinement": "sandbox",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-20250514"
+            }"#,
+        );
+        let value = set(dir.path(), PERMISSIONS_KEY, "accept edit").unwrap();
+        assert_eq!(value, json!("accept edit"));
+
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc["permissions"], json!("accept edit"));
+        assert_eq!(doc["confinement"], json!("sandbox"));
+        assert_eq!(doc["provider"], json!("anthropic"));
+        assert_eq!(doc["model"], json!("claude-sonnet-4-20250514"));
+    }
+
+    #[test]
+    fn a_typo_in_the_permissions_config_is_an_error_not_a_silent_default() {
+        let dir = home_with(r#"{"permissions": "yolo!"}"#);
+        let err = configured_permissions(dir.path()).unwrap_err();
+        assert!(err.contains("invalid `permissions`"), "{err}");
+        assert!(err.contains("config set permissions"), "{err}");
+
+        let err = resolve_permissions(None, Some(dir.path()), false).unwrap_err();
+        assert!(err.contains("invalid `permissions`"), "{err}");
+    }
+
+    #[test]
+    fn resolve_permissions_prefers_flag_then_env_then_config() {
+        let dir = home_with(r#"{"permissions": "plan"}"#);
+        let from_env =
+            resolve_permissions_with(None, Some("auto"), Some(dir.path()), false).unwrap();
+        assert_eq!(from_env.posture, PermissionPosture::Auto);
+        assert_eq!(from_env.source, Source::Env);
+
+        let from_flag =
+            resolve_permissions_with(Some("ask"), Some("auto"), Some(dir.path()), false).unwrap();
+        assert_eq!(from_flag.posture, PermissionPosture::Ask);
+        assert_eq!(from_flag.source, Source::Flag);
+
+        let from_config = resolve_permissions_with(None, None, Some(dir.path()), false).unwrap();
+        assert_eq!(from_config.posture, PermissionPosture::Plan);
+        assert_eq!(from_config.source, Source::Config);
+    }
+
+    #[test]
+    fn an_invalid_permissions_environment_value_is_an_error_not_a_fallback() {
+        let dir = TempDir::new().unwrap();
+        let err =
+            resolve_permissions_with(None, Some("sometimes"), Some(dir.path()), false).unwrap_err();
+        assert!(err.contains("VIKRAM_PERMISSIONS"), "{err}");
+    }
+
+    #[test]
+    fn unconfigured_permissions_use_accept_edit_without_persisting() {
+        let dir = TempDir::new().unwrap();
+        let resolution = resolve_permissions(None, Some(dir.path()), false).unwrap();
+        assert_eq!(resolution.posture, PermissionPosture::AcceptEdits);
+        assert_eq!(resolution.source, Source::Default);
+        // Nothing was written: the next interactive run must still get the chance to ask.
+        assert!(!config_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn the_permissions_axes_do_not_interfere() {
+        // Choosing a confinement mode never implies a posture, and vice versa.
+        let dir = home_with(r#"{"confinement": "none", "permissions": "plan"}"#);
+        assert_eq!(
+            configured_confinement(dir.path()).unwrap(),
+            Some(ConfinementMode::None)
+        );
+        assert_eq!(
+            configured_permissions(dir.path()).unwrap(),
+            Some(PermissionPosture::Plan)
+        );
+    }
+
+    #[test]
+    fn prompt_permissions_accepts_numbers_names_and_the_default() {
+        for (input, expected) in [
+            ("\n", PermissionPosture::AcceptEdits),
+            ("1\n", PermissionPosture::Ask),
+            ("3\n", PermissionPosture::Plan),
+            ("allow list\n", PermissionPosture::AllowList),
+            ("6\nbypass\n", PermissionPosture::Bypass),
+            ("accept-edit\n", PermissionPosture::AcceptEdits),
+        ] {
+            let mut input = Cursor::new(input.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let posture = prompt_permissions(&mut input, &mut out).unwrap();
+            assert_eq!(posture, Some(expected), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_permissions_requires_the_word_bypass_typed_back() {
+        let mut input = Cursor::new(b"6\nno\n4\n".to_vec());
+        let mut out = Vec::new();
+        let posture = prompt_permissions(&mut input, &mut out).unwrap();
+        assert_eq!(posture, Some(PermissionPosture::Auto));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Type `bypass` to confirm"), "{text}");
+        assert!(text.contains("not confirmed"), "{text}");
+    }
+
+    #[test]
+    fn prompt_permissions_rejects_an_unknown_answer_without_leaving_the_question() {
+        let mut input = Cursor::new(b"maybe\n1\n".to_vec());
+        let mut out = Vec::new();
+        let posture = prompt_permissions(&mut input, &mut out).unwrap();
+        assert_eq!(posture, Some(PermissionPosture::Ask));
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("`maybe` is not one of the seven postures"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn permissions_prompt_closed_input_returns_none() {
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(prompt_permissions(&mut input, &mut out).unwrap(), None);
+    }
+
+    #[test]
+    fn onboard_permissions_reports_an_existing_choice_without_asking() {
+        let dir = home_with(r#"{"permissions": "auto"}"#);
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let resolution = onboard_permissions(None, Some(dir.path()), &mut input, &mut out).unwrap();
+        assert_eq!(resolution.source, Source::Config);
+        assert_eq!(resolution.posture, PermissionPosture::Auto);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("permissions: `auto`"), "{text}");
+    }
+
+    #[test]
+    fn onboard_permissions_saves_an_explicit_flag() {
+        let dir = TempDir::new().unwrap();
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        onboard_permissions(Some("plan"), Some(dir.path()), &mut input, &mut out).unwrap();
+        assert_eq!(
+            configured_permissions(dir.path()).unwrap(),
+            Some(PermissionPosture::Plan)
+        );
     }
 }

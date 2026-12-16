@@ -305,8 +305,10 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
 - **User chose exactly three modes: `none`, `sandbox`, `docker`.** Flag `--confinement none|sandbox|docker`,
   default `sandbox`. `--sandbox strict|build|off` stays unchanged as the policy profile *inside*
   `sandbox` mode (additive, no existing invocation changes).
-- **Two orthogonal axes:** execution (`none|sandbox|docker`) and approval (`auto|ask|deny`).
-  Approval can only raise the floor, never lower it. Do not collapse them back into one flag.
+- **Two orthogonal axes:** execution (`none|sandbox|docker`) and approval (7 postures:
+  `ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list`). Fully
+  independent — neither implies the other, changing one never changes the other. Approval
+  can only add a prompt, never widen confinement. Do not collapse them back into one flag.
 - **Research basis (verified):** Docker and bubblewrap share the host kernel — a kernel escape
   affects both, so `docker` is not a categorical jump; its real gains are a separate rootfs,
   cgroup limits, and reproducibility. The only true jump is a second kernel (microVM/gVisor),
@@ -345,6 +347,26 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
   `--sandbox build` for coding sessions, `strict` for untrusted commands.** Consequence to fix
   next: under default `strict` + verification the stop chain burns its 4 vetoes on a refusal
   that the agent cannot fix; decide whether a configuration refusal should stop vetoing.
+- **Permission axis implemented (D8):** `crates/vikram-loop/src/permissions.rs` (7 postures,
+  two-tier floor: `Hardline` refused even under `bypass`, `Destructive` asks unless the
+  operator saved an answer; `auto safe` dropped into the floor). The executor judges before
+  every tool call; `Ask` reuses the existing once/session/always flow. Settings mirror
+  confinement: `permissions` key + `VIKRAM_PERMISSIONS` + `--permissions`, same precedence,
+  invalid values are hard errors. `vikram-os setup` asks confinement then posture (`none` and
+  `bypass` need the word typed back); first agent run asks whatever is unconfigured; non-TTY
+  defaults (`sandbox` + `accept edit`) print a note and persist nothing. Headless worker
+  turns (subagent/bot/verifier) run `bypass` internally — the spawn was already judged by the
+  caller's posture. Approvals cover the **tool** for ordinary asks (v1 parity) but the
+  **exact action** (`action_key = sha256(tool, canonical args)`) for the destructive floor:
+  approving `git status` never silently approves `git push --force`, while a repeated
+  `rm -rf build` does not re-ask. `always` persists both tuples (`approval_rule:{tool}` and
+  `approval_rule:{tool}:{action}`); legacy tool-only tuples hydrate as tool-wide ordinary
+  answers and never lift the destructive floor. The executor checks tool-wide approval only
+  when `danger != Destructive`, both for initial pre-approval and the `ApprovalRequired`
+  recovery path; exact-action approval always counts. Comparative verdicts: no
+  sandbox→auto-approve coupling (Hermes container skip and Claude Code
+  `autoAllowBashIfSandboxed` rejected by user decision); OpenCode has no confinement axis at
+  all; Claude Code `plan` is a prompt contract, ours hard-denies.
 - **Blocker:** real Docker integration testing needs `himanshu` in the `docker` group (sudo).
 
 ## Quality Gate (from rust review of `706ec23` — verdict was BLOCK)

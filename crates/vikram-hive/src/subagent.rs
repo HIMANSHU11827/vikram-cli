@@ -16,8 +16,8 @@ use vikram_kernel::{
     KernelStore, SharedBeliefStore, TurnOutcome, now_ms,
 };
 use vikram_loop::{
-    ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PromptCacheGuard,
-    Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
+    ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
+    PromptCacheGuard, Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
 };
 use vikram_sandbox::SandboxProfile;
 
@@ -185,6 +185,10 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
         max_steps: req.max_steps.max(1),
         max_vetoes: 0,
         strict_completion: false,
+        // A headless worker turn has nobody to ask. The spawn itself was already judged by the
+        // caller's posture when it invoked `bot.run`/`subagent.spawn`; inside the turn the worker
+        // must be able to work. The hardline floor and confinement still apply inside `judge`.
+        permissions: PermissionPosture::Bypass,
         ..Default::default()
     };
 

@@ -2,6 +2,7 @@
 
 use crate::LoopError;
 use crate::context::VolatileContext;
+use crate::permissions::PermissionPosture;
 use crate::provider::{ChatMessage, CompletionRequest, ToolCall};
 use crate::streaming_executor::{ExecutedToolResult, canonical_json, sha256_hex};
 use crate::tool::ToolOutput;
@@ -316,10 +317,8 @@ impl StopChain {
             if let Some(runner) = verify_runner {
                 let res = runner.verify(workspace_root, &edited).await?;
                 if res.passed && res.skipped {
-                    let reason = format!(
-                        "verification was skipped (no checker ran): {}",
-                        res.summary
-                    );
+                    let reason =
+                        format!("verification was skipped (no checker ran): {}", res.summary);
                     state.record_veto(reason.clone());
                     return Ok(StopDecision::Veto {
                         gate: StopGate::UnverifiedEdits,
@@ -408,6 +407,9 @@ pub struct TurnPolicyConfig {
     pub error_threshold: usize,
     pub monologue_threshold: usize,
     pub proactive_compact_tokens: Option<usize>,
+    /// Whether an action runs without a human. Independent of the confinement mode: one says
+    /// *where* a command runs, this says *whether it is put to the operator first*.
+    pub permissions: PermissionPosture,
     pub hooks: Vec<Arc<dyn LoopHook>>,
 }
 
@@ -427,6 +429,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("error_threshold", &self.error_threshold)
             .field("monologue_threshold", &self.monologue_threshold)
             .field("proactive_compact_tokens", &self.proactive_compact_tokens)
+            .field("permissions", &self.permissions)
             .field("hooks_len", &self.hooks.len())
             .finish()
     }
@@ -448,6 +451,7 @@ impl Default for TurnPolicyConfig {
             error_threshold: 3,
             monologue_threshold: 3,
             proactive_compact_tokens: Some(64_000),
+            permissions: PermissionPosture::default(),
             hooks: Vec::new(),
         }
     }
