@@ -308,7 +308,7 @@ impl StopChain {
         verify_runner: Option<&dyn VerifyRunner>,
         workspace_root: &Path,
     ) -> Result<StopDecision, LoopError> {
-        if state.veto_count >= self.max_vetoes {
+        if state.veto_count >= self.max_vetoes && !state.verification_config_refused {
             return Ok(StopDecision::Allow);
         }
 
@@ -319,7 +319,13 @@ impl StopChain {
                 if res.passed && res.skipped {
                     let reason =
                         format!("verification was skipped (no checker ran): {}", res.summary);
-                    state.record_veto(reason.clone());
+                    if !state.verification_config_refused {
+                        state.verification_config_refused = true;
+                        state.extra_notes.push(
+                            "Verification is skipped under the current configuration, so edited files cannot be verified as a passing check. Rerun with `--sandbox build` (or configure a workspace `.vikram/verify.json` checker) before treating this work as complete."
+                                .to_owned(),
+                        );
+                    }
                     return Ok(StopDecision::Veto {
                         gate: StopGate::UnverifiedEdits,
                         reason,
@@ -327,6 +333,7 @@ impl StopChain {
                 } else if res.passed {
                     state.unverified_edits.clear();
                     state.has_verified_pass = true;
+                    state.verification_config_refused = false;
                 } else {
                     let reason = format!("verification check failed: {}", res.summary);
                     state.record_veto(reason.clone());
@@ -465,6 +472,7 @@ pub struct TurnPolicyState {
     pub active_plan: Option<String>,
     pub plan_incomplete: bool,
     pub veto_count: u32,
+    pub verification_config_refused: bool,
     pub veto_nudges: Vec<String>,
     pub stuck_guidance: Vec<String>,
     pub extra_notes: Vec<String>,
@@ -480,6 +488,7 @@ impl TurnPolicyState {
             active_plan: None,
             plan_incomplete: false,
             veto_count: 0,
+            verification_config_refused: false,
             veto_nudges: Vec::new(),
             stuck_guidance: Vec::new(),
             extra_notes: Vec::new(),

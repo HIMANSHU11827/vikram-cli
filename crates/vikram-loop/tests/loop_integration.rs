@@ -1394,6 +1394,55 @@ async fn test_6b_skipped_verification_vetoes_unverified_edits_and_is_not_a_verif
     assert!(!state.has_verified_pass);
 }
 
+#[tokio::test]
+async fn test_6c_skipped_verification_config_refusal_does_not_burn_vetoes() {
+    let dir = TempDir::new().unwrap();
+    let config = TurnPolicyConfig::default();
+    let mut state = TurnPolicyState::from_config(&config);
+    state.unverified_edits.insert(dir.path().join("README.md"));
+
+    let runner = SkippedPassVerifyRunner;
+    let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+
+    for _ in 0..(config.max_vetoes + 2) {
+        let decision = chain
+            .evaluate(
+                "done editing README.md",
+                &mut state,
+                Some(&runner),
+                dir.path(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &decision,
+                StopDecision::Veto {
+                    gate: StopGate::UnverifiedEdits,
+                    ..
+                }
+            ),
+            "unverifiable configuration must keep refusing completion, got: {decision:?}"
+        );
+    }
+
+    assert_eq!(
+        state.veto_count, 0,
+        "skipped verification due to configuration must not burn vetoes"
+    );
+    let advisory: Vec<&String> = state
+        .extra_notes
+        .iter()
+        .filter(|note| note.contains("--sandbox build"))
+        .collect();
+    assert_eq!(
+        advisory.len(),
+        1,
+        "the --sandbox build advisory must be surfaced exactly once: {:?}",
+        state.extra_notes
+    );
+}
+
 struct BarrierTool {
     name: String,
     started: Arc<Notify>,
