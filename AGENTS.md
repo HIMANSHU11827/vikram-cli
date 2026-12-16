@@ -125,9 +125,9 @@ cargo clippy -p vikram-os --all-targets -- -D warnings
 
 ## Security Gate (from security review of `706ec23` — DO NOT VIOLATE)
 
-Overall risk was rated HIGH. **Do not wire the v2 gateway/hive to untrusted senders
-(Telegram/Slack/Discord/webhooks, remote MCP) until Criticals 1–4 below are fixed and
-re-tested.** Status below is for `v2/agent-loop-redesign`.
+Overall risk was rated HIGH. Criticals 1–4 and gates 5–8 below are fixed on
+`v2/agent-loop-redesign` (with tests), but **do not wire to untrusted senders until an
+independent re-test/review confirms the fixes**. Status:
 
 1. **[Fixed v2, `a53b172`] Lease attenuation discarded:** `Submission` carries an optional
    lease; channel router attaches attenuated leases; coordinator intersects per turn and
@@ -144,11 +144,10 @@ re-tested.** Status below is for `v2/agent-loop-redesign`.
 5. **[Fixed v2, `bcbe457`] `db.query` bypass:** SQLite authorizer denies
    `READFILE`/`WRITEFILE`/`LOAD_EXTENSION`/`ATTACH`/`DETACH`/vtab/unsafe pragma and
    `pragma_*` table reads in both read and write modes (vikram-tools + runtime db tool).
-6. **`bash_ast` bypasses:** parameter expansion/globs in redirection targets unchecked
-   (`cat < $HOME/secret`, `cat .env*`); read-only allowlist ignores mutating flags
-   (`fd -x`, `rg --pre`, `sort -o`); test runners (`cargo test` etc.) classified
-   `PureRead` though they execute workspace code. Deny expansions/globs in redirects,
-   protected-check glob matches, per-command flag denylists, reclassify runners Mutating.
+6. **[Fixed v2, `4678524`] `bash_ast` bypasses:** redirect targets deny param/glob expansion;
+   protected-path glob matching is stricter for dot/protected names; mutating/exec flags
+   (`fd -x`, `rg --pre`, `sort -o`, `tree -o`, `git --output`) are denied/approval-gated;
+   workspace-executing runners/builds (`make`, tests) classified as mutating.
 7. **[Fixed v2, `d23374a`] Sandbox fails open:** non-`Off` profiles fail closed when no
    sandbox mechanism is enforced; enforced wrap path also clears/scrubs child env by default.
    (Legacy `vikram-runtime` spawn sites still need the same treatment.)
