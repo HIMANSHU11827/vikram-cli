@@ -320,6 +320,8 @@ pub async fn run_turn_with_approvals(
             permissions: ctx.config.permissions,
             hooks: &ctx.config.hooks,
             cancel: &ctx.cancel,
+            deadline: Some(deadline),
+            stream_silence_timeout: ctx.config.stream_silence_timeout,
             max_output_tokens: ctx.config.max_output_tokens,
             max_concurrency: ctx.config.max_concurrency,
         })
@@ -329,6 +331,9 @@ pub async fn run_turn_with_approvals(
 
         let transition = match step_res {
             Err(LoopError::Cancelled) => StepTransition::Terminate(TurnOutcome::Cancelled),
+            Err(LoopError::Timeout(reason)) => {
+                StepTransition::Terminate(TurnOutcome::BudgetExhausted { reason })
+            }
             Err(LoopError::Provider(ProviderError::ContextOverflow(_))) => {
                 StepTransition::RecoverOverflow
             }

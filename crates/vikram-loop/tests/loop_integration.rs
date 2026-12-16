@@ -372,6 +372,8 @@ async fn test_1_streaming_tool_execution_overlap_and_mutating_serialization() {
         permissions: vikram_loop::PermissionPosture::Bypass, // mechanics test: posture must not gate
         hooks: &[],
         cancel: &cancel,
+        deadline: None,
+        stream_silence_timeout: Duration::from_secs(60),
         max_output_tokens: 512,
         max_concurrency: 8,
     })
@@ -1313,6 +1315,107 @@ async fn test_6_stop_chain_vetoes_unverified_edits_and_stuck_detector_guides() {
     );
 
     store.shutdown().await.unwrap();
+}
+
+async fn run_stalled_turn(config: TurnPolicyConfig) -> (TurnOutcome, Duration) {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let provider =
+        ScriptedProvider::new(vec![ScriptedResponse::items(vec![ScriptedItem::delayed(
+            Duration::from_secs(5),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        )])]);
+
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("wait forever")];
+    let started = Instant::now();
+    let res = timeout(
+        Duration::from_secs(2),
+        run_turn(
+            TurnContext {
+                session_id: "ses-stalled".into(),
+                epoch: 1,
+                starting_step_seq: 0,
+                workspace_root: dir.path().to_path_buf(),
+                provider: &provider,
+                registry: Arc::new(ToolRegistry::new()),
+                assembler: &assembler,
+                cache_guard: &mut cache_guard,
+                lcm: &lcm,
+                store: store.clone(),
+                bus,
+                belief,
+                locks: Arc::new(vikram_loop::PathLockTable::new()),
+                stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+                lease: permissive_lease(dir.path().to_path_buf()),
+                cancel: CancellationToken::new(),
+                config,
+                verify_runner: None,
+                initial_plan: None,
+                plan_incomplete: false,
+                auto_compact_override: None,
+            },
+            &mut transcript,
+        ),
+    )
+    .await
+    .expect("stalled turn must not hang")
+    .unwrap();
+    let elapsed = started.elapsed();
+    store.shutdown().await.unwrap();
+    (res.outcome, elapsed)
+}
+
+#[tokio::test]
+async fn test_stalled_provider_stream_hits_turn_deadline_during_step() {
+    let (outcome, elapsed) = run_stalled_turn(TurnPolicyConfig {
+        turn_timeout: Duration::from_millis(80),
+        stream_silence_timeout: Duration::from_secs(10),
+        ..Default::default()
+    })
+    .await;
+
+    assert_eq!(
+        outcome,
+        TurnOutcome::BudgetExhausted {
+            reason: "turn deadline exceeded".to_owned(),
+        }
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "turn deadline must fire mid-stream, elapsed={elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_stream_silence_timeout_aborts_stalled_provider_stream() {
+    let (outcome, elapsed) = run_stalled_turn(TurnPolicyConfig {
+        turn_timeout: Duration::from_secs(5),
+        stream_silence_timeout: Duration::from_millis(70),
+        ..Default::default()
+    })
+    .await;
+
+    match outcome {
+        TurnOutcome::BudgetExhausted { reason } => assert!(
+            reason.contains("stream silence")
+                || reason.contains("silent")
+                || reason.contains("silence"),
+            "unexpected silence reason: {reason}"
+        ),
+        other => panic!("expected BudgetExhausted on stream silence, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "stream silence timeout must fire promptly, elapsed={elapsed:?}"
+    );
 }
 
 struct SkippedPassVerifyRunner;

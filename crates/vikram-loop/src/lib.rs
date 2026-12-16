@@ -33,6 +33,9 @@ pub enum LoopError {
     #[error("turn cancelled")]
     Cancelled,
 
+    #[error("turn timeout: {0}")]
+    Timeout(String),
+
     #[error("invalid state: {0}")]
     InvalidState(String),
 

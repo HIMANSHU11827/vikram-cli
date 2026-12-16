@@ -144,6 +144,13 @@ pub struct StreamingToolExecutor {
     tasks: Vec<TrackedTask>,
 }
 
+impl Drop for StreamingToolExecutor {
+    fn drop(&mut self) {
+        self.exec_cancel.cancel();
+        self.shell_abort.cancel();
+    }
+}
+
 impl StreamingToolExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(

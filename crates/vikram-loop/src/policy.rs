@@ -403,6 +403,7 @@ impl StopChain {
 pub struct TurnPolicyConfig {
     pub max_steps: u32,
     pub turn_timeout: Duration,
+    pub stream_silence_timeout: Duration,
     pub max_overflow_retries: u32,
     pub max_truncation_continues: u32,
     pub max_vetoes: u32,
@@ -425,6 +426,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
         f.debug_struct("TurnPolicyConfig")
             .field("max_steps", &self.max_steps)
             .field("turn_timeout", &self.turn_timeout)
+            .field("stream_silence_timeout", &self.stream_silence_timeout)
             .field("max_overflow_retries", &self.max_overflow_retries)
             .field("max_truncation_continues", &self.max_truncation_continues)
             .field("max_vetoes", &self.max_vetoes)
@@ -447,6 +449,7 @@ impl Default for TurnPolicyConfig {
         Self {
             max_steps: 24,
             turn_timeout: Duration::from_secs(300),
+            stream_silence_timeout: Duration::from_secs(60),
             max_overflow_retries: 2,
             max_truncation_continues: 3,
             max_vetoes: 4,

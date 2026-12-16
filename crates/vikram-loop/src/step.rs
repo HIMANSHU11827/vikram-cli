@@ -11,6 +11,7 @@ use crate::tool::{SessionApprovals, ToolRegistry};
 use futures_util::StreamExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vikram_kernel::{
     CapabilityLease, EventBus, EventMsg, KernelStore, SharedBeliefStore, TokenUsage,
@@ -49,6 +50,8 @@ pub struct StepParams<'a> {
     pub permissions: PermissionPosture,
     pub hooks: &'a [Arc<dyn LoopHook>],
     pub cancel: &'a CancellationToken,
+    pub deadline: Option<Instant>,
+    pub stream_silence_timeout: std::time::Duration,
     pub max_output_tokens: u32,
     pub max_concurrency: usize,
 }
@@ -126,8 +129,16 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
     let mut tool_calls = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let silence = tokio::time::sleep(params.stream_silence_timeout);
+    tokio::pin!(silence);
 
     loop {
+        let turn_deadline = async {
+            match params.deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = params.cancel.cancelled() => {
@@ -135,35 +146,55 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Cancelled);
             }
+            _ = turn_deadline => {
+                executor.abort_all().await;
+                clear_active_tools(params.belief, params.session_id);
+                return Err(LoopError::Timeout("turn deadline exceeded".to_owned()));
+            }
+            _ = &mut silence => {
+                executor.abort_all().await;
+                clear_active_tools(params.belief, params.session_id);
+                return Err(LoopError::Timeout(format!(
+                    "provider stream silent for {}ms",
+                    params.stream_silence_timeout.as_millis()
+                )));
+            }
             maybe_item = stream.next() => {
                 match maybe_item {
-                    Some(Ok(ProviderEvent::TextDelta(delta))) => {
-                        assistant_text.push_str(&delta);
-                        params.bus.publish(
-                            params.session_id,
-                            params.epoch,
-                            EventMsg::TextDelta { text: delta },
-                        ).await?;
-                        let _ = executor.drain_completed();
-                    }
-                    Some(Ok(ProviderEvent::ThinkingDelta(delta))) => {
-                        thinking_text.push_str(&delta);
-                        params.bus.publish(
-                            params.session_id,
-                            params.epoch,
-                            EventMsg::ThinkingDelta { text: delta },
-                        ).await?;
-                        let _ = executor.drain_completed();
-                    }
-                    Some(Ok(ProviderEvent::ToolCallComplete(call))) => {
-                        tool_calls.push(call.clone());
-                        executor.enqueue(call).await;
-                        let _ = executor.drain_completed();
-                    }
-                    Some(Ok(ProviderEvent::Finished { stop_reason: sr, usage: u })) => {
-                        stop_reason = Some(sr);
-                        usage = u;
-                        break;
+                    Some(Ok(event)) => {
+                        silence.as_mut().reset(
+                            Instant::now() + params.stream_silence_timeout,
+                        );
+                        match event {
+                            ProviderEvent::TextDelta(delta) => {
+                                assistant_text.push_str(&delta);
+                                params.bus.publish(
+                                    params.session_id,
+                                    params.epoch,
+                                    EventMsg::TextDelta { text: delta },
+                                ).await?;
+                                let _ = executor.drain_completed();
+                            }
+                            ProviderEvent::ThinkingDelta(delta) => {
+                                thinking_text.push_str(&delta);
+                                params.bus.publish(
+                                    params.session_id,
+                                    params.epoch,
+                                    EventMsg::ThinkingDelta { text: delta },
+                                ).await?;
+                                let _ = executor.drain_completed();
+                            }
+                            ProviderEvent::ToolCallComplete(call) => {
+                                tool_calls.push(call.clone());
+                                executor.enqueue(call).await;
+                                let _ = executor.drain_completed();
+                            }
+                            ProviderEvent::Finished { stop_reason: sr, usage: u } => {
+                                stop_reason = Some(sr);
+                                usage = u;
+                                break;
+                            }
+                        }
                     }
                     Some(Err(err)) => {
                         executor.abort_all().await;
@@ -184,7 +215,17 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         return Err(LoopError::Cancelled);
     }
 
-    let tool_results = executor.finish_all().await;
+    let tool_results = if let Some(deadline) = params.deadline {
+        match tokio::time::timeout_at(deadline, executor.finish_all()).await {
+            Ok(results) => results,
+            Err(_) => {
+                clear_active_tools(params.belief, params.session_id);
+                return Err(LoopError::Timeout("turn deadline exceeded".to_owned()));
+            }
+        }
+    } else {
+        executor.finish_all().await
+    };
     clear_active_tools(params.belief, params.session_id);
     let resolved_stop = stop_reason.unwrap_or({
         if tool_calls.is_empty() {
