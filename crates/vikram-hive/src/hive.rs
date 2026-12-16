@@ -567,13 +567,19 @@ impl HiveOrchestrator {
                                     }
                                 }
                             } else {
-                                graph.mark_merged(&task.id)?;
+                                graph.mark_failed(
+                                    &task.id,
+                                    "task produced no workspace changes".to_owned(),
+                                )?;
                                 false
                             };
                             let _ = wt_mgr.delete_branch_if_exists(repo_root, branch).await;
                             merge_ok
                         } else {
-                            graph.mark_merged(&task.id)?;
+                            graph.mark_failed(
+                                &task.id,
+                                "task produced no workspace changes".to_owned(),
+                            )?;
                             false
                         };
 
@@ -600,8 +606,11 @@ impl HiveOrchestrator {
         };
 
         let verdict = if merged_branches.is_empty() || final_diff.trim().is_empty() {
-            Verdict::Approve {
-                notes: "no workspace changes merged; adversarial verification skipped".to_owned(),
+            Verdict::Reject {
+                reasons: vec![
+                    "no workspace changes merged; refusing to auto-approve an empty diff"
+                        .to_owned(),
+                ],
             }
         } else {
             let v = AdversarialVerifier

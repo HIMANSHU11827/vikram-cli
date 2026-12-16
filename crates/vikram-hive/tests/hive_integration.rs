@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use vikram_hive::{
@@ -1144,6 +1145,122 @@ async fn command_workspace_check_executes_real_command_in_repo_root() {
 }
 
 #[tokio::test]
+async fn command_workspace_check_times_out_and_bounds_output() {
+    let repo = init_temp_git_repo();
+    let repo_root = repo.path();
+
+    let hanging = CommandWorkspaceCheck::new(
+        "sh",
+        vec!["-c".to_owned(), "sleep 5".to_owned()],
+        SandboxProfile::Off,
+    )
+    .with_timeout(Duration::from_millis(150));
+    let started = Instant::now();
+    let err = hanging.verify(repo_root).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "check must time out promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(err.contains("timed out"), "unexpected error: {err}");
+
+    let noisy = CommandWorkspaceCheck::new(
+        "sh",
+        vec![
+            "-c".to_owned(),
+            "head -c 1048576 /dev/zero | tr '\\0' x >&2; exit 1".to_owned(),
+        ],
+        SandboxProfile::Off,
+    );
+    let err = noisy.verify(repo_root).await.unwrap_err();
+    assert!(
+        err.len() < 64 * 1024,
+        "workspace check error must be bounded, got {} bytes",
+        err.len()
+    );
+    assert!(
+        err.contains("truncated"),
+        "bounded capture should report truncation: {err}"
+    );
+}
+
+#[tokio::test]
+async fn hive_rejects_worktree_task_that_produces_no_changes() {
+    let repo = init_temp_git_repo();
+    let repo_root = repo.path();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let tool_reg = tool_registry_fs();
+    let parent_lease = root_lease(repo_root);
+
+    let hive = HiveDefinition {
+        id: "hive-noop".to_owned(),
+        name: "No-op Hive".to_owned(),
+        description: "Worktree task without changes must not be merged".to_owned(),
+        members: vec![HiveMember {
+            id: "m-noop".to_owned(),
+            role: "writer".to_owned(),
+            kind: HiveMemberKind::Subagent {
+                spec: SubagentSpec {
+                    name: "noop-sub".to_owned(),
+                    objective: String::new(),
+                    model_hint: None,
+                    allowed_tools: Some(HashSet::from([
+                        "fs.read".to_owned(),
+                        "fs.write".to_owned(),
+                    ])),
+                    writable_roots: vec![PathBuf::from("noop.txt")],
+                    use_worktree: true,
+                    max_steps: 2,
+                },
+            },
+        }],
+        created_ms: now_ms(),
+    };
+    let mut graph = TaskGraph::new();
+    graph
+        .add_task(
+            HiveTask::new("t-noop", "Do nothing", "m-noop", "Say hello")
+                .with_writable_paths(vec![PathBuf::from("noop.txt")]),
+        )
+        .unwrap();
+
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta("nothing to change".to_owned()),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+    let report = HiveOrchestrator
+        .execute(
+            &hive,
+            &mut graph,
+            "Change something",
+            &parent_lease,
+            repo_root,
+            "main",
+            &provider,
+            tool_reg,
+            store.clone(),
+            bus,
+            belief,
+            &BadMarkerWorkspaceCheck,
+            SandboxProfile::Off,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!report.completed);
+    assert!(matches!(report.verdict, Verdict::Reject { .. }));
+    assert!(report.task_reports.iter().all(|task| !task.merged));
+    assert!(!graph.all_merged());
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn adversarial_verifier_enforces_explicit_readonly_allowlist_when_parent_tools_none() {
     let repo = init_temp_git_repo();
     let repo_root = repo.path();
@@ -1431,9 +1548,18 @@ async fn hive_rolls_back_target_branch_on_verifier_reject_and_skips_empty_diff()
         )
         .await
         .unwrap();
-    assert!(ro_report.completed);
-    assert!(matches!(ro_report.verdict, Verdict::Approve { .. }));
+    assert!(
+        !ro_report.completed,
+        "a hive that merged no workspace changes must not report completed"
+    );
+    assert!(
+        matches!(ro_report.verdict, Verdict::Reject { .. }),
+        "empty diff must fail closed instead of auto-approving, got {:?}",
+        ro_report.verdict
+    );
     assert_eq!(*ro_provider.verifier_calls.lock().unwrap(), 0);
+    assert!(ro_report.task_reports.iter().all(|task| !task.merged));
+    assert!(!ro_graph.all_merged());
 
     store.shutdown().await.unwrap();
 }

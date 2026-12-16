@@ -1276,6 +1276,15 @@ pub async fn hive_run(
         );
     }
     println!("└─ diff ({} chars)", report.final_diff.len());
+    if let Verdict::Reject { reasons } = &report.verdict {
+        return Err(OsError::Config(format!(
+            "hive mission rejected: {}",
+            reasons.join("; ")
+        )));
+    }
+    if !report.completed {
+        return Err(OsError::Config("hive mission did not complete".to_owned()));
+    }
     Ok(())
 }
 

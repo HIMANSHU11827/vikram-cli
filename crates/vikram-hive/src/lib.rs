@@ -10,6 +10,7 @@ pub mod dag;
 pub mod hive;
 pub mod integrator;
 pub mod leases;
+pub mod process;
 pub mod subagent;
 pub mod verifier;
 pub mod worktree;
@@ -79,6 +80,10 @@ pub use hive::{
 };
 pub use integrator::{CommandWorkspaceCheck, MergeOutcome, SerialMergeIntegrator, WorkspaceCheck};
 pub use leases::{PathLease, PathLeaseRegistry};
+pub use process::{
+    BoundedCommandError, BoundedCommandOutput, DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_OUTPUT_BYTES,
+    run_bounded_command,
+};
 pub use subagent::{SubagentResult, SubagentRunner, SubagentSpec};
 pub use verifier::{AdversarialVerifier, VERIFIER_READONLY_TOOLS, Verdict};
 pub use worktree::{GitWorktreeManager, WorktreeHandle};

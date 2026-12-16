@@ -1,5 +1,6 @@
 //! Async `git worktree` lifecycle management for isolated parallel execution.
 
+use crate::process::{DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_OUTPUT_BYTES, run_bounded_command};
 use crate::{HiveError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -177,10 +178,17 @@ impl GitWorktreeManager {
             })?;
         sandbox.apply_scrubbed_env(&mut command, &root);
 
-        let exists = tokio::process::Command::from(command)
-            .status()
-            .await?
-            .success();
+        let output = run_bounded_command(
+            tokio::process::Command::from(command),
+            DEFAULT_COMMAND_TIMEOUT,
+            MAX_COMMAND_OUTPUT_BYTES,
+        )
+        .await
+        .map_err(|err| HiveError::Git {
+            command: format!("git show-ref --verify --quiet {ref_name}"),
+            stderr: err.to_string(),
+        })?;
+        let exists = output.status.success();
         if exists {
             run_git(self.sandbox_profile, &root, &["branch", "-D", branch]).await?;
         }
@@ -231,14 +239,27 @@ pub(crate) async fn run_git(
         })?;
     sandbox.apply_scrubbed_env(&mut command, &root);
 
-    let output = tokio::process::Command::from(command).output().await?;
+    let output = run_bounded_command(
+        tokio::process::Command::from(command),
+        DEFAULT_COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await
+    .map_err(|err| HiveError::Git {
+        command: command_display.clone(),
+        stderr: err.to_string(),
+    })?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
+        let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if output.stderr_truncated || output.stdout_truncated {
+            stderr.push_str(" [output truncated]");
+        }
         Err(HiveError::Git {
             command: command_display,
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            stderr,
         })
     }
 }
@@ -262,6 +283,15 @@ pub(crate) async fn git_config_present(
         })?;
     sandbox.apply_scrubbed_env(&mut command, &root);
 
-    let output = tokio::process::Command::from(command).output().await?;
+    let output = run_bounded_command(
+        tokio::process::Command::from(command),
+        DEFAULT_COMMAND_TIMEOUT,
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await
+    .map_err(|err| HiveError::Git {
+        command: format!("git config --get {key}"),
+        stderr: err.to_string(),
+    })?;
     Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }

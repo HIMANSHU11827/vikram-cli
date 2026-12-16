@@ -7,7 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::process::Command;
-use vikram_hive::WorkspaceCheck;
+use vikram_hive::{
+    BoundedCommandError, MAX_COMMAND_OUTPUT_BYTES, WorkspaceCheck, run_bounded_command,
+};
 use vikram_loop::{LoopError, VerifyResult, VerifyRunner};
 use vikram_sandbox::{Sandbox, SandboxProfile};
 
@@ -289,23 +291,25 @@ async fn run_verify_cmd(
         };
     }
     sandbox.apply_scrubbed_env(&mut std_command, workspace_root);
-    let mut command = Command::from(std_command);
-    command.kill_on_drop(true);
-
-    let outcome = tokio::time::timeout(timeout, command.output()).await;
+    let outcome = run_bounded_command(
+        Command::from(std_command),
+        timeout,
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .await;
 
     match outcome {
-        Err(_) => VerifyResult {
+        Err(BoundedCommandError::Timeout(_)) => VerifyResult {
             passed: false,
             skipped: false,
             summary: format!("{label} timed out after {}s", timeout.as_secs()),
         },
-        Ok(Err(err)) => VerifyResult {
+        Err(BoundedCommandError::Io(err)) => VerifyResult {
             passed: false,
             skipped: false,
             summary: format!("failed to spawn {label}: {err}"),
         },
-        Ok(Ok(output)) => {
+        Ok(output) => {
             if output.status.success() {
                 VerifyResult {
                     passed: true,
@@ -320,11 +324,16 @@ async fn run_verify_cmd(
                 } else {
                     stderr
                 };
+                let suffix = if output.stderr_truncated || output.stdout_truncated {
+                    " [output truncated]"
+                } else {
+                    ""
+                };
                 VerifyResult {
                     passed: false,
                     skipped: false,
                     summary: format!(
-                        "{label} failed ({}): {}",
+                        "{label} failed ({}): {}{suffix}",
                         output.status,
                         tail(&combined, 4_000)
                     ),
@@ -420,6 +429,52 @@ mod tests {
             .unwrap();
         assert!(res.passed, "unexpected failure: {}", res.summary);
         assert!(res.summary.contains("passed"));
+    }
+
+    #[tokio::test]
+    async fn custom_verify_times_out_and_bounds_large_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".vikram")).unwrap();
+
+        let mut runner = CargoCheckRunner::new(SandboxProfile::Off);
+        runner.timeout = Some(Duration::from_millis(150));
+        std::fs::write(
+            dir.path().join(".vikram").join("verify.json"),
+            r#"{"command":"sh","args":["-c","sleep 5"]}"#,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let res = VerifyRunner::verify(&runner, dir.path(), &[dir.path().join("app.txt")])
+            .await
+            .unwrap();
+        assert!(!res.passed);
+        assert!(res.summary.contains("timed out"), "got: {}", res.summary);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "verifier must time out promptly"
+        );
+
+        let mut noisy = CargoCheckRunner::new(SandboxProfile::Off);
+        noisy.timeout = Some(Duration::from_secs(10));
+        std::fs::write(
+            dir.path().join(".vikram").join("verify.json"),
+            r#"{"command":"sh","args":["-c","head -c 65536 /dev/zero | tr '\\0' x >&2; exit 1"]}"#,
+        )
+        .unwrap();
+        let res = VerifyRunner::verify(&noisy, dir.path(), &[dir.path().join("app.txt")])
+            .await
+            .unwrap();
+        assert!(!res.passed);
+        assert!(
+            res.summary.len() < 8 * 1024,
+            "verify summary must stay bounded, got {} bytes",
+            res.summary.len()
+        );
+        assert!(
+            res.summary.contains("[output truncated]"),
+            "large output should be reported as truncated: {}",
+            res.summary
+        );
     }
 
     #[test]

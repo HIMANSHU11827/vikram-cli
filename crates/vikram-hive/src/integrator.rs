@@ -1,11 +1,15 @@
 //! Serialized merge integrator with verification gating and clean rollback.
 
+use crate::process::{
+    BoundedCommandError, DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_OUTPUT_BYTES, run_bounded_command,
+};
 use crate::worktree::{absolute_root, git_config_present, run_git};
 use crate::{HiveError, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use vikram_sandbox::{Sandbox, SandboxProfile};
@@ -22,6 +26,18 @@ pub struct CommandWorkspaceCheck {
     pub program: String,
     pub args: Vec<String>,
     pub sandbox_profile: SandboxProfile,
+    #[serde(default = "default_check_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+fn default_check_timeout_ms() -> u64 {
+    DEFAULT_COMMAND_TIMEOUT.as_millis() as u64
+}
+
+fn default_max_output_bytes() -> usize {
+    MAX_COMMAND_OUTPUT_BYTES
 }
 
 impl CommandWorkspaceCheck {
@@ -36,7 +52,15 @@ impl CommandWorkspaceCheck {
             program: program.into(),
             args,
             sandbox_profile,
+            timeout_ms: default_check_timeout_ms(),
+            max_output_bytes: MAX_COMMAND_OUTPUT_BYTES,
         }
+    }
+
+    /// Overrides the wall-clock timeout for the verification command.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self
     }
 }
 
@@ -65,22 +89,38 @@ impl WorkspaceCheck for CommandWorkspaceCheck {
             .map_err(|err| format!("sandbox refused `{cmd_display}`: {err}"))?;
         sandbox.apply_scrubbed_env(&mut command, &root);
 
-        let output = tokio::process::Command::from(command)
-            .output()
-            .await
-            .map_err(|e| format!("failed to spawn `{}`: {e}", self.program))?;
+        let output = run_bounded_command(
+            tokio::process::Command::from(command),
+            Duration::from_millis(self.timeout_ms.max(1)),
+            self.max_output_bytes.max(1),
+        )
+        .await
+        .map_err(|err| match err {
+            BoundedCommandError::Timeout(_) => {
+                format!(
+                    "command `{cmd_display}` timed out after {}ms",
+                    self.timeout_ms
+                )
+            }
+            BoundedCommandError::Io(err) => {
+                format!("failed to spawn `{}`: {err}", self.program)
+            }
+        })?;
 
         if output.status.success() {
             Ok(())
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            let mut detail = match (stderr.is_empty(), stdout.is_empty()) {
                 (false, false) => format!("{stderr}\nstdout: {stdout}"),
                 (false, true) => stderr,
                 (true, false) => stdout,
                 (true, true) => "no output".to_owned(),
             };
+            if output.stderr_truncated || output.stdout_truncated {
+                detail.push_str("\n[output truncated]");
+            }
             Err(format!(
                 "command `{cmd_display}` failed with {}: {detail}",
                 output.status
