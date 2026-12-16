@@ -3,12 +3,74 @@
 //! and `PRAGMA query_only` stays on for the connection, so even a statement the keyword check
 //! misses cannot change a byte.
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags, types::Value as SqlValue};
 use serde_json::{Value, json};
 use std::time::Duration;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
 use crate::tools::*;
+
+const ALLOWED_PRAGMAS: &[&str] = &[
+    "application_id",
+    "collation_list",
+    "database_list",
+    "encoding",
+    "foreign_key_list",
+    "freelist_count",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "page_count",
+    "page_size",
+    "schema_version",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+    "user_version",
+];
+
+/// SQLite authorizer that blocks filesystem and virtual-table escapes from user SQL.
+fn guard_authorizer(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Attach { .. }
+        | AuthAction::Detach { .. }
+        | AuthAction::CreateVtable { .. }
+        | AuthAction::DropVtable { .. }
+        | AuthAction::Unknown { .. } => Authorization::Deny,
+        AuthAction::Function { function_name } => {
+            if matches!(
+                function_name.to_ascii_lowercase().as_str(),
+                "readfile" | "writefile" | "load_extension"
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Pragma { pragma_name, .. } => {
+            if ALLOWED_PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str()) {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        // Deny pragma table-valued functions (e.g. pragma_table_info, pragma_compile_options)
+        // which bypass PRAGMA-statement allowlisting and can expose schema/internal state.
+        AuthAction::Read { table_name, .. } => {
+            if table_name.to_ascii_lowercase().starts_with("pragma_") {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        _ => Authorization::Allow,
+    }
+}
+
+fn install_authorizer(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    conn.authorizer(Some(guard_authorizer))
+}
 
 /// A result bigger than this stops early and says so; the row cap is what keeps one `SELECT *`
 /// from a large table from becoming the whole transcript.
@@ -127,20 +189,27 @@ impl Tool for DbQuery {
                 "cannot query `{display}`: it is not a file"
             )));
         }
-        let connection = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        {
-            Ok(connection) => connection,
-            Err(error) => {
-                return Ok(refused(format!(
-                    "cannot open `{display}` as SQLite: {error}"
-                )));
-            }
-        };
+        let mut connection =
+            match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                Ok(connection) => connection,
+                Err(error) => {
+                    return Ok(refused(format!(
+                        "cannot open `{display}` as SQLite: {error}"
+                    )));
+                }
+            };
         // The second lock on the door: even a statement the keyword check waves through —
         // `WITH … DELETE`, a write inside a trigger — meets query_only and fails.
         if let Err(error) = connection.execute_batch("PRAGMA query_only = ON") {
             return Ok(refused(format!(
                 "cannot mark `{display}` read-only: {error}"
+            )));
+        }
+        // Third lock: an authorizer denies file/extension/attach/pragma-table escapes even if a
+        // statement shape is accepted by the read-only keyword check.
+        if let Err(error) = install_authorizer(&mut connection) {
+            return Ok(refused(format!(
+                "cannot install SQLite authorizer for `{display}`: {error}"
             )));
         }
         let _ = connection.busy_timeout(Duration::from_secs(5));
@@ -393,6 +462,55 @@ mod tests {
             "{}",
             output.content
         );
+    }
+
+    #[test]
+    fn authorizer_denies_file_extension_attach_and_pragma_table_escapes() {
+        let directory = tempfile::tempdir().unwrap();
+        make_database(&directory.path().join("app.db"));
+
+        for (name, query) in [
+            ("readfile", "SELECT readfile('/etc/passwd')"),
+            ("writefile", "SELECT writefile('/tmp/evil', 'x')"),
+            ("load_extension", "SELECT load_extension('evil')"),
+            ("attach", "ATTACH DATABASE 'other.db' AS other"),
+            (
+                "pragma_table_function",
+                "SELECT * FROM pragma_table_info('notes')",
+            ),
+            ("pragma_escape", "PRAGMA writable_schema=ON"),
+        ] {
+            let output = DbQuery
+                .run(
+                    &json!({"path": "app.db", "query": query}),
+                    &workspace(directory.path()),
+                )
+                .unwrap();
+            assert!(
+                !output.ok,
+                "{name} should be denied but succeeded: {}",
+                output.content
+            );
+            let lower = output.content.to_ascii_lowercase();
+            assert!(
+                lower.contains("not authorized")
+                    || lower.contains("no such function")
+                    || lower.contains("prohibited")
+                    || lower.contains("not a read"),
+                "{name} should be denied by authorizer/guard, got: {}",
+                output.content
+            );
+        }
+
+        // Normal queries still work after denied attempts.
+        let ok = DbQuery
+            .run(
+                &json!({"path": "app.db", "query": "SELECT body FROM notes ORDER BY id"}),
+                &workspace(directory.path()),
+            )
+            .unwrap();
+        assert!(ok.ok, "{}", ok.content);
+        assert!(ok.content.contains("hello"), "{}", ok.content);
     }
 
     #[test]

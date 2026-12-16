@@ -58,6 +58,15 @@ fn guard_authorizer(ctx: AuthContext<'_>) -> Authorization {
                 Authorization::Deny
             }
         }
+        // Deny pragma table-valued functions (e.g. pragma_table_info, pragma_compile_options)
+        // which bypass PRAGMA-statement allowlisting and can expose schema/internal state.
+        AuthAction::Read { table_name, .. } => {
+            if table_name.to_ascii_lowercase().starts_with("pragma_") {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
         _ => Authorization::Allow,
     }
 }
@@ -626,36 +635,55 @@ mod tests {
         for sql in [
             "ATTACH DATABASE 'other.db' AS other",
             "SELECT readfile('/etc/passwd')",
+            "SELECT writefile('/tmp/evil', 'x')",
+            "SELECT load_extension('evil')",
             "PRAGMA writable_schema=ON",
+            "SELECT * FROM pragma_table_info('users')",
         ] {
             let err = DbQueryTool
                 .execute(json!({ "path": "app.db", "sql": sql }), ro_ctx.clone())
                 .await
                 .unwrap_err();
             let rendered = format!("{err:?}");
+            let lower = rendered.to_ascii_lowercase();
             assert!(
-                rendered.contains("not authorized") || rendered.contains("no such function"),
+                lower.contains("not authorized")
+                    || lower.contains("no such function")
+                    || lower.contains("prohibited"),
                 "expected authorizer denial for `{sql}`, got: {rendered}"
             );
         }
 
+        // Normal read query and allowlisted PRAGMA statement still work.
         let allowed = DbQueryTool
             .execute(
                 json!({ "path": "app.db", "sql": "PRAGMA table_info(users)" }),
-                ro_ctx,
+                ro_ctx.clone(),
             )
             .await
             .unwrap();
         assert!(allowed.text.contains("name"));
+
+        let rows = DbQueryTool
+            .execute(
+                json!({ "path": "app.db", "sql": "SELECT name FROM users ORDER BY id" }),
+                ro_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(rows.text.contains("alice"));
+        assert!(rows.text.contains("bob"));
 
         let rw_ctx = make_ctx(&ws, true, true).await;
         for sql in [
             "ATTACH DATABASE 'other.db' AS other",
             "DETACH DATABASE main",
             "CREATE VIRTUAL TABLE vt USING fts5(content)",
+            "SELECT readfile('/etc/passwd')",
             "SELECT load_extension('evil')",
             "SELECT writefile('/tmp/evil', 'x')",
             "PRAGMA writable_schema=ON",
+            "SELECT * FROM pragma_compile_options",
         ] {
             let err = DbQueryTool
                 .execute(
@@ -665,8 +693,11 @@ mod tests {
                 .await
                 .unwrap_err();
             let rendered = format!("{err:?}");
+            let lower = rendered.to_ascii_lowercase();
             assert!(
-                rendered.contains("not authorized") || rendered.contains("no such function"),
+                lower.contains("not authorized")
+                    || lower.contains("no such function")
+                    || lower.contains("prohibited"),
                 "expected authorizer denial for `{sql}`, got: {rendered}"
             );
         }
