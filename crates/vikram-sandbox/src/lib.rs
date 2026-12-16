@@ -1326,13 +1326,18 @@ impl Sandbox {
     /// only marks the sandbox degraded *during* wrap, so checking before wrap would
     /// pass a (Seatbelt, not-yet-degraded) sandbox that then runs on the host.
     /// On `Err` the caller must not spawn the command.
+    ///
+    /// On success the child environment is cleared and rebuilt from the allowlist so a
+    /// caller cannot leak the parent environment by forgetting the scrub step.
     pub fn wrap_command_enforced(
         &self,
         cmd: &mut Command,
         workspace_root: &Path,
     ) -> Result<(), SandboxUnavailable> {
         self.wrap_command(cmd, workspace_root);
-        self.require_enforced()
+        self.require_enforced()?;
+        self.apply_scrubbed_env(cmd, workspace_root);
+        Ok(())
     }
 
     /// Clear the child environment and copy only allowlisted, non-secret variables
@@ -3145,17 +3150,31 @@ mod tests {
         let err = sandbox
             .require_enforced()
             .expect_err("Strict+PassThrough must refuse");
-        assert!(err.to_string().contains("not enforced"), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("not enforced"), "{msg}");
+        assert!(msg.contains("refusing to run unsandboxed"), "{msg}");
         assert!(err.reason.contains("bubblewrap not installed"), "{err}");
 
         let mut cmd = Command::new("sh");
-        assert!(
-            sandbox
-                .wrap_command_enforced(&mut cmd, Path::new("/work/project"))
-                .is_err(),
-            "wrap-enforced must refuse PassThrough Strict"
-        );
+        let wrap_err = sandbox
+            .wrap_command_enforced(&mut cmd, Path::new("/work/project"))
+            .expect_err("wrap-enforced must refuse PassThrough Strict");
+        assert!(wrap_err.to_string().contains("not enforced"));
+        // Command was not rewritten into an unsandboxed host spawn.
         assert_eq!(cmd.get_program(), "sh");
+    }
+
+    #[test]
+    fn build_passthrough_is_refused_when_not_enforced() {
+        let sandbox = literal_sandbox(
+            SandboxProfile::Build,
+            SandboxMechanism::PassThrough,
+            Some("bubblewrap not installed".to_owned()),
+        );
+        let err = sandbox
+            .require_enforced()
+            .expect_err("Build+PassThrough must fail closed when unenforced");
+        assert!(err.to_string().contains("not enforced"), "{err}");
     }
 
     #[test]
@@ -3166,6 +3185,10 @@ mod tests {
             Some("sandbox disabled by profile (off)".to_owned()),
         );
         assert!(off.require_enforced().is_ok(), "Off is an explicit opt-out");
+        let mut off_cmd = Command::new("sh");
+        off.wrap_command_enforced(&mut off_cmd, Path::new("/work/project"))
+            .expect("Off profile should remain usable");
+        assert_eq!(off_cmd.get_program(), "sh");
 
         let build = literal_sandbox(SandboxProfile::Build, SandboxMechanism::Bubblewrap, None);
         assert!(
