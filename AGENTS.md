@@ -127,22 +127,20 @@ cargo clippy -p vikram-os --all-targets -- -D warnings
 
 Overall risk was rated HIGH. **Do not wire the v2 gateway/hive to untrusted senders
 (Telegram/Slack/Discord/webhooks, remote MCP) until Criticals 1–4 below are fixed and
-re-tested.** Findings are in the implementation backlog; fix in this order:
+re-tested.** Status below is for `v2/agent-loop-redesign`.
 
-1. **Lease attenuation discarded:** gateway computes an attenuated lease for untrusted
-   channel senders but `Submission` carries no lease and every coordinator session runs
-   with the root lease (all tools). Thread the server-side lease through `Submission` →
-   per-session coordinator lease; regression-test that an untrusted prompt cannot write/execute.
-2. **Gateway unauthenticated by default:** loopback-no-token mode has no Host/Origin/
-   Content-Type checks (browser CSRF/DNS-rebinding to `127.0.0.1:7720` → agent RCE).
-   Require a bearer token by default; validate Host/Origin/Content-Type; check peer IP.
-3. **Forgeable approvals:** `/v2/submit` accepts `Approve`/`ResolveAwakeable` ops and SSE
-   broadcasts awakeable IDs to any subscriber. Remove approvals from the generic submit
-   surface; authorize SSE per session; never broadcast awakeable IDs to non-owners.
-4. **Workspace auto-exec:** opening a workspace auto-spawns stdio MCP servers from
-   `<workspace>/.vikram/mcp.json` and auto-loads workspace Wasm plugins whose Ed25519 key
-   is trusted from the plugin's own directory. Add a workspace-trust gate; pin plugin keys
-   under `$VIKRAM_HOME`; default MCP config to home only.
+1. **[Fixed v2, `a53b172`] Lease attenuation discarded:** `Submission` carries an optional
+   lease; channel router attaches attenuated leases; coordinator intersects per turn and
+   checks awakeable session ownership. Regression test covers untrusted write/execute denial.
+2. **[Fixed v2, `a53b172`] Gateway unauthenticated by default:** bearer token required by
+   default (serve/web generate ephemeral run token); loopback unauth is explicit opt-in;
+   Host/Origin/Sec-Fetch-Site and JSON content-type checks added; peer IP threaded.
+3. **[Fixed v2, `a53b172`] Forgeable approvals:** `/v2/submit` rejects
+   Approve/ResolveAwakeable/AnswerAskUser/Shutdown; owner-only `/v2/approvals/resolve`;
+   SSE requires session filter for non-owners and hides awakeable/approval/ask-user frames.
+4. **[Fixed v2, `636b821`] Workspace auto-exec:** MCP config is home-only by default
+   (workspace `.vikram/mcp.json` needs explicit VIKRAM_HOME trust marker); workspace Wasm
+   plugins require pinned keys under `$VIKRAM_HOME/plugin-keys/` (no workspace self-trust).
 5. **`db.query` bypass:** user SQL can call SQLite `readfile()`/`writefile()`/
    `load_extension()` to escape fs containment. Install a SQLite authorizer denying those
    (`READFILE`, `WRITEFILE`, `LOAD_EXTENSION`, `ATTACH`, pragma table functions) in both
@@ -155,8 +153,9 @@ re-tested.** Findings are in the implementation backlog; fix in this order:
 7. **Sandbox fails open:** when bwrap/Seatbelt is unavailable, `Strict` runs unsandboxed
    with full parent env. Fail closed (`CapabilityDenied`) when profile ≠ Off and not
    enforced; `env_clear` + allowlist at the tool layer.
-8. **Network lease ignored:** `web.fetch`/`web.search`/bridged MCP HTTP never check
-   `lease.allow_network`. Check it, like `browser.rs` already does.
+8. **[Fixed v2, `636b821` + existing web tools] Network lease ignored:** `web.fetch`/`web.search`
+   already check `lease.allow_network`; HTTP MCP tool calls now also require network lease.
+   MCP startup connect/initialize remains host-side (not a turn-lease path).
 
 Positive notes from the same review (keep): `fs.rs` containment/protected paths,
 `CapabilityLease::narrow()` monotonicity, webhook verification failing closed, gateway
