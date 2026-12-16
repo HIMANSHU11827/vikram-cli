@@ -13,9 +13,7 @@ use vikram_hive::{
     BotListTool, BotRegistry, BotRunTool, HiveMessageTool, HiveRegistry, HiveStatusTool,
     SubagentSpawnTool,
 };
-use vikram_kernel::{
-    CapabilityLease, EventBus, KernelStore, Op, SharedBeliefStore, Submission, now_ms,
-};
+use vikram_kernel::{CapabilityLease, EventBus, KernelStore, Op, SharedBeliefStore, Submission};
 use vikram_loop::{
     AskUserTool, ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, LoopHook,
     PathLockTable, PendingQuestionRegistry, PermissionPosture, Provider, SessionCoordinator,
@@ -38,7 +36,7 @@ use crate::extensions::{
 };
 use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{MemoryAssertTool, MemorySearchTool};
-use crate::runtime::{LEASE_TTL_MS, OsError, Result, stable_prefix_for};
+use crate::runtime::{KernelBase, Result, stable_prefix_for};
 use crate::verify::CargoCheckRunner;
 
 /// Scoped 4-Plane runtime container for VIKRAM-OS v2 (zero `OnceLock` globals).
@@ -97,6 +95,26 @@ impl VikramOsApp {
         .await
     }
 
+    /// Builds a lightweight [`AppRuntime`] view over this app's shared kernel state.
+    ///
+    /// Enables CRUD/info command handlers that take `&AppRuntime` to reuse an already-open
+    /// full app without opening a second store.
+    pub fn to_runtime(&self) -> crate::runtime::AppRuntime {
+        crate::runtime::AppRuntime {
+            workspace_root: self.workspace_root.clone(),
+            data_dir: self.data_dir.clone(),
+            store: self.store.clone(),
+            bus: self.bus.clone(),
+            belief: self.belief.clone(),
+            registry: Arc::clone(&self.registry),
+            provider: Some(Arc::clone(&self.provider)),
+            lease: self.root_lease.clone(),
+            sandbox: self.sandbox_profile,
+            allow_code_mode: false,
+            permissions: self.permissions,
+        }
+    }
+
     /// Opens and wires all 4 planes with explicit policy, Code Mode, and verification options.
     pub async fn open_with_options(
         workspace_root: impl AsRef<Path>,
@@ -107,16 +125,15 @@ impl VikramOsApp {
         policy: TurnPolicyConfig,
         verify_runner: Option<Arc<dyn VerifyRunner>>,
     ) -> Result<Self> {
-        let workspace_root = canonicalize_dir(workspace_root.as_ref())?;
-        let data_dir_ref = data_dir.as_ref();
+        let base =
+            KernelBase::open(workspace_root.as_ref(), data_dir.as_ref(), sandbox_profile).await?;
+        let workspace_root = base.workspace_root;
+        let data_dir = base.data_dir;
+        let store = base.store;
+        let bus = base.bus;
+        let belief = base.belief;
+        let root_lease = base.lease;
         let permissions = policy.permissions;
-        tokio::fs::create_dir_all(data_dir_ref).await?;
-        let data_dir =
-            std::fs::canonicalize(data_dir_ref).unwrap_or_else(|_| data_dir_ref.to_path_buf());
-
-        let store = KernelStore::open(data_dir.join("kernel.db")).await?;
-        let bus = EventBus::new(store.clone());
-        let belief = SharedBeliefStore::new();
         let memory = MemoryFabric::open(data_dir.join("memory")).await?;
         let bots = BotRegistry::new(store.clone()).with_bus(bus.clone());
         let hives = HiveRegistry::new(store.clone()).with_bus(bus.clone());
@@ -129,16 +146,6 @@ impl VikramOsApp {
         let (submit_tx, mut submit_rx) = mpsc::channel::<Submission>(64);
         let home_dir = vikram_home_dir();
         let skills = discover_skills(&workspace_root, home_dir.as_deref());
-
-        let issued_at_ms = now_ms();
-        let root_lease = CapabilityLease::new_root(
-            issued_at_ms,
-            issued_at_ms + LEASE_TTL_MS,
-            None,
-            vec![workspace_root.clone()],
-            sandbox_profile.wants_network() || matches!(sandbox_profile, SandboxProfile::Off),
-            4,
-        );
 
         let registry = Arc::new(ToolRegistry::with_builtins());
         let proc_mgr = register_core_tools_with_handles(
@@ -460,22 +467,6 @@ impl Drop for VikramOsApp {
     fn drop(&mut self) {
         self.forwarder_cancel.cancel();
     }
-}
-
-fn canonicalize_dir(path: &Path) -> Result<PathBuf> {
-    let canonical = std::fs::canonicalize(path).map_err(|err| {
-        OsError::Config(format!(
-            "workspace root `{}` is not an accessible directory: {err}",
-            path.display()
-        ))
-    })?;
-    if !canonical.is_dir() {
-        return Err(OsError::Config(format!(
-            "workspace root `{}` is not a directory",
-            canonical.display()
-        )));
-    }
-    Ok(canonical)
 }
 
 fn format_mcp_prefix(statuses: &[McpServerStatus]) -> Option<ChatMessage> {

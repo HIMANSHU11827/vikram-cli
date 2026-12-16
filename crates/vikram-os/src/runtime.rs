@@ -87,6 +87,53 @@ impl RuntimeOptions {
     }
 }
 
+/// Kernel storage/event/belief/lease base shared by both runtime containers.
+#[derive(Clone)]
+pub struct KernelBase {
+    pub workspace_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub store: KernelStore,
+    pub bus: EventBus,
+    pub belief: SharedBeliefStore,
+    pub lease: CapabilityLease,
+}
+
+impl KernelBase {
+    /// Opens the durable kernel store and common state for a workspace/data dir pair.
+    pub async fn open(
+        workspace_root: &Path,
+        data_dir: &Path,
+        sandbox: SandboxProfile,
+    ) -> Result<Self> {
+        let workspace_root = canonicalize_dir(workspace_root)?;
+        tokio::fs::create_dir_all(data_dir).await?;
+        let data_dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+
+        let store = KernelStore::open(data_dir.join("kernel.db")).await?;
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+
+        let issued_at_ms = now_ms();
+        let lease = CapabilityLease::new_root(
+            issued_at_ms,
+            issued_at_ms + LEASE_TTL_MS,
+            None,
+            vec![workspace_root.clone()],
+            sandbox.wants_network() || matches!(sandbox, SandboxProfile::Off),
+            4,
+        );
+
+        Ok(Self {
+            workspace_root,
+            data_dir,
+            store,
+            bus,
+            belief,
+            lease,
+        })
+    }
+}
+
 /// Fully wired Plane 2 runtime shared by every subcommand.
 ///
 /// `provider` is optional so that `doctor` and `presence` still work on a machine without LLM
@@ -109,20 +156,14 @@ pub struct AppRuntime {
 impl AppRuntime {
     /// Opens the durable kernel store under `opts.data_dir` and wires the whole engine.
     pub async fn open(opts: RuntimeOptions) -> Result<Self> {
-        let workspace_root = canonicalize_dir(&opts.workspace_root)?;
-        tokio::fs::create_dir_all(&opts.data_dir).await?;
-        let data_dir = std::fs::canonicalize(&opts.data_dir).unwrap_or(opts.data_dir.clone());
-
-        let store = KernelStore::open(data_dir.join("kernel.db")).await?;
-        let bus = EventBus::new(store.clone());
-        let belief = SharedBeliefStore::new();
+        let base = KernelBase::open(&opts.workspace_root, &opts.data_dir, opts.sandbox).await?;
 
         let registry = Arc::new(ToolRegistry::with_builtins());
         register_core_tools_with_bus(
             &registry,
             opts.allow_code_mode,
             opts.sandbox,
-            Some(bus.clone()),
+            Some(base.bus.clone()),
         );
 
         let provider = match &opts.vikram_home {
@@ -133,25 +174,15 @@ impl AppRuntime {
             None => build_provider(opts.model.as_deref())?,
         };
 
-        let issued_at_ms = now_ms();
-        let lease = CapabilityLease::new_root(
-            issued_at_ms,
-            issued_at_ms + LEASE_TTL_MS,
-            None,
-            vec![workspace_root.clone()],
-            opts.sandbox.wants_network() || matches!(opts.sandbox, SandboxProfile::Off),
-            4,
-        );
-
         Ok(Self {
-            workspace_root,
-            data_dir,
-            store,
-            bus,
-            belief,
+            workspace_root: base.workspace_root,
+            data_dir: base.data_dir,
+            store: base.store,
+            bus: base.bus,
+            belief: base.belief,
             registry,
             provider,
-            lease,
+            lease: base.lease,
             sandbox: opts.sandbox,
             allow_code_mode: opts.allow_code_mode,
             permissions: opts.permissions,
@@ -424,7 +455,7 @@ pub fn resolve_provider(
     }
 }
 
-fn canonicalize_dir(path: &Path) -> Result<PathBuf> {
+pub(crate) fn canonicalize_dir(path: &Path) -> Result<PathBuf> {
     let canonical = std::fs::canonicalize(path).map_err(|err| {
         OsError::Config(format!(
             "workspace root `{}` is not an accessible directory: {err}",
