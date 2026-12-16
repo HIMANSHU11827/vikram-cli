@@ -7,7 +7,7 @@ use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::{ChatMessage, Provider, ProviderEvent, StopReason, ToolCall};
 use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
-use crate::tool::{SessionApprovals, ToolRegistry};
+use crate::tool::{SessionApprovals, ToolOutput, ToolRegistry};
 use futures_util::StreamExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -127,6 +127,7 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
     let mut assistant_text = String::new();
     let mut thinking_text = String::new();
     let mut tool_calls = Vec::new();
+    let mut rejected_outputs: Vec<Option<String>> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
     let silence = tokio::time::sleep(params.stream_silence_timeout);
@@ -186,8 +187,13 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
                             }
                             ProviderEvent::ToolCallComplete(call) => {
                                 tool_calls.push(call.clone());
+                                rejected_outputs.push(None);
                                 executor.enqueue(call).await;
                                 let _ = executor.drain_completed();
+                            }
+                            ProviderEvent::ToolCallRejected { call, content } => {
+                                tool_calls.push(call);
+                                rejected_outputs.push(Some(content));
                             }
                             ProviderEvent::Finished { stop_reason: sr, usage: u } => {
                                 stop_reason = Some(sr);
@@ -215,7 +221,7 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         return Err(LoopError::Cancelled);
     }
 
-    let tool_results = if let Some(deadline) = params.deadline {
+    let raw_results = if let Some(deadline) = params.deadline {
         match tokio::time::timeout_at(deadline, executor.finish_all()).await {
             Ok(results) => results,
             Err(_) => {
@@ -227,6 +233,37 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         executor.finish_all().await
     };
     clear_active_tools(params.belief, params.session_id);
+
+    let mut runnable_results = raw_results.into_iter();
+    let tool_results: Vec<ExecutedToolResult> = tool_calls
+        .iter()
+        .zip(rejected_outputs)
+        .map(|(call, rejection)| {
+            if let Some(content) = rejection {
+                ExecutedToolResult {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    output: ToolOutput::error(content),
+                    duration_ms: 0,
+                    artifact_uri: None,
+                    from_effect_log: false,
+                    aborted: false,
+                }
+            } else {
+                runnable_results
+                    .next()
+                    .unwrap_or_else(|| ExecutedToolResult {
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        output: ToolOutput::error("tool execution result missing"),
+                        duration_ms: 0,
+                        artifact_uri: None,
+                        from_effect_log: false,
+                        aborted: true,
+                    })
+            }
+        })
+        .collect();
     let resolved_stop = stop_reason.unwrap_or({
         if tool_calls.is_empty() {
             StopReason::EndTurn

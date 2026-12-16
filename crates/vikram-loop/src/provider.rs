@@ -141,6 +141,10 @@ pub enum ProviderEvent {
     TextDelta(String),
     ThinkingDelta(String),
     ToolCallComplete(ToolCall),
+    ToolCallRejected {
+        call: ToolCall,
+        content: String,
+    },
     Finished {
         stop_reason: StopReason,
         usage: TokenUsage,

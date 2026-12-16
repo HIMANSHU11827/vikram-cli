@@ -3478,3 +3478,114 @@ async fn ask_user_tool_unblocks_via_answer_ask_user_and_falls_back_headless() {
     coord.shutdown().await;
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_malformed_tool_call_rejection_preserves_sibling_calls_and_round() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ReadWithTimestampsTool {
+        name: "fs.read".into(),
+        started_at: Arc::new(std::sync::Mutex::new(None)),
+        finished_at: Arc::new(std::sync::Mutex::new(None)),
+    }));
+
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::ToolCallRejected {
+            call: ToolCall {
+                id: "bad".into(),
+                name: "fs.read".into(),
+                arguments: serde_json::json!({}),
+            },
+            content: "the call to `fs.read` was not executed: invalid JSON. Re-issue the call with arguments as a JSON object.".into(),
+        },
+        ProviderEvent::ToolCallComplete(ToolCall {
+            id: "good".into(),
+            name: "fs.read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        }),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let mut transcript = vec![ChatMessage::user("read a.rs")];
+    let lease = permissive_lease(dir.path().to_path_buf());
+    let cancel = CancellationToken::new();
+
+    let outcome = run_step(vikram_loop::StepParams {
+        session_id: "ses-rejected-tool",
+        epoch: 1,
+        step_num: 1,
+        step_seq: 1,
+        workspace_root: dir.path().to_path_buf(),
+        provider: &provider,
+        registry: &registry,
+        assembler: &assembler,
+        cache_guard: &mut cache_guard,
+        volatile: &Default::default(),
+        transcript: &mut transcript,
+        store: &store,
+        bus: &bus,
+        belief: None,
+        locks: &Arc::new(vikram_loop::PathLockTable::new()),
+        stamps: &Arc::new(vikram_loop::FileStampTracker::new()),
+        lease: &lease,
+        approvals: None,
+        permissions: vikram_loop::PermissionPosture::Bypass,
+        hooks: &[],
+        cancel: &cancel,
+        deadline: None,
+        stream_silence_timeout: Duration::from_secs(60),
+        max_output_tokens: 512,
+        max_concurrency: 8,
+    })
+    .await
+    .expect("rejected tool call must not abort the step");
+
+    assert_eq!(
+        outcome
+            .tool_calls
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bad", "good"]
+    );
+    assert_eq!(outcome.tool_results.len(), 2);
+    assert_eq!(outcome.tool_results[0].call_id, "bad");
+    assert!(outcome.tool_results[0].output.is_error);
+    assert!(
+        outcome.tool_results[0].output.text.contains("Re-issue"),
+        "output: {:?}",
+        outcome.tool_results[0].output
+    );
+    assert_eq!(outcome.tool_results[1].call_id, "good");
+    assert!(!outcome.tool_results[1].output.is_error);
+    assert_eq!(outcome.tool_results[1].output.text, "read ok");
+
+    let assistant = transcript
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .expect("assistant tool-call message");
+    assert_eq!(
+        assistant
+            .tool_calls
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bad", "good"]
+    );
+    let tool_messages: Vec<_> = transcript.iter().filter(|m| m.role == Role::Tool).collect();
+    assert_eq!(tool_messages.len(), 2);
+    assert_eq!(tool_messages[0].tool_call_id.as_deref(), Some("bad"));
+    assert!(tool_messages[0].content.contains("Re-issue"));
+    assert_eq!(tool_messages[1].tool_call_id.as_deref(), Some("good"));
+    assert_eq!(tool_messages[1].content, "read ok");
+
+    store.shutdown().await.unwrap();
+}

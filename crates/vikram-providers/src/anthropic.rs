@@ -322,11 +322,7 @@ struct ActiveToolBlock {
 }
 
 impl ActiveToolBlock {
-    fn into_tool_call(
-        self,
-        index: usize,
-        tool_names: &ToolNameCodec,
-    ) -> Result<ToolCall, ProviderError> {
+    fn into_event(self, index: usize, tool_names: &ToolNameCodec) -> ProviderEvent {
         let id = if self.id.is_empty() {
             format!("toolu_{index}")
         } else {
@@ -334,24 +330,30 @@ impl ActiveToolBlock {
         };
         let name = tool_names.decode(&self.name);
         let arguments = if !self.input_json.trim().is_empty() {
-            serde_json::from_str(&self.input_json).map_err(|err| {
-                ProviderError::Stream(format!(
-                    "invalid Anthropic tool_use JSON for '{name}': {err}"
-                ))
-            })?
+            crate::openai::tool_arguments_or_rejection(&name, &self.input_json)
         } else if let Some(init) = self.initial_input
             && !init.is_null()
         {
-            init
+            crate::openai::tool_arguments_or_rejection(&name, &init.to_string())
         } else {
-            Value::Object(serde_json::Map::new())
+            Ok(Value::Object(serde_json::Map::new()))
         };
 
-        Ok(ToolCall {
-            id,
-            name,
-            arguments,
-        })
+        match arguments {
+            Ok(arguments) => ProviderEvent::ToolCallComplete(ToolCall {
+                id,
+                name,
+                arguments,
+            }),
+            Err(content) => ProviderEvent::ToolCallRejected {
+                call: ToolCall {
+                    id,
+                    name,
+                    arguments: Value::Object(serde_json::Map::new()),
+                },
+                content,
+            },
+        }
     }
 }
 
@@ -504,13 +506,7 @@ impl AnthropicStreamState {
                     "content_block_stop" => {
                         let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                         if let Some(tool) = self.active_tools.remove(&index) {
-                            match tool.into_tool_call(index, &self.tool_names) {
-                                Ok(call) => out.push(Ok(ProviderEvent::ToolCallComplete(call))),
-                                Err(err) => {
-                                    out.push(Err(err));
-                                    return true;
-                                }
-                            }
+                            out.push(Ok(tool.into_event(index, &self.tool_names)));
                         }
                     }
                     "message_delta" => {
@@ -578,10 +574,7 @@ impl AnthropicStreamState {
 
     fn flush_remaining_tools(&mut self, out: &mut Vec<Result<ProviderEvent, ProviderError>>) {
         while let Some((idx, tool)) = self.active_tools.pop_first() {
-            match tool.into_tool_call(idx, &self.tool_names) {
-                Ok(call) => out.push(Ok(ProviderEvent::ToolCallComplete(call))),
-                Err(err) => out.push(Err(err)),
-            }
+            out.push(Ok(tool.into_event(idx, &self.tool_names)));
         }
     }
 
@@ -649,5 +642,144 @@ impl Provider for AnthropicProvider {
             AnthropicStreamState::with_tool_names(codec),
             cancel,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::{SseEvent, SseFrame};
+    use serde_json::json;
+
+    fn frame(event: &str, data: Value) -> SseFrame {
+        SseFrame::Event(SseEvent {
+            event: Some(event.to_owned()),
+            id: None,
+            data: data.to_string(),
+        })
+    }
+
+    #[test]
+    fn anthropic_mapper_rejects_malformed_tool_json_and_keeps_sibling_calls() {
+        let mut state = AnthropicStreamState::default();
+        let mut out = Vec::new();
+
+        for f in [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_bad",
+                        "name": "bash",
+                        "input": {}
+                    }
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": "{\"cmd\": \"echo\""
+                    }
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+        ] {
+            assert!(!state.process_frame(f, &mut out));
+        }
+
+        for f in [
+            frame(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_ok",
+                        "name": "bash",
+                        "input": {}
+                    }
+                }),
+            ),
+            frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": "{\"cmd\":\"true\"}"
+                    }
+                }),
+            ),
+            frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 1}),
+            ),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use"},
+                    "usage": {"output_tokens": 5}
+                }),
+            ),
+        ] {
+            assert!(!state.process_frame(f, &mut out));
+        }
+        assert!(state.process_frame(
+            frame("message_stop", json!({"type": "message_stop"})),
+            &mut out
+        ));
+
+        assert!(
+            out.iter().all(|item| item.is_ok()),
+            "a malformed tool block must not become a fatal provider error: {out:?}"
+        );
+        let events: Vec<ProviderEvent> = out.into_iter().map(|item| item.unwrap()).collect();
+        assert_eq!(events.len(), 3, "events: {events:?}");
+        match &events[0] {
+            ProviderEvent::ToolCallRejected { call, content } => {
+                assert_eq!(call.id, "toolu_bad");
+                assert_eq!(call.name, "bash");
+                assert_eq!(call.arguments, json!({}));
+                assert!(content.contains("bash"), "content: {content}");
+                assert!(content.contains("Re-issue"), "content: {content}");
+            }
+            other => panic!("expected ToolCallRejected, got {other:?}"),
+        }
+        assert_eq!(
+            events[1],
+            ProviderEvent::ToolCallComplete(VikramToolCallPlaceholder::call())
+        );
+        assert!(matches!(
+            events[2],
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                ..
+            }
+        ));
+    }
+
+    struct VikramToolCallPlaceholder;
+
+    impl VikramToolCallPlaceholder {
+        fn call() -> ToolCall {
+            ToolCall {
+                id: "toolu_ok".into(),
+                name: "bash".into(),
+                arguments: json!({ "cmd": "true" }),
+            }
+        }
     }
 }

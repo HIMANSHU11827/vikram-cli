@@ -261,31 +261,73 @@ struct PendingToolCall {
 }
 
 impl PendingToolCall {
-    fn into_tool_call(
-        self,
-        index: usize,
-        tool_names: &ToolNameCodec,
-    ) -> Result<ToolCall, ProviderError> {
+    fn into_event(self, index: usize, tool_names: &ToolNameCodec) -> ProviderEvent {
         let id = if self.id.is_empty() {
             format!("call_{index}")
         } else {
             self.id
         };
         let name = tool_names.decode(&self.name);
-        let arguments = if self.arguments.trim().is_empty() {
-            Value::Object(serde_json::Map::new())
-        } else {
-            serde_json::from_str(&self.arguments).map_err(|err| {
-                ProviderError::Stream(format!(
-                    "invalid tool call arguments JSON for '{name}': {err}"
-                ))
-            })?
-        };
-        Ok(ToolCall {
-            id,
-            name,
-            arguments,
-        })
+        match tool_arguments_or_rejection(&name, &self.arguments) {
+            Ok(arguments) => ProviderEvent::ToolCallComplete(ToolCall {
+                id,
+                name,
+                arguments,
+            }),
+            Err(content) => ProviderEvent::ToolCallRejected {
+                call: ToolCall {
+                    id,
+                    name,
+                    arguments: Value::Object(serde_json::Map::new()),
+                },
+                content,
+            },
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        s.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+fn unparsable_arguments(name: &str, error: &serde_json::Error) -> String {
+    format!(
+        "the call to `{name}` was not executed: its arguments were not valid JSON ({error}). \
+         Re-issue the call with valid JSON arguments."
+    )
+}
+
+fn non_object_arguments(name: &str, value: &Value) -> String {
+    let kind = match value {
+        Value::Array(_) => "a JSON array",
+        Value::String(_) => "a JSON string",
+        Value::Number(_) => "a JSON number",
+        Value::Bool(_) => "a JSON boolean",
+        Value::Null => "null",
+        Value::Object(_) => "a JSON object",
+    };
+    format!(
+        "the call to `{name}` was not executed: its arguments must be a JSON object, not \
+         {kind} ({}). Re-issue the call with arguments as a JSON object.",
+        truncate(&value.to_string(), 240)
+    )
+}
+
+pub(crate) fn tool_arguments_or_rejection(
+    name: &str,
+    raw: &str,
+) -> std::result::Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        Ok(value) => Err(non_object_arguments(name, &value)),
+        Err(error) => Err(unparsable_arguments(name, &error)),
     }
 }
 
@@ -510,10 +552,7 @@ impl OpenAiStreamState {
         pending: PendingToolCall,
         out: &mut Vec<Result<ProviderEvent, ProviderError>>,
     ) {
-        match pending.into_tool_call(index, &self.tool_names) {
-            Ok(call) => out.push(Ok(ProviderEvent::ToolCallComplete(call))),
-            Err(err) => out.push(Err(err)),
-        }
+        out.push(Ok(pending.into_event(index, &self.tool_names)));
     }
 
     fn emit_finished(&mut self, out: &mut Vec<Result<ProviderEvent, ProviderError>>) {
@@ -637,6 +676,99 @@ mod tests {
             tools,
             max_output_tokens: 512,
         }
+    }
+
+    #[test]
+    fn openai_mapper_rejects_malformed_tool_json_and_keeps_sibling_calls() {
+        let mut state = OpenAiStreamState::default();
+        let mut out = Vec::new();
+
+        let bad_call = SseFrame::Event(SseEvent {
+            event: None,
+            id: None,
+            data: json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_bad",
+                            "type": "function",
+                            "function": { "name": "bash", "arguments": "{\"cmd\": \"echo\"" }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        });
+        assert!(!state.process_frame(bad_call, &mut out));
+
+        let sibling = SseFrame::Event(SseEvent {
+            event: None,
+            id: None,
+            data: json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 1,
+                            "id": "call_ok",
+                            "type": "function",
+                            "function": { "name": "bash", "arguments": "{\"cmd\":\"true\"}" }
+                        }]
+                    }
+                }]
+            })
+            .to_string(),
+        });
+        assert!(!state.process_frame(sibling, &mut out));
+
+        let finish = SseFrame::Event(SseEvent {
+            event: None,
+            id: None,
+            data: json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "tool_calls"
+                }]
+            })
+            .to_string(),
+        });
+        assert!(!state.process_frame(finish, &mut out));
+        assert!(state.process_frame(SseFrame::Done, &mut out));
+
+        assert!(
+            out.iter().all(|item| item.is_ok()),
+            "a malformed tool call must not become a fatal provider error: {out:?}"
+        );
+        let events: Vec<ProviderEvent> = out.into_iter().map(|item| item.unwrap()).collect();
+        assert_eq!(events.len(), 3, "events: {events:?}");
+        match &events[0] {
+            ProviderEvent::ToolCallRejected { call, content } => {
+                assert_eq!(call.id, "call_bad");
+                assert_eq!(call.name, "bash");
+                assert_eq!(call.arguments, json!({}));
+                assert!(content.contains("bash"), "content: {content}");
+                assert!(content.contains("Re-issue"), "content: {content}");
+            }
+            other => panic!("expected ToolCallRejected, got {other:?}"),
+        }
+        assert_eq!(
+            events[1],
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "call_ok".into(),
+                name: "bash".into(),
+                arguments: json!({ "cmd": "true" }),
+            })
+        );
+        assert!(matches!(
+            events[2],
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                ..
+            }
+        ));
     }
 
     #[test]
