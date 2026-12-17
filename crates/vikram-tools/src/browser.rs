@@ -226,17 +226,50 @@ impl Drop for TempProfileDir {
 enum CdpError {
     Transport(String),
     Protocol(String),
+    Timeout(String),
 }
 
 impl CdpError {
     fn into_tool_error(self) -> ToolError {
         match self {
-            Self::Transport(msg) | Self::Protocol(msg) => ToolError::ExecutionFailed(msg),
+            Self::Transport(msg) | Self::Protocol(msg) | Self::Timeout(msg) => {
+                ToolError::ExecutionFailed(msg)
+            }
         }
     }
 
     fn is_transport(&self) -> bool {
         matches!(self, Self::Transport(_))
+    }
+}
+
+/// Waits until the page reports `document.readyState == "complete"`.
+///
+/// Returns an explicit timeout error when the page never completes instead of
+/// reporting a silent success, so a stalled navigation cannot be mistaken for
+/// a loaded page.
+fn wait_for_ready_state(
+    mut eval: impl FnMut() -> Result<Value, CdpError>,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<(), CdpError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match eval() {
+            Ok(Value::String(state)) if state == "complete" => return Ok(()),
+            Ok(_) => {}
+            Err(err) if err.is_transport() => return Err(err),
+            Err(_) => return Ok(()),
+        }
+        if Instant::now() >= deadline {
+            return Err(CdpError::Timeout(format!(
+                "page did not reach `complete` within {}s",
+                timeout.as_secs()
+            )));
+        }
+        if !poll.is_zero() {
+            std::thread::sleep(poll);
+        }
     }
 }
 
@@ -368,17 +401,11 @@ impl CdpClient {
     }
 
     fn wait_until_loaded(&mut self) -> Result<(), CdpError> {
-        let deadline = Instant::now() + PAGE_LOAD_TIMEOUT;
-        while Instant::now() < deadline {
-            match self.eval_value("document.readyState") {
-                Ok(Value::String(state)) if state == "complete" => return Ok(()),
-                Ok(_) => {}
-                Err(err) if err.is_transport() => return Err(err),
-                Err(_) => return Ok(()),
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-        Ok(())
+        wait_for_ready_state(
+            || self.eval_value("document.readyState"),
+            PAGE_LOAD_TIMEOUT,
+            POLL_INTERVAL,
+        )
     }
 
     fn capture_screenshot_png(&mut self) -> Result<Vec<u8>, CdpError> {
@@ -696,7 +723,8 @@ async fn capture_stream_frame(
 pub struct BrowserManager {
     bus: Option<EventBus>,
     session: Arc<Mutex<Option<BrowserSession>>>,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
+    http_error: Option<String>,
     stream: Arc<Mutex<Option<BrowserStreamHandle>>>,
     last_activity: Arc<AtomicU64>,
     user_stopped_stream: Arc<AtomicBool>,
@@ -722,16 +750,49 @@ impl BrowserManager {
     /// Creates a new browser manager optionally publishing viewport frames to `bus`.
     pub fn new(bus: Option<EventBus>) -> Self {
         let tls = build_rustls_client_config();
-        let http = reqwest::Client::builder()
+        let (http, http_error) = match reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()
-            .expect("valid preconfigured rustls client for browser CDP");
+        {
+            Ok(client) => (Some(client), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
         Self {
             bus,
             session: Arc::new(Mutex::new(None)),
             http,
+            http_error,
+            stream: Arc::new(Mutex::new(None)),
+            last_activity: Arc::new(AtomicU64::new(0)),
+            user_stopped_stream: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns the HTTP client used for CDP loopback calls.
+    ///
+    /// A client that could not be built is reported as a tool error instead of
+    /// panicking the agent runtime.
+    fn http_client(&self) -> Result<&reqwest::Client, ToolError> {
+        match &self.http {
+            Some(client) => Ok(client),
+            None => Err(ToolError::ExecutionFailed(format!(
+                "browser HTTP client unavailable: {}",
+                self.http_error
+                    .as_deref()
+                    .unwrap_or("unknown client build failure")
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_http_failure_for_test(reason: String) -> Self {
+        Self {
+            bus: None,
+            session: Arc::new(Mutex::new(None)),
+            http: None,
+            http_error: Some(reason),
             stream: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicU64::new(0)),
             user_stopped_stream: Arc::new(AtomicBool::new(false)),
@@ -928,7 +989,7 @@ impl BrowserManager {
             .as_ref()
             .map(|s| s.debug_port)
             .ok_or_else(|| ToolError::ExecutionFailed("no active browser session".to_owned()))?;
-        Ok((self.http.clone(), port))
+        Ok((self.http_client()?.clone(), port))
     }
 
     async fn with_cdp<T, F>(
@@ -953,7 +1014,8 @@ impl BrowserManager {
                     "no active browser session; call `browser.navigate` first".to_owned(),
                 ));
             }
-            let spawned = spawn_browser_session(&self.http, cancel).await?;
+            let http = self.http_client()?.clone();
+            let spawned = spawn_browser_session(&http, cancel).await?;
             *guard = Some(spawned);
             self.user_stopped_stream.store(false, Ordering::Relaxed);
             self.last_activity
@@ -2632,6 +2694,71 @@ mod tests {
     use tempfile::TempDir;
     use vikram_kernel::{CapabilityLease, KernelStore};
     use vikram_loop::{FileStampTracker, PathLockTable};
+
+    #[test]
+    fn wait_for_ready_state_returns_ok_when_the_page_completes() {
+        let mut calls = 0;
+        let result = wait_for_ready_state(
+            || {
+                calls += 1;
+                Ok(Value::String(if calls >= 2 {
+                    "complete".to_owned()
+                } else {
+                    "loading".to_owned()
+                }))
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert!(result.is_ok(), "expected the page to be reported as loaded");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn wait_for_ready_state_times_out_with_an_explicit_error() {
+        let result = wait_for_ready_state(
+            || Ok(Value::String("loading".to_owned())),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let err = result.expect_err("expected a page-load timeout error");
+        assert!(
+            matches!(err, CdpError::Timeout(_)),
+            "expected a timeout error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_ready_state_propagates_transport_errors() {
+        let result = wait_for_ready_state(
+            || Err(CdpError::Transport("socket closed".to_owned())),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert!(
+            matches!(result, Err(CdpError::Transport(_))),
+            "expected the transport error to propagate"
+        );
+    }
+
+    #[test]
+    fn browser_manager_surfaces_http_client_failures_instead_of_panicking() {
+        let manager =
+            BrowserManager::with_http_failure_for_test("invalid resolver config".to_owned());
+        let err = manager
+            .http_client()
+            .expect_err("expected the client failure to surface");
+        assert!(
+            err.to_string().contains("invalid resolver config"),
+            "expected the build failure reason, got {err}"
+        );
+    }
+
+    #[test]
+    fn browser_manager_builds_a_usable_http_client_by_default() {
+        let manager = BrowserManager::default();
+        assert!(manager.http_client().is_ok());
+    }
 
     async fn make_ctx(ws: &TempDir, allow_network: bool, pre_approved: bool) -> ToolContext {
         let store = KernelStore::open_in_memory().await.unwrap();
