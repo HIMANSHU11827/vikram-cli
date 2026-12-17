@@ -6,11 +6,12 @@ use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::policy::{
     HookDecision, LoopHook, StopChain, StopDecision, TurnPolicyConfig, TurnPolicyState,
-    VerifyRunner,
+    VerificationProvenance, VerifyRunner,
 };
 use crate::provider::{ChatMessage, Provider, ProviderError, StopReason};
 use crate::step::{StepOutcome, StepParams, run_step};
 use crate::tool::{SessionApprovals, ToolRegistry};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -90,6 +91,37 @@ pub struct TurnResult {
     pub next_step_seq: u64,
     pub final_text: String,
     pub transcript: Vec<ChatMessage>,
+    pub safety: SafetyTelemetry,
+    pub verification_provenance: Option<VerificationProvenance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyTelemetry {
+    pub stuck_signal_counts: BTreeMap<String, u32>,
+    pub veto_reasons: Vec<String>,
+}
+
+impl SafetyTelemetry {
+    pub fn from_policy(state: &TurnPolicyState) -> Self {
+        Self {
+            stuck_signal_counts: state.stuck_detector.signal_counts(),
+            veto_reasons: state.veto_reasons.clone(),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let signal_fired = self.stuck_signal_counts.values().any(|count| *count > 0)
+            || !self.veto_reasons.is_empty();
+        serde_json::json!({
+            "outcome": if signal_fired {
+                "safety_signal_fired"
+            } else {
+                "no_safety_signal"
+            },
+            "stuck_signal_counts": self.stuck_signal_counts,
+            "veto_reasons": self.veto_reasons,
+        })
+    }
 }
 
 pub struct TurnContext<'a> {
@@ -181,7 +213,7 @@ pub async fn run_turn_with_approvals(
                 reason: "turn deadline exceeded".to_owned(),
             };
         }
-        if state.step_num >= ctx.config.max_steps {
+        if max_steps_reached(state.step_num, ctx.config.max_steps) {
             break TurnOutcome::BudgetExhausted {
                 reason: format!("max_steps ({}) reached", ctx.config.max_steps),
             };
@@ -501,6 +533,8 @@ pub async fn run_turn_with_approvals(
         next_step_seq: state.step_seq,
         final_text: state.last_assistant_text,
         transcript: transcript.clone(),
+        safety: SafetyTelemetry::from_policy(&state.policy),
+        verification_provenance: state.policy.verification_provenance.clone(),
     })
 }
 
@@ -712,6 +746,10 @@ async fn drain_steers_into_transcript(
     Ok(count)
 }
 
+fn max_steps_reached(step_num: u32, max_steps: u32) -> bool {
+    step_num >= max_steps
+}
+
 fn update_session_belief(
     belief: &SharedBeliefStore,
     session_id: &str,
@@ -733,4 +771,79 @@ fn update_session_belief(
             },
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ToolCall;
+    use crate::streaming_executor::ExecutedToolResult;
+    use crate::tool::ToolOutput;
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: "shell.run".to_owned(),
+            arguments: serde_json::json!({"command": "pwd"}),
+        }
+    }
+
+    fn result(call: &ToolCall, output: ToolOutput) -> ExecutedToolResult {
+        ExecutedToolResult {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            output,
+            duration_ms: 0,
+            artifact_uri: None,
+            from_effect_log: false,
+            aborted: false,
+        }
+    }
+
+    #[test]
+    fn safety_telemetry_explicitly_reports_when_no_signal_fired() {
+        let config = TurnPolicyConfig::default();
+        let state = TurnPolicyState::from_config(&config);
+        let telemetry = SafetyTelemetry::from_policy(&state);
+        let json = telemetry.to_json();
+
+        assert_eq!(json["outcome"], "no_safety_signal");
+        assert_eq!(json["stuck_signal_counts"]["repeating_action"], 0);
+        assert_eq!(
+            json["stuck_signal_counts"]["unchanged_verified_progress"],
+            0
+        );
+        assert_eq!(json["veto_reasons"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn safety_telemetry_reports_stuck_counts_and_keeps_veto_reasons() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        let repeated = call("1");
+        for output in ["one", "two", "three"] {
+            state.observe_tool_results(
+                std::slice::from_ref(&repeated),
+                &[result(&repeated, ToolOutput::ok(output))],
+            );
+        }
+        state.record_veto("operator denied completion".to_owned());
+        state.clear_step_nudges();
+
+        let telemetry = SafetyTelemetry::from_policy(&state);
+        let json = telemetry.to_json();
+        assert_eq!(json["outcome"], "safety_signal_fired");
+        assert_eq!(json["stuck_signal_counts"]["repeating_action"], 1);
+        assert_eq!(
+            json["veto_reasons"],
+            serde_json::json!(["operator denied completion"])
+        );
+    }
+
+    #[test]
+    fn the_hard_max_steps_wall_stops_at_the_configured_limit() {
+        assert!(!max_steps_reached(2, 3));
+        assert!(max_steps_reached(3, 3));
+        assert!(max_steps_reached(4, 3));
+    }
 }

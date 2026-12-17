@@ -7,7 +7,7 @@ use crate::provider::{ChatMessage, CompletionRequest, ToolCall};
 use crate::streaming_executor::{ExecutedToolResult, canonical_json, sha256_hex};
 use crate::tool::ToolOutput;
 use async_trait::async_trait;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,6 +87,32 @@ pub enum StuckShape {
     Monologue,
 }
 
+impl StuckShape {
+    pub const ALL: [Self; 8] = [
+        Self::RepeatingAction,
+        Self::RepeatingError,
+        Self::RepeatingResult,
+        Self::RepeatingErrorFamily,
+        Self::Alternating,
+        Self::PollingRepeat,
+        Self::UnchangedVerifiedProgress,
+        Self::Monologue,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RepeatingAction => "repeating_action",
+            Self::RepeatingError => "repeating_error",
+            Self::RepeatingResult => "repeating_result",
+            Self::RepeatingErrorFamily => "repeating_error_family",
+            Self::Alternating => "alternating",
+            Self::PollingRepeat => "polling_repeat",
+            Self::UnchangedVerifiedProgress => "unchanged_verified_progress",
+            Self::Monologue => "monologue",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ErrorFamily {
     PermissionDenied,
@@ -129,6 +155,20 @@ pub struct StuckDetector {
     last_step_action: Option<String>,
     consecutive_monologues: usize,
     fired: HashSet<StuckShape>,
+}
+
+impl StuckDetector {
+    pub fn signal_counts(&self) -> BTreeMap<String, u32> {
+        StuckShape::ALL
+            .into_iter()
+            .map(|shape| {
+                (
+                    shape.as_str().to_owned(),
+                    u32::from(self.fired.contains(&shape)),
+                )
+            })
+            .collect()
+    }
 }
 
 impl Default for StuckDetector {
@@ -498,8 +538,19 @@ pub struct VerifyResult {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerificationProvenance {
+    pub checker: String,
+    pub scope: Vec<String>,
+    pub checked_at_ms: u64,
+}
+
 #[async_trait]
 pub trait VerifyRunner: Send + Sync {
+    fn checker_identity(&self) -> &str {
+        "unknown"
+    }
+
     async fn verify(
         &self,
         workspace_root: &Path,
@@ -571,6 +622,14 @@ impl StopChain {
             let edited: Vec<PathBuf> = state.unverified_edits.iter().cloned().collect();
             if let Some(runner) = verify_runner {
                 let res = runner.verify(workspace_root, &edited).await?;
+                state.verification_provenance = Some(VerificationProvenance {
+                    checker: runner.checker_identity().to_owned(),
+                    scope: edited
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect(),
+                    checked_at_ms: vikram_kernel::now_ms(),
+                });
                 if res.passed && res.skipped {
                     let reason =
                         format!("verification was skipped (no checker ran): {}", res.summary);
@@ -581,6 +640,7 @@ impl StopChain {
                                 .to_owned(),
                         );
                     }
+                    state.veto_reasons.push(reason.clone());
                     return Ok(StopDecision::Veto {
                         gate: StopGate::UnverifiedEdits,
                         reason,
@@ -732,9 +792,11 @@ pub struct TurnPolicyState {
     pub veto_count: u32,
     pub verification_config_refused: bool,
     pub veto_nudges: Vec<String>,
+    pub veto_reasons: Vec<String>,
     pub stuck_guidance: Vec<String>,
     pub extra_notes: Vec<String>,
     pub stuck_detector: StuckDetector,
+    pub verification_provenance: Option<VerificationProvenance>,
 }
 
 impl TurnPolicyState {
@@ -748,6 +810,7 @@ impl TurnPolicyState {
             veto_count: 0,
             verification_config_refused: false,
             veto_nudges: Vec::new(),
+            veto_reasons: Vec::new(),
             stuck_guidance: Vec::new(),
             extra_notes: Vec::new(),
             stuck_detector: StuckDetector::new(
@@ -755,6 +818,7 @@ impl TurnPolicyState {
                 config.error_threshold,
                 config.monologue_threshold,
             ),
+            verification_provenance: None,
         }
     }
 
@@ -783,7 +847,8 @@ impl TurnPolicyState {
 
     pub fn record_veto(&mut self, reason: String) {
         self.veto_count = self.veto_count.saturating_add(1);
-        self.veto_nudges.push(reason);
+        self.veto_nudges.push(reason.clone());
+        self.veto_reasons.push(reason);
     }
 
     pub fn clear_step_nudges(&mut self) {
@@ -1108,5 +1173,81 @@ mod tests {
         let signal = detector.observe_step(&[], &[]).unwrap();
 
         assert_eq!(signal.shape, StuckShape::Monologue);
+    }
+
+    #[test]
+    fn signal_counts_include_every_shape_and_preserve_one_shot_steering() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let repeated = call("1", "shell.run", serde_json::json!({"command": "pwd"}));
+
+        assert!(observe(&mut detector, &repeated, ToolOutput::ok("one")).is_none());
+        assert!(observe(&mut detector, &repeated, ToolOutput::ok("two")).is_none());
+        assert_eq!(
+            observe(&mut detector, &repeated, ToolOutput::ok("three"))
+                .unwrap()
+                .shape,
+            StuckShape::RepeatingAction
+        );
+        assert!(observe(&mut detector, &repeated, ToolOutput::ok("four")).is_none());
+
+        let counts = detector.signal_counts();
+        assert_eq!(counts.len(), 8);
+        assert_eq!(counts["repeating_action"], 1);
+        assert_eq!(counts["repeating_result"], 0);
+        assert_eq!(counts["repeating_error_family"], 0);
+        assert_eq!(counts["polling_repeat"], 0);
+        assert_eq!(counts["unchanged_verified_progress"], 0);
+    }
+
+    struct ProvenanceRunner;
+
+    #[async_trait]
+    impl VerifyRunner for ProvenanceRunner {
+        fn checker_identity(&self) -> &str {
+            "test-checker"
+        }
+
+        async fn verify(
+            &self,
+            _workspace_root: &Path,
+            _edited_paths: &[PathBuf],
+        ) -> Result<VerifyResult, LoopError> {
+            Ok(VerifyResult {
+                passed: true,
+                skipped: true,
+                summary: "no checker ran".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn skipped_verification_records_provenance_and_remains_a_veto() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        state
+            .unverified_edits
+            .insert(PathBuf::from("/tmp/README.md"));
+        let runner = ProvenanceRunner;
+        let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+
+        let decision = chain
+            .evaluate("done", &mut state, Some(&runner), Path::new("/tmp"))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            decision,
+            StopDecision::Veto {
+                gate: StopGate::UnverifiedEdits,
+                ..
+            }
+        ));
+        assert_eq!(state.veto_count, 0);
+        assert!(!state.has_verified_pass);
+        assert_eq!(state.unverified_edits.len(), 1);
+        let provenance = state.verification_provenance.as_ref().unwrap();
+        assert_eq!(provenance.checker, "test-checker");
+        assert_eq!(provenance.scope, vec!["/tmp/README.md"]);
+        assert!(provenance.checked_at_ms > 0);
     }
 }
