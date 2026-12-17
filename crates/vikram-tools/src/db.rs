@@ -7,12 +7,24 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 
 const DEFAULT_ROW_LIMIT: usize = 100;
 const MAX_ROW_LIMIT: usize = 1000;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_STATEMENT_DURATION: Duration = Duration::from_secs(15);
+
+/// Pragma names that take an argument for read-only inspection (e.g. `PRAGMA table_info(users)`).
+const READ_ARG_PRAGMAS: &[&str] = &[
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
 
 const ALLOWED_PRAGMAS: &[&str] = &[
     "application_id",
@@ -33,9 +45,11 @@ const ALLOWED_PRAGMAS: &[&str] = &[
     "user_version",
 ];
 
-/// SQLite authorizer that blocks filesystem and virtual-table escapes from user SQL.
-fn guard_authorizer(ctx: AuthContext<'_>) -> Authorization {
-    match ctx.action {
+/// SQLite authorizer that blocks filesystem, virtual-table, writable-pragma, and
+/// (in read-only mode) DDL/DML escapes from user SQL.
+fn guard_authorizer(ctx: AuthContext<'_>, allow_write: bool) -> Authorization {
+    let action = ctx.action;
+    match action {
         AuthAction::Attach { .. }
         | AuthAction::Detach { .. }
         | AuthAction::CreateVtable { .. }
@@ -51,29 +65,91 @@ fn guard_authorizer(ctx: AuthContext<'_>) -> Authorization {
                 Authorization::Allow
             }
         }
-        AuthAction::Pragma { pragma_name, .. } => {
-            if ALLOWED_PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str()) {
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => {
+            let lower = pragma_name.to_ascii_lowercase();
+            let read_only_form =
+                pragma_value.is_none() || READ_ARG_PRAGMAS.contains(&lower.as_str());
+            if ALLOWED_PRAGMAS.contains(&lower.as_str()) && read_only_form {
                 Authorization::Allow
             } else {
                 Authorization::Deny
             }
         }
-        // Deny pragma table-valued functions (e.g. pragma_table_info, pragma_compile_options)
-        // which bypass PRAGMA-statement allowlisting and can expose schema/internal state.
+        // Deny pragma/dbstat table-valued functions which bypass statement allowlisting
+        // and expose schema/internal page state.
         AuthAction::Read { table_name, .. } => {
-            if table_name.to_ascii_lowercase().starts_with("pragma_") {
+            let lower = table_name.to_ascii_lowercase();
+            if lower.starts_with("pragma_") || lower == "dbstat" {
                 Authorization::Deny
             } else {
                 Authorization::Allow
+            }
+        }
+        AuthAction::Insert { .. }
+        | AuthAction::Update { .. }
+        | AuthAction::Delete { .. }
+        | AuthAction::CreateIndex { .. }
+        | AuthAction::CreateTable { .. }
+        | AuthAction::CreateTempIndex { .. }
+        | AuthAction::CreateTempTable { .. }
+        | AuthAction::CreateTempTrigger { .. }
+        | AuthAction::CreateTempView { .. }
+        | AuthAction::CreateTrigger { .. }
+        | AuthAction::CreateView { .. }
+        | AuthAction::DropIndex { .. }
+        | AuthAction::DropTable { .. }
+        | AuthAction::DropTempIndex { .. }
+        | AuthAction::DropTempTable { .. }
+        | AuthAction::DropTempTrigger { .. }
+        | AuthAction::DropTempView { .. }
+        | AuthAction::DropTrigger { .. }
+        | AuthAction::DropView { .. }
+        | AuthAction::AlterTable { .. }
+        | AuthAction::Reindex { .. }
+        | AuthAction::Analyze { .. } => {
+            if allow_write {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
             }
         }
         _ => Authorization::Allow,
     }
 }
 
-fn install_authorizer(conn: &mut Connection) -> Result<(), ToolError> {
-    conn.authorizer(Some(guard_authorizer)).map_err(|e| {
+fn guard_authorizer_read(ctx: AuthContext<'_>) -> Authorization {
+    guard_authorizer(ctx, false)
+}
+
+fn guard_authorizer_write(ctx: AuthContext<'_>) -> Authorization {
+    guard_authorizer(ctx, true)
+}
+
+fn install_authorizer(conn: &mut Connection, allow_write: bool) -> Result<(), ToolError> {
+    let authorizer: fn(AuthContext<'_>) -> Authorization = if allow_write {
+        guard_authorizer_write
+    } else {
+        guard_authorizer_read
+    };
+    conn.authorizer(Some(authorizer)).map_err(|e| {
         ToolError::ExecutionFailed(format!("failed installing SQLite authorizer: {e}"))
+    })
+}
+
+fn install_runaway_guard(
+    conn: &mut Connection,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), ToolError> {
+    let deadline = Instant::now() + MAX_STATEMENT_DURATION;
+    conn.progress_handler(
+        1000,
+        Some(move || cancel.is_cancelled() || Instant::now() >= deadline),
+    )
+    .map_err(|e| {
+        ToolError::ExecutionFailed(format!("failed installing SQLite progress guard: {e}"))
     })
 }
 
@@ -231,12 +307,14 @@ impl Tool for DbTablesTool {
         let path = resolve_workspace_path(raw_path, &ctx.workspace_root)?;
         ensure_existing_regular_file(&path, raw_path).await?;
 
+        let cancel = ctx.cancel.clone();
         let rendered = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
             let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| {
                     ToolError::ExecutionFailed(format!("failed opening SQLite DB read-only: {e}"))
                 })?;
-            install_authorizer(&mut conn)?;
+            install_authorizer(&mut conn, false)?;
+            install_runaway_guard(&mut conn, cancel)?;
             let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
 
             let mut stmt = conn
@@ -369,6 +447,7 @@ impl Tool for DbQueryTool {
 
         if !allow_write {
             ensure_existing_regular_file(&path, raw_path).await?;
+            let cancel = ctx.cancel.clone();
             let rendered = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
                 let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(|e| {
@@ -376,7 +455,8 @@ impl Tool for DbQueryTool {
                             "failed opening SQLite DB read-only: {e}"
                         ))
                     })?;
-                install_authorizer(&mut conn)?;
+                install_authorizer(&mut conn, false)?;
+                install_runaway_guard(&mut conn, cancel)?;
                 let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
 
                 let mut stmt = conn.prepare(&sql).map_err(|e| {
@@ -422,6 +502,7 @@ impl Tool for DbQueryTool {
 
         let _guards = ctx.locks.acquire_sorted(std::slice::from_ref(&path)).await;
         let path_for_task = path.clone();
+        let cancel = ctx.cancel.clone();
 
         let rendered = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
             if let Some(parent) = path_for_task.parent()
@@ -441,7 +522,8 @@ impl Tool for DbQueryTool {
             .map_err(|e| {
                 ToolError::ExecutionFailed(format!("failed opening SQLite DB read-write: {e}"))
             })?;
-            install_authorizer(&mut conn)?;
+            install_authorizer(&mut conn, true)?;
+            install_runaway_guard(&mut conn, cancel)?;
             let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
 
             let mut stmt = conn
@@ -714,6 +796,68 @@ mod tests {
             .await
             .unwrap();
         assert!(create_ok.text.contains("executed successfully"));
+    }
+
+    #[tokio::test]
+    async fn authorizer_denies_writable_pragmas_dbstat_temp_ddl_and_cancels_runaway() {
+        let ws = TempDir::new().unwrap();
+        let db_path = ws.path().join("app.db");
+        seed_db(&db_path);
+
+        let ro_ctx = make_ctx(&ws, false, false).await;
+        for sql in [
+            "PRAGMA user_version=99",
+            "PRAGMA main.schema_version=123",
+            "PRAGMA application_id=123",
+            "SELECT * FROM dbstat",
+            "CREATE TEMP TABLE tt(a)",
+        ] {
+            let err = DbQueryTool
+                .execute(json!({ "path": "app.db", "sql": sql }), ro_ctx.clone())
+                .await;
+            assert!(err.is_err(), "`{sql}` must be denied in read-only mode");
+        }
+
+        let rw_ctx = make_ctx(&ws, true, true).await;
+        for sql in [
+            "PRAGMA user_version=99",
+            "PRAGMA main.schema_version=123",
+            "PRAGMA application_id=123",
+            "SELECT * FROM dbstat",
+        ] {
+            let err = DbQueryTool
+                .execute(
+                    json!({ "path": "app.db", "sql": sql, "allow_write": true }),
+                    rw_ctx.clone(),
+                )
+                .await;
+            assert!(err.is_err(), "`{sql}` must be denied in write mode");
+        }
+
+        // A runaway recursive CTE must observe cancellation instead of hanging forever.
+        let cancel_ctx = make_ctx(&ws, false, false).await;
+        let cancel = cancel_ctx.cancel.clone();
+        let task = tokio::spawn(async move {
+            DbQueryTool
+                .execute(
+                    json!({
+                        "path": "app.db",
+                        "sql": "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) SELECT count(*) FROM r"
+                    }),
+                    cancel_ctx,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("query must stop after cancellation")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "cancelled runaway query must fail: {result:?}"
+        );
     }
 
     #[tokio::test]

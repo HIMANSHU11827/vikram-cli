@@ -6,7 +6,7 @@
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags, types::Value as SqlValue};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
 use crate::tools::*;
@@ -48,17 +48,24 @@ fn guard_authorizer(ctx: AuthContext<'_>) -> Authorization {
                 Authorization::Allow
             }
         }
-        AuthAction::Pragma { pragma_name, .. } => {
-            if ALLOWED_PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str()) {
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => {
+            if pragma_value.is_none()
+                && ALLOWED_PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str())
+            {
                 Authorization::Allow
             } else {
                 Authorization::Deny
             }
         }
-        // Deny pragma table-valued functions (e.g. pragma_table_info, pragma_compile_options)
-        // which bypass PRAGMA-statement allowlisting and can expose schema/internal state.
+        // Deny pragma/dbstat table-valued functions (e.g. pragma_table_info,
+        // pragma_compile_options, dbstat) which bypass statement allowlisting and
+        // can expose schema/internal page state.
         AuthAction::Read { table_name, .. } => {
-            if table_name.to_ascii_lowercase().starts_with("pragma_") {
+            let lower = table_name.to_ascii_lowercase();
+            if lower.starts_with("pragma_") || lower == "dbstat" {
                 Authorization::Deny
             } else {
                 Authorization::Allow
@@ -74,6 +81,7 @@ fn install_authorizer(conn: &mut Connection) -> Result<(), rusqlite::Error> {
 
 /// A result bigger than this stops early and says so; the row cap is what keeps one `SELECT *`
 /// from a large table from becoming the whole transcript.
+const MAX_QUERY_DURATION: Duration = Duration::from_secs(15);
 const DEFAULT_ROW_LIMIT: u64 = 200;
 const MAX_ROW_LIMIT: u64 = 1_000;
 
@@ -213,6 +221,19 @@ impl Tool for DbQuery {
             )));
         }
         let _ = connection.busy_timeout(Duration::from_secs(5));
+        let deadline = Instant::now() + MAX_QUERY_DURATION;
+        let cancel = ctx.cancel.clone();
+        if let Err(error) = connection.progress_handler(
+            1000,
+            Some(move || {
+                cancel.as_ref().is_some_and(|token| token.is_cancelled())
+                    || Instant::now() >= deadline
+            }),
+        ) {
+            return Ok(refused(format!(
+                "cannot install the query timeout guard for `{display}`: {error}"
+            )));
+        }
 
         let mut prepared = match connection.prepare(&statement) {
             Ok(prepared) => prepared,
@@ -479,6 +500,7 @@ mod tests {
                 "SELECT * FROM pragma_table_info('notes')",
             ),
             ("pragma_escape", "PRAGMA writable_schema=ON"),
+            ("dbstat", "SELECT * FROM dbstat"),
         ] {
             let output = DbQuery
                 .run(
