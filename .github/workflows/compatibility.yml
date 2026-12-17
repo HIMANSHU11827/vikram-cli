@@ -1,0 +1,95 @@
+# VIKRAM scheduled compatibility matrix
+#
+# Runs the same core quality gates on every supported hosted OS once a week.
+# It is read-only: no package or release is published and no secret is needed.
+
+name: compatibility
+
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compatibility:
+    name: compatibility (${{ matrix.os }}, Rust ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        toolchain: [stable, beta]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          channel: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Smoke checks (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          cargo fmt --check 2>&1 | tee logs/fmt.log
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee logs/clippy.log
+          cargo test --workspace --locked 2>&1 | tee logs/test.log
+          cargo test --locked -p vikram-acp 2>&1 | tee logs/acp-test.log
+          cargo test --locked -p vikram-cli acp 2>&1 | tee logs/acp-cli-test.log
+          sh ./install.sh --help 2>&1 | tee logs/install-help.log
+          sh ./install.sh --dry-run --version v0.0.0 --no-service --prefix "$RUNNER_TEMP/vikram" 2>&1 | tee logs/install-dry-run.log
+
+      - name: Smoke checks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path logs | Out-Null
+
+          cargo fmt --check *>&1 | Tee-Object -FilePath logs/fmt.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check exited $LASTEXITCODE" }
+          cargo clippy --workspace --all-targets -- -D warnings *>&1 | Tee-Object -FilePath logs/clippy.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy exited $LASTEXITCODE" }
+          cargo test --workspace --locked *>&1 | Tee-Object -FilePath logs/test.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo test exited $LASTEXITCODE" }
+          cargo test --locked -p vikram-acp *>&1 | Tee-Object -FilePath logs/acp-test.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo test -p vikram-acp exited $LASTEXITCODE" }
+          cargo test --locked -p vikram-cli acp *>&1 | Tee-Object -FilePath logs/acp-cli-test.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo test -p vikram-cli acp exited $LASTEXITCODE" }
+
+          & sh ./install.sh --help *>&1 | Tee-Object -FilePath logs/install-help.log
+          if ($LASTEXITCODE -ne 0) { throw "install.sh --help exited $LASTEXITCODE" }
+
+          # install.sh intentionally supports Linux and macOS only. On Windows,
+          # exercise the dry-run path and require the documented refusal rather
+          # than pretending the unsupported platform is installed successfully.
+          & sh ./install.sh --dry-run --version v0.0.0 --no-service --prefix "$env:RUNNER_TEMP\vikram" *>&1 | Tee-Object -FilePath logs/install-dry-run.log
+          if ($LASTEXITCODE -eq 0) { throw "install.sh unexpectedly accepted Windows" }
+          $dryRunOutput = Get-Content logs/install-dry-run.log -Raw
+          if ($dryRunOutput -notmatch "Windows is not supported") {
+            throw "install.sh did not report the documented Windows limitation"
+          }
+
+      - name: Upload compatibility logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-${{ matrix.os }}-rust-${{ matrix.toolchain }}-${{ github.run_attempt }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 7

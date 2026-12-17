@@ -3,7 +3,7 @@
 #
 # What it does, in order:
 #   1. detects OS and architecture, refusing anything that is not Linux or macOS
-#   2. finds a binary: --bin PATH, --from TARBALL_URL, ./target/release/vikram, ./vikram
+#   2. finds a binary: --bin PATH, --from/--from-url TARBALL_URL, ./target/release/vikram, ./vikram
 #   3. installs it to <prefix>/bin/vikram
 #   4. on Linux, as root: creates the `vikram` service user, installs the systemd units and
 #      the tmpfiles entry, then reloads systemd (it does NOT enable or start anything)
@@ -25,6 +25,7 @@ PROG=vikram
 PREFIX=${VIKRAM_PREFIX:-}
 NO_SERVICE=0
 DRY_RUN=0
+SKIP_CHECKSUM=0
 FROM_URL=${VIKRAM_TARBALL_URL:-}
 BIN_SRC=""
 TMP=""
@@ -60,12 +61,14 @@ Options:
   --bin PATH        Install this local binary instead of downloading a release.
   --from URL        Download a .tar.gz release tarball and install the `vikram`
                     binary inside it. {os}, {arch} and {tag} are substituted.
-                    (env: VIKRAM_TARBALL_URL)
+                    (env: VIKRAM_TARBALL_URL). --from-url is an accepted alias.
   --add-to-path     Append an idempotent PATH block to your shell rc (default).
   --no-modify-path  Do not touch shell config files; print the PATH line only.
   --uninstall       Remove the installed binary (and the PATH block if present).
   --no-service      Install the binary only; do not touch systemd units.
   --dry-run         Print what would happen and change nothing.
+  --skip-checksum   Skip mandatory SHA-256 verification for a published release
+                    download. The download is UNVERIFIED; use only for legacy releases.
   -h, --help        This text.
 
 One-line install:
@@ -132,12 +135,12 @@ while [ $# -gt 0 ]; do
             BIN_SRC=${1#*=}
             shift
             ;;
-        --from)
-            [ $# -ge 2 ] || die "--from needs a URL"
+        --from|--from-url)
+            [ $# -ge 2 ] || die "$1 needs a URL"
             FROM_URL=$2
             shift 2
             ;;
-        --from=*)
+        --from=*|--from-url=*)
             FROM_URL=${1#*=}
             shift
             ;;
@@ -147,6 +150,10 @@ while [ $# -gt 0 ]; do
             ;;
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --skip-checksum)
+            SKIP_CHECKSUM=1
             shift
             ;;
         -h|--help)
@@ -416,6 +423,16 @@ download_file() {
     fi
 }
 
+compute_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "need sha256sum or shasum to verify release downloads"
+    fi
+}
+
 resolve_tag() {
     if [ -n "$TAG" ]; then
         return 0
@@ -447,8 +464,17 @@ Build from source instead:
     url="https://github.com/$REPO/releases/download/$TAG/$asset"
     say "    release: $TAG"
     say "    source:  $url"
+    if [ "$SKIP_CHECKSUM" = 1 ]; then
+        say ""
+        warn "UNVERIFIED RELEASE DOWNLOAD: checksum verification is disabled."
+        warn "Only use --skip-checksum with a legacy release whose checksum you verified independently."
+    fi
     if [ "$DRY_RUN" = 1 ]; then
-        printf '    would download and extract %s\n' "$asset"
+        if [ "$SKIP_CHECKSUM" = 1 ]; then
+            printf '    would download and extract %s (UNVERIFIED)\n' "$asset"
+        else
+            printf '    would download and extract %s\n' "$asset"
+        fi
         SRC=$TMP/vikram
         return 0
     fi
@@ -460,19 +486,59 @@ No release asset is available for $TAG/$TARGET yet. Either publish a release fro
     cd vikram-cli
     cargo build --release --locked -p vikram-cli
     sh ./install.sh --bin target/release/vikram --no-service"
-    # Checksums are published beside the archives; verify when the tools exist.
-    if download_file "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-        expected=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$TMP/SHA256SUMS" | head -n1)
-        if [ -n "$expected" ]; then
-            if command -v sha256sum >/dev/null 2>&1; then
-                actual=$(sha256sum "$TMP/vikram.tar.gz" | awk '{print $1}')
-            else
-                actual=$(shasum -a 256 "$TMP/vikram.tar.gz" | awk '{print $1}')
-            fi
-            [ "$actual" = "$expected" ] ||
-                die "checksum mismatch for $asset (expected $expected, got $actual)"
-            say "    checksum: verified"
+    # A published release must carry a checksum for its archive. Refuse to install
+    # anything we cannot verify; legacy releases have the explicit --skip-checksum escape hatch.
+    checksum_url="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS"
+    if [ "$SKIP_CHECKSUM" = 0 ]; then
+        if ! download_file "$checksum_url" "$TMP/SHA256SUMS" 2>/dev/null; then
+            die "could not download SHA256SUMS for $TAG; release checksum verification is required
+
+Install a newer published release, or build from source:
+    git clone https://github.com/$REPO.git
+    cd vikram-cli
+    cargo build --release --locked -p vikram-cli
+    sh ./install.sh --bin target/release/vikram --no-service"
         fi
+        expected=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$TMP/SHA256SUMS" | head -n1)
+        [ -n "$expected" ] || die "SHA256SUMS for $TAG has no entry for $asset; refusing to install an unverified release
+
+Install a newer published release, or build from source:
+    git clone https://github.com/$REPO.git
+    cd vikram-cli
+    cargo build --release --locked -p vikram-cli
+    sh ./install.sh --bin target/release/vikram --no-service"
+        actual=$(compute_sha256 "$TMP/vikram.tar.gz")
+        [ "$actual" = "$expected" ] ||
+            die "checksum mismatch for $asset (expected $expected, got $actual)"
+        say "    checksum: verified"
+    fi
+
+    # The source manifest is optional for legacy releases. When present, a SHA256SUMS
+    # entry lets us verify it strictly; otherwise record that it was not covered.
+    manifest_asset=SOURCE-MANIFEST.json
+    manifest_url="https://github.com/$REPO/releases/download/$TAG/$manifest_asset"
+    if download_file "$manifest_url" "$TMP/$manifest_asset" 2>/dev/null; then
+        if [ "$SKIP_CHECKSUM" = 0 ]; then
+            manifest_expected=$(awk -v a="$manifest_asset" '$2 == a || $2 == "*"a { print $1 }' "$TMP/SHA256SUMS" | head -n1)
+            if [ -n "$manifest_expected" ]; then
+                manifest_actual=$(compute_sha256 "$TMP/$manifest_asset")
+                [ "$manifest_actual" = "$manifest_expected" ] ||
+                    die "checksum mismatch for $manifest_asset (expected $manifest_expected, got $manifest_actual)"
+                manifest_schema=$(sed -n 's/.*"schemaVersion"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$TMP/$manifest_asset" | head -n1)
+                [ "$manifest_schema" = 1 ] ||
+                    die "unsupported provenance manifest schemaVersion in $manifest_asset (expected 1)"
+                manifest_tag=$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP/$manifest_asset" | head -n1)
+                [ "$manifest_tag" = "$TAG" ] ||
+                    die "provenance manifest tag mismatch (expected $TAG, got $manifest_tag)"
+                say "    provenance manifest: verified"
+            else
+                say "    provenance manifest: downloaded but not listed in SHA256SUMS (not verified)"
+            fi
+        else
+            say "    provenance manifest: downloaded but not verified (checksum verification skipped)"
+        fi
+    else
+        say "    provenance manifest: not published for $TAG (optional)"
     fi
     mkdir -p "$TMP/x"
     tar -xzf "$TMP/vikram.tar.gz" -C "$TMP/x" || die "could not extract $asset"
@@ -482,14 +548,20 @@ No release asset is available for $TAG/$TARGET yet. Either publish a release fro
 }
 
 if [ -n "$BIN_SRC" ]; then
+    [ "$SKIP_CHECKSUM" = 0 ] ||
+        die "--skip-checksum only applies to a published release download, not --bin"
     [ -f "$BIN_SRC" ] || die "--bin does not exist: $BIN_SRC"
     SRC=$BIN_SRC
     say "    --bin: $SRC"
 elif [ -n "$FROM_URL" ]; then
+    [ "$SKIP_CHECKSUM" = 0 ] ||
+        die "--skip-checksum only applies to a published release download, not --from"
     fetch_tarball
 else
     for candidate in "$SCRIPT_DIR/target/release/$PROG" "$SCRIPT_DIR/$PROG" "$SCRIPT_DIR/bin/$PROG"; do
         if [ -f "$candidate" ]; then
+            [ "$SKIP_CHECKSUM" = 0 ] ||
+                die "--skip-checksum only applies to a published release download, not a local build"
             SRC=$candidate
             say "    found: $SRC"
             break

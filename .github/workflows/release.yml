@@ -327,9 +327,43 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  provenance:
+    name: source provenance manifest
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Provision manifest generator runtime
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends python3
+          python3 --version
+
+      - name: Generate source manifest
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          scripts/release-manifest.sh "$TAG" "$COMMIT" dist/SOURCE-MANIFEST.json
+          cat dist/SOURCE-MANIFEST.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vikram-SOURCE-MANIFEST
+          path: dist/SOURCE-MANIFEST.json
+          if-no-files-found: error
+          retention-days: 14
+
   checksums:
     name: SHA256SUMS
-    needs: [prepare, build]
+    needs: [prepare, build, provenance]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
