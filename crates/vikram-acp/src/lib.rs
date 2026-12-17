@@ -174,6 +174,54 @@ pub struct CancelParams {
     pub session_id: String,
 }
 
+/// Optional Vikram extension for reporting per-session safety diagnostics.
+/// It is namespaced so standard ACP methods keep their exact wire behavior.
+pub const VIKRAM_SESSION_SAFETY_STATUS_METHOD: &str = "vikram/session/safety/status";
+
+/// Request shape for `vikram/session/safety/status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SafetyStatusParams {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
+/// One stuck or guard signal summarized for transport over ACP.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StuckSignalSummary {
+    pub shape: String,
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+/// Safety data available for one session. Each subset is optional so a
+/// provider can report only the diagnostics it actually owns.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SafetyStatusResult {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(
+        rename = "stuckSignals",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stuck_signals: Option<Vec<StuckSignalSummary>>,
+    #[serde(
+        rename = "vetoReasons",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub veto_reasons: Option<Vec<String>>,
+}
+
+/// Optional source of per-session safety diagnostics.
+///
+/// `None` means no snapshot is available for the requested session; the ACP
+/// server turns that into JSON-RPC `-32601 Method not found`.
+pub trait SafetyReportProvider: Send + Sync {
+    fn safety_status(&self, params: &SafetyStatusParams) -> Option<SafetyStatusResult>;
+}
+
 // ---------- agent→client request types ----------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1353,10 +1401,26 @@ pub enum ClientLinkError {
     Json(#[from] serde_json::Error),
     #[error("request timeout")]
     Timeout,
+    #[error("request cancelled")]
+    Cancelled,
     #[error("host error {code}: {message}")]
     Host { code: i64, message: String },
     #[error("protocol io lock poisoned")]
     Poisoned,
+}
+
+/// The terminal answer for one pending agent→client request.
+#[derive(Debug)]
+enum PendingReply {
+    Answer(Value),
+    Host(JsonRpcError),
+    Cancelled,
+}
+
+/// One in-flight request and the session it belongs to.
+struct PendingRequest {
+    session_id: Option<String>,
+    reply: Sender<PendingReply>,
 }
 
 /// Shared protocol state: the stdout writer every response and every
@@ -1364,7 +1428,7 @@ pub enum ClientLinkError {
 /// the reader thread fulfils as responses arrive.
 struct SharedIo {
     next_agent_id: u64,
-    pending: HashMap<String, Sender<std::result::Result<Value, JsonRpcError>>>,
+    pending: HashMap<String, PendingRequest>,
     out: Box<dyn Write + Send>,
 }
 
@@ -1406,11 +1470,22 @@ impl ClientLink {
         timeout: Duration,
     ) -> std::result::Result<Value, ClientLinkError> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let session_id = params
+            .as_ref()
+            .and_then(|value| value.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let id = {
             let mut shared = self.shared.lock().map_err(|_| ClientLinkError::Poisoned)?;
             shared.next_agent_id += 1;
             let id = format!("vkrm-{}", shared.next_agent_id);
-            shared.pending.insert(id.clone(), tx);
+            shared.pending.insert(
+                id.clone(),
+                PendingRequest {
+                    session_id,
+                    reply: tx,
+                },
+            );
             let req = JsonRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: Value::String(id.clone()),
@@ -1425,11 +1500,12 @@ impl ClientLink {
             id
         };
         match rx.recv_timeout(timeout) {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => Err(ClientLinkError::Host {
+            Ok(PendingReply::Answer(value)) => Ok(value),
+            Ok(PendingReply::Host(err)) => Err(ClientLinkError::Host {
                 code: err.code,
                 message: err.message,
             }),
+            Ok(PendingReply::Cancelled) => Err(ClientLinkError::Cancelled),
             Err(RecvTimeoutError::Timeout) => {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.pending.remove(&id);
@@ -1440,6 +1516,29 @@ impl ClientLink {
             // removing the pending entry, which only this function does.
             Err(RecvTimeoutError::Disconnected) => Err(ClientLinkError::Poisoned),
         }
+    }
+
+    /// Cancel every pending request that belongs to one session and wake its
+    /// waiter with [`ClientLinkError::Cancelled`]. Returns the number of
+    /// requests that were cancelled.
+    pub fn cancel_session(&self, session_id: &str) -> usize {
+        let Ok(mut shared) = self.shared.lock() else {
+            return 0;
+        };
+        let ids: Vec<String> = shared
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.session_id.as_deref() == Some(session_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut cancelled = 0;
+        for id in ids {
+            if let Some(pending) = shared.pending.remove(&id) {
+                let _ = pending.reply.send(PendingReply::Cancelled);
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     /// `request` with serde on both ends: `params` is serialized into the
@@ -1570,32 +1669,41 @@ fn fulfill_link_response(shared: &Arc<Mutex<SharedIo>>, line: &str) {
     let Some(id) = value.get("id").and_then(Value::as_str) else {
         return;
     };
-    let Some(tx) = guard.pending.remove(id) else {
+    let Some(pending) = guard.pending.remove(id) else {
         return;
     };
     let answer = match value.get("error") {
         Some(error) => match serde_json::from_value::<JsonRpcError>(error.clone()) {
-            Ok(err) => Err(err),
-            Err(_) => Err(JsonRpcError {
+            Ok(err) => PendingReply::Host(err),
+            Err(_) => PendingReply::Host(JsonRpcError {
                 code: -32603,
                 message: "malformed error".into(),
                 data: None,
             }),
         },
-        None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+        None => PendingReply::Answer(value.get("result").cloned().unwrap_or(Value::Null)),
     };
-    let _ = tx.send(answer);
+    let _ = pending.reply.send(answer);
 }
 
 pub struct AcpServer {
     agent_name: String,
+    safety_provider: Option<Arc<dyn SafetyReportProvider>>,
 }
 
 impl AcpServer {
     pub fn new(agent_name: impl Into<String>) -> Self {
         Self {
             agent_name: agent_name.into(),
+            safety_provider: None,
         }
+    }
+
+    /// Install the optional provider for `vikram/session/safety/status`.
+    /// Without a provider, the namespaced method returns `-32601`.
+    pub fn with_safety_provider(mut self, provider: impl SafetyReportProvider + 'static) -> Self {
+        self.safety_provider = Some(Arc::new(provider));
+        self
     }
 
     /// Run the server on stdin/stdout, dispatching requests to the provided handler.
@@ -1625,18 +1733,35 @@ impl AcpServer {
         N: Fn(&str, Option<Value>) + Send + 'static,
     {
         let link = ClientLink::new(Box::new(std::io::stdout()));
-        Self::run_inner(std::io::stdin(), link, handler, notify)
+        self.run_inner_with_safety(std::io::stdin(), link, handler, notify)
     }
 
     /// The reader/dispatch core, split from stdio so tests can feed it a pipe
     /// and watch what it writes back.
-    fn run_inner<R, F, N>(reader: R, link: ClientLink, mut handler: F, notify: N) -> Result<()>
+    #[cfg(test)]
+    fn run_inner<R, F, N>(reader: R, link: ClientLink, handler: F, notify: N) -> Result<()>
+    where
+        R: Read + Send + 'static,
+        F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
+        N: Fn(&str, Option<Value>) + Send + 'static,
+    {
+        AcpServer::new("test").run_inner_with_safety(reader, link, handler, notify)
+    }
+
+    fn run_inner_with_safety<R, F, N>(
+        &self,
+        reader: R,
+        link: ClientLink,
+        mut handler: F,
+        notify: N,
+    ) -> Result<()>
     where
         R: Read + Send + 'static,
         F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
         N: Fn(&str, Option<Value>) + Send + 'static,
     {
         let shared = Arc::clone(&link.shared);
+        let cancel_link = link.clone();
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let reader = BufReader::new(reader);
@@ -1647,6 +1772,15 @@ impl AcpServer {
                     continue;
                 }
                 if let Some((method, params)) = notification_parts(trimmed) {
+                    if method == "session/cancel" {
+                        let session_id = params
+                            .as_ref()
+                            .and_then(|value| value.get("sessionId"))
+                            .and_then(Value::as_str);
+                        if let Some(session_id) = session_id {
+                            let _ = cancel_link.cancel_session(session_id);
+                        }
+                    }
                     notify(&method, params);
                     continue;
                 }
@@ -1661,7 +1795,12 @@ impl AcpServer {
         });
 
         for line in rx {
-            Self::dispatch_line(&line, &mut handler, &link)?;
+            Self::dispatch_line_with_safety(
+                &line,
+                &mut handler,
+                &link,
+                self.safety_provider.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -1693,7 +1832,37 @@ impl AcpServer {
         Ok(())
     }
 
+    fn safety_status_response(
+        req: &JsonRpcRequest,
+        provider: Option<&dyn SafetyReportProvider>,
+    ) -> (Option<Value>, Option<JsonRpcError>) {
+        let Some(provider) = provider else {
+            return (None, Some(method_not_found()));
+        };
+        let params = match decode_params::<SafetyStatusParams>(req) {
+            Ok(params) => params,
+            Err(err) => return (None, Some(err)),
+        };
+        let Some(status) = provider.safety_status(&params) else {
+            return (None, Some(method_not_found()));
+        };
+        respond(Ok(status))
+    }
+
+    #[cfg(test)]
     fn dispatch_line<F>(line: &str, handler: &mut F, link: &ClientLink) -> Result<()>
+    where
+        F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
+    {
+        Self::dispatch_line_with_safety(line, handler, link, None)
+    }
+
+    fn dispatch_line_with_safety<F>(
+        line: &str,
+        handler: &mut F,
+        link: &ClientLink,
+        safety_provider: Option<&dyn SafetyReportProvider>,
+    ) -> Result<()>
     where
         F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
     {
@@ -1713,7 +1882,11 @@ impl AcpServer {
                 return Self::write_error(link, id, -32600, "Invalid Request");
             }
         };
-        let (result, error) = handler(&req.method, req.params.clone(), link);
+        let (result, error) = if req.method == VIKRAM_SESSION_SAFETY_STATUS_METHOD {
+            Self::safety_status_response(&req, safety_provider)
+        } else {
+            handler(&req.method, req.params.clone(), link)
+        };
         let resp = JsonRpcResponse {
             jsonrpc: "2.0".into(),
             id: req.id.clone(),
@@ -2293,6 +2466,21 @@ mod tests {
         let result = resp.result.unwrap();
         assert_eq!(result["outcome"]["outcome"], "cancelled");
         assert!(result["outcome"].get("optionId").is_none());
+    }
+
+    #[test]
+    fn workspace_handler_permission_denial_round_trips_as_a_result() {
+        let (_dir, base) = workspace_handler();
+        let handler =
+            base.with_permission_decider(|_| RequestPermissionResult::selected("reject_once"));
+        let resp = handle_inbound_with(
+            &handler,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{},"options":[{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}"#,
+        );
+        assert!(resp.error.is_none());
+        let result = resp.result.unwrap();
+        assert_eq!(result["outcome"]["outcome"], "selected");
+        assert_eq!(result["outcome"]["optionId"], "reject_once");
     }
 
     #[test]
@@ -3013,6 +3201,258 @@ mod tests {
     /// The typed `terminal/*` helpers: create/output/wait_for_exit carry
     /// results, release/kill carry none, and every request goes out under its
     /// spec method name.
+    struct StaticSafetyProvider;
+
+    impl SafetyReportProvider for StaticSafetyProvider {
+        fn safety_status(&self, params: &SafetyStatusParams) -> Option<SafetyStatusResult> {
+            Some(SafetyStatusResult {
+                session_id: params.session_id.clone(),
+                stuck_signals: Some(vec![StuckSignalSummary {
+                    shape: "repeating_action".into(),
+                    count: 2,
+                    guidance: Some("change the action".into()),
+                }]),
+                veto_reasons: Some(vec!["unverified_edits".into()]),
+            })
+        }
+    }
+
+    #[test]
+    fn safety_status_reports_provider_snapshot() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = AcpServer::new("vikram").with_safety_provider(StaticSafetyProvider);
+        let worker = std::thread::spawn(move || {
+            server.run_inner_with_safety(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("safety method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/safety/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "safety response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(response["error"], Value::Null);
+        assert_eq!(response["result"]["sessionId"], "s");
+        assert_eq!(
+            response["result"]["stuckSignals"][0]["shape"],
+            "repeating_action"
+        );
+        assert_eq!(response["result"]["stuckSignals"][0]["count"], 2);
+        assert_eq!(response["result"]["vetoReasons"][0], "unverified_edits");
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn safety_status_is_method_not_found_without_a_provider() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = AcpServer::new("vikram");
+        let worker = std::thread::spawn(move || {
+            server.run_inner_with_safety(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("safety method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/safety/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "safety response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(response["result"], Value::Null);
+        assert_eq!(response["error"]["code"], -32601);
+        assert_eq!(response["error"]["message"], "Method not found");
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn session_cancel_resolves_a_pending_permission_waiter() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |_method, _params, link| {
+                    let result = link.request_permission(
+                        RequestPermissionParams {
+                            session_id: "s".into(),
+                            tool_call: serde_json::json!({"title": "write"}),
+                            options: vec![PermissionOption {
+                                option_id: "allow_once".into(),
+                                name: "Allow once".into(),
+                                kind: Some("allow_once".into()),
+                            }],
+                        },
+                        Duration::from_millis(500),
+                    );
+                    match result {
+                        Ok(result) => (Some(serde_json::to_value(result).unwrap()), None),
+                        Err(err) => (
+                            Some(serde_json::json!({
+                                "cancelled": err.to_string() == "request cancelled",
+                                "error": err.to_string(),
+                            })),
+                            None,
+                        ),
+                    }
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt"}"#.into())
+            .unwrap();
+        let request = await_agent_request(&out, "session/request_permission");
+        assert_eq!(request["params"]["sessionId"], "s");
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#.into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                let response: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(response["result"]["cancelled"], true, "{response}");
+                assert_eq!(response["result"]["error"], "request cancelled");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled permission waiter never resolved"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(in_tx);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn incoming_prompts_are_dispatched_in_fifo_order() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handler_order = Arc::clone(&order);
+        let server = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |_method, params, link| {
+                    let marker = params
+                        .as_ref()
+                        .and_then(|value| value.get("marker"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    handler_order.lock().unwrap().push(marker.clone());
+                    let answer = link
+                        .request(
+                            "session/request_permission",
+                            Some(serde_json::json!({"sessionId": "s", "marker": marker})),
+                            Duration::from_secs(2),
+                        )
+                        .unwrap_or(Value::Null);
+                    (Some(answer), None)
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"marker":"first"}}"#
+                    .into(),
+            )
+            .unwrap();
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"marker":"second"}}"#.into())
+            .unwrap();
+
+        let first = await_agent_request(&out, "session/request_permission");
+        assert_eq!(first["params"]["marker"], "first");
+        assert_eq!(order.lock().unwrap().as_slice(), ["first"]);
+        host_answer(&in_tx, &first, r#""result":{"answer":"first"}"#);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let second = loop {
+            let requests: Vec<Value> = out
+                .text()
+                .lines()
+                .filter(|line| line.contains("session/request_permission"))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            if requests.len() >= 2 {
+                break requests[1].clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second permission request never dispatched"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(second["params"]["marker"], "second");
+        assert_eq!(order.lock().unwrap().as_slice(), ["first", "second"]);
+        host_answer(&in_tx, &second, r#""result":{"answer":"second"}"#);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let text = out.text();
+            if text.contains(r#""id":1"#) && text.contains(r#""id":2"#) {
+                let first_at = text.find(r#""id":1"#).unwrap();
+                let second_at = text.find(r#""id":2"#).unwrap();
+                assert!(first_at < second_at, "prompt responses were not FIFO");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both prompt responses were not written"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(in_tx);
+        server.join().unwrap().unwrap();
+    }
+
     #[test]
     fn client_link_typed_terminal_requests_round_trip() {
         let out = SharedOut::default();
