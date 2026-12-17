@@ -143,7 +143,7 @@ impl PermissionRequest {
 /// safe to store in a blackboard tuple.
 pub fn action_key(tool: &str, args: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
-    let canonical = serde_json::to_string(args).unwrap_or_default();
+    let canonical = canonical_json(args);
     let mut hasher = Sha256::new();
     hasher.update(tool.as_bytes());
     hasher.update([0x1f]);
@@ -153,6 +153,38 @@ pub fn action_key(tool: &str, args: &serde_json::Value) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let mut out = String::from("{");
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned()));
+                out.push(':');
+                out.push_str(&canonical_json(v));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        _ => serde_json::to_string(value).unwrap_or_default(),
+    }
 }
 
 /// What the session should do with one call.
