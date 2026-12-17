@@ -1304,6 +1304,46 @@ async fn wait_for_signal() {
     }
 }
 
+/// The default `local` delivery sink, made readable. Returns the last `limit` lines.
+pub fn inbox_tail(limit: usize) -> Result<String, String> {
+    let path = notify::log_path(&home());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("inbox is empty ({})", path.display()));
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Ok(format!("inbox is empty ({})", path.display()));
+    }
+    let take = limit.max(1);
+    let start = lines.len().saturating_sub(take);
+    Ok(format!(
+        "{}\n\n({} of {} notifications; {})",
+        lines[start..].join("\n"),
+        lines.len() - start,
+        lines.len(),
+        path.display()
+    ))
+}
+
+/// Remove the local notification log. Idempotent.
+pub fn inbox_clear() -> Result<String, String> {
+    let path = notify::log_path(&home());
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(format!("cleared {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok("inbox is already empty".to_string())
+        }
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1882,45 +1922,5 @@ mod tests {
         assert_eq!(value["last_status"], "ok");
         assert_eq!(value["retries"], 2);
         assert_eq!(value["target"], "local");
-    }
-}
-
-/// The default `local` delivery sink, made readable. Returns the last `limit` lines.
-pub fn inbox_tail(limit: usize) -> Result<String, String> {
-    let path = notify::log_path(&home());
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(format!("inbox is empty ({})", path.display()));
-        }
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-    };
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        return Ok(format!("inbox is empty ({})", path.display()));
-    }
-    let take = limit.max(1);
-    let start = lines.len().saturating_sub(take);
-    Ok(format!(
-        "{}\n\n({} of {} notifications; {})",
-        lines[start..].join("\n"),
-        lines.len() - start,
-        lines.len(),
-        path.display()
-    ))
-}
-
-/// Remove the local notification log. Idempotent.
-pub fn inbox_clear() -> Result<String, String> {
-    let path = notify::log_path(&home());
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(format!("cleared {}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok("inbox is already empty".to_string())
-        }
-        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
     }
 }
