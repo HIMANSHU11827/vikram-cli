@@ -2,7 +2,7 @@
 //! truncation continuation, `Steer` injection, `StuckDetector`, and `StopChain`.
 
 use crate::LoopError;
-use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
+use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::policy::{
     HookDecision, LoopHook, StopChain, StopDecision, TurnPolicyConfig, TurnPolicyState,
@@ -228,6 +228,11 @@ pub async fn run_turn_with_approvals(
             },
             None => ctx.config.proactive_compact_tokens,
         };
+        let threshold = resolve_context_budget(
+            ctx.assembler.model_context_window(),
+            threshold,
+            ctx.config.max_output_tokens,
+        );
 
         if let Some(limit) = threshold {
             let mut est_tokens = LcmManager::estimate_tokens(ctx.assembler.stable_prefix())

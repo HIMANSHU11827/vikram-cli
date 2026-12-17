@@ -366,15 +366,69 @@ fn truncate_chars_owned(s: &str, max_chars: usize) -> String {
     }
 }
 
+const CONTEXT_RESERVE_TOKENS: u64 = 16_384;
+const CONTEXT_SAFETY_MARGIN_TOKENS: u64 = 2_048;
+const CONTEXT_INPUT_LIMIT_PERCENT: u64 = 95;
+
+pub fn resolve_context_budget(
+    context_window: Option<u64>,
+    fallback: Option<usize>,
+    max_output_tokens: u32,
+) -> Option<usize> {
+    let fallback = fallback?;
+    let Some(window) = context_window.filter(|window| *window > 0) else {
+        return Some(fallback);
+    };
+
+    let configured_output = u64::from(max_output_tokens);
+    let effective_output = configured_output.min(CONTEXT_RESERVE_TOKENS);
+    let provider_input_limit = [
+        percent_of(window, CONTEXT_INPUT_LIMIT_PERCENT),
+        window.saturating_sub(CONTEXT_RESERVE_TOKENS),
+        window
+            .saturating_sub(effective_output)
+            .saturating_sub(CONTEXT_SAFETY_MARGIN_TOKENS),
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(0)
+    .max(1);
+    let output_reserve = configured_output.min(window / 4);
+    let output_reserved_trigger = percent_of(
+        window.saturating_sub(output_reserve),
+        CONTEXT_INPUT_LIMIT_PERCENT,
+    );
+    let budget = provider_input_limit.min(output_reserved_trigger.max(1));
+
+    Some(usize::try_from(budget).unwrap_or(usize::MAX))
+}
+
+fn percent_of(value: u64, percent: u64) -> u64 {
+    ((u128::from(value) * u128::from(percent)) / 100) as u64
+}
+
 /// Assembles `CompletionRequest` while strictly isolating `L0` `prefix` from volatile data.
 #[derive(Debug, Clone)]
 pub struct ContextAssembler {
     stable_prefix: Vec<ChatMessage>,
+    model_context_window: Option<u64>,
 }
 
 impl ContextAssembler {
     pub fn new(stable_prefix: Vec<ChatMessage>) -> Self {
-        Self { stable_prefix }
+        Self {
+            stable_prefix,
+            model_context_window: None,
+        }
+    }
+
+    pub fn with_model_context_window(mut self, window_tokens: u64) -> Self {
+        self.model_context_window = (window_tokens > 0).then_some(window_tokens);
+        self
+    }
+
+    pub fn model_context_window(&self) -> Option<u64> {
+        self.model_context_window
     }
 
     pub fn stable_prefix(&self) -> &[ChatMessage] {
@@ -492,5 +546,41 @@ mod tests {
         assert!(ladder[1].content.starts_with("[AGENTS.md]\n"));
         assert!(ladder[1].content.contains("... [truncated]"));
         assert!(ladder[2].content.starts_with("[MEMORY.md]\n"));
+    }
+
+    #[test]
+    fn a_known_model_context_window_scales_the_compaction_budget() {
+        let small_assembler = ContextAssembler::new(Vec::new()).with_model_context_window(200_000);
+        let large_assembler =
+            ContextAssembler::new(Vec::new()).with_model_context_window(1_000_000);
+        let small =
+            resolve_context_budget(small_assembler.model_context_window(), Some(64_000), 4_096)
+                .expect("known context window");
+        let large =
+            resolve_context_budget(large_assembler.model_context_window(), Some(64_000), 4_096)
+                .expect("known context window");
+
+        assert_eq!(small, 183_616);
+        assert_eq!(large, 946_108);
+        assert!(small <= 200_000 * 95 / 100);
+        assert!(large <= 1_000_000 * 95 / 100);
+    }
+
+    #[test]
+    fn a_known_model_context_window_reserves_room_for_configured_output() {
+        let budget = resolve_context_budget(Some(1_000_000), Some(64_000), 128_000)
+            .expect("known context window");
+
+        assert_eq!(budget, 828_400);
+    }
+
+    #[test]
+    fn an_unknown_model_context_window_preserves_the_static_threshold() {
+        let assembler = ContextAssembler::new(Vec::new());
+        assert_eq!(
+            resolve_context_budget(assembler.model_context_window(), Some(64_000), 4_096),
+            Some(64_000)
+        );
+        assert_eq!(resolve_context_budget(None, None, 4_096), None);
     }
 }
