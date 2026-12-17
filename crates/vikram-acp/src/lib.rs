@@ -13,6 +13,12 @@
 //! real PTYs (portable-pty) and `cwd`-confined. ACP has no terminal-stdin method, so there is
 //! no way to feed a running program input after `terminal/create`.
 //!
+//! Optional namespaced extensions expose per-session goal, queue, and safety state
+//! (`vikram/session/goal/status`, `vikram/session/queue/status`,
+//! `vikram/session/safety/status`). Standard ACP methods keep their exact wire
+//! behavior, and an extension whose data is unavailable fails cleanly with `-32601`
+//! instead of guessing.
+//!
 //! ACP connects a *client* (IDE/host) to an *agent* (Vikram or another compatible agent).
 //! It is distinct from MCP (agent↔tools) and A2A (agent↔agent).
 
@@ -28,6 +34,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use vikram_loop::goal::GoalState;
+use vikram_loop::turn::SafetyTelemetry;
+
+pub use vikram_loop::goal::{GoalStatus, GoalVerification};
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -220,6 +230,117 @@ pub struct SafetyStatusResult {
 /// server turns that into JSON-RPC `-32601 Method not found`.
 pub trait SafetyReportProvider: Send + Sync {
     fn safety_status(&self, params: &SafetyStatusParams) -> Option<SafetyStatusResult>;
+}
+
+impl SafetyStatusResult {
+    /// Build the transport snapshot from the loop's canonical safety telemetry,
+    /// so ACP reports the same counts and veto reasons the turn loop recorded.
+    pub fn from_telemetry(session_id: impl Into<String>, telemetry: &SafetyTelemetry) -> Self {
+        let stuck_signals = telemetry
+            .stuck_signal_counts
+            .iter()
+            .map(|(shape, count)| StuckSignalSummary {
+                shape: shape.clone(),
+                count: u64::from(*count),
+                guidance: None,
+            })
+            .collect();
+        Self {
+            session_id: session_id.into(),
+            stuck_signals: Some(stuck_signals),
+            veto_reasons: Some(telemetry.veto_reasons.clone()),
+        }
+    }
+}
+
+/// Optional Vikram extension for reporting the session's goal state.
+/// It is namespaced so standard ACP methods keep their exact wire behavior.
+pub const VIKRAM_SESSION_GOAL_STATUS_METHOD: &str = "vikram/session/goal/status";
+
+/// Optional Vikram extension for reporting the session's request queue.
+/// It is namespaced so standard ACP methods keep their exact wire behavior.
+pub const VIKRAM_SESSION_QUEUE_STATUS_METHOD: &str = "vikram/session/queue/status";
+
+/// Request shape for `vikram/session/goal/status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoalStatusParams {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
+/// Request shape for `vikram/session/queue/status`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueueStatusParams {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
+/// The goal budget carried on the wire.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoalBudgetStatus {
+    #[serde(rename = "maxSteps")]
+    pub max_steps: u32,
+    #[serde(rename = "stepsUsed")]
+    pub steps_used: u32,
+}
+
+/// Goal data available for one session, mapped from the loop's canonical goal state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoalStatusResult {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "goalId")]
+    pub goal_id: String,
+    #[serde(rename = "completionCondition")]
+    pub completion_condition: String,
+    pub status: GoalStatus,
+    pub budget: GoalBudgetStatus,
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<GoalVerification>,
+}
+
+impl GoalStatusResult {
+    /// Build the transport snapshot from the loop's canonical goal state, so ACP
+    /// reports the same goal the loop enforces.
+    pub fn from_goal(session_id: impl Into<String>, goal: &GoalState) -> Self {
+        Self {
+            session_id: session_id.into(),
+            goal_id: goal.goal_id().to_owned(),
+            completion_condition: goal.completion_condition().to_owned(),
+            status: goal.status(),
+            budget: GoalBudgetStatus {
+                max_steps: goal.budget().max_steps(),
+                steps_used: goal.budget().steps_used(),
+            },
+            epoch: goal.epoch(),
+            verification: goal.verification(),
+        }
+    }
+}
+
+/// Optional source of per-session goal state.
+///
+/// `None` means no goal is known for the requested session; the ACP server
+/// turns that into JSON-RPC `-32601` with a message naming the missing data.
+pub trait GoalReportProvider: Send + Sync {
+    fn goal_status(&self, params: &GoalStatusParams) -> Option<GoalStatusResult>;
+}
+
+/// One in-flight agent→client request waiting for the host's answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingRequestSummary {
+    pub method: String,
+}
+
+/// Queue data for one session: the requests the ACP server still waits on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueueStatusResult {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub pending: Vec<PendingRequestSummary>,
+    #[serde(rename = "pendingCount")]
+    pub pending_count: usize,
 }
 
 // ---------- agent→client request types ----------
@@ -974,6 +1095,16 @@ fn method_not_found() -> JsonRpcError {
     }
 }
 
+/// A namespaced extension that cannot answer: the method exists but the
+/// data behind it is not available in this session.
+fn extension_unavailable(method: &str, reason: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: -32601,
+        message: format!("{method} is unavailable: {reason}"),
+        data: None,
+    }
+}
+
 fn invalid_params(message: &str) -> JsonRpcError {
     JsonRpcError {
         code: -32602,
@@ -1420,6 +1551,7 @@ enum PendingReply {
 /// One in-flight request and the session it belongs to.
 struct PendingRequest {
     session_id: Option<String>,
+    method: String,
     reply: Sender<PendingReply>,
 }
 
@@ -1483,6 +1615,7 @@ impl ClientLink {
                 id.clone(),
                 PendingRequest {
                     session_id,
+                    method: method.to_owned(),
                     reply: tx,
                 },
             );
@@ -1539,6 +1672,30 @@ impl ClientLink {
             }
         }
         cancelled
+    }
+
+    /// The ACP-side request queue for one session: every agent→client request
+    /// still waiting for the host's answer, e.g. a pending permission
+    /// (approval) prompt. An empty queue is a real answer, not missing data.
+    pub fn queue_status(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<QueueStatusResult, ClientLinkError> {
+        let shared = self.shared.lock().map_err(|_| ClientLinkError::Poisoned)?;
+        let mut pending: Vec<PendingRequestSummary> = shared
+            .pending
+            .values()
+            .filter(|pending| pending.session_id.as_deref() == Some(session_id))
+            .map(|pending| PendingRequestSummary {
+                method: pending.method.clone(),
+            })
+            .collect();
+        pending.sort_by(|left, right| left.method.cmp(&right.method));
+        Ok(QueueStatusResult {
+            session_id: session_id.to_owned(),
+            pending_count: pending.len(),
+            pending,
+        })
     }
 
     /// `request` with serde on both ends: `params` is serialized into the
@@ -1689,6 +1846,7 @@ fn fulfill_link_response(shared: &Arc<Mutex<SharedIo>>, line: &str) {
 pub struct AcpServer {
     agent_name: String,
     safety_provider: Option<Arc<dyn SafetyReportProvider>>,
+    goal_provider: Option<Arc<dyn GoalReportProvider>>,
 }
 
 impl AcpServer {
@@ -1696,6 +1854,7 @@ impl AcpServer {
         Self {
             agent_name: agent_name.into(),
             safety_provider: None,
+            goal_provider: None,
         }
     }
 
@@ -1703,6 +1862,13 @@ impl AcpServer {
     /// Without a provider, the namespaced method returns `-32601`.
     pub fn with_safety_provider(mut self, provider: impl SafetyReportProvider + 'static) -> Self {
         self.safety_provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// Install the optional provider for `vikram/session/goal/status`.
+    /// Without a provider, the namespaced method returns `-32601`.
+    pub fn with_goal_provider(mut self, provider: impl GoalReportProvider + 'static) -> Self {
+        self.goal_provider = Some(Arc::new(provider));
         self
     }
 
@@ -1733,7 +1899,7 @@ impl AcpServer {
         N: Fn(&str, Option<Value>) + Send + 'static,
     {
         let link = ClientLink::new(Box::new(std::io::stdout()));
-        self.run_inner_with_safety(std::io::stdin(), link, handler, notify)
+        self.run_inner_with_extensions(std::io::stdin(), link, handler, notify)
     }
 
     /// The reader/dispatch core, split from stdio so tests can feed it a pipe
@@ -1745,10 +1911,10 @@ impl AcpServer {
         F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
         N: Fn(&str, Option<Value>) + Send + 'static,
     {
-        AcpServer::new("test").run_inner_with_safety(reader, link, handler, notify)
+        AcpServer::new("test").run_inner_with_extensions(reader, link, handler, notify)
     }
 
-    fn run_inner_with_safety<R, F, N>(
+    fn run_inner_with_extensions<R, F, N>(
         &self,
         reader: R,
         link: ClientLink,
@@ -1795,11 +1961,12 @@ impl AcpServer {
         });
 
         for line in rx {
-            Self::dispatch_line_with_safety(
+            Self::dispatch_line_with_extensions(
                 &line,
                 &mut handler,
                 &link,
                 self.safety_provider.as_deref(),
+                self.goal_provider.as_deref(),
             )?;
         }
         Ok(())
@@ -1849,19 +2016,63 @@ impl AcpServer {
         respond(Ok(status))
     }
 
+    fn goal_status_response(
+        req: &JsonRpcRequest,
+        provider: Option<&dyn GoalReportProvider>,
+    ) -> (Option<Value>, Option<JsonRpcError>) {
+        let Some(provider) = provider else {
+            return (
+                None,
+                Some(extension_unavailable(
+                    VIKRAM_SESSION_GOAL_STATUS_METHOD,
+                    "no goal provider is installed",
+                )),
+            );
+        };
+        let params = match decode_params::<GoalStatusParams>(req) {
+            Ok(params) => params,
+            Err(err) => return (None, Some(err)),
+        };
+        let Some(status) = provider.goal_status(&params) else {
+            return (
+                None,
+                Some(extension_unavailable(
+                    VIKRAM_SESSION_GOAL_STATUS_METHOD,
+                    "no goal state is available for the session",
+                )),
+            );
+        };
+        respond(Ok(status))
+    }
+
+    fn queue_status_response(
+        req: &JsonRpcRequest,
+        link: &ClientLink,
+    ) -> (Option<Value>, Option<JsonRpcError>) {
+        let params = match decode_params::<QueueStatusParams>(req) {
+            Ok(params) => params,
+            Err(err) => return (None, Some(err)),
+        };
+        respond(
+            link.queue_status(&params.session_id)
+                .map_err(|err| internal_error(&err.to_string())),
+        )
+    }
+
     #[cfg(test)]
     fn dispatch_line<F>(line: &str, handler: &mut F, link: &ClientLink) -> Result<()>
     where
         F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
     {
-        Self::dispatch_line_with_safety(line, handler, link, None)
+        Self::dispatch_line_with_extensions(line, handler, link, None, None)
     }
 
-    fn dispatch_line_with_safety<F>(
+    fn dispatch_line_with_extensions<F>(
         line: &str,
         handler: &mut F,
         link: &ClientLink,
         safety_provider: Option<&dyn SafetyReportProvider>,
+        goal_provider: Option<&dyn GoalReportProvider>,
     ) -> Result<()>
     where
         F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
@@ -1882,10 +2093,13 @@ impl AcpServer {
                 return Self::write_error(link, id, -32600, "Invalid Request");
             }
         };
-        let (result, error) = if req.method == VIKRAM_SESSION_SAFETY_STATUS_METHOD {
-            Self::safety_status_response(&req, safety_provider)
-        } else {
-            handler(&req.method, req.params.clone(), link)
+        let (result, error) = match req.method.as_str() {
+            VIKRAM_SESSION_SAFETY_STATUS_METHOD => {
+                Self::safety_status_response(&req, safety_provider)
+            }
+            VIKRAM_SESSION_GOAL_STATUS_METHOD => Self::goal_status_response(&req, goal_provider),
+            VIKRAM_SESSION_QUEUE_STATUS_METHOD => Self::queue_status_response(&req, link),
+            _ => handler(&req.method, req.params.clone(), link),
         };
         let resp = JsonRpcResponse {
             jsonrpc: "2.0".into(),
@@ -3224,7 +3438,7 @@ mod tests {
         let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
         let server = AcpServer::new("vikram").with_safety_provider(StaticSafetyProvider);
         let worker = std::thread::spawn(move || {
-            server.run_inner_with_safety(
+            server.run_inner_with_extensions(
                 ChanReader::new(in_rx),
                 link,
                 |method, _, _| panic!("safety method reached the standard handler: {method}"),
@@ -3267,7 +3481,7 @@ mod tests {
         let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
         let server = AcpServer::new("vikram");
         let worker = std::thread::spawn(move || {
-            server.run_inner_with_safety(
+            server.run_inner_with_extensions(
                 ChanReader::new(in_rx),
                 link,
                 |method, _, _| panic!("safety method reached the standard handler: {method}"),
@@ -3556,5 +3770,444 @@ mod tests {
 
         drop(in_tx);
         server.join().unwrap().unwrap();
+    }
+
+    /// The namespaced goal extension is answered by the ACP server itself: a
+    /// client asking for goal state must never fall through to the host's
+    /// standard ACP handler.
+    #[test]
+    fn goal_status_is_not_routed_to_the_standard_handler() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&handled);
+        let worker = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                move |_method, _params, _link| {
+                    handler_calls.fetch_add(1, Ordering::SeqCst);
+                    (None, Some(method_not_found()))
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/goal/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "goal response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            0,
+            "the goal extension must be served by the ACP server, not the standard handler"
+        );
+        assert_eq!(response["error"]["code"], -32601);
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// The namespaced queue extension is answered by the ACP server itself:
+    /// queue state is server-side truth, not something the host handler owns.
+    #[test]
+    fn queue_status_is_not_routed_to_the_standard_handler() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&handled);
+        let worker = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                move |_method, _params, _link| {
+                    handler_calls.fetch_add(1, Ordering::SeqCst);
+                    (None, Some(method_not_found()))
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/queue/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "queue response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            0,
+            "the queue extension must be served by the ACP server, not the standard handler"
+        );
+        assert_eq!(response["error"], Value::Null);
+        assert_eq!(response["result"]["sessionId"], "s");
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// A standard ACP method behaves exactly as before when the optional
+    /// extensions are unavailable: the host handler still answers it, and the
+    /// extension methods fail cleanly instead of breaking the server.
+    #[test]
+    fn standard_methods_are_unaffected_when_extensions_are_unavailable() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _params, _link| {
+                    if method == "session/prompt" {
+                        (Some(serde_json::json!({"stopReason": "end_turn"})), None)
+                    } else {
+                        (None, Some(method_not_found()))
+                    }
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[]}}"#
+                    .into(),
+            )
+            .unwrap();
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":2,"method":"vikram/session/safety/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let responses = loop {
+            let text = out.text();
+            let prompt = text.lines().find(|line| line.contains(r#""id":1"#));
+            let safety = text.lines().find(|line| line.contains(r#""id":2"#));
+            if let (Some(prompt), Some(safety)) = (prompt, safety) {
+                break (
+                    serde_json::from_str::<Value>(prompt).unwrap(),
+                    serde_json::from_str::<Value>(safety).unwrap(),
+                );
+            }
+            assert!(Instant::now() < deadline, "responses never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(responses.0["error"], Value::Null);
+        assert_eq!(responses.0["result"]["stopReason"], "end_turn");
+        assert_eq!(responses.1["result"], Value::Null);
+        assert_eq!(responses.1["error"]["code"], -32601);
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// A provider that reports the loop's canonical safety telemetry, so the
+    /// extension exposes the same stuck-signal counts and veto reasons the
+    /// turn loop recorded.
+    struct TelemetrySafetyProvider;
+
+    impl SafetyReportProvider for TelemetrySafetyProvider {
+        fn safety_status(&self, params: &SafetyStatusParams) -> Option<SafetyStatusResult> {
+            let telemetry = SafetyTelemetry {
+                stuck_signal_counts: std::collections::BTreeMap::from([(
+                    "repeating_action".to_owned(),
+                    2,
+                )]),
+                veto_reasons: vec!["operator denied completion".to_owned()],
+            };
+            Some(SafetyStatusResult::from_telemetry(
+                params.session_id.clone(),
+                &telemetry,
+            ))
+        }
+    }
+
+    #[test]
+    fn safety_status_reports_canonical_loop_safety_telemetry() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = AcpServer::new("vikram").with_safety_provider(TelemetrySafetyProvider);
+        let worker = std::thread::spawn(move || {
+            server.run_inner_with_extensions(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("safety method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/safety/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "safety response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(response["error"], Value::Null);
+        assert_eq!(response["result"]["sessionId"], "s");
+        assert_eq!(
+            response["result"]["stuckSignals"][0]["shape"],
+            "repeating_action"
+        );
+        assert_eq!(response["result"]["stuckSignals"][0]["count"], 2);
+        assert_eq!(
+            response["result"]["vetoReasons"][0],
+            "operator denied completion"
+        );
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    /// A provider that reports the loop's canonical goal state.
+    struct StaticGoalProvider;
+
+    impl GoalReportProvider for StaticGoalProvider {
+        fn goal_status(&self, params: &GoalStatusParams) -> Option<GoalStatusResult> {
+            let mut goal = GoalState::new(
+                "goal-1",
+                "tests pass",
+                vikram_loop::goal::GoalBudget::new(4),
+            );
+            goal.consume_step(goal.epoch()).ok()?;
+            Some(GoalStatusResult::from_goal(
+                params.session_id.clone(),
+                &goal,
+            ))
+        }
+    }
+
+    #[test]
+    fn goal_status_reports_the_session_goal_state() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = AcpServer::new("vikram").with_goal_provider(StaticGoalProvider);
+        let worker = std::thread::spawn(move || {
+            server.run_inner_with_extensions(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("goal method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/goal/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "goal response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(response["error"], Value::Null);
+        assert_eq!(response["result"]["sessionId"], "s");
+        assert_eq!(response["result"]["goalId"], "goal-1");
+        assert_eq!(response["result"]["completionCondition"], "tests pass");
+        assert_eq!(response["result"]["status"], "Active");
+        assert_eq!(response["result"]["budget"]["maxSteps"], 4);
+        assert_eq!(response["result"]["budget"]["stepsUsed"], 1);
+        assert_eq!(response["result"]["epoch"], 1);
+        assert_eq!(response["result"]["verification"], Value::Null);
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn goal_status_is_unavailable_without_a_provider() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("goal method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/goal/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "goal response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(response["result"], Value::Null);
+        assert_eq!(response["error"]["code"], -32601);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("vikram/session/goal/status")
+        );
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn queue_status_lists_pending_permission_requests() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let requester_link = link.clone();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("queue method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        let requester = std::thread::spawn(move || {
+            requester_link.request(
+                "session/request_permission",
+                Some(serde_json::json!({"sessionId": "s"})),
+                Duration::from_secs(10),
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !out.text().contains("session/request_permission") {
+            assert!(
+                Instant::now() < deadline,
+                "permission request never reached the host"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/queue/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "queue response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(response["error"], Value::Null);
+        assert_eq!(response["result"]["sessionId"], "s");
+        assert_eq!(response["result"]["pendingCount"], 1);
+        assert_eq!(
+            response["result"]["pending"][0]["method"],
+            "session/request_permission"
+        );
+
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":"vkrm-1","result":{"outcome":"cancelled"}}"#.into())
+            .unwrap();
+        let answer = requester
+            .join()
+            .unwrap()
+            .expect("the host answered the permission request");
+        assert_eq!(answer["outcome"], "cancelled");
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn queue_status_is_empty_when_nothing_is_pending() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _, _| panic!("queue method reached the standard handler: {method}"),
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","id":1,"method":"vikram/session/queue/status","params":{"sessionId":"s"}}"#
+                    .into(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            if let Some(line) = out.text().lines().find(|line| line.contains(r#""id":1"#)) {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            assert!(Instant::now() < deadline, "queue response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(response["error"], Value::Null);
+        assert_eq!(response["result"]["pendingCount"], 0);
+        assert_eq!(response["result"]["pending"], serde_json::json!([]));
+
+        drop(in_tx);
+        worker.join().unwrap().unwrap();
     }
 }
