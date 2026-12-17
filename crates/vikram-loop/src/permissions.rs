@@ -155,6 +155,23 @@ pub fn action_key(tool: &str, args: &serde_json::Value) -> String {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ApprovalFingerprint {
+    session_id: String,
+    tool: String,
+    action: String,
+}
+
+impl ApprovalFingerprint {
+    pub(crate) fn new(session_id: &str, tool: &str, args: &serde_json::Value) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            tool: tool.to_owned(),
+            action: action_key(tool, args),
+        }
+    }
+}
+
 fn canonical_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Object(map) => {
@@ -871,6 +888,28 @@ mod tests {
             ),
             Verdict::Allow,
             "an exact-action answer does lift it"
+        );
+    }
+
+    #[test]
+    fn action_key_hash_bytes_are_stable_for_known_canonical_input() {
+        let args = serde_json::json!({
+            "nested": { "y": [1, 2], "x": true },
+            "alpha": 1
+        });
+        assert_eq!(
+            action_key("probe.approval", &args),
+            "6dc5cc6ff2f7ac3db41a42c94e130c294c5ec62a667ac28b679b3e5f80498d41"
+        );
+        assert_eq!(
+            action_key("probe.approval", &args),
+            action_key(
+                "probe.approval",
+                &serde_json::json!({
+                    "alpha": 1,
+                    "nested": { "x": true, "y": [1, 2] }
+                })
+            )
         );
     }
 

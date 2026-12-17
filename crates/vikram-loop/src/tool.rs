@@ -1,5 +1,6 @@
 //! Workspace-scoped tool trait, effect classification, registry, and built-in tools.
 
+use crate::approval_broker::PendingApprovalBroker;
 use crate::locks::{FileStampTracker, PathLockTable};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,7 @@ pub struct SessionApprovals {
     /// Legacy whole-tool rules (`{"tool": …}` tuples hydrated from the store). They answer the
     /// posture's ordinary asks but never lift the destructive floor.
     approved_tools: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    pending_approvals: PendingApprovalBroker,
 }
 
 impl SessionApprovals {
@@ -141,6 +143,10 @@ impl SessionApprovals {
         let actions = self.approved_actions.read().await;
         let tools = self.approved_tools.read().await;
         actions.iter().chain(tools.iter()).cloned().collect()
+    }
+
+    pub(crate) fn pending_approvals(&self) -> &PendingApprovalBroker {
+        &self.pending_approvals
     }
 }
 
@@ -535,6 +541,509 @@ impl Tool for LcmExpandTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::ToolCall;
+    use crate::streaming_executor::StreamingToolExecutor;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::time::{sleep, timeout};
+    use tokio_util::sync::CancellationToken;
+    use vikram_kernel::{ApprovalDecision, EventBus, EventMsg, KernelStore};
+
+    struct ApprovalProbeTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for ApprovalProbeTool {
+        fn name(&self) -> &str {
+            "probe.approval"
+        }
+
+        fn description(&self) -> &str {
+            "Approval probe used by fingerprint broker tests"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "value": { "type": "string" }
+                }
+            })
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::PureRead
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            if !ctx.pre_approved {
+                let value = input
+                    .get("value")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("default");
+                return Err(ToolError::ApprovalRequired {
+                    preview: format!("approve {value}"),
+                });
+            }
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("approved"))
+        }
+    }
+
+    async fn next_approval_request(
+        rx: &mut tokio::sync::broadcast::Receiver<vikram_kernel::Event>,
+    ) -> (String, String) {
+        loop {
+            let event = rx.recv().await.expect("event bus open");
+            if let EventMsg::ApprovalRequested {
+                request_id,
+                preview,
+                ..
+            } = event.msg
+            {
+                return (request_id, preview);
+            }
+        }
+    }
+
+    async fn approval_probe_executor(
+        session_id: &str,
+        parent_cancel: CancellationToken,
+        executions: Arc<AtomicUsize>,
+        dir: &TempDir,
+    ) -> (StreamingToolExecutor, KernelStore, EventBus) {
+        let store = KernelStore::open_in_memory()
+            .await
+            .expect("open kernel store");
+        let bus = EventBus::new(store.clone());
+        let executor = approval_probe_executor_with_shared_state(
+            session_id,
+            parent_cancel,
+            executions,
+            dir,
+            store.clone(),
+            bus.clone(),
+            SessionApprovals::new(),
+        )
+        .await;
+        (executor, store, bus)
+    }
+
+    async fn approval_probe_executor_with_shared_state(
+        session_id: &str,
+        parent_cancel: CancellationToken,
+        executions: Arc<AtomicUsize>,
+        dir: &TempDir,
+        store: KernelStore,
+        bus: EventBus,
+        approvals: SessionApprovals,
+    ) -> StreamingToolExecutor {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(ApprovalProbeTool { executions }));
+        let now = vikram_kernel::now_ms();
+        let lease = vikram_kernel::CapabilityLease::new_root(
+            now,
+            now + 60_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+        StreamingToolExecutor::new(
+            session_id,
+            1,
+            1,
+            dir.path().to_path_buf(),
+            registry,
+            store,
+            bus,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            lease,
+            parent_cancel,
+            8,
+        )
+        .with_approvals(approvals)
+    }
+
+    #[tokio::test]
+    async fn identical_concurrent_approvals_share_one_pending_ask_and_one_answer() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (mut executor, store, bus) = approval_probe_executor(
+            "ses-dedupe",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+        )
+        .await;
+        let mut events = bus.subscribe();
+
+        for id in ["call-1", "call-2"] {
+            executor
+                .enqueue(ToolCall {
+                    id: id.into(),
+                    name: "probe.approval".into(),
+                    arguments: serde_json::json!({ "value": "same" }),
+                })
+                .await;
+        }
+
+        let (request_id, _) = timeout(Duration::from_secs(1), next_approval_request(&mut events))
+            .await
+            .expect("first approval request");
+        assert!(
+            timeout(
+                Duration::from_millis(150),
+                next_approval_request(&mut events),
+            )
+            .await
+            .is_err(),
+            "identical concurrent requests must not publish a second pending ask"
+        );
+
+        store
+            .resolve_awakeable(
+                &request_id,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .expect("both waiters must resolve from the single answer");
+        assert_eq!(results.len(), 2);
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        assert!(results.iter().all(|result| !result.aborted));
+    }
+
+    #[tokio::test]
+    async fn denial_resolves_every_waiter_for_the_same_fingerprint() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (mut executor, store, bus) = approval_probe_executor(
+            "ses-deny",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+        )
+        .await;
+        let mut events = bus.subscribe();
+
+        for id in ["call-1", "call-2"] {
+            executor
+                .enqueue(ToolCall {
+                    id: id.into(),
+                    name: "probe.approval".into(),
+                    arguments: serde_json::json!({ "value": "same" }),
+                })
+                .await;
+        }
+
+        let (request_id, _) = timeout(Duration::from_secs(1), next_approval_request(&mut events))
+            .await
+            .expect("approval request");
+        store
+            .resolve_awakeable(
+                &request_id,
+                serde_json::to_value(ApprovalDecision::Deny {
+                    reason: Some("no".into()),
+                })
+                .unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .expect("denial must resolve every waiter");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.output.is_error));
+        assert!(
+            results
+                .iter()
+                .all(|result| result.output.text.contains("[approval denied: no]"))
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_resolves_a_pending_approval_waiter() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let (mut executor, store, bus) =
+            approval_probe_executor("ses-cancel", cancel.clone(), executions.clone(), &dir).await;
+        let mut events = bus.subscribe();
+
+        for id in ["call-1", "call-2"] {
+            executor
+                .enqueue(ToolCall {
+                    id: id.into(),
+                    name: "probe.approval".into(),
+                    arguments: serde_json::json!({ "value": "cancel" }),
+                })
+                .await;
+        }
+        let (request_id, _) = timeout(Duration::from_secs(1), next_approval_request(&mut events))
+            .await
+            .expect("approval request");
+        assert!(
+            timeout(
+                Duration::from_millis(150),
+                next_approval_request(&mut events),
+            )
+            .await
+            .is_err(),
+            "identical cancelled calls must share one pending ask"
+        );
+
+        cancel.cancel();
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .expect("cancelled waiters must not hang");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.aborted));
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        let record = store
+            .get_awakeable(&request_id)
+            .await
+            .unwrap()
+            .expect("approval awakeable");
+        assert_eq!(
+            record.status, "resolved",
+            "cancelled ask must not stay pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn answered_identical_call_starts_a_new_pending_ask() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (mut executor, store, bus) = approval_probe_executor(
+            "ses-answered",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+        )
+        .await;
+        let mut events = bus.subscribe();
+
+        executor
+            .enqueue(ToolCall {
+                id: "call-1".into(),
+                name: "probe.approval".into(),
+                arguments: serde_json::json!({ "value": "same" }),
+            })
+            .await;
+        let (first_request, _) =
+            timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                .await
+                .expect("first approval request");
+        store
+            .resolve_awakeable(
+                &first_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let mut first_completed = false;
+        for _ in 0..100 {
+            if !executor.drain_completed().is_empty() {
+                first_completed = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(first_completed, "first approved call must finish");
+
+        executor
+            .enqueue(ToolCall {
+                id: "call-2".into(),
+                name: "probe.approval".into(),
+                arguments: serde_json::json!({ "value": "same" }),
+            })
+            .await;
+        let (second_request, _) =
+            timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                .await
+                .expect("second approval request");
+        assert_ne!(
+            first_request, second_request,
+            "a later identical call must start a new pending ask"
+        );
+        store
+            .resolve_awakeable(
+                &second_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .expect("both approved calls must finish");
+        assert_eq!(results.len(), 2);
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn identical_actions_in_different_sessions_keep_independent_pending_asks() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let store = KernelStore::open_in_memory()
+            .await
+            .expect("open kernel store");
+        let bus = EventBus::new(store.clone());
+        let approvals = SessionApprovals::new();
+        let mut first = approval_probe_executor_with_shared_state(
+            "ses-first",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+            store.clone(),
+            bus.clone(),
+            approvals.clone(),
+        )
+        .await;
+        let mut second = approval_probe_executor_with_shared_state(
+            "ses-second",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+            store.clone(),
+            bus.clone(),
+            approvals,
+        )
+        .await;
+        let mut events = bus.subscribe();
+
+        for (executor, id) in [(&mut first, "call-1"), (&mut second, "call-2")] {
+            executor
+                .enqueue(ToolCall {
+                    id: id.into(),
+                    name: "probe.approval".into(),
+                    arguments: serde_json::json!({ "value": "same" }),
+                })
+                .await;
+        }
+
+        let (first_request, _) =
+            timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                .await
+                .expect("first session approval request");
+        let (second_request, _) =
+            timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                .await
+                .expect("second session approval request");
+        assert_ne!(first_request, second_request);
+
+        store
+            .resolve_awakeable(
+                &first_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+        store
+            .resolve_awakeable(
+                &second_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let first_results = timeout(Duration::from_secs(2), first.finish_all())
+            .await
+            .expect("first session call must finish");
+        let second_results = timeout(Duration::from_secs(2), second.finish_all())
+            .await
+            .expect("second session call must finish");
+        assert_eq!(first_results.len(), 1);
+        assert_eq!(second_results.len(), 1);
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn different_fingerprints_keep_independent_pending_asks_and_answers() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (mut executor, store, bus) = approval_probe_executor(
+            "ses-independent",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+        )
+        .await;
+        let mut events = bus.subscribe();
+
+        for (id, value) in [("call-1", "one"), ("call-2", "two")] {
+            executor
+                .enqueue(ToolCall {
+                    id: id.into(),
+                    name: "probe.approval".into(),
+                    arguments: serde_json::json!({ "value": value }),
+                })
+                .await;
+        }
+
+        let (first_request, _) =
+            timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                .await
+                .expect("first approval request");
+        let (second_request, _) =
+            timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                .await
+                .expect("second approval request");
+        assert_ne!(first_request, second_request);
+
+        store
+            .resolve_awakeable(
+                &first_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+        store
+            .resolve_awakeable(
+                &second_request,
+                serde_json::to_value(ApprovalDecision::Deny {
+                    reason: Some("different".into()),
+                })
+                .unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .expect("independent answers must resolve both waiters");
+        assert_eq!(results.len(), 2);
+        assert!(!results[0].aborted && !results[0].output.is_error);
+        assert!(results[1].output.is_error);
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn kind_returns_a_stable_id_for_every_variant() {

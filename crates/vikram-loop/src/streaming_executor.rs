@@ -1,10 +1,11 @@
 //! Mid-stream concurrent tool execution with conflict-lane serialization,
 //! sibling shell cancellation, capability enforcement, and durable effect-log replay.
 
+use crate::approval_broker::PendingState;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::{
-    ActionClass, Danger, PermissionPosture, PermissionRequest, Verdict, action_key,
-    classify_command,
+    ActionClass, ApprovalFingerprint, Danger, PermissionPosture, PermissionRequest, Verdict,
+    action_key, classify_command,
 };
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::ToolCall;
@@ -911,80 +912,196 @@ async fn resolve_tool_approval(
     approvals: &SessionApprovals,
     cancel: &CancellationToken,
 ) -> Result<Option<ToolOutput>, ApprovalOutcome> {
-    let label = format!("approval:{}:{}", call.name, preview);
-    let created_ms = now_ms();
-    let awakeable_id = store
-        .create_awakeable(session_id, &label, created_ms)
-        .await
-        .map_err(|e| ApprovalOutcome::Failed(format!("failed to create awakeable: {e}")))?;
+    let fingerprint = ApprovalFingerprint::new(session_id, &call.name, &call.arguments);
+    let broker = approvals.pending_approvals();
 
-    if let Some(belief_store) = belief {
-        belief_store.update(|snap| {
-            snap.pending_awakeables.push(PendingAwakeable {
-                awakeable_id: awakeable_id.clone(),
-                session_id: session_id.to_owned(),
-                label: label.clone(),
-                created_ms,
-            });
-            let sess = snap
-                .active_sessions
-                .entry(session_id.to_owned())
-                .or_insert_with(|| SessionBelief {
-                    session_id: session_id.to_owned(),
-                    epoch,
-                    state: SessionState::WaitingApproval,
-                    active_step: 0,
-                    active_tools: Vec::new(),
-                    summary: None,
-                });
-            sess.state = SessionState::WaitingApproval;
-        });
-    }
-
-    let _ = bus
-        .publish(
-            session_id,
-            epoch,
-            EventMsg::ApprovalRequested {
-                request_id: awakeable_id.clone(),
-                tool: call.name.clone(),
-                preview: preview.to_owned(),
-            },
-        )
-        .await;
-    publish_entity_activity(
-        bus,
-        session_id,
-        epoch,
-        ActivityState::WaitingInput,
-        Some(format!("{}: {preview}", call.name)),
-    )
-    .await;
-    let _ = bus
-        .publish(
-            session_id,
-            epoch,
-            EventMsg::AwakeableSuspended {
-                awakeable_id: awakeable_id.clone(),
-                label: label.clone(),
-            },
-        )
-        .await;
-
-    let payload_res = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            restore_belief_after_approval(belief, session_id, &awakeable_id);
-            return Err(ApprovalOutcome::Cancelled);
+    let (approval, mut request_id) = loop {
+        let acquired = broker.acquire(&fingerprint).await;
+        if acquired.leader {
+            break (acquired.pending, None);
         }
-        res = store.await_awakeable(&awakeable_id) => res,
+
+        let state = match acquired.pending.wait_until_initialized(cancel).await {
+            Ok(state) => state,
+            Err(()) => {
+                let _ = broker.release(&fingerprint, &acquired.pending).await;
+                return Err(ApprovalOutcome::Cancelled);
+            }
+        };
+        match state {
+            PendingState::Ready(id) => {
+                if acquired.was_initialized {
+                    let record = match store.get_awakeable(&id).await {
+                        Ok(Some(record)) => record,
+                        Ok(None) => {
+                            let _ = broker.release(&fingerprint, &acquired.pending).await;
+                            return Err(ApprovalOutcome::Failed(
+                                "approval awakeable disappeared".to_owned(),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = broker.release(&fingerprint, &acquired.pending).await;
+                            return Err(ApprovalOutcome::Failed(format!(
+                                "failed to inspect approval awakeable: {err}"
+                            )));
+                        }
+                    };
+                    if record.status == "resolved" {
+                        broker.remove_if_same(&fingerprint, &acquired.pending).await;
+                        let _ = broker.release(&fingerprint, &acquired.pending).await;
+                        continue;
+                    }
+                }
+                break (acquired.pending, Some(id));
+            }
+            PendingState::Cancelled => {
+                let _ = broker.release(&fingerprint, &acquired.pending).await;
+                return Err(ApprovalOutcome::Cancelled);
+            }
+            PendingState::Failed(message) => {
+                let _ = broker.release(&fingerprint, &acquired.pending).await;
+                return Err(ApprovalOutcome::Failed(message));
+            }
+            PendingState::Initializing => unreachable!(),
+        }
     };
 
-    restore_belief_after_approval(belief, session_id, &awakeable_id);
+    if request_id.is_none() {
+        if cancel.is_cancelled() {
+            approval.initialize(PendingState::Cancelled);
+            broker.remove_if_same(&fingerprint, &approval).await;
+            let _ = broker.release(&fingerprint, &approval).await;
+            return Err(ApprovalOutcome::Cancelled);
+        }
+
+        let label = format!("approval:{}:{}", call.name, preview);
+        let created_ms = now_ms();
+        let awakeable_id = match store.create_awakeable(session_id, &label, created_ms).await {
+            Ok(id) => id,
+            Err(err) => {
+                let message = format!("failed to create awakeable: {err}");
+                approval.initialize(PendingState::Failed(message.clone()));
+                broker.remove_if_same(&fingerprint, &approval).await;
+                let _ = broker.release(&fingerprint, &approval).await;
+                return Err(ApprovalOutcome::Failed(message));
+            }
+        };
+
+        if cancel.is_cancelled() {
+            let _ = store
+                .resolve_awakeable(
+                    &awakeable_id,
+                    serde_json::json!({ "cancelled": true }),
+                    now_ms(),
+                )
+                .await;
+            approval.initialize(PendingState::Cancelled);
+            broker.remove_if_same(&fingerprint, &approval).await;
+            let _ = broker.release(&fingerprint, &approval).await;
+            return Err(ApprovalOutcome::Cancelled);
+        }
+
+        if let Some(belief_store) = belief {
+            belief_store.update(|snap| {
+                snap.pending_awakeables.push(PendingAwakeable {
+                    awakeable_id: awakeable_id.clone(),
+                    session_id: session_id.to_owned(),
+                    label: label.clone(),
+                    created_ms,
+                });
+                let sess = snap
+                    .active_sessions
+                    .entry(session_id.to_owned())
+                    .or_insert_with(|| SessionBelief {
+                        session_id: session_id.to_owned(),
+                        epoch,
+                        state: SessionState::WaitingApproval,
+                        active_step: 0,
+                        active_tools: Vec::new(),
+                        summary: None,
+                    });
+                sess.state = SessionState::WaitingApproval;
+            });
+        }
+
+        let _ = bus
+            .publish(
+                session_id,
+                epoch,
+                EventMsg::ApprovalRequested {
+                    request_id: awakeable_id.clone(),
+                    tool: call.name.clone(),
+                    preview: preview.to_owned(),
+                },
+            )
+            .await;
+        publish_entity_activity(
+            bus,
+            session_id,
+            epoch,
+            ActivityState::WaitingInput,
+            Some(format!("{}: {preview}", call.name)),
+        )
+        .await;
+        let _ = bus
+            .publish(
+                session_id,
+                epoch,
+                EventMsg::AwakeableSuspended {
+                    awakeable_id: awakeable_id.clone(),
+                    label: label.clone(),
+                },
+            )
+            .await;
+        approval.initialize(PendingState::Ready(awakeable_id.clone()));
+        request_id = Some(awakeable_id);
+    }
+
+    let request_id = request_id.expect("approval request initialized");
+    let payload_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        res = store.await_awakeable(&request_id) => Some(res),
+    };
+    let payload = match payload_res {
+        Some(Ok(payload)) => payload,
+        Some(Err(err)) => {
+            let last = broker.release(&fingerprint, &approval).await;
+            if last {
+                let _ = store
+                    .resolve_awakeable(
+                        &request_id,
+                        serde_json::json!({ "cancelled": true }),
+                        now_ms(),
+                    )
+                    .await;
+                restore_belief_after_approval(belief, session_id, &request_id);
+            }
+            return Err(ApprovalOutcome::Failed(format!(
+                "approval awakeable error: {err}"
+            )));
+        }
+        None => {
+            let last = broker.release(&fingerprint, &approval).await;
+            if last {
+                let _ = store
+                    .resolve_awakeable(
+                        &request_id,
+                        serde_json::json!({ "cancelled": true }),
+                        now_ms(),
+                    )
+                    .await;
+                restore_belief_after_approval(belief, session_id, &request_id);
+            }
+            return Err(ApprovalOutcome::Cancelled);
+        }
+    };
+
+    broker.remove_if_same(&fingerprint, &approval).await;
+    let _ = broker.release(&fingerprint, &approval).await;
+    restore_belief_after_approval(belief, session_id, &request_id);
     publish_entity_activity(bus, session_id, epoch, ActivityState::Thinking, None).await;
 
-    let payload = payload_res
-        .map_err(|e| ApprovalOutcome::Failed(format!("approval awakeable error: {e}")))?;
     let decision: ApprovalDecision = serde_json::from_value(payload)
         .map_err(|e| ApprovalOutcome::Failed(format!("invalid approval decision: {e}")))?;
 

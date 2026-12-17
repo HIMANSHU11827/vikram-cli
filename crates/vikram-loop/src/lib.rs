@@ -1,6 +1,7 @@
 //! `vikram-loop`: System 2 durable agent execution engine with streaming tool execution,
 //! prompt-cache prefix guard, lossless context management, and scoped coordination.
 
+pub(crate) mod approval_broker;
 pub mod ask_user;
 pub mod context;
 pub mod coordinator;
