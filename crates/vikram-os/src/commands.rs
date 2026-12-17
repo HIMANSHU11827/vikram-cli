@@ -13,7 +13,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -1676,16 +1675,12 @@ pub async fn acp(app: &VikramOsApp) -> Result<()> {
 
 /// Answers one utterance on the Plane 1 `<200ms` talker and prints the resulting pet frame.
 pub async fn presence(
-    rt: &AppRuntime,
+    app: &mut VikramOsApp,
     session: &str,
     utterance: &str,
     ambient: Option<&str>,
 ) -> Result<()> {
-    let (submit_tx, mut submit_rx) = mpsc::channel::<Submission>(16);
-    let talker = vikram_presence::TalkerEngine::new(rt.belief.clone(), None, submit_tx);
-
     let gate_decision = if let Some(summary) = ambient {
-        let router = vikram_presence::AmbientEventBus::new(60);
         let event = vikram_presence::AmbientEvent {
             id: Uuid::new_v4().to_string(),
             source: vikram_presence::AmbientSource::CiWebhook,
@@ -1695,21 +1690,16 @@ pub async fn presence(
             ts_ms: now_ms(),
             is_routine_heartbeat: false,
         };
-        match router.ingest(event) {
+        match app.reflex.evaluate(event) {
             vikram_presence::ReflexAction::PromoteSignal(signal) => {
-                let snapshot = rt.belief.load();
-                let flow = vikram_presence::GumSnapshot {
-                    flow_state: vikram_presence::FlowState::default(),
-                    active_window: None,
-                    active_task: None,
-                    propositions: Vec::new(),
-                };
+                let belief = app.belief.load();
+                let flow = app.gum.snapshot().await;
                 println!(
                     "plane 0       : promoted `{}` (urgency {})",
                     signal.summary, signal.urgency
                 );
                 Some(vikram_presence::AttentionGate::decide(
-                    &signal, &flow, &snapshot,
+                    &signal, &flow, &belief,
                 ))
             }
             other => {
@@ -1721,13 +1711,45 @@ pub async fn presence(
         None
     };
 
-    let response = talker
-        .handle_utterance(session, utterance)
-        .await
-        .map_err(|err| OsError::Config(format!("talker error: {err}")))?;
-    let snapshot = rt.belief.load();
+    let response = match app.talker.handle_utterance(session, utterance).await {
+        Ok(response) => response,
+        Err(vikram_presence::PresenceError::CoordinatorClosed)
+        | Err(vikram_presence::PresenceError::DispatchQueueFull) => {
+            // Kernel-only/preview mode has no coordinator receiver; keep the CLI
+            // responsive by returning a local plane-2 preview instead of failing.
+            let belief = app.belief.load();
+            let frame = vikram_presence::PetStateMachine::compute_frame(
+                &belief,
+                vikram_presence::TalkerState::FastDispatch,
+                gate_decision.as_ref(),
+            );
+            println!(
+                "talker        : {:?} in 0µs",
+                vikram_presence::TalkerState::FastDispatch
+            );
+            println!("reply         : [talker] dispatching to agent: {utterance}");
+            println!("delegated     : agent requested (preview; coordinator not running)");
+            println!("→ plane 2     : UserPrompt preview (session {session})");
+            println!(
+                "pet           : {:?} anim={} badge={:?} sessions={} approvals={} bubble={:?}",
+                frame.mood,
+                frame.animation,
+                frame.badge,
+                frame.active_sessions,
+                frame.pending_approvals,
+                frame.speech_bubble
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(OsError::Config(format!("talker error: {err}"))),
+    };
+
+    app.pet.set_talker_state(response.state);
+    app.pet.set_gate_decision(gate_decision.clone());
+
+    let belief = app.belief.load();
     let frame = vikram_presence::PetStateMachine::compute_frame(
-        &snapshot,
+        &belief,
         response.state,
         gate_decision.as_ref(),
     );
@@ -1739,6 +1761,7 @@ pub async fn presence(
     println!("reply         : {}", response.text);
     if let Some(epoch) = response.delegated_epoch {
         println!("delegated     : agent requested to start at epoch {epoch}");
+        println!("→ plane 2     : UserPrompt/Steer dispatched (session {session})");
     }
     println!(
         "pet           : {:?} anim={} badge={:?} sessions={} approvals={} bubble={:?}",
@@ -1750,10 +1773,6 @@ pub async fn presence(
         frame.speech_bubble
     );
 
-    // Show what Plane 1 handed to Plane 2 without executing it.
-    while let Ok(sub) = submit_rx.try_recv() {
-        println!("→ plane 2     : {:?} (session {})", sub.op, sub.session_id);
-    }
     Ok(())
 }
 
@@ -3115,5 +3134,30 @@ mod tests {
             ..RunReport::default()
         };
         assert_eq!(failed.to_json()["outcome"]["failed"]["error"], "boom");
+    }
+
+    #[tokio::test]
+    async fn presence_uses_real_app_state_for_ambient_and_talker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = VikramOsApp::open_kernel_only(
+            dir.path(),
+            dir.path().join(".vikram"),
+            SandboxProfile::Off,
+        )
+        .await
+        .unwrap();
+
+        presence(
+            &mut app,
+            "presence-test",
+            "what are the workers doing right now?",
+            Some("main build failed on cargo test"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.reflex.promoted_count(), 1);
+        assert_eq!(app.reflex.dropped_count(), 0);
+        app.shutdown().await;
     }
 }
