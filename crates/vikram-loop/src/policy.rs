@@ -79,8 +79,33 @@ pub trait LoopHook: Send + Sync {
 pub enum StuckShape {
     RepeatingAction,
     RepeatingError,
+    RepeatingResult,
+    RepeatingErrorFamily,
     Alternating,
+    PollingRepeat,
+    UnchangedVerifiedProgress,
     Monologue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ErrorFamily {
+    PermissionDenied,
+    Timeout,
+    NotFound,
+    InvalidArgument,
+    Authentication,
+}
+
+impl ErrorFamily {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "permission denied",
+            Self::Timeout => "timeout",
+            Self::NotFound => "not found",
+            Self::InvalidArgument => "invalid argument",
+            Self::Authentication => "authentication",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +114,7 @@ pub struct StuckSignal {
     pub guidance: String,
 }
 
-/// Detects 4 distinct loop-stuck pathologies, firing each shape at most once per turn.
+/// Detects loop-stuck pathologies, firing each shape at most once per turn.
 #[derive(Debug, Clone)]
 pub struct StuckDetector {
     repeat_threshold: usize,
@@ -97,6 +122,11 @@ pub struct StuckDetector {
     monologue_threshold: usize,
     action_history: Vec<(String, String)>,
     error_history: Vec<(String, String)>,
+    result_history: Vec<String>,
+    error_family_history: Vec<ErrorFamily>,
+    polling_history: Vec<(String, String, String)>,
+    progress_history: Vec<String>,
+    last_step_action: Option<String>,
     consecutive_monologues: usize,
     fired: HashSet<StuckShape>,
 }
@@ -119,6 +149,11 @@ impl StuckDetector {
             monologue_threshold: monologue_threshold.max(2),
             action_history: Vec::new(),
             error_history: Vec::new(),
+            result_history: Vec::new(),
+            error_family_history: Vec::new(),
+            polling_history: Vec::new(),
+            progress_history: Vec::new(),
+            last_step_action: None,
             consecutive_monologues: 0,
             fired: HashSet::new(),
         }
@@ -144,19 +179,61 @@ impl StuckDetector {
 
         self.consecutive_monologues = 0;
 
+        let step_action = action_batch_fingerprint(tool_calls);
+        if self.last_step_action.as_ref() != Some(&step_action) {
+            self.progress_history.clear();
+            self.last_step_action = Some(step_action);
+        }
+
         for call in tool_calls {
-            let args_hash = sha256_hex(canonical_json(&call.arguments).as_bytes());
-            self.action_history.push((call.name.clone(), args_hash));
+            self.action_history
+                .push((call.name.clone(), action_fingerprint(call)));
         }
 
         for res in tool_results {
+            let result_key = result_fingerprint(res);
+            self.result_history.push(result_key.clone());
+
             if res.output.is_error {
                 let err_key = res.output.text.trim().to_owned();
                 self.error_history.push((res.tool.clone(), err_key));
+                if let Some(family) = classify_error_family(&res.output.text) {
+                    self.error_family_history.push(family);
+                }
+            }
+
+            if let Some(call) = tool_calls.iter().find(|call| call.id == res.call_id)
+                && let Some(poll_key) = polling_fingerprint(call)
+            {
+                self.polling_history
+                    .push((poll_key, result_key, call.name.clone()));
+            }
+
+            if let Some(progress_key) = verified_progress_fingerprint(res) {
+                if self
+                    .progress_history
+                    .last()
+                    .is_some_and(|last| last != &progress_key)
+                {
+                    self.progress_history.clear();
+                }
+                self.progress_history.push(progress_key);
             }
         }
 
         if let Some(signal) = self.check_repeating_error() {
+            return Some(signal);
+        }
+        if let Some(signal) = self.check_repeating_error_family() {
+            return Some(signal);
+        }
+        if let Some(signal) = self.check_polling_repeat() {
+            return Some(signal);
+        }
+        if let Some(signal) = self.check_unchanged_verified_progress() {
+            return Some(signal);
+        }
+        if let Some(signal) = self.check_repeating_result() {
             return Some(signal);
         }
         if let Some(signal) = self.check_repeating_action() {
@@ -184,6 +261,89 @@ impl StuckDetector {
                 guidance: format!(
                     "Tool `{}` has failed identically {} times in a row. Stop repeating the same failing call; inspect the error and try a different approach.",
                     first.0, self.error_threshold
+                ),
+            });
+        }
+        None
+    }
+
+    fn check_repeating_error_family(&mut self) -> Option<StuckSignal> {
+        if self.error_family_history.len() < self.error_threshold
+            || self.fired.contains(&StuckShape::RepeatingErrorFamily)
+        {
+            return None;
+        }
+        let tail =
+            &self.error_family_history[self.error_family_history.len() - self.error_threshold..];
+        let first = tail[0];
+        if tail.iter().all(|family| *family == first) {
+            self.fired.insert(StuckShape::RepeatingErrorFamily);
+            return Some(StuckSignal {
+                shape: StuckShape::RepeatingErrorFamily,
+                guidance: format!(
+                    "Tool failures have repeatedly fallen into the `{}` family even though their exact messages differ. Stop retrying the same class of failure and change the approach or resolve the underlying condition.",
+                    first.as_str()
+                ),
+            });
+        }
+        None
+    }
+
+    fn check_polling_repeat(&mut self) -> Option<StuckSignal> {
+        if self.polling_history.len() < self.repeat_threshold
+            || self.fired.contains(&StuckShape::PollingRepeat)
+        {
+            return None;
+        }
+        let tail = &self.polling_history[self.polling_history.len() - self.repeat_threshold..];
+        let first = &tail[0];
+        if tail
+            .iter()
+            .all(|(action, result, _)| action == &first.0 && result == &first.1)
+        {
+            self.fired.insert(StuckShape::PollingRepeat);
+            return Some(StuckSignal {
+                shape: StuckShape::PollingRepeat,
+                guidance: format!(
+                    "`{}` has been polled repeatedly without a state change. Inspect the underlying task or choose a different action instead of polling again.",
+                    first.2
+                ),
+            });
+        }
+        None
+    }
+
+    fn check_unchanged_verified_progress(&mut self) -> Option<StuckSignal> {
+        if self.progress_history.len() < self.repeat_threshold
+            || self.fired.contains(&StuckShape::UnchangedVerifiedProgress)
+        {
+            return None;
+        }
+        let tail = &self.progress_history[self.progress_history.len() - self.repeat_threshold..];
+        if tail.iter().all(|progress| progress == &tail[0]) {
+            self.fired.insert(StuckShape::UnchangedVerifiedProgress);
+            return Some(StuckSignal {
+                shape: StuckShape::UnchangedVerifiedProgress,
+                guidance: "A verified progress receipt repeated without a changed verified outcome. Stop claiming progress from the same receipt and perform an action that can change the verified state.".to_owned(),
+            });
+        }
+        None
+    }
+
+    fn check_repeating_result(&mut self) -> Option<StuckSignal> {
+        if self.result_history.len() < self.repeat_threshold
+            || self.fired.contains(&StuckShape::RepeatingResult)
+        {
+            return None;
+        }
+        let tail = &self.result_history[self.result_history.len() - self.repeat_threshold..];
+        if tail.iter().all(|result| result == &tail[0]) {
+            self.fired.insert(StuckShape::RepeatingResult);
+            return Some(StuckSignal {
+                shape: StuckShape::RepeatingResult,
+                guidance: format!(
+                    "The same tool result has repeated {} times even though the action changed. Use the result to choose a different next action.",
+                    self.repeat_threshold
                 ),
             });
         }
@@ -231,6 +391,101 @@ impl StuckDetector {
             });
         }
         None
+    }
+}
+
+fn action_fingerprint(call: &ToolCall) -> String {
+    let payload = format!("{}\0{}", call.name, canonical_json(&call.arguments));
+    sha256_hex(payload.as_bytes())
+}
+
+fn action_batch_fingerprint(tool_calls: &[ToolCall]) -> String {
+    let fingerprints = tool_calls
+        .iter()
+        .map(|call| serde_json::Value::String(action_fingerprint(call)))
+        .collect::<Vec<_>>();
+    sha256_hex(canonical_json(&serde_json::Value::Array(fingerprints)).as_bytes())
+}
+
+fn result_fingerprint(res: &ExecutedToolResult) -> String {
+    let mut edited_paths = res
+        .output
+        .edited_paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    edited_paths.sort();
+    let payload = serde_json::json!({
+        "text": res.output.text.trim(),
+        "is_error": res.output.is_error,
+        "verified_pass": res.output.verified_pass,
+        "edited_paths": edited_paths,
+    });
+    sha256_hex(canonical_json(&payload).as_bytes())
+}
+
+fn verified_progress_fingerprint(res: &ExecutedToolResult) -> Option<String> {
+    if !res.output.verified_pass {
+        return None;
+    }
+    let mut edited_paths = res
+        .output
+        .edited_paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    edited_paths.sort();
+    let payload = serde_json::json!({
+        "verified_pass": true,
+        "edited_paths": edited_paths,
+    });
+    Some(sha256_hex(canonical_json(&payload).as_bytes()))
+}
+
+fn polling_fingerprint(call: &ToolCall) -> Option<String> {
+    if call.name.ends_with(".status")
+        || call.name.ends_with(".poll")
+        || call.name.ends_with(".output")
+    {
+        return Some(action_fingerprint(call));
+    }
+    if call.name == "shell.run" {
+        let command = call
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)?;
+        if matches!(
+            command.trim(),
+            "git status"
+                | "git status --short"
+                | "git status --porcelain"
+                | "docker ps"
+                | "docker ps -a"
+        ) {
+            return Some(action_fingerprint(call));
+        }
+    }
+    None
+}
+
+fn classify_error_family(text: &str) -> Option<ErrorFamily> {
+    let normalized = text.trim().to_ascii_lowercase();
+    let normalized = normalized.strip_prefix("error: ").unwrap_or(&normalized);
+    let head = normalized
+        .split_once(':')
+        .map_or(normalized, |(head, _)| head)
+        .trim();
+    match head {
+        "permission denied" | "forbidden" | "access denied" => Some(ErrorFamily::PermissionDenied),
+        "timeout" | "timed out" | "deadline exceeded" => Some(ErrorFamily::Timeout),
+        "not found" | "enoent" => Some(ErrorFamily::NotFound),
+        "invalid argument" | "validation failed" | "bad request" => {
+            Some(ErrorFamily::InvalidArgument)
+        }
+        "unauthorized" | "authentication failed" | "invalid api key" => {
+            Some(ErrorFamily::Authentication)
+        }
+        _ => None,
     }
 }
 
@@ -583,4 +838,275 @@ fn looks_announced_not_done(text: &str) -> bool {
         "about to run",
     ];
     tail_phrases.iter().any(|p| lower.contains(p)) || trimmed.ends_with(':')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }
+    }
+
+    fn result(call: &ToolCall, output: ToolOutput) -> ExecutedToolResult {
+        ExecutedToolResult {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            output,
+            duration_ms: 0,
+            artifact_uri: None,
+            from_effect_log: false,
+            aborted: false,
+        }
+    }
+
+    fn observe(
+        detector: &mut StuckDetector,
+        call: &ToolCall,
+        output: ToolOutput,
+    ) -> Option<StuckSignal> {
+        detector.observe_step(std::slice::from_ref(call), &[result(call, output)])
+    }
+
+    #[test]
+    fn a_repeated_result_is_detected_when_the_action_changes() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let first = call("1", "shell.run", serde_json::json!({"command": "cat a"}));
+        let second = call("2", "shell.run", serde_json::json!({"command": "cat b"}));
+        let third = call("3", "shell.run", serde_json::json!({"command": "cat c"}));
+
+        assert!(observe(&mut detector, &first, ToolOutput::ok("")).is_none());
+        assert!(observe(&mut detector, &second, ToolOutput::ok("")).is_none());
+        let signal = observe(&mut detector, &third, ToolOutput::ok("")).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::RepeatingResult);
+        let fourth = call("4", "shell.run", serde_json::json!({"command": "cat d"}));
+        assert!(observe(&mut detector, &fourth, ToolOutput::ok("")).is_none());
+    }
+
+    #[test]
+    fn repeated_failures_are_grouped_by_an_explicit_error_family() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let first = call("1", "fs.read", serde_json::json!({"path": "/a"}));
+        let second = call("2", "shell.run", serde_json::json!({"command": "cat b"}));
+        let third = call("3", "fs.read", serde_json::json!({"path": "/c"}));
+
+        assert!(
+            observe(
+                &mut detector,
+                &first,
+                ToolOutput::error("Permission denied: /a")
+            )
+            .is_none()
+        );
+        assert!(
+            observe(
+                &mut detector,
+                &second,
+                ToolOutput::error("permission denied: b")
+            )
+            .is_none()
+        );
+        let signal = observe(
+            &mut detector,
+            &third,
+            ToolOutput::error("Permission denied: /c"),
+        )
+        .unwrap();
+
+        assert_eq!(signal.shape, StuckShape::RepeatingErrorFamily);
+        let fourth = call("4", "fs.read", serde_json::json!({"path": "/d"}));
+        assert!(
+            observe(
+                &mut detector,
+                &fourth,
+                ToolOutput::error("Permission denied: /d")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_repeated_poll_without_a_state_change_is_detected() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let poll = call("1", "task.status", serde_json::json!({"id": "build-1"}));
+
+        assert!(observe(&mut detector, &poll, ToolOutput::ok("running")).is_none());
+        assert!(observe(&mut detector, &poll, ToolOutput::ok("running")).is_none());
+        let signal = observe(&mut detector, &poll, ToolOutput::ok("running")).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::PollingRepeat);
+        let other = call("2", "task.status", serde_json::json!({"id": "build-2"}));
+        assert!(observe(&mut detector, &other, ToolOutput::ok("queued")).is_none());
+    }
+
+    #[test]
+    fn a_repeated_verified_receipt_with_unchanged_outcome_is_detected() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let verify = call("1", "verify.run", serde_json::json!({"target": "test"}));
+        let output = ToolOutput::ok("verified").with_verified_pass(true);
+
+        assert!(observe(&mut detector, &verify, output.clone()).is_none());
+        assert!(observe(&mut detector, &verify, output.clone()).is_none());
+        let signal = observe(&mut detector, &verify, output).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::UnchangedVerifiedProgress);
+        let other = call("2", "verify.run", serde_json::json!({"target": "lint"}));
+        assert!(
+            observe(
+                &mut detector,
+                &other,
+                ToolOutput::ok("other verified").with_verified_pass(true)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_new_action_resets_progress_but_a_repeated_action_re_accumulates_it() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let first = call("1", "verify.run", serde_json::json!({"target": "first"}));
+        let second = call("2", "verify.run", serde_json::json!({"target": "second"}));
+
+        assert!(
+            observe(
+                &mut detector,
+                &first,
+                ToolOutput::ok("first verified").with_verified_pass(true)
+            )
+            .is_none()
+        );
+        assert!(
+            observe(
+                &mut detector,
+                &first,
+                ToolOutput::ok("first verified").with_verified_pass(true)
+            )
+            .is_none()
+        );
+        assert!(
+            observe(
+                &mut detector,
+                &second,
+                ToolOutput::ok("second verified").with_verified_pass(true)
+            )
+            .is_none()
+        );
+        assert!(
+            observe(
+                &mut detector,
+                &second,
+                ToolOutput::ok("second verified").with_verified_pass(true)
+            )
+            .is_none()
+        );
+        let signal = observe(
+            &mut detector,
+            &second,
+            ToolOutput::ok("second verified").with_verified_pass(true),
+        )
+        .unwrap();
+
+        assert_eq!(signal.shape, StuckShape::UnchangedVerifiedProgress);
+    }
+
+    #[test]
+    fn error_families_use_an_explicit_taxonomy() {
+        assert_eq!(
+            classify_error_family("Permission denied: /tmp/a"),
+            Some(ErrorFamily::PermissionDenied)
+        );
+        assert_eq!(
+            classify_error_family("Timeout: 30 seconds"),
+            Some(ErrorFamily::Timeout)
+        );
+        assert_eq!(
+            classify_error_family("Not found: /tmp/a"),
+            Some(ErrorFamily::NotFound)
+        );
+        assert_eq!(
+            classify_error_family("Invalid argument: mode"),
+            Some(ErrorFamily::InvalidArgument)
+        );
+        assert_eq!(
+            classify_error_family("Authentication failed: token"),
+            Some(ErrorFamily::Authentication)
+        );
+        assert_eq!(classify_error_family("connection reset by peer"), None);
+    }
+
+    #[test]
+    fn action_fingerprints_are_stable_across_equivalent_argument_objects() {
+        let first = call(
+            "1",
+            "shell.run",
+            serde_json::json!({"command": "cargo test", "options": {"b": 2, "a": 1}}),
+        );
+        let equivalent = call(
+            "2",
+            "shell.run",
+            serde_json::json!({"options": {"a": 1, "b": 2}, "command": "cargo test"}),
+        );
+        let different = call(
+            "3",
+            "shell.run",
+            serde_json::json!({"command": "cargo clippy", "options": {"a": 1, "b": 2}}),
+        );
+
+        assert_eq!(action_fingerprint(&first), action_fingerprint(&equivalent));
+        assert_ne!(action_fingerprint(&first), action_fingerprint(&different));
+    }
+
+    #[test]
+    fn the_existing_action_repeat_signal_still_fires() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let repeated = call("1", "shell.run", serde_json::json!({"command": "pwd"}));
+
+        assert!(observe(&mut detector, &repeated, ToolOutput::ok("one")).is_none());
+        assert!(observe(&mut detector, &repeated, ToolOutput::ok("two")).is_none());
+        let signal = observe(&mut detector, &repeated, ToolOutput::ok("three")).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::RepeatingAction);
+    }
+
+    #[test]
+    fn the_existing_exact_error_signal_still_fires() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let repeated = call("1", "shell.run", serde_json::json!({"command": "false"}));
+
+        assert!(observe(&mut detector, &repeated, ToolOutput::error("exit code 1")).is_none());
+        assert!(observe(&mut detector, &repeated, ToolOutput::error("exit code 1")).is_none());
+        let signal = observe(&mut detector, &repeated, ToolOutput::error("exit code 1")).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::RepeatingError);
+    }
+
+    #[test]
+    fn the_existing_alternating_signal_still_fires() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+        let a = call("1", "shell.run", serde_json::json!({"command": "a"}));
+        let b = call("2", "shell.run", serde_json::json!({"command": "b"}));
+
+        assert!(observe(&mut detector, &a, ToolOutput::ok("a1")).is_none());
+        assert!(observe(&mut detector, &b, ToolOutput::ok("b1")).is_none());
+        assert!(observe(&mut detector, &a, ToolOutput::ok("a2")).is_none());
+        let signal = observe(&mut detector, &b, ToolOutput::ok("b2")).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::Alternating);
+    }
+
+    #[test]
+    fn the_existing_monologue_signal_still_fires() {
+        let mut detector = StuckDetector::new(3, 3, 3);
+
+        assert!(detector.observe_step(&[], &[]).is_none());
+        assert!(detector.observe_step(&[], &[]).is_none());
+        let signal = detector.observe_step(&[], &[]).unwrap();
+
+        assert_eq!(signal.shape, StuckShape::Monologue);
+    }
 }
