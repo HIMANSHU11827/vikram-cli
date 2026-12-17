@@ -3787,3 +3787,86 @@ async fn test_submission_lease_attenuates_session_tools() {
     coord.shutdown().await;
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn live_coordinator_uses_configured_model_context_window_for_compaction() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let registry = Arc::new(ToolRegistry::new());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("first turn complete".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("second turn complete".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]));
+
+    let mut cfg = CoordinatorConfig::new(
+        dir.path().to_path_buf(),
+        vec![ChatMessage::system("sys ".repeat(30))],
+    );
+    cfg.policy.proactive_compact_tokens = Some(10_000);
+    cfg.policy.keep_recent_messages = 1;
+    cfg.policy.strict_completion = false;
+    cfg.policy.model_context_window = Some(100);
+
+    let coordinator = SessionCoordinator::new(
+        store.clone(),
+        bus,
+        SharedBeliefStore::new(),
+        provider,
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        cfg,
+    );
+
+    for (id, text) in [
+        ("sub-window-1", "first prompt"),
+        ("sub-window-2", "second prompt"),
+    ] {
+        coordinator
+            .submit(Submission {
+                id: id.into(),
+                session_id: "ses-model-window".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::UserPrompt {
+                    text: text.into(),
+                    delivery: vikram_kernel::DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            coordinator.await_idle("ses-model-window"),
+        )
+        .await
+        .expect("window-aware turn should finish");
+    }
+
+    let events = store.list_events("ses-model-window", 0).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.msg, EventMsg::ContextCompacted { .. })),
+        "model context window must lower the live compaction threshold below the static threshold"
+    );
+
+    coordinator.shutdown().await;
+    store.shutdown().await.unwrap();
+}

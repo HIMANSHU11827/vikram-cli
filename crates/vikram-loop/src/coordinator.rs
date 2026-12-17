@@ -591,6 +591,11 @@ struct SessionActorCtx {
 
 async fn run_session_actor(mut ctx: SessionActorCtx) {
     let assembler = ContextAssembler::new(ctx.config.stable_prefix.clone());
+    let assembler = if let Some(window) = ctx.config.policy.model_context_window {
+        assembler.with_model_context_window(window)
+    } else {
+        assembler
+    };
 
     match ctx.store.load_session_state(&ctx.session_id).await {
         Ok(Some((saved_step_seq, transcript_json))) => {

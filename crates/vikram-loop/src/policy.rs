@@ -725,6 +725,7 @@ pub struct TurnPolicyConfig {
     pub strict_completion: bool,
     pub keep_recent_messages: usize,
     pub max_output_tokens: u32,
+    pub model_context_window: Option<u64>,
     pub max_concurrency: usize,
     pub repeat_threshold: usize,
     pub error_threshold: usize,
@@ -748,6 +749,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("strict_completion", &self.strict_completion)
             .field("keep_recent_messages", &self.keep_recent_messages)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("model_context_window", &self.model_context_window)
             .field("max_concurrency", &self.max_concurrency)
             .field("repeat_threshold", &self.repeat_threshold)
             .field("error_threshold", &self.error_threshold)
@@ -771,6 +773,7 @@ impl Default for TurnPolicyConfig {
             strict_completion: true,
             keep_recent_messages: 6,
             max_output_tokens: 4096,
+            model_context_window: None,
             max_concurrency: 8,
             repeat_threshold: 3,
             error_threshold: 3,
@@ -908,6 +911,18 @@ fn looks_announced_not_done(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_context_window_is_optional_and_defaults_to_none() {
+        let config = TurnPolicyConfig::default();
+        assert_eq!(config.model_context_window, None);
+
+        let config = TurnPolicyConfig {
+            model_context_window: Some(200_000),
+            ..Default::default()
+        };
+        assert_eq!(config.model_context_window, Some(200_000));
+    }
 
     fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
         ToolCall {
