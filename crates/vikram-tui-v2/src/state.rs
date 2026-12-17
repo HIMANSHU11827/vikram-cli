@@ -4018,19 +4018,10 @@ impl TuiState {
             }
             "/model" => {
                 if arg.is_empty() {
-                    let est = crate::render::estimate_cost_usd(
-                        self.usage.input_tokens,
-                        self.usage.output_tokens,
-                        self.usage.cache_read_tokens,
-                    );
-                    let msg = format!(
-                        "Active: {} ({}) · tokens in={} out={} · est ${est:.4}\nSwitch model: /model <model-id>  or switch provider: /provider",
-                        self.model_label,
-                        self.provider_label,
-                        self.usage.input_tokens,
-                        self.usage.output_tokens
-                    );
-                    self.push_notice(msg, false);
+                    self.dialog = Some(DialogState::ProviderPicker {
+                        query: String::new(),
+                        selected: 0,
+                    });
                 } else {
                     self.pending_provider_switch =
                         Some((self.provider_label.clone(), Some(arg.to_owned())));
@@ -4117,7 +4108,7 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/bots" => {
+            "/bots" | "/bot" | "/agents" | "/agent" => {
                 if self.runtime_info.bots.is_empty() {
                     self.push_notice("No saved specialist bots.".to_owned(), false);
                 } else {
@@ -4132,7 +4123,7 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/hives" => {
+            "/hives" | "/hive" | "/team" | "/teams" => {
                 if !arg.is_empty() {
                     if !self.open_hive_chat(arg) {
                         self.push_notice(format!("Hive `{arg}` not found."), true);

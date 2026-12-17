@@ -1067,7 +1067,7 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
     let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root);
 
     println!(
-        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /status  /quit",
+        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model  /provider  /bots  /hives  /status  /help  /quit",
         app.workspace_root.display()
     );
 
@@ -1087,6 +1087,54 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
 
         match line {
             "/quit" | "/exit" | "/q" => break,
+            "/help" => {
+                println!(
+                    "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model | /provider | /bots | /hives | /status | /quit"
+                );
+                println!(
+                    "model/provider switch: use `vikram-os provider use <id> --model <model>` (or start TUI for live /provider picker)"
+                );
+            }
+            "/model" | "/provider" => {
+                let Some(home) = vikram_home_dir() else {
+                    println!("error: cannot determine VIKRAM_HOME directory");
+                    continue;
+                };
+                let provider = match settings::get(&home, "provider_id") {
+                    Ok(Some(v)) => v.as_str().unwrap_or(&v.to_string()).to_string(),
+                    _ => match settings::get(&home, "provider") {
+                        Ok(Some(v)) => v.as_str().unwrap_or(&v.to_string()).to_string(),
+                        _ => "(default)".to_owned(),
+                    },
+                };
+                let model = match settings::get(&home, "model") {
+                    Ok(Some(v)) => v.as_str().unwrap_or(&v.to_string()).to_string(),
+                    _ => "(default)".to_owned(),
+                };
+                println!(
+                    "active provider: {provider}\nactive model: {model}\n(change with: vikram-os provider use <id> --model <model>  |  or start TUI for /provider picker)"
+                );
+            }
+            "/bots" | "/bot" | "/agents" | "/agent" => match app.bots.list_bots().await {
+                Ok(bots) if bots.is_empty() => println!("No saved specialist bots."),
+                Ok(bots) => {
+                    println!("Specialist bots ({}):", bots.len());
+                    for b in bots {
+                        println!("  - {} ({})", b.name, b.role);
+                    }
+                }
+                Err(err) => println!("error: {err}"),
+            },
+            "/hives" | "/hive" | "/team" | "/teams" => match app.hives.list_hives().await {
+                Ok(hives) if hives.is_empty() => println!("No saved hives."),
+                Ok(hives) => {
+                    println!("Hives ({}):", hives.len());
+                    for h in hives {
+                        println!("  - {} ({} members)", h.name, h.members.len());
+                    }
+                }
+                Err(err) => println!("error: {err}"),
+            },
             "/status" => print_status(&app.belief),
             "/compact" => {
                 coord
