@@ -275,6 +275,12 @@ enum Command {
         cmd: MemoryCommand,
     },
 
+    /// List, inspect, or delete persisted sessions.
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionsCommand,
+    },
+
     /// Inspect or revoke persisted AllowAlways tool approval rules.
     Approvals {
         #[command(subcommand)]
@@ -339,6 +345,26 @@ enum ApprovalsCommand {
     Clear,
     /// Revoke the permanent approval rule for a specific tool.
     Revoke { tool: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// List recent sessions.
+    List {
+        /// Maximum number of sessions to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show a session summary, state, and recent events.
+    Show {
+        /// Session id to inspect.
+        id: String,
+    },
+    /// Delete a persisted session and its related rows.
+    Delete {
+        /// Session id to delete.
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1229,6 +1255,17 @@ async fn main() {
                             input,
                         } => commands::mcp_call(&runtime, &server, &tool, &input).await,
                     },
+                    Command::Sessions { cmd } => match cmd {
+                        SessionsCommand::List { limit } => {
+                            commands::sessions_list(&runtime, limit).await
+                        }
+                        SessionsCommand::Show { id } => {
+                            commands::sessions_show(&runtime, &id).await
+                        }
+                        SessionsCommand::Delete { id } => {
+                            commands::sessions_delete(&runtime, &id).await
+                        }
+                    },
                     Command::Usage { limit } => commands::usage(&runtime, limit).await,
                     Command::Undo { id, list, limit } => {
                         commands::undo(&runtime, id.as_deref(), list, limit).await
@@ -1392,5 +1429,43 @@ mod tests {
                 cmd: SandboxCommand::Env
             })
         ));
+    }
+
+    #[test]
+    fn sessions_commands_parse() {
+        let list = Cli::try_parse_from(["vikram-os", "sessions", "list"]).expect("list parse");
+        match list.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::List { limit },
+            }) => assert_eq!(limit, 20),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let list_limit = Cli::try_parse_from(["vikram-os", "sessions", "list", "--limit", "5"])
+            .expect("list --limit parse");
+        match list_limit.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::List { limit },
+            }) => assert_eq!(limit, 5),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let show =
+            Cli::try_parse_from(["vikram-os", "sessions", "show", "ses-123"]).expect("show parse");
+        match show.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::Show { id },
+            }) => assert_eq!(id, "ses-123"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let delete = Cli::try_parse_from(["vikram-os", "sessions", "delete", "ses-123"])
+            .expect("delete parse");
+        match delete.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::Delete { id },
+            }) => assert_eq!(id, "ses-123"),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -3035,6 +3035,138 @@ pub async fn approvals_clear(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// sessions
+// ---------------------------------------------------------------------------
+
+/// Lists recent persisted sessions.
+pub async fn sessions_list(runtime: &AppRuntime, limit: usize) -> Result<()> {
+    let sessions = runtime.store.list_sessions(limit.max(1)).await?;
+    if sessions.is_empty() {
+        println!("no sessions found");
+        return Ok(());
+    }
+    for s in sessions {
+        let preview = if s.preview.trim().is_empty() {
+            "(no preview)".to_owned()
+        } else {
+            s.preview.replace('\n', " ")
+        };
+        println!(
+            "{}\tupdated_ms={}\tevents={}\t{}",
+            s.session_id, s.last_ts_ms, s.event_count, preview
+        );
+    }
+    Ok(())
+}
+
+/// Shows one session's summary, persisted state, and recent events.
+pub async fn sessions_show(runtime: &AppRuntime, id: &str) -> Result<()> {
+    let sessions = runtime.store.list_sessions(1000).await?;
+    let summary = sessions.into_iter().find(|s| s.session_id == id);
+
+    let state = runtime.store.load_session_state(id).await?;
+    let events = runtime.store.list_events(id, 0).await?;
+
+    if summary.is_none() && state.is_none() && events.is_empty() {
+        return Err(OsError::Config(format!("session `{id}` not found")));
+    }
+
+    println!("session: {id}");
+    if let Some(s) = &summary {
+        let preview = if s.preview.trim().is_empty() {
+            "(no preview)".to_owned()
+        } else {
+            s.preview.replace('\n', " ")
+        };
+        println!("last_updated_ms: {}", s.last_ts_ms);
+        println!("event_count: {}", s.event_count);
+        println!("preview: {preview}");
+    } else {
+        println!("summary: (not found in recent session index)");
+    }
+
+    match state {
+        Some((next_step_seq, transcript_json)) => {
+            println!("state.next_step_seq: {next_step_seq}");
+            println!("state.transcript_bytes: {}", transcript_json.len());
+        }
+        None => {
+            println!("state: (none)");
+        }
+    }
+
+    let recent = events.iter().rev().take(20).collect::<Vec<_>>();
+    println!(
+        "recent_events: {} (showing last {})",
+        events.len(),
+        recent.len()
+    );
+    for event in recent.into_iter().rev() {
+        println!(
+            "  seq={} epoch={} ts_ms={} {}",
+            event.seq,
+            event.epoch,
+            event.ts_ms,
+            compact_event_msg(&event.msg)
+        );
+    }
+    Ok(())
+}
+
+/// Deletes a persisted session and its related rows.
+pub async fn sessions_delete(runtime: &AppRuntime, id: &str) -> Result<()> {
+    runtime.store.delete_session(id).await?;
+    println!("deleted session {id}");
+    Ok(())
+}
+
+fn compact_event_msg(msg: &EventMsg) -> String {
+    match msg {
+        EventMsg::TextDelta { text } => format!("text_delta: {}", compact_preview(text, 80)),
+        EventMsg::ThinkingDelta { text } => {
+            format!("thinking_delta: {}", compact_preview(text, 80))
+        }
+        EventMsg::ToolCallStarted { tool, summary, .. } => match summary {
+            Some(s) if !s.trim().is_empty() => {
+                format!("tool_started: {tool} ({})", compact_preview(s, 60))
+            }
+            _ => format!("tool_started: {tool}"),
+        },
+        EventMsg::ToolCallCompleted { tool, ok, .. } => {
+            format!("tool_completed: {tool} ok={ok}")
+        }
+        EventMsg::ToolCallAborted { tool, reason, .. } => {
+            format!(
+                "tool_aborted: {tool} reason={}",
+                compact_preview(reason, 60)
+            )
+        }
+        EventMsg::ApprovalRequested { tool, preview, .. } => {
+            format!(
+                "approval_requested: {tool} {}",
+                compact_preview(preview, 60)
+            )
+        }
+        EventMsg::AskUserRequested { question, .. } => {
+            format!("ask_user: {}", compact_preview(question, 80))
+        }
+        EventMsg::Error { message } => format!("error: {}", compact_preview(message, 120)),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "<event>".to_owned()),
+    }
+}
+
+fn compact_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}...")
+    } else {
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
