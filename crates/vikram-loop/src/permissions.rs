@@ -159,7 +159,7 @@ fn canonical_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Object(map) => {
             let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(key, _)| *key);
             let mut out = String::from("{");
             for (i, (k, v)) in entries.into_iter().enumerate() {
                 if i > 0 {
