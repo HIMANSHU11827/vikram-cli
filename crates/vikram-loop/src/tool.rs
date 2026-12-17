@@ -52,6 +52,36 @@ pub enum ToolError {
 
     #[error("kernel error: {0}")]
     Kernel(#[from] KernelError),
+
+    #[error("tool timed out after {limit_ms}ms: {context}")]
+    Timeout { context: String, limit_ms: u64 },
+
+    #[error("tool output exceeded {limit_bytes} bytes: {context}")]
+    OutputLimit { context: String, limit_bytes: usize },
+
+    #[error("sandbox unavailable: {reason}")]
+    SandboxUnavailable { reason: String },
+}
+
+impl ToolError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::InvalidArguments(_) => "invalid_arguments",
+            Self::CapabilityDenied(_) => "capability_denied",
+            Self::ApprovalRequired { .. } => "approval_required",
+            Self::ExecutionFailed(_) => "execution_failed",
+            Self::Cancelled => "cancelled",
+            Self::Kernel(_) => "kernel",
+            Self::Timeout { .. } => "timeout",
+            Self::OutputLimit { .. } => "output_limit",
+            Self::SandboxUnavailable { .. } => "sandbox_unavailable",
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Timeout { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -499,5 +529,119 @@ impl Tool for LcmExpandTool {
         }
 
         Ok(ToolOutput::ok(sections.join("\n")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_returns_a_stable_id_for_every_variant() {
+        let cases = [
+            (ToolError::NotFound("missing".to_owned()), "not_found"),
+            (
+                ToolError::InvalidArguments("bad input".to_owned()),
+                "invalid_arguments",
+            ),
+            (
+                ToolError::CapabilityDenied("denied".to_owned()),
+                "capability_denied",
+            ),
+            (
+                ToolError::ApprovalRequired {
+                    preview: "preview".to_owned(),
+                },
+                "approval_required",
+            ),
+            (
+                ToolError::ExecutionFailed("failed".to_owned()),
+                "execution_failed",
+            ),
+            (ToolError::Cancelled, "cancelled"),
+            (ToolError::Kernel(KernelError::StoreClosed), "kernel"),
+            (
+                ToolError::Timeout {
+                    context: "shell.run".to_owned(),
+                    limit_ms: 1_000,
+                },
+                "timeout",
+            ),
+            (
+                ToolError::OutputLimit {
+                    context: "shell.run".to_owned(),
+                    limit_bytes: 1024,
+                },
+                "output_limit",
+            ),
+            (
+                ToolError::SandboxUnavailable {
+                    reason: "bubblewrap missing".to_owned(),
+                },
+                "sandbox_unavailable",
+            ),
+        ];
+
+        for (error, expected_kind) in cases {
+            assert_eq!(error.kind(), expected_kind);
+        }
+    }
+
+    #[test]
+    fn only_timeout_is_retryable() {
+        let cases = [
+            ToolError::NotFound("missing".to_owned()),
+            ToolError::InvalidArguments("bad input".to_owned()),
+            ToolError::CapabilityDenied("denied".to_owned()),
+            ToolError::ApprovalRequired {
+                preview: "preview".to_owned(),
+            },
+            ToolError::ExecutionFailed("failed".to_owned()),
+            ToolError::Cancelled,
+            ToolError::Kernel(KernelError::StoreClosed),
+            ToolError::Timeout {
+                context: "shell.run".to_owned(),
+                limit_ms: 1_000,
+            },
+            ToolError::OutputLimit {
+                context: "shell.run".to_owned(),
+                limit_bytes: 1024,
+            },
+            ToolError::SandboxUnavailable {
+                reason: "bubblewrap missing".to_owned(),
+            },
+        ];
+
+        for error in cases {
+            let expected = matches!(error, ToolError::Timeout { .. });
+            assert_eq!(error.is_retryable(), expected);
+        }
+    }
+
+    #[test]
+    fn new_variants_have_structured_display_strings() {
+        assert_eq!(
+            ToolError::Timeout {
+                context: "shell.run".to_owned(),
+                limit_ms: 1_000,
+            }
+            .to_string(),
+            "tool timed out after 1000ms: shell.run"
+        );
+        assert_eq!(
+            ToolError::OutputLimit {
+                context: "shell.run".to_owned(),
+                limit_bytes: 1024,
+            }
+            .to_string(),
+            "tool output exceeded 1024 bytes: shell.run"
+        );
+        assert_eq!(
+            ToolError::SandboxUnavailable {
+                reason: "bubblewrap missing".to_owned(),
+            }
+            .to_string(),
+            "sandbox unavailable: bubblewrap missing"
+        );
     }
 }
