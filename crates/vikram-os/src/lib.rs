@@ -7,12 +7,14 @@ pub mod app;
 pub mod commands;
 pub mod cron;
 pub mod custom_commands;
+pub mod exit_policy;
 pub mod extensions;
 pub mod mcp_client;
 pub mod memory_tools;
 pub mod render;
 pub mod runtime;
 pub mod settings;
+pub mod stream_json;
 pub mod verify;
 
 pub use app::VikramOsApp;

@@ -182,6 +182,52 @@ async fn run_prompt_executes_streamed_tool_then_completes() {
 }
 
 #[tokio::test]
+async fn run_stream_json_emits_ordered_jsonl_with_terminal_event() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta("streamed answer".into()),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+    let rt = build_runtime(dir.path().to_path_buf(), Some(Arc::new(provider))).await;
+    let mut output = Vec::new();
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        vikram_os::commands::run_prompt_with_format(
+            &rt,
+            "say hello",
+            8,
+            false,
+            vikram_os::commands::RunOutputFormat::StreamJson,
+            &mut output,
+        ),
+    )
+    .await
+    .expect("stream-json run must finish")
+    .expect("stream-json run succeeds");
+
+    let stdout = String::from_utf8(output).expect("stream-json output is utf-8");
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+        .collect();
+    assert!(!lines.is_empty(), "expected stream-json events");
+    for (index, line) in lines.iter().enumerate() {
+        assert_eq!(line["schemaVersion"], 1);
+        assert_eq!(line["sequence"], (index + 1) as u64);
+        assert_eq!(line["session_id"], lines[0]["session_id"]);
+        assert!(line["type"].as_str().unwrap().contains('.'));
+    }
+    let terminal = lines.last().unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    assert_eq!(terminal["status"], "succeeded");
+    assert_eq!(terminal["result"]["outcome"], "completed");
+}
+
+#[tokio::test]
 async fn tool_registry_deferred_tools_are_opt_in() {
     let registry = ToolRegistry::with_builtins();
     assert!(registry.get("tools.search").is_some());

@@ -50,6 +50,7 @@ use crate::mcp_client::load_mcp_configs;
 use crate::render::{EventPump, EventRenderer};
 use crate::runtime::{AppRuntime, OsError, Result};
 use crate::settings;
+use crate::stream_json::{StreamJsonEmitter, TerminalStatus};
 use crate::verify::CargoCheckRunner;
 
 /// Upper bound for a single one-shot `run` invocation, including all tool round-trips.
@@ -664,13 +665,56 @@ pub async fn resolve_run_session(
     Ok(session.unwrap_or_else(|| new_session_id("run")))
 }
 
+/// Output format for one `vikram-os run` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum RunOutputFormat {
+    /// Human-readable streamed text (default).
+    #[default]
+    Text,
+    /// Final result only, as one pretty-printed JSON object.
+    Json,
+    /// Ordered typed JSONL stream terminated by a `run.completed` event.
+    StreamJson,
+}
+
+impl RunOutputFormat {
+    /// Stable CLI name of this format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::StreamJson => "stream-json",
+        }
+    }
+}
+
+/// Resolves `--output-format` against the compatibility `--json` alias.
+///
+/// `--json` is exactly `--output-format json`; combining it with a different
+/// format is an invalid invocation.
+pub fn resolve_run_output_format(
+    output_format: Option<RunOutputFormat>,
+    json: bool,
+) -> std::result::Result<RunOutputFormat, String> {
+    match (output_format, json) {
+        (None, false) => Ok(RunOutputFormat::Text),
+        (None, true) => Ok(RunOutputFormat::Json),
+        (Some(RunOutputFormat::Json), true) => Ok(RunOutputFormat::Json),
+        (Some(format), true) => Err(format!(
+            "`--json` is an alias for `--output-format json` and conflicts with `--output-format {}`",
+            format.as_str()
+        )),
+        (Some(format), false) => Ok(format),
+    }
+}
+
 /// Options for one `vikram-os run` invocation.
 pub struct RunOptions<'a> {
     pub prompt: &'a str,
     pub images: &'a [ImageAttachment],
     pub max_steps: u32,
     pub session_id: String,
-    pub json: bool,
+    pub output_format: RunOutputFormat,
     pub verify_runner: Option<Arc<dyn VerifyRunner>>,
 }
 
@@ -707,6 +751,15 @@ impl RunReport {
     }
 }
 
+/// Final result of one `vikram-os run` invocation.
+#[derive(Debug, Clone, Default)]
+pub struct RunResult {
+    /// The final report (identical payload to `--output-format json`).
+    pub report: RunReport,
+    /// True when the outer 30-minute run timeout fired before the turn ended.
+    pub timed_out: bool,
+}
+
 /// Runs one autonomous turn using the full 4-plane `VikramOsApp` container.
 pub async fn run_app_prompt(
     app: &VikramOsApp,
@@ -734,7 +787,7 @@ pub async fn run_app_prompt_with_images(
             images,
             max_steps,
             session_id: new_session_id("run"),
-            json: false,
+            output_format: RunOutputFormat::Text,
             verify_runner: verify,
         },
     )
@@ -742,14 +795,16 @@ pub async fn run_app_prompt_with_images(
     .map(|_| ())
 }
 
-/// Runs one autonomous turn with full `run` options and returns its final report.
+/// Runs one autonomous turn with full `run` options and returns its final result.
 ///
 /// In `json` mode assistant text is collected into the report instead of being
-/// printed to stdout; diagnostics still stream to stderr.
+/// printed to stdout; diagnostics still stream to stderr. In `stream-json` mode
+/// every kernel event is written to stdout as one typed JSONL line, terminated
+/// by a `run.completed` event.
 pub async fn run_app_prompt_with_options(
     app: &VikramOsApp,
     opts: RunOptions<'_>,
-) -> Result<RunReport> {
+) -> Result<RunResult> {
     let policy = TurnPolicyConfig {
         max_steps: opts.max_steps,
         permissions: app.permissions,
@@ -764,6 +819,11 @@ pub async fn run_app_prompt_with_options(
         session_id: session_id.clone(),
         ..RunReport::default()
     };
+    let mut emitter = match opts.output_format {
+        RunOutputFormat::StreamJson => Some(StreamJsonEmitter::new(std::io::stdout())),
+        RunOutputFormat::Text | RunOutputFormat::Json => None,
+    };
+    let mut timed_out = false;
 
     let op = if opts.images.is_empty() {
         Op::UserPrompt {
@@ -786,6 +846,7 @@ pub async fn run_app_prompt_with_options(
         match received {
             Err(_) => {
                 eprintln!("error: run timed out after {}s", RUN_TIMEOUT.as_secs());
+                timed_out = true;
                 coord
                     .submit(submission(&session_id, 0, Op::Interrupt))
                     .await?;
@@ -799,17 +860,20 @@ pub async fn run_app_prompt_with_options(
                 if event.session_id != session_id {
                     continue;
                 }
+                if let Some(emitter) = emitter.as_mut() {
+                    emitter.emit_event(&event)?;
+                }
                 match &event.msg {
                     EventMsg::TextDelta { text } => {
                         report.text.push_str(text);
-                        if !opts.json {
+                        if opts.output_format == RunOutputFormat::Text {
                             renderer.render(&event);
                         }
                     }
                     EventMsg::TurnFinished { outcome, usage } => {
                         report.outcome = Some(outcome.clone());
                         report.usage = *usage;
-                        if !opts.json {
+                        if opts.output_format == RunOutputFormat::Text {
                             renderer.render(&event);
                         }
                         break;
@@ -824,7 +888,13 @@ pub async fn run_app_prompt_with_options(
 
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
-    Ok(report)
+
+    if let Some(mut emitter) = emitter {
+        let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
+        emitter.emit_terminal(&report, status, now_ms())?;
+    }
+
+    Ok(RunResult { report, timed_out })
 }
 
 /// Executes one autonomous turn and streams its events until the turn terminates.
@@ -834,6 +904,33 @@ pub async fn run_prompt(
     max_steps: u32,
     with_verify: bool,
 ) -> Result<()> {
+    let mut sink = std::io::sink();
+    run_prompt_with_format(
+        rt,
+        prompt,
+        max_steps,
+        with_verify,
+        RunOutputFormat::Text,
+        &mut sink,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Executes one autonomous turn in the requested output format.
+///
+/// `stream-json` writes one typed JSONL line per kernel event to `writer` and
+/// terminates the stream with a `run.completed` event; `text` keeps the
+/// historical stdout rendering and `json` only collects the assistant text
+/// into the report.
+pub async fn run_prompt_with_format(
+    rt: &AppRuntime,
+    prompt: &str,
+    max_steps: u32,
+    with_verify: bool,
+    output_format: RunOutputFormat,
+    writer: &mut dyn std::io::Write,
+) -> Result<RunResult> {
     let policy = TurnPolicyConfig {
         max_steps,
         permissions: rt.permissions,
@@ -847,6 +944,15 @@ pub async fn run_prompt(
     let session_id = new_session_id("run");
     let mut rx = rt.bus.subscribe();
     let renderer = EventRenderer::new(false);
+    let mut report = RunReport {
+        session_id: session_id.clone(),
+        ..RunReport::default()
+    };
+    let mut emitter = match output_format {
+        RunOutputFormat::StreamJson => Some(StreamJsonEmitter::new(writer)),
+        RunOutputFormat::Text | RunOutputFormat::Json => None,
+    };
+    let mut timed_out = false;
 
     coord
         .submit(submission(
@@ -865,6 +971,7 @@ pub async fn run_prompt(
         match received {
             Err(_) => {
                 eprintln!("error: run timed out after {}s", RUN_TIMEOUT.as_secs());
+                timed_out = true;
                 coord
                     .submit(submission(&session_id, 0, Op::Interrupt))
                     .await?;
@@ -875,8 +982,30 @@ pub async fn run_prompt(
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
             Ok(Ok(event)) => {
-                if event.session_id == session_id && renderer.render(&event) {
-                    break;
+                if event.session_id != session_id {
+                    continue;
+                }
+                if let Some(emitter) = emitter.as_mut() {
+                    emitter.emit_event(&event)?;
+                }
+                match &event.msg {
+                    EventMsg::TextDelta { text } => {
+                        report.text.push_str(text);
+                        if output_format == RunOutputFormat::Text {
+                            renderer.render(&event);
+                        }
+                    }
+                    EventMsg::TurnFinished { outcome, usage } => {
+                        report.outcome = Some(outcome.clone());
+                        report.usage = *usage;
+                        if output_format == RunOutputFormat::Text {
+                            renderer.render(&event);
+                        }
+                        break;
+                    }
+                    _ => {
+                        renderer.render(&event);
+                    }
                 }
             }
         }
@@ -884,7 +1013,13 @@ pub async fn run_prompt(
 
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
-    Ok(())
+
+    if let Some(mut emitter) = emitter {
+        let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
+        emitter.emit_terminal(&report, status, now_ms())?;
+    }
+
+    Ok(RunResult { report, timed_out })
 }
 
 // ---------------------------------------------------------------------------
@@ -3377,6 +3512,217 @@ mod tests {
         assert_eq!(
             resolve_run_session(&store, None, true).await.unwrap(),
             "ses-new"
+        );
+    }
+
+    #[test]
+    fn stream_json_projection_uses_stable_types_and_monotonic_sequence() {
+        use crate::stream_json::{StreamJsonEmitter, event_type_name};
+        use vikram_kernel::Event;
+
+        let mut emitter = StreamJsonEmitter::new(Vec::new());
+        emitter
+            .emit_event(&Event {
+                seq: 41,
+                session_id: "ses-1".into(),
+                epoch: 0,
+                ts_ms: 1_700_000_000_000,
+                msg: EventMsg::TurnStarted,
+            })
+            .unwrap();
+        emitter
+            .emit_event(&Event {
+                seq: 42,
+                session_id: "ses-1".into(),
+                epoch: 0,
+                ts_ms: 1_700_000_000_001,
+                msg: EventMsg::TextDelta {
+                    text: "hello".into(),
+                },
+            })
+            .unwrap();
+        let report = RunReport {
+            session_id: "ses-1".into(),
+            outcome: Some(TurnOutcome::Completed),
+            text: "hello".into(),
+            usage: TokenUsage::default(),
+        };
+        emitter
+            .emit_terminal(
+                &report,
+                crate::stream_json::TerminalStatus::Succeeded,
+                1_700_000_000_002,
+            )
+            .unwrap();
+
+        assert_eq!(event_type_name(&EventMsg::TurnStarted), "turn.started");
+        assert_eq!(
+            event_type_name(&EventMsg::TextDelta { text: "x".into() }),
+            "text.delta"
+        );
+        assert_eq!(
+            event_type_name(&EventMsg::ToolCallStarted {
+                call_id: "c".into(),
+                tool: "fs.read".into(),
+                effect_class: "read".into(),
+                summary: None,
+                input_preview: None,
+            }),
+            "tool.started"
+        );
+
+        let output = String::from_utf8(emitter.into_inner()).unwrap();
+        let lines: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["schemaVersion"], 1);
+        assert_eq!(lines[0]["sequence"], 1);
+        assert_eq!(lines[1]["sequence"], 2);
+        assert_eq!(lines[2]["sequence"], 3);
+        assert_eq!(lines[2]["type"], "run.completed");
+        assert_eq!(lines[2]["status"], "succeeded");
+        assert_eq!(lines[2]["result"], report.to_json());
+        assert_eq!(lines[2]["result"]["session_id"], "ses-1");
+        assert_eq!(lines[2]["result"]["outcome"], "completed");
+    }
+
+    #[test]
+    fn run_output_format_resolution_keeps_json_as_an_alias() {
+        assert_eq!(
+            resolve_run_output_format(None, false).unwrap(),
+            RunOutputFormat::Text
+        );
+        assert_eq!(
+            resolve_run_output_format(None, true).unwrap(),
+            RunOutputFormat::Json
+        );
+        assert_eq!(
+            resolve_run_output_format(Some(RunOutputFormat::Json), true).unwrap(),
+            RunOutputFormat::Json
+        );
+        assert_eq!(
+            resolve_run_output_format(Some(RunOutputFormat::StreamJson), false).unwrap(),
+            RunOutputFormat::StreamJson
+        );
+        let conflict = resolve_run_output_format(Some(RunOutputFormat::StreamJson), true)
+            .expect_err("--json must not silently override another format");
+        assert!(conflict.contains("--output-format json"), "{conflict}");
+        assert_eq!(RunOutputFormat::StreamJson.as_str(), "stream-json");
+    }
+
+    #[test]
+    fn terminal_status_maps_outcomes_to_stable_names() {
+        use crate::stream_json::TerminalStatus;
+
+        assert_eq!(
+            TerminalStatus::for_outcome(Some(&TurnOutcome::Completed), false),
+            TerminalStatus::Succeeded
+        );
+        assert_eq!(
+            TerminalStatus::for_outcome(Some(&TurnOutcome::Cancelled), false),
+            TerminalStatus::Cancelled
+        );
+        assert_eq!(
+            TerminalStatus::for_outcome(
+                Some(&TurnOutcome::BudgetExhausted {
+                    reason: "max_steps reached".into(),
+                }),
+                false,
+            ),
+            TerminalStatus::LimitExceeded
+        );
+        assert_eq!(
+            TerminalStatus::for_outcome(Some(&TurnOutcome::Refused), false),
+            TerminalStatus::Refused
+        );
+        assert_eq!(
+            TerminalStatus::for_outcome(
+                Some(&TurnOutcome::Failed {
+                    error: "boom".into(),
+                }),
+                false,
+            ),
+            TerminalStatus::Failed
+        );
+        assert_eq!(
+            TerminalStatus::for_outcome(None, true),
+            TerminalStatus::TimedOut
+        );
+        assert_eq!(TerminalStatus::TimedOut.as_str(), "timed_out");
+    }
+
+    #[test]
+    fn exit_policy_publishes_the_complete_code_taxonomy() {
+        use crate::exit_policy::{ExitCode, exit_code_for_error, exit_code_for_outcome};
+        use vikram_loop::{LoopError, ProviderError};
+
+        assert_eq!(ExitCode::Success.code(), 0);
+        assert_eq!(ExitCode::InvalidInvocation.code(), 2);
+        assert_eq!(ExitCode::ConfigError.code(), 3);
+        assert_eq!(ExitCode::RuntimeFailure.code(), 4);
+        assert_eq!(ExitCode::Timeout.code(), 6);
+        assert_eq!(ExitCode::LimitExceeded.code(), 7);
+        assert_eq!(ExitCode::InternalError.code(), 70);
+        assert_eq!(ExitCode::Cancelled.code(), 130);
+        assert_eq!(ExitCode::BrokenPipe.code(), 141);
+
+        assert_eq!(
+            exit_code_for_outcome(Some(&TurnOutcome::Completed), false),
+            ExitCode::Success
+        );
+        assert_eq!(
+            exit_code_for_outcome(Some(&TurnOutcome::Cancelled), false),
+            ExitCode::Cancelled
+        );
+        assert_eq!(
+            exit_code_for_outcome(
+                Some(&TurnOutcome::BudgetExhausted {
+                    reason: "max_steps reached".into(),
+                }),
+                false,
+            ),
+            ExitCode::LimitExceeded
+        );
+        assert_eq!(
+            exit_code_for_outcome(
+                Some(&TurnOutcome::Failed {
+                    error: "boom".into(),
+                }),
+                false,
+            ),
+            ExitCode::RuntimeFailure
+        );
+        assert_eq!(
+            exit_code_for_outcome(Some(&TurnOutcome::Refused), false),
+            ExitCode::RuntimeFailure
+        );
+        assert_eq!(exit_code_for_outcome(None, true), ExitCode::Timeout);
+        assert_eq!(exit_code_for_outcome(None, false), ExitCode::InternalError);
+
+        assert_eq!(
+            exit_code_for_error(&OsError::Config("bad config".into())),
+            ExitCode::ConfigError
+        );
+        assert_eq!(
+            exit_code_for_error(&OsError::Loop(LoopError::Provider(ProviderError::Stream(
+                "boom".into(),
+            )))),
+            ExitCode::ConfigError
+        );
+        assert_eq!(
+            exit_code_for_error(&OsError::Json(
+                serde_json::from_str::<serde_json::Value>("{").unwrap_err()
+            )),
+            ExitCode::InternalError
+        );
+        assert_eq!(
+            exit_code_for_error(&OsError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))),
+            ExitCode::BrokenPipe
         );
     }
 

@@ -109,8 +109,14 @@ enum Command {
         files: Vec<PathBuf>,
 
         /// Print the final result as machine-readable JSON instead of streaming the answer.
+        ///
+        /// Compatibility alias for `--output-format json`.
         #[arg(long)]
         json: bool,
+
+        /// Output format for the run result: text (default) | json | stream-json.
+        #[arg(long, value_name = "FORMAT")]
+        output_format: Option<commands::RunOutputFormat>,
 
         /// Shell command run in the workspace as the verification gate instead of `cargo check`.
         #[arg(long = "verify-command", value_name = "CMD")]
@@ -691,8 +697,16 @@ async fn main() {
             continue_session,
             files,
             json,
+            output_format,
             verify_command,
         } => {
+            let output_format = match commands::resolve_run_output_format(output_format, json) {
+                Ok(format) => format,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(vikram_os::exit_policy::ExitCode::InvalidInvocation.code());
+                }
+            };
             let prompt = match commands::build_run_prompt(&prompt, &files) {
                 Ok(prompt) => prompt,
                 Err(err) => exit_with(err),
@@ -747,19 +761,26 @@ async fn main() {
                     images: &attachments,
                     max_steps,
                     session_id,
-                    json,
+                    output_format,
                     verify_runner: verify,
                 },
             )
             .await;
             app.shutdown().await;
             match res {
-                Ok(report) => {
-                    if json {
-                        match serde_json::to_string_pretty(&report.to_json()) {
-                            Ok(out) => println!("{out}"),
+                Ok(result) => {
+                    if output_format == commands::RunOutputFormat::Json {
+                        match serde_json::to_string_pretty(&result.report.to_json()) {
+                            Ok(out) => write_stdout_line(&out),
                             Err(err) => exit_with(err.into()),
                         }
+                    }
+                    let code = vikram_os::exit_policy::exit_code_for_outcome(
+                        result.report.outcome.as_ref(),
+                        result.timed_out,
+                    );
+                    if code != vikram_os::exit_policy::ExitCode::Success {
+                        std::process::exit(code.code());
                     }
                 }
                 Err(err) => exit_with(err),
@@ -1316,7 +1337,24 @@ fn runs_agent_commands(command: &Command) -> bool {
 
 fn exit_with(err: vikram_os::OsError) -> ! {
     eprintln!("error: {err}");
-    std::process::exit(1)
+    std::process::exit(vikram_os::exit_policy::exit_code_for_error(&err).code())
+}
+
+/// Writes one stdout line, mapping a closed stdout to the broken-pipe exit code.
+fn write_stdout_line(text: &str) {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    match writeln!(stdout, "{text}") {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            std::process::exit(vikram_os::exit_policy::ExitCode::BrokenPipe.code());
+        }
+        Err(err) => {
+            eprintln!("error writing stdout: {err}");
+            std::process::exit(vikram_os::exit_policy::ExitCode::InternalError.code());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1362,6 +1400,42 @@ mod tests {
         assert!(json);
         assert_eq!(verify_command.as_deref(), Some("cargo test"));
         assert!(!no_verify);
+    }
+
+    #[test]
+    fn run_parses_output_format_and_keeps_json_as_an_alias() {
+        let cli = Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "stream-json"])
+            .expect("output format should parse");
+        let Some(Command::Run {
+            output_format,
+            json,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(output_format, Some(commands::RunOutputFormat::StreamJson));
+        assert!(!json);
+
+        let cli =
+            Cli::try_parse_from(["vikram-os", "run", "hi", "--json"]).expect("--json should parse");
+        let Some(Command::Run {
+            output_format,
+            json,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(output_format, None);
+        assert!(json);
+        assert_eq!(
+            commands::resolve_run_output_format(output_format, json).unwrap(),
+            commands::RunOutputFormat::Json
+        );
+
+        Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "yaml"])
+            .expect_err("unknown output formats must be rejected");
     }
 
     #[test]
