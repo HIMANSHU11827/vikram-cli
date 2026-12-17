@@ -385,6 +385,10 @@ impl SessionCoordinator {
                 Ok(())
             }
             Op::BackgroundActiveTool => Ok(()),
+            Op::Rewind { .. } | Op::Branch { .. } => {
+                let _ = tx.send(sub).await;
+                Ok(())
+            }
             Op::Shutdown => {
                 let active_cancel = {
                     let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
@@ -703,6 +707,43 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                     sub_lease,
                 )
                 .await;
+            }
+            Op::Rewind { target_step_seq } => {
+                match ctx
+                    .store
+                    .rewind_session(&ctx.session_id, target_step_seq)
+                    .await
+                {
+                    Ok(target) => {
+                        let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                        ctrl.step_seq = target.saturating_add(1);
+                        let keep = ctrl.step_seq as usize;
+                        if ctrl.transcript.len() > keep {
+                            ctrl.transcript.truncate(keep);
+                        }
+                        drop(ctrl);
+                        tracing::info!(session = %ctx.session_id, target, "session rewound");
+                    }
+                    Err(err) => {
+                        warn!(session = %ctx.session_id, error = %err, "rewind_session failed");
+                    }
+                }
+                mark_op_finished(&ctx.control);
+            }
+            Op::Branch {
+                new_session_id,
+                from_step_seq,
+            } => {
+                if let Err(err) = ctx
+                    .store
+                    .branch_session(&ctx.session_id, &new_session_id, from_step_seq)
+                    .await
+                {
+                    warn!(session = %ctx.session_id, error = %err, "branch_session failed");
+                } else {
+                    tracing::info!(session = %ctx.session_id, new_session_id = %new_session_id, "session branched");
+                }
+                mark_op_finished(&ctx.control);
             }
             Op::Interrupt
             | Op::Steer { .. }
