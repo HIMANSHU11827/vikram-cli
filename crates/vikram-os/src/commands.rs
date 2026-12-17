@@ -1699,6 +1699,13 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
 
     let (state, generated_token) = gateway_state_with_token(app, token);
 
+    let presence_cancel = CancellationToken::new();
+    let presence_pump = crate::app::spawn_presence_pump(
+        app.pet.clone(),
+        app.bus.clone(),
+        app.belief.clone(),
+        presence_cancel.clone(),
+    );
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let handle = GatewayServer::bind(addr, state).await?;
     println!(
@@ -1719,6 +1726,8 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
     println!("shutting down");
     handle.shutdown().await;
     pump.shutdown().await;
+    presence_cancel.cancel();
+    let _ = presence_pump.await;
     Ok(())
 }
 
@@ -1733,6 +1742,13 @@ pub async fn web(
     // is already looking at, so there is nothing to confine.
     vikram_sandbox::host_ui("opens the web UI in the operator's desktop browser");
     let (state, generated_token) = gateway_state_with_token(app, bearer_token);
+    let presence_cancel = CancellationToken::new();
+    let presence_pump = crate::app::spawn_presence_pump(
+        app.pet.clone(),
+        app.bus.clone(),
+        app.belief.clone(),
+        presence_cancel.clone(),
+    );
     let handle = GatewayServer::bind(bind, state).await?;
     let url = format!("http://{}/", handle.local_addr());
     println!("vikram-os web UI listening on {url}");
@@ -1752,6 +1768,8 @@ pub async fn web(
     tokio::signal::ctrl_c().await.ok();
     println!("shutting down");
     handle.shutdown().await;
+    presence_cancel.cancel();
+    let _ = presence_pump.await;
     Ok(())
 }
 
@@ -1776,7 +1794,7 @@ pub async fn acp(app: &VikramOsApp) -> Result<()> {
 
 /// Answers one utterance on the Plane 1 `<200ms` talker and prints the resulting pet frame.
 pub async fn presence(
-    app: &mut VikramOsApp,
+    app: &VikramOsApp,
     session: &str,
     utterance: &str,
     ambient: Option<&str>,
@@ -1845,8 +1863,11 @@ pub async fn presence(
         Err(err) => return Err(OsError::Config(format!("talker error: {err}"))),
     };
 
-    app.pet.set_talker_state(response.state);
-    app.pet.set_gate_decision(gate_decision.clone());
+    {
+        let mut pet = app.pet.lock().await;
+        pet.set_talker_state(response.state);
+        pet.set_gate_decision(gate_decision.clone());
+    }
 
     let belief = app.belief.load();
     let frame = vikram_presence::PetStateMachine::compute_frame(
@@ -3391,7 +3412,7 @@ mod tests {
     #[tokio::test]
     async fn presence_uses_real_app_state_for_ambient_and_talker() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut app = VikramOsApp::open_kernel_only(
+        let app = VikramOsApp::open_kernel_only(
             dir.path(),
             dir.path().join(".vikram"),
             SandboxProfile::Off,
@@ -3400,7 +3421,7 @@ mod tests {
         .unwrap();
 
         presence(
-            &mut app,
+            &app,
             "presence-test",
             "what are the workers doing right now?",
             Some("main build failed on cargo test"),

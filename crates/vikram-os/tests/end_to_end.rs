@@ -571,7 +571,7 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
     git(ws.path(), &["commit", "-m", "initial crate"]);
 
     let provider: Arc<dyn Provider> = Arc::new(TestFourPlaneProvider);
-    let mut app = VikramOsApp::open(ws.path(), data.path(), provider, SandboxProfile::Off)
+    let app = VikramOsApp::open(ws.path(), data.path(), provider, SandboxProfile::Off)
         .await
         .unwrap();
 
@@ -747,7 +747,10 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
                 folded_events += 1;
                 let snap = app.belief.load();
                 let is_done = matches!(ev.msg, EventMsg::TurnFinished { .. });
-                final_pet_frame = Some(app.pet.on_event(&ev.msg, &snap));
+                final_pet_frame = Some({
+                    let mut pet = app.pet.lock().await;
+                    pet.on_event(&ev.msg, &snap)
+                });
                 if is_done {
                     break;
                 }

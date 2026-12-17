@@ -155,7 +155,7 @@ pub struct VikramOsApp {
     pub reflex: ReflexRouter,
     pub gum: GumStore,
     pub talker: TalkerEngine,
-    pub pet: PetStateMachine,
+    pub pet: Arc<Mutex<PetStateMachine>>,
     pub root_lease: CapabilityLease,
     pub plugin_host: Arc<WasmPluginHost>,
     pub pending_questions: Arc<PendingQuestionRegistry>,
@@ -289,7 +289,7 @@ impl VikramOsApp {
         let cron_notify = Arc::new(Notify::new());
         let reflex = ReflexRouter::default();
         let gum = GumStore::new();
-        let pet = PetStateMachine::new();
+        let pet = Arc::new(Mutex::new(PetStateMachine::new()));
 
         let (submit_tx, mut submit_rx) = mpsc::channel::<Submission>(64);
         let home_dir = vikram_home_dir();
@@ -650,6 +650,38 @@ impl Drop for VikramOsApp {
     }
 }
 
+/// Spawns a background presence pump that folds live bus events into the pet state machine.
+///
+/// The pump loads the latest belief snapshot for each event and stops cleanly when `cancel` is
+/// cancelled or the event bus closes.
+pub fn spawn_presence_pump(
+    pet: Arc<Mutex<PetStateMachine>>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let mut rx = bus.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = cancel.cancelled() => break,
+                recv = rx.recv() => recv,
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "presence pump lagged; continuing");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let snapshot = belief.load();
+            let mut guard = pet.lock().await;
+            guard.on_event(&event.msg, snapshot.as_ref());
+        }
+    })
+}
+
 fn is_real_session_id(session_id: &str) -> bool {
     !session_id.trim().is_empty()
 }
@@ -908,5 +940,48 @@ mod tests {
 
         gate.notify_waiters();
         scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn presence_pump_updates_pet_from_bus_events() {
+        let store = KernelStore::open_in_memory()
+            .await
+            .expect("in-memory store");
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::default();
+        let pet = Arc::new(Mutex::new(PetStateMachine::new()));
+        let cancel = CancellationToken::new();
+        let handle = spawn_presence_pump(
+            Arc::clone(&pet),
+            bus.clone(),
+            belief.clone(),
+            cancel.clone(),
+        );
+
+        bus.publish(
+            "ses-1",
+            0,
+            vikram_kernel::EventMsg::TextDelta {
+                text: "hello".to_owned(),
+            },
+        )
+        .await
+        .expect("publish");
+
+        // Give the background pump time to fold the published event, then probe once.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let frame = {
+            let mut guard = pet.lock().await;
+            guard.on_event(
+                &vikram_kernel::EventMsg::TextDelta {
+                    text: "!".to_owned(),
+                },
+                belief.load().as_ref(),
+            )
+        };
+        assert_eq!(frame.speech_bubble.as_deref(), Some("hello!"));
+
+        cancel.cancel();
+        handle.await.expect("presence pump join");
     }
 }

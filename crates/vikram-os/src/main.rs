@@ -1136,7 +1136,7 @@ async fn main() {
 
             // Kernel-only path (no provider credentials required): CRUD/info commands.
             {
-                let mut app = match VikramOsApp::open_kernel_only(
+                let app = match VikramOsApp::open_kernel_only(
                     cli.workspace.clone(),
                     data_dir.clone(),
                     sandbox,
@@ -1180,9 +1180,7 @@ async fn main() {
                         utterance,
                         session,
                         ambient,
-                    } => {
-                        commands::presence(&mut app, &session, &utterance, ambient.as_deref()).await
-                    }
+                    } => commands::presence(&app, &session, &utterance, ambient.as_deref()).await,
                     Command::Dream { session } => commands::dream(&app, &session).await,
                     Command::Cron { cmd } => match cmd {
                         CronCommand::Add {
