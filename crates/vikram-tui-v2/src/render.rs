@@ -3991,13 +3991,20 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
     let is_ask_user = matches!(dialog, DialogState::AskUser { .. });
     let is_task_manager = matches!(dialog, DialogState::TaskManager { .. });
     let is_doctor_panel = matches!(dialog, DialogState::DoctorPanel { .. });
+    let is_runtime_inspector = matches!(dialog, DialogState::RuntimeInspector { .. });
     let is_palette = matches!(
         dialog,
         DialogState::ActionPalette(_) | DialogState::BotManager(_) | DialogState::HiveManager(_)
     );
     let width = if is_diff_viewer {
         area.width.saturating_sub(4).clamp(44, 100).min(area.width)
-    } else if is_hive_chat || is_ask_user || is_task_manager || is_palette || is_doctor_panel {
+    } else if is_hive_chat
+        || is_ask_user
+        || is_task_manager
+        || is_palette
+        || is_doctor_panel
+        || is_runtime_inspector
+    {
         area.width.saturating_sub(6).clamp(40, 76).min(area.width)
     } else {
         area.width.saturating_sub(4).clamp(32, 60).min(area.width)
@@ -4008,6 +4015,8 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
         area.height.saturating_sub(4).clamp(12, 24).min(area.height)
     } else if is_ask_user {
         area.height.saturating_sub(4).clamp(10, 22).min(area.height)
+    } else if is_runtime_inspector {
+        area.height.saturating_sub(4).clamp(16, 32).min(area.height)
     } else if is_task_manager || is_doctor_panel {
         area.height.saturating_sub(4).clamp(10, 20).min(area.height)
     } else {
@@ -4136,6 +4145,13 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                 ("Doctor".to_owned(), false)
             } else {
                 (format!("Doctor ({})", checks.len()), false)
+            }
+        }
+        DialogState::RuntimeInspector { entries, .. } => {
+            if entries.is_empty() {
+                ("Runtime Inspector".to_owned(), false)
+            } else {
+                (format!("Runtime Inspector ({})", entries.len()), false)
             }
         }
         DialogState::Queue { mode, .. } => {
@@ -5146,6 +5162,100 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                 lines.push(Line::from(Span::styled(
                     " ".repeat(max_w),
                     Style::default().fg(theme.bg_panel).bg(theme.bg_panel),
+                )));
+            }
+            if lines.len() < inner.height as usize {
+                let hint = "  ↑/↓ scroll · Esc close · read-only";
+                lines.push(Line::from(Span::styled(
+                    truncate_str(hint, max_w),
+                    Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                )));
+            }
+        }
+        DialogState::RuntimeInspector {
+            entries,
+            note,
+            scroll,
+        } => {
+            let body_cap = (inner.height as usize).saturating_sub(3).max(1);
+            if let Some(note) = note {
+                let (text, color) = match note {
+                    crate::state::RuntimeInspectorNote::Loading => (
+                        "loading runtime inspector data\u{2026}".to_owned(),
+                        theme.text_muted,
+                    ),
+                    crate::state::RuntimeInspectorNote::Unavailable(message) => {
+                        (message.clone(), theme.warning)
+                    }
+                };
+                for line in text.lines().take(body_cap) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", truncate_str(line, max_w.saturating_sub(4))),
+                        Style::default().fg(color).bg(theme.bg_panel),
+                    )));
+                }
+            } else {
+                let mut body: Vec<Line<'static>> = Vec::new();
+                for surface in crate::TuiRuntimeSurface::all() {
+                    body.push(Line::from(Span::styled(
+                        format!("  {}", surface.label()),
+                        Style::default()
+                            .fg(theme.primary)
+                            .bg(theme.bg_panel)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    let surface_entries: Vec<&crate::TuiRuntimeInspectorEntry> = entries
+                        .iter()
+                        .filter(|entry| entry.surface == *surface)
+                        .collect();
+                    if surface_entries.is_empty() {
+                        body.push(Line::from(Span::styled(
+                            "    no entries".to_owned(),
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    } else {
+                        for entry in surface_entries {
+                            let color = match entry.status {
+                                crate::TuiRuntimeInspectorStatus::Active => theme.accent,
+                                crate::TuiRuntimeInspectorStatus::Waiting => theme.warning,
+                                crate::TuiRuntimeInspectorStatus::Failed => theme.error,
+                                crate::TuiRuntimeInspectorStatus::Idle => theme.text_muted,
+                            };
+                            let label = format!("[{}] {}", entry.status.marker(), entry.name);
+                            let detail_str = truncate_str(entry.detail.trim(), max_w / 2);
+                            let label_budget = max_w.saturating_sub(4 + detail_str.width() + 1);
+                            let label_str = truncate_str(&label, label_budget);
+                            let pad =
+                                max_w.saturating_sub(4 + label_str.width() + detail_str.width());
+                            body.push(Line::from(vec![
+                                Span::styled(
+                                    "    ",
+                                    Style::default().fg(theme.bg_panel).bg(theme.bg_panel),
+                                ),
+                                Span::styled(
+                                    label_str,
+                                    Style::default()
+                                        .fg(color)
+                                        .bg(theme.bg_panel)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(" ".repeat(pad), Style::default().bg(theme.bg_panel)),
+                                Span::styled(
+                                    detail_str,
+                                    Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                                ),
+                            ]));
+                        }
+                    }
+                }
+                for line in body.iter().skip(*scroll).take(body_cap) {
+                    lines.push(line.clone());
+                }
+            }
+            while lines.len() < (inner.height as usize).saturating_sub(1) {
+                lines.push(Line::from(Span::styled(
+                    " ".repeat(max_w),
+                    Style::default().bg(theme.bg_panel),
                 )));
             }
             if lines.len() < inner.height as usize {

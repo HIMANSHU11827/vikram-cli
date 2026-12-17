@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod doctor;
+pub mod inspector;
 pub mod keymap;
 pub mod media_stream;
 pub mod plasma;
@@ -13,6 +14,10 @@ pub mod viewport_gfx;
 
 pub use clipboard::{copy_to_clipboard, osc52_sequence};
 pub use doctor::{TuiDoctorCheck, TuiDoctorProvider, TuiDoctorStatus};
+pub use inspector::{
+    TuiRuntimeInspectorEntry, TuiRuntimeInspectorProvider, TuiRuntimeInspectorSnapshot,
+    TuiRuntimeInspectorStatus, TuiRuntimeSurface,
+};
 pub use keymap::KeyAction;
 pub use plasma::PlasmaIndicator;
 pub use render::SidebarHitTarget;
@@ -411,6 +416,38 @@ pub async fn run_tui_with_full_services(
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
 ) -> Result<(), TuiError> {
+    run_tui_with_runtime_inspector_services(
+        config,
+        submit_tx,
+        bus,
+        belief,
+        on_provider_switch,
+        on_permission_switch,
+        task_provider,
+        entity_provider,
+        doctor_provider,
+        None,
+    )
+    .await
+}
+
+/// Run the interactive TUI with an additional read-only unified runtime inspector provider.
+///
+/// The inspector provider supplies one snapshot covering every runtime surface;
+/// the TUI exposes no mutating action inside the inspector panel.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tui_with_runtime_inspector_services(
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    on_provider_switch: Option<ProviderSwitchFn>,
+    on_permission_switch: Option<PermissionSwitchFn>,
+    task_provider: Option<Arc<dyn TuiTaskProvider>>,
+    entity_provider: Option<Arc<dyn TuiEntityProvider>>,
+    doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
+    inspector_provider: Option<Arc<dyn TuiRuntimeInspectorProvider>>,
+) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter()?;
     // Probe Sixel/Kitty/iTerm2 capabilities AFTER entering raw mode and BEFORE creating EventStream.
     let probed_gfx = viewport_gfx::ViewportGraphics::probe_terminal();
@@ -429,6 +466,7 @@ pub async fn run_tui_with_full_services(
         task_provider,
         entity_provider,
         doctor_provider,
+        inspector_provider,
         probed_gfx,
     )
     .await
@@ -446,6 +484,7 @@ async fn run_tui_loop(
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
+    inspector_provider: Option<Arc<dyn TuiRuntimeInspectorProvider>>,
     probed_gfx: viewport_gfx::ViewportGraphics,
 ) -> Result<(), TuiError> {
     let mut state = TuiState::new(config.clone());
@@ -682,6 +721,14 @@ async fn run_tui_loop(
                 if process_pending_doctor_op(&mut state, doctor_provider.as_deref()).await {
                     dirty = true;
                 }
+                if process_pending_runtime_inspector_op(
+                    &mut state,
+                    inspector_provider.as_deref(),
+                )
+                .await
+                {
+                    dirty = true;
+                }
             }
             bus_res = event_rx.recv(), if !bus_closed => {
                 match bus_res {
@@ -741,7 +788,17 @@ async fn run_tui_loop(
                         let task_changed = process_pending_task_op(&mut state, task_provider.as_deref()).await;
                         let doctor_changed =
                             process_pending_doctor_op(&mut state, doctor_provider.as_deref()).await;
-                        if entity_changed || store_changed || task_changed || doctor_changed {
+                        let inspector_changed = process_pending_runtime_inspector_op(
+                            &mut state,
+                            inspector_provider.as_deref(),
+                        )
+                        .await;
+                        if entity_changed
+                            || store_changed
+                            || task_changed
+                            || doctor_changed
+                            || inspector_changed
+                        {
                             // Store/task work can open or change a dialog, so it is
                             // urgent even when the triggering kernel event was a delta.
                             render_kind = RenderEventKind::Urgent;
@@ -752,6 +809,7 @@ async fn run_tui_loop(
                             || store_changed
                             || task_changed
                             || doctor_changed
+                            || inspector_changed
                         {
                             if should_draw_now(
                                 render_kind,
@@ -1200,6 +1258,44 @@ pub(crate) async fn process_pending_doctor_op(
                         Vec::new(),
                         Some(state::DoctorPanelNote::Unavailable(format!(
                             "doctor data unavailable: {err}"
+                        ))),
+                    );
+                }
+            }
+        }
+    }
+
+    true
+}
+
+pub(crate) async fn process_pending_runtime_inspector_op(
+    state: &mut TuiState,
+    inspector_provider: Option<&dyn TuiRuntimeInspectorProvider>,
+) -> bool {
+    let Some(op) = state.pending_runtime_inspector_op.take() else {
+        return false;
+    };
+
+    match op {
+        state::PendingRuntimeInspectorOp::Load => {
+            let Some(provider) = inspector_provider else {
+                state.set_runtime_inspector_panel(
+                    Vec::new(),
+                    Some(state::RuntimeInspectorNote::Unavailable(
+                        "runtime inspector data unavailable".to_owned(),
+                    )),
+                );
+                return true;
+            };
+            match provider.runtime_inspector_snapshot().await {
+                Ok(snapshot) => {
+                    state.set_runtime_inspector_panel(snapshot.entries, None);
+                }
+                Err(err) => {
+                    state.set_runtime_inspector_panel(
+                        Vec::new(),
+                        Some(state::RuntimeInspectorNote::Unavailable(format!(
+                            "runtime inspector data unavailable: {err}"
                         ))),
                     );
                 }
@@ -2182,7 +2278,9 @@ async fn dispatch_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{DialogState, PaletteCommand, PendingDoctorOp, TranscriptRow};
+    use crate::state::{
+        DialogState, PaletteCommand, PendingDoctorOp, PendingRuntimeInspectorOp, TranscriptRow,
+    };
     use crate::theme::{dim_color, rgb_tint};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -7115,5 +7213,273 @@ And a compact summary:
             Some(DialogState::DoctorPanel { .. })
         ));
         assert_eq!(state.pending_doctor_op, Some(PendingDoctorOp::Load));
+    }
+
+    #[test]
+    fn runtime_inspector_slash_command_opens_unified_panel() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for ch in "/inspect".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        let txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(
+            txt.contains("Runtime Inspector"),
+            "expected the runtime inspector panel to open:\n{txt}"
+        );
+        assert!(
+            !txt.contains("Unknown command"),
+            "/inspect must be registered in the TUI command catalog:\n{txt}"
+        );
+    }
+
+    struct MockRuntimeInspectorProvider {
+        snapshot: Option<TuiRuntimeInspectorSnapshot>,
+        failure: Option<String>,
+    }
+
+    impl TuiRuntimeInspectorProvider for MockRuntimeInspectorProvider {
+        fn runtime_inspector_snapshot(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<TuiRuntimeInspectorSnapshot, String>> + Send + '_>>
+        {
+            let snapshot = self.snapshot.clone();
+            let failure = self.failure.clone();
+            Box::pin(async move {
+                match failure {
+                    Some(err) => Err(err),
+                    None => Ok(snapshot.unwrap_or_default()),
+                }
+            })
+        }
+    }
+
+    fn run_inspector_command(state: &mut TuiState) -> Vec<Op> {
+        for ch in "/inspect".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120)
+    }
+
+    fn inspector_snapshot() -> TuiRuntimeInspectorSnapshot {
+        TuiRuntimeInspectorSnapshot::new(vec![
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::Skills,
+                "pdf-report",
+                TuiRuntimeInspectorStatus::Idle,
+                "ready",
+            ),
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::Hooks,
+                "telemetry",
+                TuiRuntimeInspectorStatus::Active,
+                "installed",
+            ),
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::McpServers,
+                "filesystem",
+                TuiRuntimeInspectorStatus::Waiting,
+                "connecting",
+            ),
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::CronJobs,
+                "nightly-digest",
+                TuiRuntimeInspectorStatus::Idle,
+                "0 3 * * *",
+            ),
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::BackgroundTasks,
+                "build-42",
+                TuiRuntimeInspectorStatus::Failed,
+                "exit code 1",
+            ),
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::Memory,
+                "notes",
+                TuiRuntimeInspectorStatus::Idle,
+                "12 entries",
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn runtime_inspector_panel_lists_every_runtime_surface() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let provider = MockRuntimeInspectorProvider {
+            snapshot: Some(inspector_snapshot()),
+            failure: None,
+        };
+
+        let ops = run_inspector_command(&mut state);
+        assert!(
+            ops.is_empty(),
+            "inspector must not emit kernel ops: {ops:?}"
+        );
+        assert_eq!(
+            state.pending_runtime_inspector_op,
+            Some(PendingRuntimeInspectorOp::Load)
+        );
+        assert!(process_pending_runtime_inspector_op(&mut state, Some(&provider)).await);
+
+        let txt = buffer_text(&render_to_buffer(&state, 120, 40));
+        for surface in TuiRuntimeSurface::all() {
+            assert!(
+                txt.contains(surface.label()),
+                "inspector must list the {} surface:\n{txt}",
+                surface.label()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_inspector_panel_scrolls_to_the_last_surface() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let provider = MockRuntimeInspectorProvider {
+            snapshot: Some(inspector_snapshot()),
+            failure: None,
+        };
+
+        run_inspector_command(&mut state);
+        assert!(process_pending_runtime_inspector_op(&mut state, Some(&provider)).await);
+
+        let before = buffer_text(&render_to_buffer(&state, 120, 20));
+        assert!(
+            !before.contains("[IDLE] notes"),
+            "the last memory entry should start below the fold:\n{before}"
+        );
+
+        for _ in 0..20 {
+            state.handle_key(key(KeyCode::Down), 120);
+        }
+
+        let after = buffer_text(&render_to_buffer(&state, 120, 20));
+        assert!(
+            after.contains("[IDLE] notes"),
+            "scrolling must reveal the last memory entry:\n{after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_inspector_marks_failed_background_task_as_failed() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let provider = MockRuntimeInspectorProvider {
+            snapshot: Some(inspector_snapshot()),
+            failure: None,
+        };
+
+        run_inspector_command(&mut state);
+        assert!(process_pending_runtime_inspector_op(&mut state, Some(&provider)).await);
+
+        let txt = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(txt.contains("[FAILED] build-42"), "{txt}");
+        assert!(txt.contains("exit code 1"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn runtime_inspector_emits_no_mutating_ops() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let provider = MockRuntimeInspectorProvider {
+            snapshot: Some(inspector_snapshot()),
+            failure: None,
+        };
+
+        let ops = run_inspector_command(&mut state);
+        assert!(
+            ops.is_empty(),
+            "inspector must not emit kernel ops: {ops:?}"
+        );
+        assert!(process_pending_runtime_inspector_op(&mut state, Some(&provider)).await);
+
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('k'),
+            KeyCode::Char('x'),
+            KeyCode::Char('r'),
+            KeyCode::Char('y'),
+        ] {
+            let ops = state.handle_key(key(code), 120);
+            assert!(
+                ops.is_empty(),
+                "inspector panel key {code:?} must not emit ops: {ops:?}"
+            );
+        }
+
+        let inspector_cmd = PaletteCommand::all()
+            .iter()
+            .find(|cmd| cmd.shortcut() == "/inspect")
+            .expect("inspector palette command");
+        let label = inspector_cmd.label().to_lowercase();
+        assert!(
+            !label.contains("kill"),
+            "inspector command must not offer a kill action: {label}"
+        );
+        assert!(
+            !label.contains("repair"),
+            "inspector command must not offer a repair action: {label}"
+        );
+
+        let rendered = buffer_text(&render_to_buffer(&state, 120, 40)).to_lowercase();
+        let offers_kill = rendered
+            .split_whitespace()
+            .any(|token| token.trim_matches(|ch: char| !ch.is_alphanumeric()) == "kill");
+        assert!(
+            !offers_kill,
+            "inspector panel must not offer a kill action:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("--fix"),
+            "inspector panel must not offer a fix flag:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_inspector_degrades_when_provider_unwired() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        run_inspector_command(&mut state);
+        assert!(process_pending_runtime_inspector_op(&mut state, None).await);
+        let txt = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(
+            txt.contains("runtime inspector data unavailable"),
+            "unwired inspector provider must degrade gracefully:\n{txt}"
+        );
+
+        let failing = MockRuntimeInspectorProvider {
+            snapshot: None,
+            failure: Some("provider unavailable".to_owned()),
+        };
+        state.handle_key(key(KeyCode::Esc), 120);
+        assert!(state.dialog.is_none());
+        run_inspector_command(&mut state);
+        assert!(process_pending_runtime_inspector_op(&mut state, Some(&failing)).await);
+        let failed_txt = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(
+            failed_txt.contains("runtime inspector data unavailable"),
+            "failed inspector load must degrade gracefully:\n{failed_txt}"
+        );
+    }
+
+    #[test]
+    fn runtime_inspector_palette_entry_opens_panel() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.handle_key(ctrl('p'), 120);
+        for ch in "Inspect runtime surfaces".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::RuntimeInspector { .. })
+        ));
+        assert_eq!(
+            state.pending_runtime_inspector_op,
+            Some(PendingRuntimeInspectorOp::Load)
+        );
     }
 }

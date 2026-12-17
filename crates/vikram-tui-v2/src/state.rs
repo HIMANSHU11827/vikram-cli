@@ -427,6 +427,10 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Show read-only runtime health checks",
     },
     SlashCommandSpec {
+        name: "/inspect",
+        detail: "Show the unified read-only runtime inspector",
+    },
+    SlashCommandSpec {
         name: "/kill",
         detail: "Kill a background process (/kill <proc-id>)",
     },
@@ -952,9 +956,22 @@ pub enum PendingDoctorOp {
     Load,
 }
 
+/// Queued read-only inspector load executed by `TuiRuntimeInspectorProvider` in the main event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRuntimeInspectorOp {
+    Load,
+}
+
 /// Message shown in the doctor panel when no check results are available yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoctorPanelNote {
+    Loading,
+    Unavailable(String),
+}
+
+/// Message shown in the inspector panel when no runtime snapshot is available yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeInspectorNote {
     Loading,
     Unavailable(String),
 }
@@ -1125,6 +1142,11 @@ pub enum DialogState {
         note: Option<DoctorPanelNote>,
         scroll: usize,
     },
+    RuntimeInspector {
+        entries: Vec<crate::TuiRuntimeInspectorEntry>,
+        note: Option<RuntimeInspectorNote>,
+        scroll: usize,
+    },
     Queue {
         selected: usize,
         mode: QueueDialogMode,
@@ -1156,6 +1178,7 @@ pub enum PaletteCommand {
     ApprovalsList,
     TaskManager,
     DoctorPanel,
+    RuntimeInspector,
     ToggleSidebar,
     ToggleThinking,
     CopyLastResponse,
@@ -1194,6 +1217,7 @@ impl PaletteCommand {
             PaletteCommand::ApprovalsList,
             PaletteCommand::TaskManager,
             PaletteCommand::DoctorPanel,
+            PaletteCommand::RuntimeInspector,
             PaletteCommand::ToggleSidebar,
             PaletteCommand::ToggleThinking,
             PaletteCommand::CopyLastResponse,
@@ -1232,6 +1256,7 @@ impl PaletteCommand {
             Self::ApprovalsList => "List permanent tool approvals",
             Self::TaskManager => "Manage background tasks",
             Self::DoctorPanel => "Check runtime health",
+            Self::RuntimeInspector => "Inspect runtime surfaces",
             Self::ToggleSidebar => "Toggle sidebar",
             Self::ToggleThinking => "Toggle thinking blocks",
             Self::CopyLastResponse => "Copy last response",
@@ -1270,6 +1295,7 @@ impl PaletteCommand {
             Self::ApprovalsList => "/approvals",
             Self::TaskManager => "/tasks",
             Self::DoctorPanel => "/doctor",
+            Self::RuntimeInspector => "/inspect",
             Self::ToggleSidebar => "<leader>b",
             Self::ToggleThinking => "ctrl+o",
             Self::CopyLastResponse => "<leader>y",
@@ -1632,6 +1658,7 @@ pub struct TuiState {
     pub pending_approvals_op: Option<PendingApprovalsOp>,
     pub pending_task_op: Option<PendingTaskOp>,
     pub pending_doctor_op: Option<PendingDoctorOp>,
+    pub pending_runtime_inspector_op: Option<PendingRuntimeInspectorOp>,
     pub pending_memory_query: Option<String>,
     pub pending_bot_save: Option<(crate::TuiBotDraft, Option<String>)>,
     pub pending_bot_delete: Option<String>,
@@ -1752,6 +1779,7 @@ impl TuiState {
             pending_approvals_op: None,
             pending_task_op: None,
             pending_doctor_op: None,
+            pending_runtime_inspector_op: None,
             pending_memory_query: None,
             pending_bot_save: None,
             pending_bot_delete: None,
@@ -4358,6 +4386,28 @@ impl TuiState {
         });
     }
 
+    /// Open the read-only unified runtime inspector; snapshot data is filled in by the event loop.
+    pub fn open_runtime_inspector(&mut self) {
+        self.dialog = Some(DialogState::RuntimeInspector {
+            entries: Vec::new(),
+            note: Some(RuntimeInspectorNote::Loading),
+            scroll: 0,
+        });
+    }
+
+    /// Replace the runtime inspector contents, keeping the panel open.
+    pub fn set_runtime_inspector_panel(
+        &mut self,
+        entries: Vec<crate::TuiRuntimeInspectorEntry>,
+        note: Option<RuntimeInspectorNote>,
+    ) {
+        self.dialog = Some(DialogState::RuntimeInspector {
+            entries,
+            note,
+            scroll: 0,
+        });
+    }
+
     pub fn open_action_palette(
         &mut self,
         title: &str,
@@ -5300,6 +5350,11 @@ impl TuiState {
                 self.pending_doctor_op = Some(PendingDoctorOp::Load);
                 Some(vec![])
             }
+            "/inspect" => {
+                self.open_runtime_inspector();
+                self.pending_runtime_inspector_op = Some(PendingRuntimeInspectorOp::Load);
+                Some(vec![])
+            }
             "/kill" => {
                 let id = arg.trim();
                 if id.is_empty() {
@@ -6060,6 +6115,23 @@ impl TuiState {
             .collect()
     }
 
+    /// Number of rendered rows in the runtime inspector body.
+    ///
+    /// Every surface contributes a header row plus one row per entry, or one
+    /// placeholder row when the surface has no entries.
+    fn runtime_inspector_row_count(entries: &[crate::TuiRuntimeInspectorEntry]) -> usize {
+        crate::TuiRuntimeSurface::all()
+            .iter()
+            .map(|surface| {
+                let count = entries
+                    .iter()
+                    .filter(|entry| entry.surface == *surface)
+                    .count();
+                1 + count.max(1)
+            })
+            .sum()
+    }
+
     fn move_dialog_selection(&mut self, delta: isize) {
         if let Some(DialogState::DiffViewer { lines, scroll, .. }) = self.dialog.as_mut() {
             let max_idx = lines.len().saturating_sub(1);
@@ -6072,6 +6144,18 @@ impl TuiState {
         }
         if let Some(DialogState::DoctorPanel { checks, scroll, .. }) = self.dialog.as_mut() {
             let max_idx = checks.len().saturating_sub(1);
+            if delta >= 0 {
+                *scroll = scroll.saturating_add(delta as usize).min(max_idx);
+            } else {
+                *scroll = scroll.saturating_sub((-delta) as usize);
+            }
+            return;
+        }
+        if let Some(DialogState::RuntimeInspector {
+            entries, scroll, ..
+        }) = self.dialog.as_mut()
+        {
+            let max_idx = Self::runtime_inspector_row_count(entries).saturating_sub(1);
             if delta >= 0 {
                 *scroll = scroll.saturating_add(delta as usize).min(max_idx);
             } else {
@@ -6110,6 +6194,7 @@ impl TuiState {
             | Some(DialogState::HiveChat { .. })
             | Some(DialogState::Queue { .. })
             | Some(DialogState::DoctorPanel { .. })
+            | Some(DialogState::RuntimeInspector { .. })
             | None => 0,
         };
         if len == 0 {
@@ -6136,6 +6221,7 @@ impl TuiState {
             | Some(DialogState::HiveChat { .. })
             | Some(DialogState::Queue { .. })
             | Some(DialogState::DoctorPanel { .. })
+            | Some(DialogState::RuntimeInspector { .. })
             | None => {
                 return;
             }
@@ -6322,6 +6408,11 @@ impl TuiState {
                     PaletteCommand::DoctorPanel => {
                         self.open_doctor_panel();
                         self.pending_doctor_op = Some(PendingDoctorOp::Load);
+                        vec![]
+                    }
+                    PaletteCommand::RuntimeInspector => {
+                        self.open_runtime_inspector();
+                        self.pending_runtime_inspector_op = Some(PendingRuntimeInspectorOp::Load);
                         vec![]
                     }
                     PaletteCommand::ToggleSidebar => {
@@ -6556,6 +6647,7 @@ impl TuiState {
                 vec![]
             }
             DialogState::DoctorPanel { .. } => vec![],
+            DialogState::RuntimeInspector { .. } => vec![],
         }
     }
 }
