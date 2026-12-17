@@ -28,8 +28,8 @@ use vikram_kernel::{
     Submission, TokenUsage, TurnOutcome, now_ms,
 };
 use vikram_loop::{
-    HookDecision, LoopError, LoopHook, PermissionPosture, TurnPolicyConfig, TurnPolicyState,
-    VerifyRunner, policy::VerificationProvenance, turn::SafetyTelemetry,
+    HookDecision, LoopError, LoopHook, PermissionPosture, ReasoningMode, TurnPolicyConfig,
+    TurnPolicyState, VerifyRunner, policy::VerificationProvenance, turn::SafetyTelemetry,
 };
 use vikram_memory::MemoryFabric;
 use vikram_providers::catalog::{
@@ -44,8 +44,8 @@ use vikram_tools::{
 };
 use vikram_tui_v2::{
     TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomCommand, TuiEntityProvider, TuiHiveDraft,
-    TuiHiveInfo, TuiHiveMessage, TuiPermissionPosture, TuiProviderItem, TuiRuntimeInfo,
-    TuiTaskItem, TuiTaskProvider,
+    TuiHiveInfo, TuiHiveMessage, TuiPermissionPosture, TuiProviderItem, TuiReasoningMode,
+    TuiRuntimeInfo, TuiTaskItem, TuiTaskProvider,
 };
 
 use crate::app::VikramOsApp;
@@ -593,37 +593,75 @@ fn permission_switch_fn(app: &VikramOsApp) -> vikram_tui_v2::PermissionSwitchFn 
     })
 }
 
-/// Launches the OpenCode-ditto TUI wired to `VikramOsApp`.
-pub async fn run_tui(app: &VikramOsApp, provider_label: &str, model_label: &str) -> Result<()> {
-    let runtime_info = collect_tui_runtime_info(app).await;
-    let config = TuiConfig {
-        session_id: new_session_id("tui"),
-        workspace_root: app.workspace_root.clone(),
-        model_label: model_label.to_owned(),
-        provider_label: provider_label.to_owned(),
-        theme_name: "default".to_owned(),
-        permission_posture: to_tui_permission(app.permission_posture()),
-        runtime_info,
-    };
-    let task_provider: Arc<dyn TuiTaskProvider> =
-        Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
-    let entity_provider: Arc<dyn TuiEntityProvider> = Arc::new(RegistryEntityProvider::new(app));
-    let permission_switch = permission_switch_fn(app);
-    vikram_tui_v2::run_tui_with_all_services(
-        config,
-        app.sender(),
-        app.bus.clone(),
-        app.belief.clone(),
-        None,
-        Some(permission_switch),
-        Some(task_provider),
-        Some(entity_provider),
-    )
-    .await?;
-    Ok(())
+fn to_tui_reasoning(mode: ReasoningMode) -> TuiReasoningMode {
+    match mode {
+        ReasoningMode::Default => TuiReasoningMode::Default,
+        ReasoningMode::Off => TuiReasoningMode::Off,
+        ReasoningMode::Low => TuiReasoningMode::Low,
+        ReasoningMode::Medium => TuiReasoningMode::Medium,
+        ReasoningMode::High => TuiReasoningMode::High,
+        ReasoningMode::Max => TuiReasoningMode::Max,
+    }
 }
 
-/// Launches the OpenCode-ditto TUI wired to `VikramOsApp` with live `/provider` & `/model` switching.
+fn from_tui_reasoning(mode: TuiReasoningMode) -> ReasoningMode {
+    match mode {
+        TuiReasoningMode::Default => ReasoningMode::Default,
+        TuiReasoningMode::Off => ReasoningMode::Off,
+        TuiReasoningMode::Low => ReasoningMode::Low,
+        TuiReasoningMode::Medium => ReasoningMode::Medium,
+        TuiReasoningMode::High => ReasoningMode::High,
+        TuiReasoningMode::Max => ReasoningMode::Max,
+    }
+}
+
+fn reasoning_switch_fn(app: &VikramOsApp) -> vikram_tui_v2::ReasoningSwitchFn {
+    let home = vikram_home_dir();
+    let shared = Arc::clone(&app.reasoning);
+    let coordinator = app.coordinator.clone();
+    Arc::new(move |mode: TuiReasoningMode| {
+        let mapped = from_tui_reasoning(mode);
+        if let Some(home) = home.as_deref() {
+            settings::persist_thinking(home, mapped)?;
+        }
+        *shared.lock().unwrap_or_else(|e| e.into_inner()) = mapped;
+        if let Some(coordinator) = &coordinator {
+            coordinator.set_reasoning(mapped);
+        }
+        Ok(())
+    })
+}
+
+/// Live `/model` picker backend: resolves the provider entry and queries its `/models` endpoint.
+struct CatalogModelProvider {
+    home: Option<PathBuf>,
+}
+
+impl vikram_tui_v2::TuiModelProvider for CatalogModelProvider {
+    fn models(
+        &self,
+        provider_id: &str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<String>, String>> + Send + '_>> {
+        let home = self.home.clone();
+        let provider_id = provider_id.to_owned();
+        Box::pin(async move {
+            let entry = find_provider(home.as_deref(), &provider_id)?
+                .ok_or_else(|| format!("unknown provider `{provider_id}`"))?;
+            let key = resolve_secret_for_env(home.as_deref(), &entry.api_key_env)
+                .map(|(secret, _)| secret);
+            let mut models = fetch_provider_models(&entry, key.as_deref()).await?;
+            let default = entry.model.trim();
+            if !default.is_empty() && !models.iter().any(|m| m == default) {
+                models.push(default.to_owned());
+                models.sort();
+            }
+            Ok(models)
+        })
+    }
+}
+
+/// Launches the OpenCode-ditto TUI wired to `VikramOsApp` with live `/provider`, `/model`,
+/// and `/connect` switching.
 pub async fn run_tui_swappable(
     app: &VikramOsApp,
     provider_label: &str,
@@ -638,8 +676,10 @@ pub async fn run_tui_swappable(
         provider_label: provider_label.to_owned(),
         theme_name: "default".to_owned(),
         permission_posture: to_tui_permission(app.permission_posture()),
+        reasoning_mode: to_tui_reasoning(app.reasoning_mode()),
         runtime_info,
     };
+    let swappable_for_connect = Arc::clone(&swappable);
     let switch_cb: vikram_tui_v2::ProviderSwitchFn = Arc::new(move |id, model_opt| {
         let home = vikram_home_dir();
         let entry = find_provider(home.as_deref(), id)?
@@ -653,10 +693,36 @@ pub async fn run_tui_swappable(
         swappable.swap(new_prov);
         Ok((new_id, chosen_model))
     });
+    let connect_cb: vikram_tui_v2::ProviderConnectFn = Arc::new(move |id, key| {
+        let home = vikram_home_dir();
+        let entry = find_provider(home.as_deref(), id)?
+            .ok_or_else(|| format!("unknown provider `{id}`"))?;
+        if let Some(h) = home.as_deref()
+            && !entry.api_key_env.trim().is_empty()
+        {
+            set_home_env_secret(h, &entry.api_key_env, key)?;
+        }
+        if entry.model.trim().is_empty() {
+            // Key stored; the TUI opens the model picker next.
+            return Ok((entry.id.clone(), String::new()));
+        }
+        let (new_prov, new_id, chosen_model) =
+            crate::runtime::build_provider_from_entry(home.as_deref(), &entry, None)
+                .map_err(|e| e.to_string())?;
+        if let Some(h) = home.as_deref() {
+            let _ = set_active_provider(h, &entry, Some(&chosen_model));
+        }
+        swappable_for_connect.swap(new_prov);
+        Ok((new_id, chosen_model))
+    });
     let task_provider: Arc<dyn TuiTaskProvider> =
         Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
     let entity_provider: Arc<dyn TuiEntityProvider> = Arc::new(RegistryEntityProvider::new(app));
     let permission_switch = permission_switch_fn(app);
+    let reasoning_switch = reasoning_switch_fn(app);
+    let model_provider: Arc<dyn vikram_tui_v2::TuiModelProvider> = Arc::new(CatalogModelProvider {
+        home: vikram_home_dir(),
+    });
 
     vikram_tui_v2::run_tui_with_all_services(
         config,
@@ -665,8 +731,11 @@ pub async fn run_tui_swappable(
         app.belief.clone(),
         Some(switch_cb),
         Some(permission_switch),
+        Some(reasoning_switch),
         Some(task_provider),
         Some(entity_provider),
+        Some(connect_cb),
+        Some(model_provider),
     )
     .await?;
     Ok(())
@@ -797,6 +866,7 @@ async fn collect_tui_runtime_info(app: &VikramOsApp) -> TuiRuntimeInfo {
                 base_url: p.base_url,
                 model: p.model,
                 key_status,
+                api_key_env: p.api_key_env,
                 custom: p.custom,
             }
         })
@@ -1186,6 +1256,7 @@ pub async fn run_app_prompt_with_options(
     let mut policy = TurnPolicyConfig {
         max_steps: opts.max_steps,
         permissions: app.permission_posture(),
+        reasoning: app.reasoning_mode(),
         ..TurnPolicyConfig::default()
     };
     let telemetry = RunTelemetryCollector::new(&policy);
@@ -1316,6 +1387,7 @@ pub async fn run_prompt_with_format(
     let mut policy = TurnPolicyConfig {
         max_steps,
         permissions: rt.permissions,
+        reasoning: rt.reasoning,
         ..TurnPolicyConfig::default()
     };
     let telemetry = RunTelemetryCollector::new(&policy);
@@ -1436,11 +1508,59 @@ fn expand_chat_custom_command(
     ))
 }
 
+/// Active provider id from `$VIKRAM_HOME` config, used by chat `/model` and `/provider`.
+fn chat_active_provider_id(home: Option<&Path>) -> Option<String> {
+    ProviderEnvConfig::from_env_with_home(home)
+        .active_home_provider
+        .and_then(|p| p.provider_id)
+}
+
+/// Builds, persists, and hot-swaps a provider inside the chat REPL.
+fn chat_switch_provider(
+    home: Option<&Path>,
+    swappable: &vikram_providers::SwappableProvider,
+    id: &str,
+    model: Option<&str>,
+    key: Option<&str>,
+) -> std::result::Result<(String, String), String> {
+    let entry = find_provider(home, id)?.ok_or_else(|| format!("unknown provider `{id}`"))?;
+    if let (Some(h), Some(k)) = (home, key)
+        && !entry.api_key_env.trim().is_empty()
+    {
+        set_home_env_secret(h, &entry.api_key_env, k)?;
+    }
+    let (prov, pid, chosen_model) = crate::runtime::build_provider_from_entry(home, &entry, model)
+        .map_err(|e| e.to_string())?;
+    if let Some(h) = home {
+        let _ = set_active_provider(h, &entry, Some(&chosen_model));
+    }
+    swappable.swap(prov);
+    Ok((pid, chosen_model))
+}
+
+fn chat_provider_key_status(
+    home: Option<&Path>,
+    entry: &vikram_providers::catalog::ProviderEntry,
+) -> &'static str {
+    if !entry.requires_key() {
+        "local"
+    } else if resolve_secret_for_env(home, &entry.api_key_env).is_some() {
+        "set"
+    } else {
+        "missing"
+    }
+}
+
 /// Interactive REPL with live event streaming, mid-turn steering, and `/approve`.
-pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
+pub async fn chat(
+    app: &VikramOsApp,
+    max_steps: u32,
+    swappable: Option<Arc<vikram_providers::SwappableProvider>>,
+) -> Result<()> {
     let policy = TurnPolicyConfig {
         max_steps,
         permissions: app.permission_posture(),
+        reasoning: app.reasoning_mode(),
         ..TurnPolicyConfig::default()
     };
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = Some(std::sync::Arc::new(
@@ -1453,7 +1573,7 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
     let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root);
 
     println!(
-        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model  /provider  /bots  /hives  /status  /help  /quit",
+        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /hives  /status  /help  /quit",
         app.workspace_root.display()
     );
 
@@ -1475,31 +1595,159 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
             "/quit" | "/exit" | "/q" => break,
             "/help" => {
                 println!(
-                    "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model | /provider | /bots | /hives | /status | /quit"
+                    "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model [id] | /provider [id] [model] | /connect [id] | /bots | /hives | /status | /quit"
                 );
                 println!(
-                    "model/provider switch: use `vikram-os provider use <id> --model <model>` (or start TUI for live /provider picker)"
+                    "provider setup: `vikram-os provider list|add|auth|use|models` — or `/connect <id>` here to paste an API key"
                 );
             }
-            "/model" | "/provider" => {
-                let Some(home) = vikram_home_dir() else {
-                    println!("error: cannot determine VIKRAM_HOME directory");
-                    continue;
-                };
-                let provider = match settings::get(&home, "provider_id") {
-                    Ok(Some(v)) => v.as_str().unwrap_or(&v.to_string()).to_string(),
-                    _ => match settings::get(&home, "provider") {
-                        Ok(Some(v)) => v.as_str().unwrap_or(&v.to_string()).to_string(),
-                        _ => "(default)".to_owned(),
-                    },
-                };
-                let model = match settings::get(&home, "model") {
-                    Ok(Some(v)) => v.as_str().unwrap_or(&v.to_string()).to_string(),
-                    _ => "(default)".to_owned(),
-                };
-                println!(
-                    "active provider: {provider}\nactive model: {model}\n(change with: vikram-os provider use <id> --model <model>  |  or start TUI for /provider picker)"
-                );
+            _ if line == "/model"
+                || line.starts_with("/model ")
+                || line == "/provider"
+                || line.starts_with("/provider ")
+                || line == "/connect"
+                || line.starts_with("/connect ") =>
+            {
+                let home = vikram_home_dir();
+                let rest = line
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                let active_id = chat_active_provider_id(home.as_deref());
+                match line.split_whitespace().next().unwrap_or("") {
+                    "/model" => {
+                        if rest.is_empty() {
+                            let pid = active_id
+                                .clone()
+                                .unwrap_or_else(|| "(env/default)".to_owned());
+                            let model = home
+                                .as_deref()
+                                .and_then(|h| settings::get(h, "model").ok().flatten())
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| "(default)".to_owned());
+                            println!(
+                                "active provider: {pid}\nactive model: {model}\n(switch model: /model <id>   ·   list models: vikram-os provider models)"
+                            );
+                        } else if let Some(sw) = swappable.as_deref() {
+                            let pid = match active_id {
+                                Some(pid) => pid,
+                                None => {
+                                    println!(
+                                        "no configured provider — pick one first: /provider <id>"
+                                    );
+                                    continue;
+                                }
+                            };
+                            match chat_switch_provider(home.as_deref(), sw, &pid, Some(rest), None)
+                            {
+                                Ok((pid, model)) => println!("switched: {pid} · {model}"),
+                                Err(err) => println!("error: {err}"),
+                            }
+                        } else {
+                            println!("provider switching unavailable in this session");
+                        }
+                    }
+                    "/provider" => {
+                        if rest.is_empty() {
+                            match effective_providers(home.as_deref()) {
+                                Ok(entries) => {
+                                    println!("providers:");
+                                    for e in entries {
+                                        let mark = if Some(&e.id) == active_id.as_ref() {
+                                            "*"
+                                        } else {
+                                            " "
+                                        };
+                                        println!(
+                                            " {mark} {:<14} [{}] {}",
+                                            e.id,
+                                            chat_provider_key_status(home.as_deref(), &e),
+                                            if e.model.is_empty() { "-" } else { &e.model }
+                                        );
+                                    }
+                                    println!("(* = active · switch: /provider <id> [model])");
+                                }
+                                Err(err) => println!("error: {err}"),
+                            }
+                        } else {
+                            let mut parts = rest.split_whitespace();
+                            let id = parts.next().unwrap_or("");
+                            let model = parts.next();
+                            if id.is_empty() {
+                                println!("usage: /provider <id> [model]");
+                                continue;
+                            }
+                            let Some(sw) = swappable.as_deref() else {
+                                println!("provider switching unavailable in this session");
+                                continue;
+                            };
+                            match chat_switch_provider(home.as_deref(), sw, id, model, None) {
+                                Ok((pid, model)) => println!("switched: {pid} · {model}"),
+                                Err(err) => println!("error: {err}"),
+                            }
+                        }
+                    }
+                    _ => {
+                        // /connect
+                        if rest.is_empty() {
+                            match effective_providers(home.as_deref()) {
+                                Ok(entries) => {
+                                    println!("connect a provider (paste key when asked):");
+                                    for e in entries {
+                                        let status = chat_provider_key_status(home.as_deref(), &e);
+                                        println!("  {:<14} [{}] {}", e.id, status, e.name);
+                                    }
+                                    println!("usage: /connect <id>");
+                                }
+                                Err(err) => println!("error: {err}"),
+                            }
+                        } else {
+                            let id = rest.split_whitespace().next().unwrap_or("");
+                            let entry = match find_provider(home.as_deref(), id) {
+                                Ok(Some(e)) => e,
+                                Ok(None) => {
+                                    println!("unknown provider `{id}` — see /connect for the list");
+                                    continue;
+                                }
+                                Err(err) => {
+                                    println!("error: {err}");
+                                    continue;
+                                }
+                            };
+                            let needs_key = entry.requires_key()
+                                && resolve_secret_for_env(home.as_deref(), &entry.api_key_env)
+                                    .is_none();
+                            let key = if needs_key {
+                                print!("API key for {} ({}): ", entry.name, entry.api_key_env);
+                                use std::io::Write;
+                                let _ = std::io::stdout().flush();
+                                match lines.next_line().await? {
+                                    Some(k) if !k.trim().is_empty() => Some(k.trim().to_owned()),
+                                    _ => {
+                                        println!("no key given — nothing changed");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let Some(sw) = swappable.as_deref() else {
+                                println!("provider switching unavailable in this session");
+                                continue;
+                            };
+                            match chat_switch_provider(
+                                home.as_deref(),
+                                sw,
+                                id,
+                                None,
+                                key.as_deref(),
+                            ) {
+                                Ok((pid, model)) => println!("connected: {pid} · {model}"),
+                                Err(err) => println!("error: {err}"),
+                            }
+                        }
+                    }
+                }
             }
             "/bots" | "/bot" | "/agents" | "/agent" => match app.bots.list_bots().await {
                 Ok(bots) if bots.is_empty() => println!("No saved specialist bots."),

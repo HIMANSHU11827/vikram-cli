@@ -24,8 +24,8 @@ pub use render::SidebarHitTarget;
 pub use spinner::{CLAUDE_SPINNER_FRAMES, CLAUDE_SPINNER_INTERVAL_MS, ClaudeSpinner};
 pub use state::{
     AgentMode, LiveViewportFrame, LiveViewportKind, PendingApprovalsOp, PendingTaskOp, Route,
-    TabSnapshot, TextSelection, TuiCheckpointItem, TuiPermissionPosture, TuiState, TuiTaskItem,
-    WorkspaceEntity,
+    TabSnapshot, TextSelection, TuiCheckpointItem, TuiPermissionPosture, TuiReasoningMode,
+    TuiState, TuiTaskItem, WorkspaceEntity,
 };
 pub use theme::{ThemeName, ThemePalette};
 pub use viewport_gfx::{ViewportGraphics, ViewportSlot};
@@ -170,6 +170,7 @@ pub struct TuiProviderItem {
     pub base_url: String,
     pub model: String,
     pub key_status: String,
+    pub api_key_env: String,
     pub custom: bool,
 }
 
@@ -206,6 +207,25 @@ pub type ProviderSwitchFn =
 /// Callback invoked when the user changes the permission posture inside the TUI (`/permissions`).
 pub type PermissionSwitchFn =
     Arc<dyn Fn(TuiPermissionPosture) -> std::result::Result<(), String> + Send + Sync>;
+
+/// Callback invoked when the user connects a provider and supplies its API key (`/connect`).
+///
+/// Receives `(provider_id, api_key)` and returns `(provider_id, model_label)` on success,
+/// mirroring [`ProviderSwitchFn`].
+pub type ProviderConnectFn =
+    Arc<dyn Fn(&str, &str) -> std::result::Result<(String, String), String> + Send + Sync>;
+
+/// Read-only provider of live model ID lists for the `/model` picker.
+pub trait TuiModelProvider: Send + Sync {
+    fn models(
+        &self,
+        provider_id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>>;
+}
+
+/// Callback invoked when the user changes thinking / reasoning effort inside the TUI (`/thinking`).
+pub type ReasoningSwitchFn =
+    Arc<dyn Fn(TuiReasoningMode) -> std::result::Result<(), String> + Send + Sync>;
 
 /// Draft payload for creating or updating a specialist bot from the TUI palette.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -280,6 +300,7 @@ pub struct TuiConfig {
     pub provider_label: String,
     pub theme_name: String,
     pub permission_posture: TuiPermissionPosture,
+    pub reasoning_mode: TuiReasoningMode,
     pub runtime_info: TuiRuntimeInfo,
 }
 
@@ -369,7 +390,10 @@ pub async fn run_tui_with_services(
         belief,
         on_provider_switch,
         None,
+        None,
         task_provider,
+        None,
+        None,
         None,
     )
     .await
@@ -384,8 +408,11 @@ pub async fn run_tui_with_all_services(
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
     on_permission_switch: Option<PermissionSwitchFn>,
+    on_reasoning_switch: Option<ReasoningSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
+    on_provider_connect: Option<ProviderConnectFn>,
+    model_provider: Option<Arc<dyn TuiModelProvider>>,
 ) -> Result<(), TuiError> {
     run_tui_with_full_services(
         config,
@@ -394,9 +421,12 @@ pub async fn run_tui_with_all_services(
         belief,
         on_provider_switch,
         on_permission_switch,
+        on_reasoning_switch,
         task_provider,
         entity_provider,
         None,
+        on_provider_connect,
+        model_provider,
     )
     .await
 }
@@ -412,9 +442,12 @@ pub async fn run_tui_with_full_services(
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
     on_permission_switch: Option<PermissionSwitchFn>,
+    on_reasoning_switch: Option<ReasoningSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
+    on_provider_connect: Option<ProviderConnectFn>,
+    model_provider: Option<Arc<dyn TuiModelProvider>>,
 ) -> Result<(), TuiError> {
     run_tui_with_runtime_inspector_services(
         config,
@@ -423,10 +456,13 @@ pub async fn run_tui_with_full_services(
         belief,
         on_provider_switch,
         on_permission_switch,
+        on_reasoning_switch,
         task_provider,
         entity_provider,
         doctor_provider,
         None,
+        on_provider_connect,
+        model_provider,
     )
     .await
 }
@@ -443,10 +479,13 @@ pub async fn run_tui_with_runtime_inspector_services(
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
     on_permission_switch: Option<PermissionSwitchFn>,
+    on_reasoning_switch: Option<ReasoningSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
     inspector_provider: Option<Arc<dyn TuiRuntimeInspectorProvider>>,
+    on_provider_connect: Option<ProviderConnectFn>,
+    model_provider: Option<Arc<dyn TuiModelProvider>>,
 ) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter()?;
     // Probe Sixel/Kitty/iTerm2 capabilities AFTER entering raw mode and BEFORE creating EventStream.
@@ -463,10 +502,13 @@ pub async fn run_tui_with_runtime_inspector_services(
         belief,
         on_provider_switch,
         on_permission_switch,
+        on_reasoning_switch,
         task_provider,
         entity_provider,
         doctor_provider,
         inspector_provider,
+        on_provider_connect,
+        model_provider,
         probed_gfx,
     )
     .await
@@ -481,10 +523,13 @@ async fn run_tui_loop(
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
     on_permission_switch: Option<PermissionSwitchFn>,
+    on_reasoning_switch: Option<ReasoningSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
     inspector_provider: Option<Arc<dyn TuiRuntimeInspectorProvider>>,
+    on_provider_connect: Option<ProviderConnectFn>,
+    model_provider: Option<Arc<dyn TuiModelProvider>>,
     probed_gfx: viewport_gfx::ViewportGraphics,
 ) -> Result<(), TuiError> {
     let mut state = TuiState::new(config.clone());
@@ -701,12 +746,34 @@ async fn run_tui_loop(
                     state.apply_provider_switch_result(outcome);
                     dirty = true;
                 }
+                if let Some((pid, key)) = state.pending_provider_connect.take() {
+                    let outcome = match &on_provider_connect {
+                        Some(cb) => cb(&pid, &key),
+                        None => Err("provider connect not wired in this session".to_owned()),
+                    };
+                    state.apply_provider_connect_result(outcome);
+                    dirty = true;
+                }
+                if let Some(pid) = state.pending_model_fetch.take()
+                    && process_pending_model_fetch(&mut state, model_provider.as_deref(), &pid)
+                        .await
+                {
+                    dirty = true;
+                }
                 if let Some(posture) = state.pending_permission_switch.take() {
                     let outcome = match &on_permission_switch {
                         Some(cb) => cb(posture),
                         None => Err("permission switching not wired in this session".to_owned()),
                     };
                     state.apply_permission_switch_result(posture, outcome);
+                    dirty = true;
+                }
+                if let Some(mode) = state.pending_reasoning_switch.take() {
+                    let outcome = match &on_reasoning_switch {
+                        Some(cb) => cb(mode),
+                        None => Err("thinking switching not wired in this session".to_owned()),
+                    };
+                    state.apply_reasoning_switch_result(mode, outcome);
                     dirty = true;
                 }
                 if process_pending_entity_ops(&mut state, entity_provider.as_deref()).await {
@@ -1227,6 +1294,20 @@ pub(crate) async fn process_pending_task_op(
         }
     }
 
+    true
+}
+
+pub(crate) async fn process_pending_model_fetch(
+    state: &mut TuiState,
+    model_provider: Option<&dyn TuiModelProvider>,
+    provider_id: &str,
+) -> bool {
+    let Some(provider) = model_provider else {
+        state.apply_model_fetch_result(Err("model list unavailable".to_owned()));
+        return true;
+    };
+    let result = provider.models(provider_id).await;
+    state.apply_model_fetch_result(result);
     true
 }
 
@@ -2301,6 +2382,7 @@ mod tests {
             provider_label: "anthropic".into(),
             theme_name: "opencode-v2-dark".into(),
             permission_posture: TuiPermissionPosture::AcceptEdits,
+            reasoning_mode: TuiReasoningMode::Default,
             runtime_info: TuiRuntimeInfo::default(),
         }
     }
@@ -3382,6 +3464,7 @@ mod tests {
             base_url: "https://integrate.api.nvidia.com/v1".into(),
             model: "nvidia/nemotron-3.5-super-vl-120b-a12b".into(),
             key_status: "set".into(),
+            api_key_env: "NVIDIA_API_KEY".into(),
             custom: false,
         }];
         cfg.runtime_info.recent_sessions = vec![vikram_kernel::SessionSummary {
@@ -3470,6 +3553,128 @@ mod tests {
         assert!(vp_txt.contains("Live Browser"), "vp_txt:\n{vp_txt}");
         assert!(vp_txt.contains('▀'), "half-block frame missing:\n{vp_txt}");
         assert!(vp_txt.contains('┼'), "cursor crosshair missing:\n{vp_txt}");
+    }
+
+    #[test]
+    fn model_picker_connect_flow_and_provider_arg_switch_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.providers = vec![
+            TuiProviderItem {
+                id: "nvidia".into(),
+                name: "NVIDIA NIM".into(),
+                kind: "openai".into(),
+                base_url: "https://integrate.api.nvidia.com/v1".into(),
+                model: "nvidia/test-model".into(),
+                key_status: "set".into(),
+                api_key_env: "NVIDIA_API_KEY".into(),
+                custom: false,
+            },
+            TuiProviderItem {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                kind: "openai".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o".into(),
+                key_status: "missing".into(),
+                api_key_env: "OPENAI_API_KEY".into(),
+                custom: false,
+            },
+            TuiProviderItem {
+                id: "ollama".into(),
+                name: "Ollama".into(),
+                kind: "openai".into(),
+                base_url: "http://localhost:11434/v1".into(),
+                model: String::new(),
+                key_status: "local".into(),
+                api_key_env: String::new(),
+                custom: false,
+            },
+        ];
+        let mut state = TuiState::new(cfg);
+        let provider_label = state.provider_label.clone();
+
+        // `/model` opens the ModelPicker and queues a live fetch for the active provider.
+        for ch in "/model".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ModelPicker { .. })
+        ));
+        assert_eq!(
+            state.pending_model_fetch.as_deref(),
+            Some(provider_label.as_str())
+        );
+
+        // Fetched models fill the picker; Enter switches provider+model.
+        state.apply_model_fetch_result(Ok(vec!["alpha".into(), "beta".into()]));
+        assert_eq!(state.filtered_models(), vec!["alpha", "beta"]);
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(
+            state.pending_provider_switch,
+            Some((provider_label.clone(), Some("alpha".into())))
+        );
+
+        // `/connect` opens the connect-mode picker; a missing-key provider asks for a key.
+        for ch in "/connect".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ProviderPicker { connect: true, .. })
+        ));
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ApiKeyInput { .. })
+        ));
+        for ch in "sk-test-123".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(
+            state.pending_provider_connect,
+            Some(("openai".into(), "sk-test-123".into()))
+        );
+
+        // Esc on the key prompt returns to the connect picker.
+        for ch in "/connect".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+        state.handle_key(key(KeyCode::Esc), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ProviderPicker { connect: true, .. })
+        ));
+
+        // A provider with no default model opens the model picker instead of failing.
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ModelPicker { .. })
+        ));
+        assert_eq!(state.pending_model_fetch.as_deref(), Some("ollama"));
+
+        // `/provider ollama` arg path does the same.
+        state.dialog = None;
+        state.pending_model_fetch = None;
+        for ch in "/provider ollama".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ModelPicker { .. })
+        ));
+        assert_eq!(state.pending_model_fetch.as_deref(), Some("ollama"));
     }
 
     #[test]
@@ -5698,6 +5903,32 @@ mod tests {
                 .iter()
                 .any(|t| t.message == "Permissions: Auto")
         );
+
+        // `/thinking` opens the reasoning picker; selecting Off queues a switch.
+        type_cmd(&mut state, "/thinking");
+        let rendered = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(rendered.contains("Select Thinking / Effort"), "{rendered}");
+        assert!(rendered.contains("Turn model thinking off"), "{rendered}");
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ReasoningPicker { selected: 0 })
+        ));
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(state.pending_reasoning_switch, Some(TuiReasoningMode::Off));
+        let mode = state.pending_reasoning_switch.take().unwrap();
+        state.apply_reasoning_switch_result(mode, Ok(()));
+        assert_eq!(state.reasoning_mode, TuiReasoningMode::Off);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Thinking: Off")
+        );
+        type_cmd(&mut state, "/thinking high");
+        assert_eq!(state.pending_reasoning_switch, Some(TuiReasoningMode::High));
+        state.pending_reasoning_switch = None;
 
         // `/autocompact` opens action palette and Enter emits SetAutoCompact.
         type_cmd(&mut state, "/autocompact");

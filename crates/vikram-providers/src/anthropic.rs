@@ -13,8 +13,8 @@ use std::fmt;
 use tokio_util::sync::CancellationToken;
 use vikram_kernel::TokenUsage;
 use vikram_loop::{
-    ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream, Role,
-    StopReason, ToolCall,
+    ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream,
+    ReasoningMode, Role, StopReason, ToolCall,
 };
 
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -193,6 +193,7 @@ impl AnthropicProvider {
             "stream": true,
             "messages": json_messages,
         });
+        apply_reasoning(&mut payload, req.reasoning);
 
         if !system_blocks.is_empty() {
             payload["system"] = Value::Array(system_blocks);
@@ -231,6 +232,36 @@ impl AnthropicProvider {
         }
 
         (payload, codec)
+    }
+}
+
+fn apply_reasoning(payload: &mut Value, reasoning: ReasoningMode) {
+    match reasoning {
+        ReasoningMode::Default => {}
+        ReasoningMode::Off => {
+            payload["thinking"] = json!({ "type": "disabled" });
+        }
+        ReasoningMode::Low | ReasoningMode::Medium | ReasoningMode::High | ReasoningMode::Max => {
+            let max_tokens = payload
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(4096)
+                .max(1);
+            if max_tokens > 1024 {
+                let percent = match reasoning {
+                    ReasoningMode::Low => 25,
+                    ReasoningMode::Medium => 50,
+                    ReasoningMode::High => 75,
+                    ReasoningMode::Max => 95,
+                    ReasoningMode::Default | ReasoningMode::Off => unreachable!(),
+                };
+                let budget = ((max_tokens * percent / 100) as u64).clamp(1024, max_tokens - 1);
+                payload["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+        }
     }
 }
 
@@ -781,5 +812,36 @@ mod tests {
                 arguments: json!({ "cmd": "true" }),
             }
         }
+    }
+
+    #[test]
+    fn reasoning_mode_maps_to_anthropic_thinking() {
+        let mut req = CompletionRequest {
+            session_id: "ses-reasoning".into(),
+            prefix: vec![ChatMessage::system("system")],
+            transcript: vec![ChatMessage::user("hello")],
+            volatile_suffix: vec![],
+            tools: vec![],
+            max_output_tokens: 4096,
+            reasoning: ReasoningMode::Default,
+        };
+        let provider = AnthropicProvider::new(AnthropicConfig::new(
+            "sk-ant-test",
+            "https://api.anthropic.com",
+            "claude-sonnet-4-20250514",
+        ));
+
+        req.reasoning = ReasoningMode::Default;
+        let default_payload = provider.build_payload(&req);
+        assert!(default_payload.get("thinking").is_none());
+
+        req.reasoning = ReasoningMode::High;
+        let high_payload = provider.build_payload(&req);
+        assert_eq!(high_payload["thinking"]["type"], json!("enabled"));
+        assert_eq!(high_payload["thinking"]["budget_tokens"], json!(3072));
+
+        req.reasoning = ReasoningMode::Off;
+        let off_payload = provider.build_payload(&req);
+        assert_eq!(off_payload["thinking"]["type"], json!("disabled"));
     }
 }

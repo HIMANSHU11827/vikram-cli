@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
 use vikram_loop::{
     ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
-    Provider, SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner,
+    Provider, ReasoningMode, SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner,
 };
 use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
 use vikram_providers::{
@@ -69,6 +69,8 @@ pub struct RuntimeOptions {
     pub allow_code_mode: bool,
     /// Permission posture for turns built on this runtime. Independent of confinement.
     pub permissions: PermissionPosture,
+    /// Thinking / reasoning effort for turns built on this runtime.
+    pub reasoning: ReasoningMode,
     /// Optional explicit `$VIKRAM_HOME` override (`None` = resolve from env / `~/.vikram`).
     pub vikram_home: Option<PathBuf>,
 }
@@ -82,6 +84,7 @@ impl RuntimeOptions {
             sandbox: SandboxProfile::default(),
             allow_code_mode: false,
             permissions: PermissionPosture::default(),
+            reasoning: ReasoningMode::default(),
             vikram_home: None,
         }
     }
@@ -151,6 +154,7 @@ pub struct AppRuntime {
     pub sandbox: SandboxProfile,
     pub allow_code_mode: bool,
     pub permissions: PermissionPosture,
+    pub reasoning: ReasoningMode,
 }
 
 impl AppRuntime {
@@ -186,6 +190,7 @@ impl AppRuntime {
             sandbox: opts.sandbox,
             allow_code_mode: opts.allow_code_mode,
             permissions: opts.permissions,
+            reasoning: opts.reasoning,
         })
     }
 

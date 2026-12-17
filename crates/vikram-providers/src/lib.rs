@@ -494,6 +494,7 @@ mod tests {
                 },
             ],
             max_output_tokens: 1024,
+            reasoning: vikram_loop::ReasoningMode::default(),
         }
     }
 
@@ -1508,6 +1509,7 @@ mod tests {
                 },
             ],
             max_output_tokens: 512,
+            reasoning: vikram_loop::ReasoningMode::default(),
         };
 
         let mut stream = provider
@@ -1617,6 +1619,7 @@ mod tests {
                 },
             ],
             max_output_tokens: 512,
+            reasoning: vikram_loop::ReasoningMode::default(),
         };
 
         let mut stream = provider
@@ -1684,6 +1687,7 @@ mod tests {
             volatile_suffix: Vec::new(),
             tools: Vec::new(),
             max_output_tokens: 256,
+            reasoning: vikram_loop::ReasoningMode::default(),
         };
 
         let openai = OpenAiProvider::new(OpenAiConfig::new(

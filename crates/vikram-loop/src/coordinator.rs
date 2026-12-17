@@ -7,7 +7,7 @@ use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook, TurnPolicyConfig, VerifyRunner};
-use crate::provider::{ChatMessage, Provider};
+use crate::provider::{ChatMessage, Provider, ReasoningMode};
 use crate::tool::{SessionApprovals, ToolRegistry};
 use crate::turn::{TurnContext, run_turn_with_approvals};
 use std::collections::HashMap;
@@ -92,6 +92,7 @@ pub struct SessionCoordinator {
     auto_compact_tokens: Arc<AtomicUsize>,
     default_auto_compact_tokens: usize,
     permissions: Arc<StdMutex<PermissionPosture>>,
+    reasoning: Arc<StdMutex<ReasoningMode>>,
     pending_questions: Option<Arc<PendingQuestionRegistry>>,
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
 }
@@ -114,6 +115,7 @@ impl SessionCoordinator {
         let default_auto_compact_tokens = config.policy.proactive_compact_tokens.unwrap_or(0);
         let auto_compact_tokens = Arc::new(AtomicUsize::new(default_auto_compact_tokens));
         let permissions = Arc::new(StdMutex::new(config.policy.permissions));
+        let reasoning = Arc::new(StdMutex::new(config.policy.reasoning));
         Self {
             store,
             bus,
@@ -129,6 +131,7 @@ impl SessionCoordinator {
             auto_compact_tokens,
             default_auto_compact_tokens,
             permissions,
+            reasoning,
             pending_questions: None,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -141,6 +144,15 @@ impl SessionCoordinator {
     /// Changes the permission posture used by subsequent turns in every active session.
     pub fn set_permissions(&self, permissions: PermissionPosture) {
         *self.permissions.lock().unwrap_or_else(|e| e.into_inner()) = permissions;
+    }
+
+    pub fn reasoning(&self) -> ReasoningMode {
+        *self.reasoning.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Changes the thinking / reasoning mode used by subsequent turns in every active session.
+    pub fn set_reasoning(&self, reasoning: ReasoningMode) {
+        *self.reasoning.lock().unwrap_or_else(|e| e.into_inner()) = reasoning;
     }
 
     pub fn with_question_registry(mut self, q: Arc<PendingQuestionRegistry>) -> Self {
@@ -566,6 +578,7 @@ impl SessionCoordinator {
             config: self.config.clone(),
             auto_compact_tokens: Arc::clone(&self.auto_compact_tokens),
             permissions: Arc::clone(&self.permissions),
+            reasoning: Arc::clone(&self.reasoning),
         };
 
         let join = tokio::spawn(run_session_actor(actor_ctx));
@@ -602,6 +615,7 @@ struct SessionActorCtx {
     config: CoordinatorConfig,
     auto_compact_tokens: Arc<AtomicUsize>,
     permissions: Arc<StdMutex<PermissionPosture>>,
+    reasoning: Arc<StdMutex<ReasoningMode>>,
 }
 
 async fn run_session_actor(mut ctx: SessionActorCtx) {
@@ -803,6 +817,7 @@ async fn run_user_prompt(
 
     let mut turn_policy = ctx.config.policy.clone();
     turn_policy.permissions = *ctx.permissions.lock().unwrap_or_else(|e| e.into_inner());
+    turn_policy.reasoning = *ctx.reasoning.lock().unwrap_or_else(|e| e.into_inner());
     let turn_res = run_turn_with_approvals(
         TurnContext {
             session_id: ctx.session_id.clone(),

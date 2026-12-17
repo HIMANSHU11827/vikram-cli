@@ -370,6 +370,7 @@ async fn test_1_streaming_tool_execution_overlap_and_mutating_serialization() {
         lease: &lease,
         approvals: None,
         permissions: vikram_loop::PermissionPosture::Bypass, // mechanics test: posture must not gate
+        reasoning: Default::default(),
         hooks: &[],
         cancel: &cancel,
         deadline: None,
@@ -3559,6 +3560,7 @@ async fn test_malformed_tool_call_rejection_preserves_sibling_calls_and_round() 
         lease: &lease,
         approvals: None,
         permissions: vikram_loop::PermissionPosture::Bypass,
+        reasoning: Default::default(),
         hooks: &[],
         cancel: &cancel,
         deadline: None,

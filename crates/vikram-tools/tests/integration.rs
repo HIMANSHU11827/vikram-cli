@@ -1150,6 +1150,7 @@ async fn wasm_plugin_host_invoked_as_loop_hook() {
         volatile_suffix: Vec::new(),
         tools: Vec::new(),
         max_output_tokens: 1024,
+        reasoning: Default::default(),
     };
     let pre_req = loop_hook.on_pre_request("s1", 1, &mut req).await.unwrap();
     assert_eq!(

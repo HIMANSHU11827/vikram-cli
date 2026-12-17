@@ -355,6 +355,7 @@ pub async fn run_turn_with_approvals(
             lease: &ctx.lease,
             approvals: Some(&approvals),
             permissions: ctx.config.permissions,
+            reasoning: ctx.config.reasoning,
             hooks: &ctx.config.hooks,
             cancel: &ctx.cancel,
             deadline: Some(deadline),

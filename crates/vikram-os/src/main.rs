@@ -655,8 +655,16 @@ async fn main() {
     if runs_agent {
         vikram_os::settings::announce_default_permissions(&permissions_resolution);
     }
+    let thinking = match home.as_deref() {
+        Some(home) => match vikram_os::settings::configured_thinking(home) {
+            Ok(mode) => mode,
+            Err(err) => exit_with(vikram_os::OsError::Config(err)),
+        },
+        None => vikram_loop::ReasoningMode::default(),
+    };
     let base_policy = TurnPolicyConfig {
         permissions,
+        reasoning: thinking,
         ..TurnPolicyConfig::default()
     };
     let requested_profile = match parse_sandbox_profile(&cli.sandbox) {
@@ -667,7 +675,7 @@ async fn main() {
         Ok(profile) => profile,
         Err(err) => exit_with(err),
     };
-    if confinement == ConfinementMode::None {
+    if runs_agent && confinement == ConfinementMode::None {
         eprintln!(
             "warning: confinement disabled — commands run with full host authority and can \
              reach the network and the rest of $HOME"
@@ -813,10 +821,11 @@ async fn main() {
                 Ok(v) => v,
                 Err(err) => exit_with(err),
             };
+            let swappable = std::sync::Arc::new(vikram_providers::SwappableProvider::new(provider));
             let app = match VikramOsApp::open_with_options(
                 &cli.workspace,
                 &data_dir,
-                provider,
+                std::sync::Arc::clone(&swappable) as std::sync::Arc<dyn vikram_loop::Provider>,
                 sandbox,
                 cli.allow_code_mode,
                 base_policy.clone(),
@@ -827,7 +836,7 @@ async fn main() {
                 Ok(app) => app,
                 Err(err) => exit_with(err),
             };
-            let res = commands::chat(&app, max_steps).await;
+            let res = commands::chat(&app, max_steps, Some(swappable)).await;
             app.shutdown().await;
             if let Err(err) = res {
                 exit_with(err);
@@ -1011,15 +1020,8 @@ async fn main() {
         Command::Setup => {
             let mut stdin = std::io::stdin().lock();
             let mut stdout = std::io::stdout().lock();
-            if let Err(err) = vikram_os::settings::onboard(
+            if let Err(err) = vikram_os::settings::setup_menu(
                 cli.confinement.as_deref(),
-                home.as_deref(),
-                &mut stdin,
-                &mut stdout,
-            ) {
-                exit_with(vikram_os::OsError::Config(err));
-            }
-            if let Err(err) = vikram_os::settings::onboard_permissions(
                 cli.permissions.as_deref(),
                 home.as_deref(),
                 &mut stdin,

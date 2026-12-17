@@ -194,6 +194,80 @@ impl Stream for ProviderStreamHandle {
     }
 }
 
+/// Thinking / reasoning effort choice sent to the provider.
+///
+/// Mirrors OpenCode's per-model reasoning variants: a provider default, an explicit
+/// thinking-off switch, and effort levels. Provider adapters translate this value into
+/// that provider's wire fields; the loop only carries the operator's choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningMode {
+    #[default]
+    Default,
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl ReasoningMode {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Model default",
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let folded: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+            .collect();
+        match folded
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str()
+        {
+            "default" | "auto" | "model default" => Some(Self::Default),
+            "off" | "none" | "disabled" | "false" => Some(Self::Off),
+            "on" | "enabled" | "true" => Some(Self::Medium),
+            "low" | "minimal" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" | "maximum" | "xhigh" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionRequest {
     pub session_id: String,
@@ -202,6 +276,8 @@ pub struct CompletionRequest {
     pub volatile_suffix: Vec<ChatMessage>,
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: u32,
+    #[serde(default)]
+    pub reasoning: ReasoningMode,
 }
 
 #[async_trait]

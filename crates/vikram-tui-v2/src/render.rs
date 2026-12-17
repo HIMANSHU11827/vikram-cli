@@ -6,7 +6,7 @@ use crate::state::{
     AgentMode, AutocompleteKind, BotManagerMode, DialogState, HiveManagerMode,
     InlinePermissionState, LiveViewportFrame, QueueDialogMode, Route, SCANNER_CELLS,
     SessionTabState, TabUnread, TextSelection, ToolRowStatus, TranscriptRow, TuiPermissionPosture,
-    TuiState, WorkspaceEntity, compute_tab_bar_layout,
+    TuiReasoningMode, TuiState, WorkspaceEntity, compute_tab_bar_layout,
 };
 use crate::theme::{ThemeName, ThemePalette, dim_color, rgb_tint};
 use crate::viewport_gfx::ViewportSlot;
@@ -3761,7 +3761,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.belief_version,
         state.belief_snapshot.active_sessions.len()
     );
-    let hints_text = "ctrl+o thinking  shift+tab mode  ctrl+t new tab  ctrl+p commands ";
+    let hints_text = "ctrl+o hide thinking  shift+tab mode  ctrl+t new tab  ctrl+p commands ";
     let right_text = format!("{belief_text}  {hints_text}");
 
     let left_w: usize = left_spans.iter().map(|s| s.content.width()).sum();
@@ -4095,6 +4095,7 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
         DialogState::ThemePicker { .. } => ("Select Theme".to_owned(), false),
         DialogState::AgentPicker { .. } => ("Select Agent Mode".to_owned(), false),
         DialogState::PermissionPicker { .. } => ("Select Permission Posture".to_owned(), false),
+        DialogState::ReasoningPicker { .. } => ("Select Thinking / Effort".to_owned(), false),
         DialogState::SessionPicker { query, .. } => {
             let label = match &state.active_entity {
                 WorkspaceEntity::Bot { id } => format!("Bot Sessions · {id}"),
@@ -4107,12 +4108,27 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                 (query.clone(), true)
             }
         }
-        DialogState::ProviderPicker { query, .. } => {
+        DialogState::ProviderPicker { query, connect, .. } => {
+            let title = if *connect {
+                "Connect Provider"
+            } else {
+                "Switch Provider"
+            };
             if query.is_empty() {
-                ("Switch Provider / Model".to_owned(), false)
+                (title.to_owned(), false)
             } else {
                 (query.clone(), true)
             }
+        }
+        DialogState::ModelPicker { query, .. } => {
+            if query.is_empty() {
+                ("Select Model".to_owned(), false)
+            } else {
+                (query.clone(), true)
+            }
+        }
+        DialogState::ApiKeyInput { provider_name, .. } => {
+            (format!("Connect {provider_name}"), false)
         }
         DialogState::DiffViewer { title, .. } => {
             let label = if title.trim().is_empty() {
@@ -4550,6 +4566,24 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                 ));
             }
         }
+        DialogState::ReasoningPicker { selected } => {
+            let offset = (*selected + 1).saturating_sub(list_cap);
+            for (idx, &mode) in TuiReasoningMode::ALL
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(list_cap)
+            {
+                lines.push(dialog_select_row(
+                    mode.label(),
+                    mode.description(),
+                    idx == *selected,
+                    mode == state.reasoning_mode,
+                    max_w,
+                    theme,
+                ));
+            }
+        }
         DialogState::SessionPicker { selected, .. } => {
             let sessions = state.filtered_sessions();
             let has_new = state.session_picker_has_new_option();
@@ -4606,6 +4640,59 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                         theme,
                     ));
                 }
+            }
+        }
+        DialogState::ModelPicker { selected, note, .. } => {
+            let models = state.filtered_models();
+            if let Some(note) = note {
+                lines.push(Line::from(Span::styled(
+                    format!("  {note}"),
+                    Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                )));
+            } else if models.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  No matching models found.",
+                    Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                )));
+            } else {
+                let offset = (*selected + 1).saturating_sub(list_cap);
+                for (idx, m) in models.iter().enumerate().skip(offset).take(list_cap) {
+                    lines.push(dialog_select_row(
+                        m,
+                        "",
+                        idx == *selected,
+                        m.eq_ignore_ascii_case(&state.model_label),
+                        max_w,
+                        theme,
+                    ));
+                }
+            }
+        }
+        DialogState::ApiKeyInput {
+            env_name,
+            input,
+            error,
+            ..
+        } => {
+            lines.push(Line::from(Span::styled(
+                format!("  API key for {env_name}:"),
+                Style::default().fg(theme.text).bg(theme.bg_panel),
+            )));
+            let masked = "•".repeat(input.chars().count());
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default().bg(theme.bg_panel)),
+                Span::styled(masked, Style::default().fg(theme.text).bg(theme.bg_panel)),
+                Span::styled("▌", Style::default().fg(theme.accent).bg(theme.bg_panel)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "  Stored in $VIKRAM_HOME/.env (0600) — never committed.",
+                Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+            )));
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(
+                    format!("  {err}"),
+                    Style::default().fg(theme.error).bg(theme.bg_panel),
+                )));
             }
         }
         DialogState::DiffViewer {

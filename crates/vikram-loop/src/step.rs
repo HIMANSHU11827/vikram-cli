@@ -6,7 +6,7 @@ use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::{
-    ChatMessage, Provider, ProviderEvent, ProviderStreamHandle, StopReason, ToolCall,
+    ChatMessage, Provider, ProviderEvent, ProviderStreamHandle, ReasoningMode, StopReason, ToolCall,
 };
 use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
 use crate::tool::{SessionApprovals, ToolOutput, ToolRegistry};
@@ -50,6 +50,8 @@ pub struct StepParams<'a> {
     pub approvals: Option<&'a SessionApprovals>,
     /// Whether calls run without a human. Independent of the confinement mode.
     pub permissions: PermissionPosture,
+    /// Thinking / reasoning effort sent to the provider for this step.
+    pub reasoning: ReasoningMode,
     pub hooks: &'a [Arc<dyn LoopHook>],
     pub cancel: &'a CancellationToken,
     pub deadline: Option<Instant>,
@@ -69,6 +71,7 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         active_tools,
         params.max_output_tokens,
     );
+    req.reasoning = params.reasoning;
 
     for hook in params.hooks {
         match hook

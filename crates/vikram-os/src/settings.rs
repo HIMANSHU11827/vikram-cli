@@ -23,7 +23,7 @@ use crate::runtime::{parse_confinement, parse_sandbox_profile};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use vikram_loop::PermissionPosture;
+use vikram_loop::{PermissionPosture, ReasoningMode};
 use vikram_sandbox::ConfinementMode;
 
 /// Key holding the confinement mode in `config.json`.
@@ -38,11 +38,14 @@ pub const CONFINEMENT_ENV: &str = "VIKRAM_CONFINEMENT";
 /// Key holding the permission posture in `config.json`.
 pub const PERMISSIONS_KEY: &str = "permissions";
 
+/// Key holding the thinking / reasoning effort in `config.json`.
+pub const THINKING_KEY: &str = "thinking";
+
 /// Environment override for the posture, consulted after `--permissions`.
 pub const PERMISSIONS_ENV: &str = "VIKRAM_PERMISSIONS";
 
 /// The keys `vikram config set` will write. Anything else is a typo, not an extension point.
-pub const KNOWN_KEYS: &[&str] = &[CONFINEMENT_KEY, SANDBOX_KEY, PERMISSIONS_KEY];
+pub const KNOWN_KEYS: &[&str] = &[CONFINEMENT_KEY, SANDBOX_KEY, PERMISSIONS_KEY, THINKING_KEY];
 
 /// Every posture name, for error messages.
 const POSTURE_NAMES: &str = "ask|accept edit|plan|auto|unattended|bypass|allow list";
@@ -199,6 +202,37 @@ pub fn configured_permissions(home: &Path) -> Result<Option<PermissionPosture>, 
     }
 }
 
+/// The persisted thinking / reasoning effort. Absent means provider default.
+pub fn configured_thinking(home: &Path) -> Result<ReasoningMode, String> {
+    let doc = read_document(home)?;
+    match doc.get(THINKING_KEY) {
+        None | Some(Value::Null) => Ok(ReasoningMode::Default),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(ReasoningMode::Default),
+        Some(Value::String(raw)) => ReasoningMode::parse(raw).ok_or_else(|| {
+            format!(
+                "invalid `{THINKING_KEY}` value `{raw}` in {} (expected one of \
+                 default|off|low|medium|high|max). Fix it with `vikram-os config set thinking \
+                 <default|off|low|medium|high|max>`.",
+                config_path(home).display()
+            )
+        }),
+        // Older builds wrote a boolean; `false` means thinking off, `true` the default.
+        Some(Value::Bool(false)) => Ok(ReasoningMode::Off),
+        Some(Value::Bool(true)) => Ok(ReasoningMode::Default),
+        Some(other) => Err(format!(
+            "`{THINKING_KEY}` in {} must be a string, found {other}",
+            config_path(home).display()
+        )),
+    }
+}
+
+/// Saves a thinking / reasoning choice, preserving unrelated keys.
+pub fn persist_thinking(home: &Path, mode: ReasoningMode) -> Result<(), String> {
+    let mut doc = read_document(home)?;
+    doc.insert(THINKING_KEY.to_owned(), json!(mode.as_str()));
+    write_document(home, &doc)
+}
+
 /// Rejects a mode this build cannot honour instead of accepting it and failing later.
 fn ensure_supported(mode: ConfinementMode) -> Result<(), String> {
     if mode == ConfinementMode::Docker && !DOCKER_IMPLEMENTED {
@@ -230,6 +264,15 @@ pub fn set(home: &Path, key: &str, raw_value: &str) -> Result<Value, String> {
                 format!("invalid permissions value `{raw_value}` (expected one of {POSTURE_NAMES})")
             })?;
             json!(posture.as_str())
+        }
+        THINKING_KEY => {
+            let mode = ReasoningMode::parse(raw_value).ok_or_else(|| {
+                format!(
+                    "invalid thinking value `{raw_value}` (expected one of \
+                     default|off|low|medium|high|max)"
+                )
+            })?;
+            json!(mode.as_str())
         }
         other => {
             return Err(format!(
@@ -748,6 +791,256 @@ pub fn onboard_permissions(
     Ok(resolution)
 }
 
+/// `vikram-os setup`: (re)configure confinement and permissions interactively.
+///
+/// Unlike [`onboard`]/[`onboard_permissions`], existing `config.json` values do not end the
+/// flow — `setup` is the explicit "change my settings" command, so each axis is offered
+/// again with its current value as the default. Explicit `--confinement`/`--permissions`
+/// flags still win and are persisted. Without a terminal it only reports current values.
+pub fn setup_menu(
+    confinement_flag: Option<&str>,
+    permissions_flag: Option<&str>,
+    home: Option<&Path>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let Some(home) = home else {
+        return Err("cannot determine VIKRAM_HOME directory; set VIKRAM_HOME".to_owned());
+    };
+
+    let current_mode = configured_confinement(home)?.unwrap_or_else(|| default_resolution().mode);
+    if let Some(raw) = confinement_flag.map(str::trim).filter(|s| !s.is_empty()) {
+        let mode = parse_confinement(raw).map_err(|err| err.to_string())?;
+        ensure_supported(mode)?;
+        persist(home, mode)?;
+        writeln!(
+            out,
+            "confinement: `{}` (saved to config.json).",
+            mode.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+    } else if interactive() {
+        match prompt_confinement_change(input, out, current_mode).map_err(|err| err.to_string())? {
+            Some(mode) => {
+                persist(home, mode)?;
+                writeln!(
+                    out,
+                    "confinement: `{}` (saved to config.json).",
+                    mode.as_str()
+                )
+                .map_err(|err| err.to_string())?;
+            }
+            None => {
+                writeln!(out, "confinement: `{}` (unchanged).", current_mode.as_str())
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+    } else {
+        writeln!(
+            out,
+            "confinement: `{}` (current). Change it with \
+             `vikram-os config set confinement <none|sandbox|docker>`.",
+            current_mode.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+    }
+
+    let current_posture = configured_permissions(home)?.unwrap_or_else(PermissionPosture::default);
+    if let Some(raw) = permissions_flag.map(str::trim).filter(|s| !s.is_empty()) {
+        let posture = PermissionPosture::parse(raw).ok_or_else(|| {
+            format!("invalid permissions value `{raw}` (expected one of {POSTURE_NAMES})")
+        })?;
+        persist_permissions(home, posture)?;
+        writeln!(
+            out,
+            "permissions: `{}` (saved to config.json).",
+            posture.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+    } else if interactive() {
+        match prompt_permissions_change(input, out, current_posture)
+            .map_err(|err| err.to_string())?
+        {
+            Some(posture) => {
+                persist_permissions(home, posture)?;
+                writeln!(
+                    out,
+                    "permissions: `{}` (saved to config.json).",
+                    posture.as_str()
+                )
+                .map_err(|err| err.to_string())?;
+            }
+            None => {
+                writeln!(
+                    out,
+                    "permissions: `{}` (unchanged).",
+                    current_posture.as_str()
+                )
+                .map_err(|err| err.to_string())?;
+            }
+        }
+    } else {
+        writeln!(
+            out,
+            "permissions: `{}` (current). Change it with \
+             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+            current_posture.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+    }
+
+    let doc = read_document(home)?;
+    let provider = doc
+        .get("provider_id")
+        .or_else(|| doc.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("(env/default)");
+    let model = doc
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("(default)");
+    writeln!(
+        out,
+        "\nprovider: `{provider}` · model: `{model}`\n\
+         Manage providers with `vikram-os provider list|add|auth|use|models`."
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Compact re-ask for [`setup_menu`]: Enter keeps `current`, otherwise pick a mode.
+/// `none` still requires typing the word back, like [`prompt`].
+pub fn prompt_confinement_change(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    current: ConfinementMode,
+) -> std::io::Result<Option<ConfinementMode>> {
+    writeln!(
+        out,
+        "confinement decides where commands may run. Current: `{}`.\n\
+         \x20  1) sandbox (recommended)\n\
+         \x20  2) docker (not available in this build)\n\
+         \x20  3) none — full host access, no boundary",
+        current.as_str()
+    )?;
+    loop {
+        write!(
+            out,
+            "Confinement [Enter=keep {}, 1=sandbox, 2=docker, 3=none]: ",
+            current.as_str()
+        )?;
+        out.flush()?;
+        let Some(answer) = read_line(input)? else {
+            return Ok(None);
+        };
+        let choice = answer.trim().to_ascii_lowercase();
+        let mode = match choice.as_str() {
+            "" => return Ok(None),
+            "1" | "s" | "sandbox" => Some(ConfinementMode::Sandbox),
+            "2" | "d" | "docker" => Some(ConfinementMode::Docker),
+            "3" | "n" | "none" => Some(ConfinementMode::None),
+            _ => None,
+        };
+        match mode {
+            None => {
+                writeln!(
+                    out,
+                    "`{}` is not one of the three modes; enter 1, 2, 3, or press Enter to keep.",
+                    answer.trim()
+                )?;
+            }
+            Some(ConfinementMode::Docker) => {
+                writeln!(
+                    out,
+                    "docker confinement is not implemented in this build yet; choose sandbox."
+                )?;
+            }
+            Some(ConfinementMode::None) => {
+                writeln!(
+                    out,
+                    "\n`none` removes every boundary — commands get your full user privileges.\n\
+                     Type `none` to confirm, or press Enter to keep `{}`:",
+                    current.as_str()
+                )?;
+                let Some(confirm) = read_line(input)? else {
+                    return Ok(None);
+                };
+                if confirm.trim().eq_ignore_ascii_case("none") {
+                    return Ok(Some(ConfinementMode::None));
+                }
+                writeln!(out, "not confirmed — keeping `{}`.\n", current.as_str())?;
+            }
+            Some(mode) => return Ok(Some(mode)),
+        }
+    }
+}
+
+/// Compact re-ask for [`setup_menu`]: Enter keeps `current`, otherwise pick a posture.
+/// `bypass` still requires typing the word back, like [`prompt_permissions`].
+pub fn prompt_permissions_change(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    current: PermissionPosture,
+) -> std::io::Result<Option<PermissionPosture>> {
+    writeln!(
+        out,
+        "permissions decide how often the agent checks with you. Current: `{}`.\n\
+         \x20  1) ask\n\
+         \x20  2) accept edit\n\
+         \x20  3) plan\n\
+         \x20  4) auto\n\
+         \x20  5) unattended\n\
+         \x20  6) bypass — never ask, destructive commands included\n\
+         \x20  7) allow list",
+        current.as_str()
+    )?;
+    loop {
+        write!(
+            out,
+            "Permissions [Enter=keep {}, 1-7 or name]: ",
+            current.as_str()
+        )?;
+        out.flush()?;
+        let Some(answer) = read_line(input)? else {
+            return Ok(None);
+        };
+        let choice = answer.trim().to_ascii_lowercase();
+        let posture = if choice.is_empty() {
+            return Ok(None);
+        } else if let Ok(index) = choice.parse::<usize>() {
+            PermissionPosture::ALL.get(index.wrapping_sub(1)).copied()
+        } else {
+            PermissionPosture::parse(&choice)
+        };
+        match posture {
+            None => {
+                writeln!(
+                    out,
+                    "`{}` is not one of the seven postures; enter 1-7 or a name \
+                     ({POSTURE_NAMES}), or press Enter to keep.",
+                    answer.trim()
+                )?;
+            }
+            Some(PermissionPosture::Bypass) => {
+                writeln!(
+                    out,
+                    "\n`bypass` approves everything without asking, including destructive\n\
+                     commands. Type `bypass` to confirm, or press Enter to keep `{}`:",
+                    current.as_str()
+                )?;
+                let Some(confirm) = read_line(input)? else {
+                    return Ok(None);
+                };
+                if confirm.trim().eq_ignore_ascii_case("bypass") {
+                    return Ok(Some(PermissionPosture::Bypass));
+                }
+                writeln!(out, "not confirmed — keeping `{}`.\n", current.as_str())?;
+            }
+            Some(posture) => return Ok(Some(posture)),
+        }
+    }
+}
+
 /// Entry point for `vikram-os init`.
 ///
 /// Reports an existing choice instead of asking again, persists an explicit
@@ -1067,6 +1360,45 @@ mod tests {
         assert_eq!(doc["confinement"], json!("sandbox"));
         assert_eq!(doc["provider"], json!("anthropic"));
         assert_eq!(doc["model"], json!("claude-sonnet-4-20250514"));
+    }
+
+    #[test]
+    fn thinking_config_round_trips_and_rejects_unknown_values() {
+        let dir = home_with(r#"{"provider": "anthropic"}"#);
+        assert_eq!(
+            configured_thinking(dir.path()).unwrap(),
+            ReasoningMode::Default
+        );
+        let value = set(dir.path(), THINKING_KEY, "high").unwrap();
+        assert_eq!(value, json!("high"));
+        assert_eq!(
+            configured_thinking(dir.path()).unwrap(),
+            ReasoningMode::High
+        );
+        assert_eq!(
+            read_document(dir.path()).unwrap()["provider"],
+            json!("anthropic")
+        );
+
+        let err = set(dir.path(), THINKING_KEY, "turbo").unwrap_err();
+        assert!(err.contains("invalid thinking value"), "{err}");
+
+        let bad = home_with(r#"{"thinking": "turbo"}"#);
+        let err = configured_thinking(bad.path()).unwrap_err();
+        assert!(err.contains("invalid `thinking`"), "{err}");
+        assert!(err.contains("config set thinking"), "{err}");
+
+        // Legacy boolean values from older builds keep working.
+        let legacy_off = home_with(r#"{"thinking": false}"#);
+        assert_eq!(
+            configured_thinking(legacy_off.path()).unwrap(),
+            ReasoningMode::Off
+        );
+        let legacy_on = home_with(r#"{"thinking": true}"#);
+        assert_eq!(
+            configured_thinking(legacy_on.path()).unwrap(),
+            ReasoningMode::Default
+        );
     }
 
     #[test]

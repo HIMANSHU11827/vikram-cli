@@ -734,6 +734,8 @@ pub struct TurnPolicyConfig {
     /// Whether an action runs without a human. Independent of the confinement mode: one says
     /// *where* a command runs, this says *whether it is put to the operator first*.
     pub permissions: PermissionPosture,
+    /// Thinking / reasoning effort sent to the provider for each request.
+    pub reasoning: crate::provider::ReasoningMode,
     pub hooks: Vec<Arc<dyn LoopHook>>,
 }
 
@@ -756,6 +758,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("monologue_threshold", &self.monologue_threshold)
             .field("proactive_compact_tokens", &self.proactive_compact_tokens)
             .field("permissions", &self.permissions)
+            .field("reasoning", &self.reasoning)
             .field("hooks_len", &self.hooks.len())
             .finish()
     }
@@ -780,6 +783,7 @@ impl Default for TurnPolicyConfig {
             monologue_threshold: 3,
             proactive_compact_tokens: Some(64_000),
             permissions: PermissionPosture::default(),
+            reasoning: crate::provider::ReasoningMode::default(),
             hooks: Vec::new(),
         }
     }

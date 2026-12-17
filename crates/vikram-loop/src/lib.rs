@@ -58,8 +58,8 @@ pub use policy::{
 };
 pub use provider::{
     ChatMessage, CompletionRequest, ImageAttachment, Provider, ProviderError, ProviderEvent,
-    ProviderStream, Role, ScriptedItem, ScriptedProvider, ScriptedResponse, StopReason, ToolCall,
-    ToolSpec,
+    ProviderStream, ReasoningMode, Role, ScriptedItem, ScriptedProvider, ScriptedResponse,
+    StopReason, ToolCall, ToolSpec,
 };
 pub use step::{StepOutcome, StepParams, run_step};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};

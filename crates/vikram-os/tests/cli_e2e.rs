@@ -54,6 +54,7 @@ async fn build_runtime(
         sandbox: SandboxProfile::Off,
         allow_code_mode: false,
         permissions: Default::default(),
+        reasoning: Default::default(),
     }
 }
 

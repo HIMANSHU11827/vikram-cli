@@ -175,6 +175,86 @@ impl TuiPermissionPosture {
     }
 }
 
+/// Thinking / reasoning effort choice mirrored from `vikram_loop::ReasoningMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiReasoningMode {
+    #[default]
+    Default,
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl TuiReasoningMode {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Model default",
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Default => "Use the model/provider default",
+            Self::Off => "Turn model thinking off",
+            Self::Low => "Light reasoning effort",
+            Self::Medium => "Balanced reasoning effort",
+            Self::High => "Deep reasoning effort",
+            Self::Max => "Maximum reasoning effort the model supports",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let folded: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+            .collect();
+        match folded
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str()
+        {
+            "default" | "auto" | "model default" => Some(Self::Default),
+            "off" | "none" | "disabled" | "false" => Some(Self::Off),
+            "on" | "enabled" | "true" => Some(Self::Medium),
+            "low" | "minimal" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" | "maximum" | "xhigh" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+
 /// Lifecycle state for an inline tool execution row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolRowStatus {
@@ -456,7 +536,7 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/thinking",
-        detail: "Toggle thinking blocks",
+        detail: "Choose thinking on/off and reasoning effort",
     },
     SlashCommandSpec {
         name: "/new",
@@ -1095,6 +1175,9 @@ pub enum DialogState {
     PermissionPicker {
         selected: usize,
     },
+    ReasoningPicker {
+        selected: usize,
+    },
     SessionPicker {
         query: String,
         selected: usize,
@@ -1102,6 +1185,27 @@ pub enum DialogState {
     ProviderPicker {
         query: String,
         selected: usize,
+        /// `true` for `/connect` (collect API keys), `false` for `/provider` switching.
+        connect: bool,
+    },
+    ModelPicker {
+        /// Provider whose models are listed; used as the switch target on Enter.
+        provider_id: String,
+        query: String,
+        selected: usize,
+        models: Vec<String>,
+        /// `Some` while the model list is loading or when the fetch failed.
+        note: Option<String>,
+    },
+    ApiKeyInput {
+        provider_id: String,
+        provider_name: String,
+        env_name: String,
+        input: String,
+        error: Option<String>,
+        /// Connect picker state to restore on Esc.
+        back_query: String,
+        back_selected: usize,
     },
     DiffViewer {
         title: String,
@@ -1167,6 +1271,7 @@ pub enum PaletteCommand {
     ThemePicker,
     AgentPicker,
     PermissionPicker,
+    ReasoningPicker,
     SessionPicker,
     ProviderPicker,
     DiffViewer,
@@ -1206,6 +1311,7 @@ impl PaletteCommand {
             PaletteCommand::ThemePicker,
             PaletteCommand::AgentPicker,
             PaletteCommand::PermissionPicker,
+            PaletteCommand::ReasoningPicker,
             PaletteCommand::SessionPicker,
             PaletteCommand::ProviderPicker,
             PaletteCommand::DiffViewer,
@@ -1245,6 +1351,7 @@ impl PaletteCommand {
             Self::ThemePicker => "Switch theme",
             Self::AgentPicker => "Switch agent mode (Build / Plan / Hive)",
             Self::PermissionPicker => "Switch permission posture",
+            Self::ReasoningPicker => "Choose thinking / effort",
             Self::SessionPicker => "Resume past session",
             Self::ProviderPicker => "Switch provider / model",
             Self::DiffViewer => "View workspace git diff",
@@ -1284,6 +1391,7 @@ impl PaletteCommand {
             Self::ThemePicker => "<leader>t",
             Self::AgentPicker => "shift+tab",
             Self::PermissionPicker => "/permissions",
+            Self::ReasoningPicker => "/thinking",
             Self::SessionPicker => "<leader>s",
             Self::ProviderPicker => "<leader>p",
             Self::DiffViewer => "/diff",
@@ -1588,6 +1696,7 @@ pub struct TuiState {
     pub route: Route,
     pub mode: AgentMode,
     pub permission_posture: TuiPermissionPosture,
+    pub reasoning_mode: TuiReasoningMode,
     pub transcript: Vec<TranscriptRow>,
     pub prompt: PromptState,
     pub pending_approval: Option<InlinePermissionState>,
@@ -1632,7 +1741,11 @@ pub struct TuiState {
     pub media_stream_paused: bool,
     pub pending_resume_session: Option<String>,
     pub pending_provider_switch: Option<(String, Option<String>)>,
+    pub pending_provider_connect: Option<(String, String)>,
+    /// Provider id whose `/model` list should be (re)fetched on the next loop tick.
+    pub pending_model_fetch: Option<String>,
     pub pending_permission_switch: Option<TuiPermissionPosture>,
+    pub pending_reasoning_switch: Option<TuiReasoningMode>,
     pub pending_hive_refresh: Option<String>,
     pub pending_hive_post: Option<(String, String)>,
     pub active_entity: WorkspaceEntity,
@@ -1709,6 +1822,7 @@ impl TuiState {
             route: Route::Home,
             mode: AgentMode::Build,
             permission_posture: config.permission_posture,
+            reasoning_mode: config.reasoning_mode,
             transcript: Vec::new(),
             prompt,
             pending_approval: None,
@@ -1753,7 +1867,10 @@ impl TuiState {
             media_stream_paused: false,
             pending_resume_session: None,
             pending_provider_switch: None,
+            pending_provider_connect: None,
+            pending_model_fetch: None,
             pending_permission_switch: None,
+            pending_reasoning_switch: None,
             pending_hive_refresh: None,
             pending_hive_post: None,
             active_entity: initial_entity,
@@ -2999,6 +3116,7 @@ impl TuiState {
                 self.dialog = Some(DialogState::ProviderPicker {
                     query: String::new(),
                     selected: 0,
+                    connect: false,
                 });
             }
             KeyAction::OpenQueue => {
@@ -3124,6 +3242,18 @@ impl TuiState {
                 {
                     *mode = QueueDialogMode::List;
                     input.clear();
+                } else if matches!(self.dialog, Some(DialogState::ApiKeyInput { .. }))
+                    && let Some(DialogState::ApiKeyInput {
+                        back_query,
+                        back_selected,
+                        ..
+                    }) = self.dialog.take()
+                {
+                    self.dialog = Some(DialogState::ProviderPicker {
+                        query: back_query,
+                        selected: back_selected,
+                        connect: true,
+                    });
                 } else if let Some(dlg) = self.dialog.take() {
                     match dlg {
                         DialogState::LiveViewportModal { .. } => {
@@ -3217,9 +3347,18 @@ impl TuiState {
                 match self.dialog.as_mut() {
                     Some(DialogState::CommandPalette { query, selected })
                     | Some(DialogState::SessionPicker { query, selected })
-                    | Some(DialogState::ProviderPicker { query, selected }) => {
+                    | Some(DialogState::ProviderPicker {
+                        query, selected, ..
+                    })
+                    | Some(DialogState::ModelPicker {
+                        query, selected, ..
+                    }) => {
                         query.push(c);
                         *selected = 0;
+                    }
+                    Some(DialogState::ApiKeyInput { input, error, .. }) => {
+                        input.push(c);
+                        *error = None;
                     }
                     Some(DialogState::HiveChat { input, .. }) => {
                         input.push(c);
@@ -3380,9 +3519,18 @@ impl TuiState {
                 match self.dialog.as_mut() {
                     Some(DialogState::CommandPalette { query, selected })
                     | Some(DialogState::SessionPicker { query, selected })
-                    | Some(DialogState::ProviderPicker { query, selected }) => {
+                    | Some(DialogState::ProviderPicker {
+                        query, selected, ..
+                    })
+                    | Some(DialogState::ModelPicker {
+                        query, selected, ..
+                    }) => {
                         query.pop();
                         *selected = 0;
+                    }
+                    Some(DialogState::ApiKeyInput { input, error, .. }) => {
+                        input.pop();
+                        *error = None;
                     }
                     Some(DialogState::HiveChat { input, .. })
                     | Some(DialogState::AskUser { input, .. }) => {
@@ -3809,6 +3957,73 @@ impl TuiState {
         items.into_iter().map(|(_, p)| p).collect()
     }
 
+    /// Filtered model IDs for `DialogState::ModelPicker`; the active model sorts first on empty query.
+    pub fn filtered_models(&self) -> Vec<String> {
+        let (query, models): (&str, &[String]) = match &self.dialog {
+            Some(DialogState::ModelPicker { query, models, .. }) => {
+                (query.as_str(), models.as_slice())
+            }
+            _ => ("", &[]),
+        };
+        let mut items: Vec<(i32, &str)> = models
+            .iter()
+            .map(String::as_str)
+            .filter_map(|m| fuzzy_score(query, m).map(|sc| (sc, m)))
+            .collect();
+        if !query.is_empty() {
+            items.sort_by_key(|item| std::cmp::Reverse(item.0));
+        } else {
+            items.sort_by_key(|(_, m)| usize::from(!m.eq_ignore_ascii_case(&self.model_label)));
+        }
+        items.into_iter().map(|(_, m)| m.to_owned()).collect()
+    }
+
+    /// Opens the `/model` picker for `provider_id` and queues a live model-list fetch.
+    pub fn open_model_picker(&mut self, provider_id: String) {
+        self.dialog = Some(DialogState::ModelPicker {
+            provider_id: provider_id.clone(),
+            query: String::new(),
+            selected: 0,
+            models: Vec::new(),
+            note: Some("Loading models…".to_owned()),
+        });
+        self.pending_model_fetch = Some(provider_id);
+    }
+
+    /// Handles `/provider <id>`: opens the model picker first when the provider has no default model.
+    fn provider_arg_switch(&mut self, arg: &str) {
+        if let Some(item) = self
+            .runtime_info
+            .providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(arg))
+            && item.model.trim().is_empty()
+        {
+            let pid = item.id.clone();
+            self.open_model_picker(pid);
+            return;
+        }
+        self.pending_provider_switch = Some((arg.to_owned(), None));
+    }
+
+    /// Opens the `/connect` API-key prompt for a provider missing credentials.
+    pub fn open_api_key_input(
+        &mut self,
+        item: &crate::TuiProviderItem,
+        back_query: String,
+        back_selected: usize,
+    ) {
+        self.dialog = Some(DialogState::ApiKeyInput {
+            provider_id: item.id.clone(),
+            provider_name: item.name.clone(),
+            env_name: item.api_key_env.clone(),
+            input: String::new(),
+            error: None,
+            back_query,
+            back_selected,
+        });
+    }
+
     /// Drains any `Op`s queued by mouse clicks (e.g. clicking `/compact` or `/quit`).
     pub fn drain_mouse_ops(&mut self) -> Vec<Op> {
         std::mem::take(&mut self.pending_mouse_ops)
@@ -3836,6 +4051,44 @@ impl TuiState {
         }
     }
 
+    /// Applies the outcome of a `/connect` API-key flow; an empty model means the provider
+    /// has no default, so the model picker opens next.
+    pub fn apply_provider_connect_result(
+        &mut self,
+        res: std::result::Result<(String, String), String>,
+    ) {
+        let now = Instant::now();
+        match res {
+            Ok((pid, model)) if model.trim().is_empty() => {
+                self.toasts.push(
+                    ToastLevel::Success,
+                    format!("Connected {pid} — choose a model"),
+                    now,
+                );
+                self.open_model_picker(pid);
+            }
+            other => self.apply_provider_switch_result(other),
+        }
+    }
+
+    /// Fills the open `/model` picker with a fetched model list, or records the failure.
+    pub fn apply_model_fetch_result(&mut self, res: std::result::Result<Vec<String>, String>) {
+        if let Some(DialogState::ModelPicker { models, note, .. }) = self.dialog.as_mut() {
+            match res {
+                Ok(list) => {
+                    *models = list;
+                    *note = None;
+                }
+                Err(err) => {
+                    *models = Vec::new();
+                    *note = Some(format!(
+                        "Could not load models: {err} — use `/model <id>` to set one manually"
+                    ));
+                }
+            }
+        }
+    }
+
     /// Applies the outcome of a permission posture change triggered from `/permissions`.
     pub fn apply_permission_switch_result(
         &mut self,
@@ -3849,6 +4102,28 @@ impl TuiState {
                 self.toasts.push(
                     ToastLevel::Success,
                     format!("Permissions: {}", posture.label()),
+                    now,
+                );
+            }
+            Err(err) => {
+                self.toasts.push(ToastLevel::Error, err, now);
+            }
+        }
+    }
+
+    /// Applies the outcome of a thinking / reasoning change triggered from `/thinking`.
+    pub fn apply_reasoning_switch_result(
+        &mut self,
+        mode: TuiReasoningMode,
+        res: std::result::Result<(), String>,
+    ) {
+        let now = Instant::now();
+        match res {
+            Ok(()) => {
+                self.reasoning_mode = mode;
+                self.toasts.push(
+                    ToastLevel::Success,
+                    format!("Thinking: {}", mode.label()),
                     now,
                 );
             }
@@ -4987,23 +5262,59 @@ impl TuiState {
                 );
                 Some(vec![])
             }
-            "/provider" | "/connect" => {
+            "/provider" => {
                 if arg.is_empty() {
                     self.dialog = Some(DialogState::ProviderPicker {
                         query: String::new(),
                         selected: 0,
+                        connect: false,
                     });
                 } else {
-                    self.pending_provider_switch = Some((arg.to_owned(), None));
+                    self.provider_arg_switch(arg);
+                }
+                Some(vec![])
+            }
+            "/connect" => {
+                if arg.is_empty() {
+                    self.dialog = Some(DialogState::ProviderPicker {
+                        query: String::new(),
+                        selected: 0,
+                        connect: true,
+                    });
+                } else {
+                    let item = self
+                        .runtime_info
+                        .providers
+                        .iter()
+                        .find(|p| p.id.eq_ignore_ascii_case(arg))
+                        .cloned();
+                    match item {
+                        Some(item) if item.key_status == "missing" => {
+                            self.open_api_key_input(&item, String::new(), 0);
+                        }
+                        Some(item) if item.model.trim().is_empty() => {
+                            self.open_model_picker(item.id);
+                        }
+                        Some(_) => {
+                            self.pending_provider_switch = Some((arg.to_owned(), None));
+                        }
+                        None => {
+                            self.toasts.push(
+                                ToastLevel::Warning,
+                                format!(
+                                    "Unknown provider `{arg}` — run `/connect` to pick from the list"
+                                ),
+                                now,
+                            );
+                        }
+                    }
                 }
                 Some(vec![])
             }
             "/model" => {
                 if arg.is_empty() {
-                    self.dialog = Some(DialogState::ProviderPicker {
-                        query: String::new(),
-                        selected: 0,
-                    });
+                    let provider_id = self.provider_label.clone();
+                    self.open_model_picker(provider_id);
                 } else {
                     self.pending_provider_switch =
                         Some((self.provider_label.clone(), Some(arg.to_owned())));
@@ -5024,6 +5335,27 @@ impl TuiState {
                         ToastLevel::Warning,
                         format!(
                             "Unknown permission posture `{}`. Use one of: ask, accept edit, plan, auto, unattended, bypass, allow list",
+                            arg.trim()
+                        ),
+                        now,
+                    );
+                }
+                Some(vec![])
+            }
+            "/thinking" | "/reasoning" => {
+                if arg.trim().is_empty() {
+                    let idx = TuiReasoningMode::ALL
+                        .iter()
+                        .position(|m| *m == self.reasoning_mode)
+                        .unwrap_or(0);
+                    self.dialog = Some(DialogState::ReasoningPicker { selected: idx });
+                } else if let Some(mode) = TuiReasoningMode::parse(arg) {
+                    self.pending_reasoning_switch = Some(mode);
+                } else {
+                    self.toasts.push(
+                        ToastLevel::Warning,
+                        format!(
+                            "Unknown thinking mode `{}`. Use one of: default, off, low, medium, high, max",
                             arg.trim()
                         ),
                         now,
@@ -5571,8 +5903,8 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/compact" | "/theme" | "/sidebar" | "/status" | "/clear" | "/thinking" | "/new"
-            | "/close" | "/reopen" | "/tabs" | "/quit" => {
+            "/compact" | "/theme" | "/sidebar" | "/status" | "/clear" | "/new" | "/close"
+            | "/reopen" | "/tabs" | "/quit" => {
                 Some(self.execute_slash_command(cmd, viewport_width, now))
             }
             _ => {
@@ -5658,6 +5990,11 @@ impl TuiState {
                         action: PaletteAction::Close,
                     },
                     ActionPaletteItem {
+                        label: "Thinking".to_owned(),
+                        detail: self.reasoning_mode.label().to_owned(),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
                         label: "Belief".to_owned(),
                         detail: format!(
                             "v{} · {} active · {} awakeables",
@@ -5687,10 +6024,6 @@ impl TuiState {
                 self.scroll_from_bottom = 0;
                 self.route = Route::Home;
                 self.save_active_tab();
-                vec![]
-            }
-            "/thinking" => {
-                self.toggle_all_thinking(now);
                 vec![]
             }
             "/new" => {
@@ -6176,10 +6509,12 @@ impl TuiState {
             Some(DialogState::ThemePicker { .. }) => ThemeName::all().len(),
             Some(DialogState::AgentPicker { .. }) => AgentMode::all().len(),
             Some(DialogState::PermissionPicker { .. }) => TuiPermissionPosture::ALL.len(),
+            Some(DialogState::ReasoningPicker { .. }) => TuiReasoningMode::ALL.len(),
             Some(DialogState::SessionPicker { .. }) => {
                 self.filtered_sessions().len() + usize::from(self.session_picker_has_new_option())
             }
             Some(DialogState::ProviderPicker { .. }) => self.filtered_providers().len(),
+            Some(DialogState::ModelPicker { .. }) => self.filtered_models().len(),
             Some(DialogState::CheckpointPicker { items, .. }) => items.len(),
             Some(DialogState::AskUser { choices, .. }) => choices.len(),
             Some(DialogState::TaskManager { items, .. }) => items.len(),
@@ -6195,6 +6530,7 @@ impl TuiState {
             | Some(DialogState::Queue { .. })
             | Some(DialogState::DoctorPanel { .. })
             | Some(DialogState::RuntimeInspector { .. })
+            | Some(DialogState::ApiKeyInput { .. })
             | None => 0,
         };
         if len == 0 {
@@ -6205,8 +6541,10 @@ impl TuiState {
             | Some(DialogState::ThemePicker { selected })
             | Some(DialogState::AgentPicker { selected })
             | Some(DialogState::PermissionPicker { selected })
+            | Some(DialogState::ReasoningPicker { selected })
             | Some(DialogState::SessionPicker { selected, .. })
             | Some(DialogState::ProviderPicker { selected, .. })
+            | Some(DialogState::ModelPicker { selected, .. })
             | Some(DialogState::CheckpointPicker { selected, .. })
             | Some(DialogState::AskUser { selected, .. })
             | Some(DialogState::TaskManager { selected, .. }) => selected,
@@ -6222,6 +6560,7 @@ impl TuiState {
             | Some(DialogState::Queue { .. })
             | Some(DialogState::DoctorPanel { .. })
             | Some(DialogState::RuntimeInspector { .. })
+            | Some(DialogState::ApiKeyInput { .. })
             | None => {
                 return;
             }
@@ -6359,6 +6698,14 @@ impl TuiState {
                         self.dialog = Some(DialogState::PermissionPicker { selected: idx });
                         vec![]
                     }
+                    PaletteCommand::ReasoningPicker => {
+                        let idx = TuiReasoningMode::ALL
+                            .iter()
+                            .position(|m| *m == self.reasoning_mode)
+                            .unwrap_or(0);
+                        self.dialog = Some(DialogState::ReasoningPicker { selected: idx });
+                        vec![]
+                    }
                     PaletteCommand::SessionPicker => {
                         self.dialog = Some(DialogState::SessionPicker {
                             query: String::new(),
@@ -6370,6 +6717,7 @@ impl TuiState {
                         self.dialog = Some(DialogState::ProviderPicker {
                             query: String::new(),
                             selected: 0,
+                            connect: false,
                         });
                         vec![]
                     }
@@ -6500,6 +6848,13 @@ impl TuiState {
                 }
                 vec![]
             }
+            DialogState::ReasoningPicker { selected } => {
+                self.dialog = None;
+                if let Some(&mode) = TuiReasoningMode::ALL.get(selected) {
+                    self.pending_reasoning_switch = Some(mode);
+                }
+                vec![]
+            }
             DialogState::SessionPicker { selected, .. } => {
                 let sessions = self.filtered_sessions();
                 let has_new = self.session_picker_has_new_option();
@@ -6521,17 +6876,75 @@ impl TuiState {
                 }
                 vec![]
             }
-            DialogState::ProviderPicker { selected, .. } => {
+            DialogState::ProviderPicker {
+                query,
+                selected,
+                connect,
+            } => {
                 let picked = self
                     .filtered_providers()
                     .get(selected)
-                    .map(|p| p.id.clone());
+                    .map(|p| (p.id.clone(), p.model.clone(), p.key_status.clone()));
                 self.dialog = None;
-                if let Some(pid) = picked {
+                if let Some((pid, default_model, key_status)) = picked {
+                    if connect
+                        && key_status == "missing"
+                        && let Some(item) = self
+                            .runtime_info
+                            .providers
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .cloned()
+                    {
+                        self.open_api_key_input(&item, query, selected);
+                        return vec![];
+                    }
+                    if default_model.trim().is_empty() {
+                        // No default model (e.g. Ollama): pick one before switching.
+                        self.open_model_picker(pid.clone());
+                        return vec![];
+                    }
                     self.pending_provider_switch = Some((pid.clone(), None));
                     self.toasts
                         .push(ToastLevel::Info, format!("Switching to {pid}..."), now);
                 }
+                vec![]
+            }
+            DialogState::ModelPicker {
+                provider_id,
+                selected,
+                ..
+            } => {
+                let picked = self
+                    .filtered_models()
+                    .get(selected)
+                    .map(|m| (provider_id.clone(), m.clone()));
+                self.dialog = None;
+                if let Some((pid, model)) = picked {
+                    self.pending_provider_switch = Some((pid.clone(), Some(model.clone())));
+                    self.toasts.push(
+                        ToastLevel::Info,
+                        format!("Switching to {pid} · {model}..."),
+                        now,
+                    );
+                }
+                vec![]
+            }
+            DialogState::ApiKeyInput {
+                provider_id, input, ..
+            } => {
+                let key = input.trim().to_owned();
+                if key.is_empty() {
+                    if let Some(DialogState::ApiKeyInput { error, .. }) = self.dialog.as_mut() {
+                        *error = Some("API key cannot be empty".to_owned());
+                    }
+                    return vec![];
+                }
+                let pid = provider_id.clone();
+                self.dialog = None;
+                self.pending_provider_connect = Some((pid.clone(), key));
+                self.toasts
+                    .push(ToastLevel::Info, format!("Connecting to {pid}..."), now);
                 vec![]
             }
             DialogState::DiffViewer { .. } => {

@@ -492,6 +492,7 @@ impl ContextAssembler {
             volatile_suffix,
             tools,
             max_output_tokens,
+            reasoning: crate::provider::ReasoningMode::default(),
         }
     }
 }

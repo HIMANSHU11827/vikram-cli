@@ -352,6 +352,7 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
   ruleset with project-scoped saved allow patterns and per-agent defaults (no posture picker); the
   comparison and the decision to keep our seven postures are recorded in
   `docs/v2/04_CONFINEMENT_MODES.md` §3.6.
+- **Thinking / reasoning axis implemented (2026-12-18):** `/thinking` (alias `/reasoning`) opens a six-mode picker (`default`, `off`, `low`, `medium`, `high`, `max`); `/thinking <value>` applies directly. Mode lives in `vikram-loop::ReasoningMode`, flows `TurnPolicyConfig` -> `StepParams` -> `CompletionRequest`, shared live via `SessionCoordinator::set_reasoning`, and persists in `config.json` key `thinking` (`vikram-os config set thinking`). Provider adapters map per model: OpenAI `reasoning_effort` (`off` -> `none`, `max` -> `high`), NVIDIA open-weight `chat_template_kwargs.enable_thinking`, Anthropic `thinking` disabled/enabled with `budget_tokens` derived from `max_tokens` (25/50/75/95%, >=1024, < max_tokens). `ctrl+o` remains display-only collapse of thinking blocks. OpenCode comparison recorded in `docs/v2/04_CONFINEMENT_MODES.md` §3.7.
 - **Permission axis implemented (D8):** `crates/vikram-loop/src/permissions.rs` (7 postures,
   two-tier floor: `Hardline` refused even under `bypass`, `Destructive` asks unless the
   operator saved an answer; `auto safe` dropped into the floor). The executor judges before

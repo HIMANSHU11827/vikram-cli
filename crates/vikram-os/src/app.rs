@@ -18,8 +18,8 @@ use vikram_hive::{
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, Op, SharedBeliefStore, Submission};
 use vikram_loop::{
     AskUserTool, ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, LoopHook,
-    PathLockTable, PendingQuestionRegistry, PermissionPosture, Provider, SessionCoordinator,
-    ToolRegistry, TurnPolicyConfig, VerifyRunner, load_instruction_ladder,
+    PathLockTable, PendingQuestionRegistry, PermissionPosture, Provider, ReasoningMode,
+    SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner, load_instruction_ladder,
 };
 use vikram_memory::MemoryFabric;
 use vikram_presence::{GumStore, PetStateMachine, ReflexRouter, TalkerEngine};
@@ -164,6 +164,7 @@ pub struct VikramOsApp {
     pub provider: Option<Arc<dyn Provider>>,
     pub sandbox_profile: SandboxProfile,
     pub permissions: Arc<std::sync::Mutex<PermissionPosture>>,
+    pub reasoning: Arc<std::sync::Mutex<ReasoningMode>>,
     submit_tx: mpsc::Sender<Submission>,
     cron_notify: Arc<Notify>,
     forwarder_cancel: CancellationToken,
@@ -210,6 +211,7 @@ impl VikramOsApp {
             sandbox: self.sandbox_profile,
             allow_code_mode: false,
             permissions: self.permission_posture(),
+            reasoning: self.reasoning_mode(),
         }
     }
 
@@ -282,6 +284,7 @@ impl VikramOsApp {
         let belief = base.belief;
         let root_lease = base.lease;
         let initial_permissions = policy.permissions;
+        let initial_reasoning = policy.reasoning;
         let memory = MemoryFabric::open(data_dir.join("memory")).await?;
         let bots = BotRegistry::new(store.clone()).with_bus(bus.clone());
         let hives = HiveRegistry::new(store.clone()).with_bus(bus.clone());
@@ -554,6 +557,7 @@ impl VikramOsApp {
             provider,
             sandbox_profile,
             permissions: Arc::new(std::sync::Mutex::new(initial_permissions)),
+            reasoning: Arc::new(std::sync::Mutex::new(initial_reasoning)),
             submit_tx,
             cron_notify,
             forwarder_cancel,
@@ -579,6 +583,19 @@ impl VikramOsApp {
         *self.permissions.lock().unwrap_or_else(|e| e.into_inner()) = posture;
         if let Some(coordinator) = &self.coordinator {
             coordinator.set_permissions(posture);
+        }
+    }
+
+    /// Current thinking / reasoning mode for this app.
+    pub fn reasoning_mode(&self) -> ReasoningMode {
+        *self.reasoning.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Changes the thinking / reasoning mode for subsequent turns and persists it in the coordinator.
+    pub fn set_reasoning_mode(&self, reasoning: ReasoningMode) {
+        *self.reasoning.lock().unwrap_or_else(|e| e.into_inner()) = reasoning;
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.set_reasoning(reasoning);
         }
     }
 

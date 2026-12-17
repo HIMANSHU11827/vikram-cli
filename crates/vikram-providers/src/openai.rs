@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 use vikram_kernel::TokenUsage;
 use vikram_loop::{
-    ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream, Role,
-    StopReason, ToolCall,
+    ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream,
+    ReasoningMode, Role, StopReason, ToolCall,
 };
 
 /// Configuration for [`OpenAiProvider`].
@@ -143,6 +143,14 @@ impl OpenAiProvider {
             }
         }
 
+        let reasoning = req.reasoning;
+        apply_reasoning(
+            &mut payload,
+            &self.config.base_url,
+            &self.config.model,
+            reasoning,
+        );
+
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
                 .tools
@@ -163,6 +171,52 @@ impl OpenAiProvider {
         }
 
         (payload, codec)
+    }
+}
+
+fn apply_reasoning(payload: &mut Value, base_url: &str, model: &str, reasoning: ReasoningMode) {
+    if reasoning == ReasoningMode::Default {
+        return;
+    }
+    let lower = model.to_ascii_lowercase();
+    let open_weight = base_url.contains("nvidia.com")
+        || [
+            "nemotron", "qwen", "gemma", "glm", "kimi", "minimax", "deepseek",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let template_key = if lower.contains("deepseek") || lower.contains("kimi") {
+        "thinking"
+    } else {
+        "enable_thinking"
+    };
+    match reasoning {
+        ReasoningMode::Default => {}
+        ReasoningMode::Off => {
+            if open_weight {
+                payload["chat_template_kwargs"] = json!({ template_key: false });
+            } else {
+                payload["reasoning_effort"] = json!("none");
+            }
+        }
+        ReasoningMode::Low | ReasoningMode::Medium | ReasoningMode::High | ReasoningMode::Max => {
+            if open_weight {
+                let mut kwargs = serde_json::Map::new();
+                kwargs.insert(template_key.to_owned(), json!(true));
+                if lower.contains("glm") {
+                    kwargs.insert("clear_thinking".to_owned(), json!(false));
+                }
+                payload["chat_template_kwargs"] = Value::Object(kwargs);
+            } else {
+                let effort = match reasoning {
+                    ReasoningMode::Low => "low",
+                    ReasoningMode::Medium => "medium",
+                    ReasoningMode::High | ReasoningMode::Max => "high",
+                    ReasoningMode::Default | ReasoningMode::Off => unreachable!(),
+                };
+                payload["reasoning_effort"] = json!(effort);
+            }
+        }
     }
 }
 
@@ -675,6 +729,7 @@ mod tests {
             volatile_suffix: vec![],
             tools,
             max_output_tokens: 512,
+            reasoning: ReasoningMode::default(),
         }
     }
 
@@ -978,5 +1033,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn reasoning_mode_maps_to_openai_and_nvidia_fields() {
+        let mut req = sample_req_with_tools(Vec::new());
+        let provider = OpenAiProvider::new(OpenAiConfig::new(
+            "sk-test",
+            "https://api.openai.com/v1",
+            "gpt-5",
+        ));
+
+        req.reasoning = ReasoningMode::Default;
+        let default_payload = provider.build_payload(&req);
+        assert!(default_payload.get("reasoning_effort").is_none());
+        assert!(default_payload.get("chat_template_kwargs").is_none());
+
+        req.reasoning = ReasoningMode::High;
+        let high_payload = provider.build_payload(&req);
+        assert_eq!(high_payload["reasoning_effort"], json!("high"));
+
+        req.reasoning = ReasoningMode::Off;
+        let off_payload = provider.build_payload(&req);
+        assert_eq!(off_payload["reasoning_effort"], json!("none"));
+
+        let nvidia = OpenAiProvider::new(OpenAiConfig::new(
+            "nv-test",
+            "https://integrate.api.nvidia.com/v1",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        ));
+        req.reasoning = ReasoningMode::High;
+        let on_payload = nvidia.build_payload(&req);
+        assert_eq!(
+            on_payload["chat_template_kwargs"]["enable_thinking"],
+            json!(true)
+        );
+        req.reasoning = ReasoningMode::Off;
+        let off_payload = nvidia.build_payload(&req);
+        assert_eq!(
+            off_payload["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
     }
 }

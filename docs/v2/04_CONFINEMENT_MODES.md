@@ -206,6 +206,35 @@ would be a large change: it needs a resource string on every `PermissionRequest`
 wildcard matcher, layered evaluation, and its own security tests. This change is limited to the
 picker, live posture update, persistence, and command rename.
 
+### 3.7 TUI `/thinking` picker and OpenCode comparison (2026-12-18)
+
+The TUI now models OpenCode's reasoning variant idea as six choices: `default`, `off`, `low`,
+`medium`, `high`, and `max`. `/thinking` (alias `/reasoning`) opens a picker; `/thinking <value>`
+applies directly. Confirming immediately updates the running coordinator via
+`SessionCoordinator::set_reasoning`, so the next turn picks it up, and persists it in `config.json`
+under `thinking` (`settings::persist_thinking`). `vikram-os config set thinking <value>` validates
+the same set. The display-only `ctrl+o` collapse of thinking blocks is unchanged.
+
+`ReasoningMode` travels through `TurnPolicyConfig` -> `StepParams` -> `CompletionRequest`.
+Provider adapters map it to their wire shapes:
+
+- OpenAI-compatible: generic OpenAI models send `reasoning_effort` (`none` for `off`, then
+  low/medium/high; `max` maps to `high`). Open-weight NVIDIA models use
+  `chat_template_kwargs.enable_thinking`; DeepSeek/Kimi use the `thinking` field; GLM also sets
+  `clear_thinking: false`.
+- Anthropic: `off` sends `thinking: {type: disabled}`; effort levels send
+  `thinking: {type: enabled, budget_tokens: N}` proportional to `max_tokens`
+  (25/50/75/95%, clamped to at least 1024 and below `max_tokens`).
+
+OpenCode comparison (fetched 2026-12-18 from the OpenCode variant capability description and
+<https://github.com/anomalyco/opencode/blob/dev/packages/core/src/variant.ts>): OpenCode exposes
+per-model reasoning variants with the same two controls — a thinking toggle and an effort level,
+plus a token budget — and maps each variant to provider-specific fields (`reasoningEffort` for
+OpenAI chat, `chat_template_kwargs` for NVIDIA, `thinking` for DeepSeek, and Anthropic
+`thinking`/budget/adaptive fields). We adopt that model-level mapping while keeping one shared
+mode in the loop/coordinator and our existing persist/config-set path; no permission or
+confinement behaviour is coupled to thinking.
+
 ## 5. What v1 keeps (no regressions)
 
 - Fail-closed policy layer.
