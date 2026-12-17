@@ -153,6 +153,47 @@ pub enum ProviderEvent {
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
 
+pub struct ProviderStreamHandle {
+    stream: Option<ProviderStream>,
+    cancel: CancellationToken,
+}
+
+impl ProviderStreamHandle {
+    pub fn new(stream: ProviderStream, cancel: CancellationToken) -> Self {
+        Self {
+            stream: Some(stream),
+            cancel,
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.cancel.cancel();
+        if let Some(stream) = self.stream.take() {
+            drop(stream);
+        }
+    }
+}
+
+impl Drop for ProviderStreamHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Stream for ProviderStreamHandle {
+    type Item = Result<ProviderEvent, ProviderError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.stream.as_mut() {
+            Some(stream) => stream.as_mut().poll_next(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionRequest {
     pub session_id: String,
@@ -307,5 +348,59 @@ impl Provider for ScriptedProvider {
                 Ok(Box::pin(s))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProviderError, ProviderEvent, ProviderStreamHandle};
+    use futures_util::{Stream, StreamExt};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio_util::sync::CancellationToken;
+
+    struct TrackedStream {
+        events: Vec<Result<ProviderEvent, ProviderError>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Stream for TrackedStream {
+        type Item = Result<ProviderEvent, ProviderError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.events.is_empty() {
+                Poll::Ready(None)
+            } else {
+                Poll::Ready(Some(self.events.remove(0)))
+            }
+        }
+    }
+
+    impl Drop for TrackedStream {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_provider_stream_handle_closes_source_once_and_ignores_late_events() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let source = TrackedStream {
+            events: vec![Ok(ProviderEvent::TextDelta("late".to_owned()))],
+            drops: Arc::clone(&drops),
+        };
+        let cancel = CancellationToken::new();
+        let mut handle = ProviderStreamHandle::new(Box::pin(source), cancel.clone());
+
+        handle.close();
+        handle.close();
+
+        assert!(cancel.is_cancelled());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(handle.next().await.is_none());
+        drop(handle);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

@@ -5,7 +5,9 @@ use crate::context::{ContextAssembler, PromptCacheGuard, VolatileContext};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook};
-use crate::provider::{ChatMessage, Provider, ProviderEvent, StopReason, ToolCall};
+use crate::provider::{
+    ChatMessage, Provider, ProviderEvent, ProviderStreamHandle, StopReason, ToolCall,
+};
 use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
 use crate::tool::{SessionApprovals, ToolOutput, ToolRegistry};
 use futures_util::StreamExt;
@@ -97,7 +99,11 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         )
         .await?;
 
-    let mut stream = params.provider.stream(req, params.cancel.clone()).await?;
+    let stream_cancel = params.cancel.child_token();
+    let mut stream = ProviderStreamHandle::new(
+        params.provider.stream(req, stream_cancel.clone()).await?,
+        stream_cancel,
+    );
 
     let mut executor = StreamingToolExecutor::new(
         params.session_id,
@@ -143,16 +149,19 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         tokio::select! {
             biased;
             _ = params.cancel.cancelled() => {
+                stream.close();
                 executor.abort_all().await;
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Cancelled);
             }
             _ = turn_deadline => {
+                stream.close();
                 executor.abort_all().await;
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Timeout("turn deadline exceeded".to_owned()));
             }
             _ = &mut silence => {
+                stream.close();
                 executor.abort_all().await;
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Timeout(format!(
@@ -203,6 +212,7 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
                         }
                     }
                     Some(Err(err)) => {
+                        stream.close();
                         executor.abort_all().await;
                         clear_active_tools(params.belief, params.session_id);
                         return Err(LoopError::Provider(err));
@@ -214,6 +224,8 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
             }
         }
     }
+
+    stream.close();
 
     if params.cancel.is_cancelled() {
         executor.abort_all().await;
