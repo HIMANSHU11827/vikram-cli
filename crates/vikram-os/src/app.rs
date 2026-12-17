@@ -1,12 +1,14 @@
 //! Full 4-Plane scoped runtime container (`VikramOsApp`) wiring Kernel, Loop,
 //! Tools, Memory, Hive, Presence, Gateway, and Wasm plugins without globals.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::{error, warn};
 
 use vikram_gateway_v2::GatewayState;
 use vikram_hive::{
@@ -39,6 +41,99 @@ use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{MemoryAssertTool, MemorySearchTool};
 use crate::runtime::{KernelBase, Result, stable_prefix_for};
 use crate::verify::CargoCheckRunner;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DreamSessionState {
+    in_flight: bool,
+    pending: bool,
+}
+
+#[derive(Debug, Default)]
+struct DreamScheduler {
+    sessions: Mutex<HashMap<String, DreamSessionState>>,
+    handles: Mutex<HashMap<String, JoinHandle<()>>>,
+}
+
+impl DreamScheduler {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    async fn schedule<F, Fut>(this: &Arc<Self>, session_id: String, make_run: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let should_spawn = {
+            let mut sessions = this.sessions.lock().await;
+            let state = sessions.entry(session_id.clone()).or_default();
+            if state.in_flight {
+                state.pending = true;
+                false
+            } else {
+                state.in_flight = true;
+                state.pending = false;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+
+        let make_run = Arc::new(make_run);
+        let sid = session_id.clone();
+        let scheduler = Arc::clone(this);
+        let handle = tokio::spawn(async move {
+            loop {
+                make_run(sid.clone()).await;
+                let mut sessions = scheduler.sessions.lock().await;
+                let Some(state) = sessions.get_mut(&sid) else {
+                    break;
+                };
+                if state.pending {
+                    state.pending = false;
+                    // keep in_flight true and run one coalesced rerun
+                    drop(sessions);
+                    continue;
+                }
+                sessions.remove(&sid);
+                break;
+            }
+        });
+
+        let mut handles = this.handles.lock().await;
+        handles.retain(|_, h| !h.is_finished());
+        if let Some(old) = handles.insert(session_id, handle)
+            && !old.is_finished()
+        {
+            warn!("dream scheduler replaced an unexpectedly active handle");
+            old.abort();
+        }
+    }
+
+    async fn shutdown(&self) {
+        let handles: Vec<(String, JoinHandle<()>)> = {
+            let mut guard = self.handles.lock().await;
+            guard.drain().collect()
+        };
+        for (session, handle) in handles {
+            handle.abort();
+            if let Err(err) = handle.await {
+                if err.is_cancelled() {
+                    // expected during shutdown
+                } else {
+                    warn!(session_id = %session, ?err, "dream task join failed during shutdown");
+                }
+            }
+        }
+        self.sessions.lock().await.clear();
+    }
+
+    #[cfg(test)]
+    async fn snapshot(&self, session_id: &str) -> Option<DreamSessionState> {
+        self.sessions.lock().await.get(session_id).copied()
+    }
+}
 
 /// Scoped 4-Plane runtime container for VIKRAM-OS v2 (zero `OnceLock` globals).
 pub struct VikramOsApp {
@@ -74,6 +169,8 @@ pub struct VikramOsApp {
     forwarder_cancel: CancellationToken,
     forwarder_join: Mutex<Option<JoinHandle<()>>>,
     cron_join: Mutex<Option<JoinHandle<()>>>,
+    dream_scheduler: Arc<DreamScheduler>,
+    dream_listener_join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VikramOsApp {
@@ -420,6 +517,15 @@ impl VikramOsApp {
             workspace_root.clone(),
         );
 
+        let dream_scheduler = Arc::new(DreamScheduler::new());
+        let dream_listener_join = spawn_dream_listener(
+            Arc::clone(&dream_scheduler),
+            store.clone(),
+            memory.clone(),
+            bus.clone(),
+            forwarder_cancel.clone(),
+        );
+
         Ok(Self {
             workspace_root,
             data_dir,
@@ -453,6 +559,8 @@ impl VikramOsApp {
             forwarder_cancel,
             forwarder_join: Mutex::new(forwarder_join),
             cron_join: Mutex::new(cron_join),
+            dream_scheduler,
+            dream_listener_join: Mutex::new(Some(dream_listener_join)),
         })
     }
 
@@ -513,8 +621,8 @@ impl VikramOsApp {
         .with_hooks(hooks))
     }
 
-    /// Gracefully shuts down the cron scheduler, submission forwarder, MCP clients,
-    /// session coordinator, memory graph, and store.
+    /// Gracefully shuts down the cron scheduler, submission forwarder, dream scheduler,
+    /// MCP clients, session coordinator, memory graph, and store.
     pub async fn shutdown(&self) {
         self.forwarder_cancel.cancel();
         if let Some(join) = self.cron_join.lock().await.take() {
@@ -523,6 +631,10 @@ impl VikramOsApp {
         if let Some(join) = self.forwarder_join.lock().await.take() {
             let _ = join.await;
         }
+        if let Some(join) = self.dream_listener_join.lock().await.take() {
+            let _ = join.await;
+        }
+        self.dream_scheduler.shutdown().await;
         self.mcp.shutdown().await;
         if let Some(coordinator) = &self.coordinator {
             coordinator.shutdown().await;
@@ -536,6 +648,68 @@ impl Drop for VikramOsApp {
     fn drop(&mut self) {
         self.forwarder_cancel.cancel();
     }
+}
+
+fn is_real_session_id(session_id: &str) -> bool {
+    !session_id.trim().is_empty()
+}
+
+fn spawn_dream_listener(
+    scheduler: Arc<DreamScheduler>,
+    store: KernelStore,
+    memory: MemoryFabric,
+    bus: EventBus,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let mut rx = bus.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = cancel.cancelled() => break,
+                recv = rx.recv() => recv,
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "dream listener lagged; continuing");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+
+            if !matches!(event.msg, vikram_kernel::EventMsg::TurnFinished { .. }) {
+                continue;
+            }
+            if !is_real_session_id(&event.session_id) {
+                continue;
+            }
+
+            let session_id = event.session_id.clone();
+            let store = store.clone();
+            let memory = memory.clone();
+            DreamScheduler::schedule(&scheduler, session_id.clone(), move |sid: String| {
+                let store = store.clone();
+                let memory = memory.clone();
+                async move {
+                    let now = vikram_kernel::now_ms();
+                    match memory.dream(&store, &sid, now).await {
+                        Ok(report) => {
+                            tracing::debug!(
+                                session_id = %sid,
+                                facts_consolidated = report.facts_consolidated,
+                                gathered_events = report.gathered_events,
+                                "dream completed"
+                            );
+                        }
+                        Err(err) => {
+                            error!(session_id = %sid, ?err, "dream failed");
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    })
 }
 
 fn format_mcp_prefix(statuses: &[McpServerStatus]) -> Option<ChatMessage> {
@@ -606,4 +780,133 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn dream_scheduler_coalesces_without_overlap() {
+        let scheduler = Arc::new(DreamScheduler::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
+
+        let make_run = {
+            let started = Arc::clone(&started);
+            let completed = Arc::clone(&completed);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let gate = Arc::clone(&gate);
+            move |_sid: String| {
+                let started = Arc::clone(&started);
+                let completed = Arc::clone(&completed);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let gate = Arc::clone(&gate);
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now, Ordering::SeqCst);
+                    gate.notified().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        };
+
+        DreamScheduler::schedule(&scheduler, "s1".to_owned(), make_run.clone()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first dream run started");
+
+        // While first run is in flight, extra triggers coalesce into one pending rerun.
+        DreamScheduler::schedule(&scheduler, "s1".to_owned(), make_run.clone()).await;
+        DreamScheduler::schedule(&scheduler, "s1".to_owned(), make_run.clone()).await;
+        DreamScheduler::schedule(&scheduler, "s1".to_owned(), make_run.clone()).await;
+
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            scheduler.snapshot("s1").await,
+            Some(DreamSessionState {
+                in_flight: true,
+                pending: true,
+            })
+        );
+
+        // Release first run; coalesced rerun should start.
+        gate.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("coalesced rerun started");
+
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+        // Release rerun; no third run should be scheduled.
+        gate.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while completed.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("coalesced rerun completed");
+
+        tokio::task::yield_now().await;
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.snapshot("s1").await, None);
+
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dream_scheduler_runs_sessions_independently() {
+        let scheduler = Arc::new(DreamScheduler::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
+
+        let make_run = {
+            let started = Arc::clone(&started);
+            let gate = Arc::clone(&gate);
+            move |_sid: String| {
+                let started = Arc::clone(&started);
+                let gate = Arc::clone(&gate);
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    gate.notified().await;
+                }
+            }
+        };
+
+        DreamScheduler::schedule(&scheduler, "s1".to_owned(), make_run.clone()).await;
+        DreamScheduler::schedule(&scheduler, "s2".to_owned(), make_run.clone()).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both sessions started independently");
+
+        gate.notify_waiters();
+        scheduler.shutdown().await;
+    }
 }
