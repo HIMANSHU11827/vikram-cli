@@ -1153,8 +1153,8 @@ async fn main() {
                         CronCommand::Run { .. } => unreachable!(),
                     },
                     Command::Skills { cmd } => match cmd {
-                        SkillsCommand::List => commands::skills_list(&runtime),
-                        SkillsCommand::Show { name } => commands::skills_show(&runtime, &name),
+                        SkillsCommand::List => commands::skills_list(&app),
+                        SkillsCommand::Show { name } => commands::skills_show(&app, &name).await,
                         SkillsCommand::Create {
                             name,
                             description,

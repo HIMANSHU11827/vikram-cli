@@ -32,7 +32,8 @@ use crate::cron::{
     spawn_scheduler,
 };
 use crate::extensions::{
-    SkillsListTool, SkillsReadTool, discover_skills, format_skills_prefix, load_verified_plugins,
+    SkillsListTool, SkillsReadTool, discover_skills, filter_quarantined_skills,
+    format_skills_prefix, load_verified_plugins,
 };
 use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{MemoryAssertTool, MemorySearchTool};
@@ -196,6 +197,7 @@ impl VikramOsApp {
         let (submit_tx, mut submit_rx) = mpsc::channel::<Submission>(64);
         let home_dir = vikram_home_dir();
         let skills = discover_skills(&workspace_root, home_dir.as_deref());
+        let skills = filter_quarantined_skills(skills, &memory).await;
 
         let registry = Arc::new(ToolRegistry::with_builtins());
         let proc_mgr = register_core_tools_with_handles(
@@ -255,9 +257,11 @@ impl VikramOsApp {
             }));
             registry.register_core(Arc::new(SkillsListTool {
                 skills: skills.clone(),
+                memory: Some(memory.clone()),
             }));
             registry.register_core(Arc::new(SkillsReadTool {
                 skills: skills.clone(),
+                memory: Some(memory.clone()),
             }));
         }
 

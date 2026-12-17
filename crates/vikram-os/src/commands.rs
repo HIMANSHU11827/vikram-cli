@@ -1856,13 +1856,12 @@ pub async fn cron_run_now(app: &VikramOsApp, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn skills_list(rt: &AppRuntime) -> Result<()> {
-    let skills = discover_skills(&rt.workspace_root, vikram_home_dir().as_deref());
-    if skills.is_empty() {
+pub fn skills_list(app: &VikramOsApp) -> Result<()> {
+    if app.skills.is_empty() {
         println!("no skills discovered under skills/, .vikram/skills/, or ~/.vikram/skills/");
         return Ok(());
     }
-    for s in skills {
+    for s in &app.skills {
         let globs = if s.globs.is_empty() {
             "-".to_owned()
         } else {
@@ -1887,11 +1886,21 @@ fn validate_safe_extension_name(name: &str, kind: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-pub fn skills_show(rt: &AppRuntime, name: &str) -> Result<()> {
-    let skills = discover_skills(&rt.workspace_root, vikram_home_dir().as_deref());
-    let summary = skills
+pub async fn skills_show(app: &VikramOsApp, name: &str) -> Result<()> {
+    let name = name.trim();
+    if app.memory.is_skill_quarantined(name).await.map_err(|err| {
+        OsError::Config(format!(
+            "failed checking quarantine for skill `{name}`: {err}"
+        ))
+    })? {
+        return Err(OsError::Config(format!(
+            "skill `{name}` is quarantined due to repeated failures and cannot be loaded"
+        )));
+    }
+    let summary = app
+        .skills
         .iter()
-        .find(|s| s.name == name.trim())
+        .find(|s| s.name == name)
         .ok_or_else(|| OsError::Config(format!("skill `{name}` not found")))?;
     let doc = SkillLoader::load_body(summary)
         .map_err(|err| OsError::Config(format!("failed loading skill `{name}`: {err}")))?;

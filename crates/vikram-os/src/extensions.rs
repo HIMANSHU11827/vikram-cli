@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use vikram_loop::{ChatMessage, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use vikram_memory::MemoryFabric;
 use vikram_tools::{PluginManifest, SkillLoader, SkillSummary, VerifyingKey, WasmPluginHost};
 
 /// Report returned by [`load_verified_plugins`].
@@ -42,6 +43,31 @@ pub fn discover_skills(workspace_root: &Path, vikram_home: Option<&Path>) -> Vec
     let mut skills: Vec<SkillSummary> = by_name.into_values().collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
+}
+
+/// Retains only skills that are not durably quarantined in `memory`.
+///
+/// Fails closed: a skill whose quarantine check errors is excluded rather than
+/// advertised to the model or loaded.
+pub async fn filter_quarantined_skills(
+    skills: Vec<SkillSummary>,
+    memory: &MemoryFabric,
+) -> Vec<SkillSummary> {
+    let mut active = Vec::with_capacity(skills.len());
+    for skill in skills {
+        match memory.is_skill_quarantined(&skill.name).await {
+            Ok(true) => {}
+            Ok(false) => active.push(skill),
+            Err(err) => {
+                tracing::warn!(
+                    skill = %skill.name,
+                    error = %err,
+                    "skill quarantine check failed; excluding skill (fail closed)"
+                );
+            }
+        }
+    }
+    active
 }
 
 /// Formats a compact, deterministic L0 system index for discovered skills.
@@ -238,9 +264,13 @@ fn parse_verifying_key_hex(hex: &str) -> Option<VerifyingKey> {
 }
 
 /// Agent tool listing all discovered skills (`skills.list`).
+///
+/// Skills durably quarantined in `memory` are omitted; a quarantine-check error
+/// excludes the skill as well (fail closed).
 #[derive(Debug, Clone)]
 pub struct SkillsListTool {
     pub skills: Vec<SkillSummary>,
+    pub memory: Option<MemoryFabric>,
 }
 
 #[async_trait]
@@ -269,18 +299,29 @@ impl Tool for SkillsListTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let items: Vec<Value> = self
-            .skills
-            .iter()
-            .map(|s| {
-                json!({
-                    "name": s.name,
-                    "description": s.description,
-                    "globs": s.globs,
-                    "path": s.path.display().to_string(),
-                })
-            })
-            .collect();
+        let mut items: Vec<Value> = Vec::with_capacity(self.skills.len());
+        for s in &self.skills {
+            if let Some(memory) = &self.memory {
+                match memory.is_skill_quarantined(&s.name).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            skill = %s.name,
+                            error = %err,
+                            "skill quarantine check failed; excluding skill (fail closed)"
+                        );
+                        continue;
+                    }
+                }
+            }
+            items.push(json!({
+                "name": s.name,
+                "description": s.description,
+                "globs": s.globs,
+                "path": s.path.display().to_string(),
+            }));
+        }
         Ok(ToolOutput::ok(
             serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_owned()),
         ))
@@ -288,9 +329,13 @@ impl Tool for SkillsListTool {
 }
 
 /// Agent tool reading the full body of a discovered `SKILL.md` (`skills.read`).
+///
+/// Durable telemetry records whether `SkillLoader::load_body` succeeded. This is
+/// load-success telemetry (did the body load), not task-outcome telemetry.
 #[derive(Debug, Clone)]
 pub struct SkillsReadTool {
     pub skills: Vec<SkillSummary>,
+    pub memory: Option<MemoryFabric>,
 }
 
 #[async_trait]
@@ -338,7 +383,37 @@ impl Tool for SkillsReadTool {
             .iter()
             .find(|s| s.name == name)
             .ok_or_else(|| ToolError::NotFound(format!("unknown skill `{name}`")))?;
-        let doc = SkillLoader::load_body(summary)
+        if let Some(memory) = &self.memory {
+            match memory.is_skill_quarantined(name).await {
+                Ok(true) => {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "skill `{name}` is quarantined due to repeated failures and cannot be loaded"
+                    )));
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "failed checking quarantine for skill `{name}`: {err}"
+                    )));
+                }
+            }
+        }
+        let loaded = SkillLoader::load_body(summary);
+        if let Some(memory) = &self.memory {
+            let ok = loaded.is_ok();
+            if let Err(err) = memory
+                .record_skill_invocation(name, ok, vikram_kernel::now_ms())
+                .await
+            {
+                tracing::warn!(
+                    skill = %name,
+                    ok,
+                    error = %err,
+                    "failed recording skill invocation telemetry"
+                );
+            }
+        }
+        let doc = loaded
             .map_err(|err| ToolError::ExecutionFailed(format!("failed loading skill: {err}")))?;
         Ok(ToolOutput::ok(doc.body))
     }
@@ -347,7 +422,163 @@ impl Tool for SkillsReadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+    use vikram_kernel::{CapabilityLease, KernelStore, now_ms};
+    use vikram_loop::{FileStampTracker, PathLockTable};
+    use vikram_memory::{MIN_RUNS_FOR_QUARANTINE, get_skill_telemetry};
+
+    async fn skills_test_ctx() -> ToolContext {
+        let now = now_ms();
+        ToolContext {
+            session_id: "ses-skills".to_owned(),
+            step_seq: 1,
+            workspace_root: PathBuf::from("."),
+            cancel: CancellationToken::new(),
+            store: KernelStore::open_in_memory().await.unwrap(),
+            locks: Arc::new(PathLockTable::new()),
+            stamps: Arc::new(FileStampTracker::new()),
+            lease: CapabilityLease::new_root(now, now + 60_000, None, Vec::new(), false, 1),
+            pre_approved: false,
+        }
+    }
+
+    fn write_skill(root: &Path, name: &str, description: &str, body: &str) {
+        let dir = root.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n{body}"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn skills_tools_enforce_quarantine_and_record_load_telemetry() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        write_skill(&ws, "alpha", "Alpha skill", "ALPHA BODY");
+        write_skill(&ws, "beta", "Beta skill", "BETA BODY");
+        let skills = discover_skills(&ws, None);
+        assert_eq!(skills.len(), 2);
+
+        let memory = MemoryFabric::open_in_memory(dir.path().join("memfs"))
+            .await
+            .unwrap();
+        for i in 0..MIN_RUNS_FOR_QUARANTINE {
+            memory
+                .record_skill_invocation("alpha", false, 1_000 + i as u64)
+                .await
+                .unwrap();
+        }
+        assert!(memory.is_skill_quarantined("alpha").await.unwrap());
+
+        let active = filter_quarantined_skills(skills.clone(), &memory).await;
+        assert_eq!(
+            active.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["beta"]
+        );
+
+        let list = SkillsListTool {
+            skills: skills.clone(),
+            memory: Some(memory.clone()),
+        };
+        let out = list
+            .execute(serde_json::json!({}), skills_test_ctx().await)
+            .await
+            .unwrap();
+        assert!(out.text.contains("\"beta\""), "{}", out.text);
+        assert!(!out.text.contains("\"alpha\""), "{}", out.text);
+
+        let read = SkillsReadTool {
+            skills: skills.clone(),
+            memory: Some(memory.clone()),
+        };
+        let err = read
+            .execute(
+                serde_json::json!({ "name": "alpha" }),
+                skills_test_ctx().await,
+            )
+            .await
+            .expect_err("quarantined skill must be refused");
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("quarantined")),
+            "{err:?}"
+        );
+        // Refusing a quarantined skill is not an invocation.
+        let alpha_row = get_skill_telemetry(&memory.graph, "alpha")
+            .await
+            .unwrap()
+            .expect("quarantine telemetry row");
+        assert_eq!(alpha_row.failures, MIN_RUNS_FOR_QUARANTINE as u64);
+        assert_eq!(alpha_row.successes, 0);
+
+        // Unknown skills are not invocations either.
+        let err = read
+            .execute(
+                serde_json::json!({ "name": "ghost" }),
+                skills_test_ctx().await,
+            )
+            .await
+            .expect_err("unknown skill must be refused");
+        assert!(matches!(err, ToolError::NotFound(_)), "{err:?}");
+        assert!(
+            get_skill_telemetry(&memory.graph, "ghost")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A successful read records load-success telemetry.
+        let out = read
+            .execute(
+                serde_json::json!({ "name": "beta" }),
+                skills_test_ctx().await,
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("BETA BODY"), "{}", out.text);
+        let beta_row = get_skill_telemetry(&memory.graph, "beta")
+            .await
+            .unwrap()
+            .expect("beta telemetry row");
+        assert_eq!(beta_row.successes, 1);
+        assert_eq!(beta_row.failures, 0);
+        assert!(!beta_row.quarantined);
+    }
+
+    #[tokio::test]
+    async fn skills_read_records_failed_load_telemetry() {
+        let dir = TempDir::new().unwrap();
+        let memory = MemoryFabric::open_in_memory(dir.path().join("memfs"))
+            .await
+            .unwrap();
+        let broken = SkillSummary {
+            name: "broken".to_owned(),
+            description: String::new(),
+            globs: Vec::new(),
+            path: dir.path().join("missing").join("SKILL.md"),
+        };
+        let read = SkillsReadTool {
+            skills: vec![broken],
+            memory: Some(memory.clone()),
+        };
+        let err = read
+            .execute(
+                serde_json::json!({ "name": "broken" }),
+                skills_test_ctx().await,
+            )
+            .await
+            .expect_err("unloadable body must fail");
+        assert!(matches!(err, ToolError::ExecutionFailed(_)), "{err:?}");
+        let row = get_skill_telemetry(&memory.graph, "broken")
+            .await
+            .unwrap()
+            .expect("failure telemetry row");
+        assert_eq!(row.successes, 0);
+        assert_eq!(row.failures, 1);
+    }
 
     #[test]
     fn discovers_skills_with_workspace_precedence_and_formats_l0_prefix() {
