@@ -38,7 +38,7 @@ const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fixed-capacity byte ring buffer keeping the newest bytes on overflow.
 #[derive(Debug)]
-struct RingBuffer {
+pub(crate) struct RingBuffer {
     capacity: usize,
     buf: VecDeque<u8>,
     total_bytes_written: u64,
@@ -46,17 +46,17 @@ struct RingBuffer {
 }
 
 #[derive(Debug, Clone)]
-struct RingSnapshot {
-    text: String,
-    buffered_bytes: usize,
-    returned_bytes: usize,
-    total_bytes: u64,
-    start_offset: u64,
-    truncated: bool,
+pub(crate) struct RingSnapshot {
+    pub(crate) text: String,
+    pub(crate) buffered_bytes: usize,
+    pub(crate) returned_bytes: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) start_offset: u64,
+    pub(crate) truncated: bool,
 }
 
 impl RingBuffer {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
             buf: VecDeque::with_capacity(capacity.min(PIPE_READ_CHUNK_BYTES)),
@@ -65,7 +65,7 @@ impl RingBuffer {
         }
     }
 
-    fn push(&mut self, data: &[u8]) {
+    pub(crate) fn push(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
@@ -99,7 +99,7 @@ impl RingBuffer {
         self.buf.len()
     }
 
-    fn snapshot(&self, tail_bytes: Option<usize>) -> RingSnapshot {
+    pub(crate) fn snapshot(&self, tail_bytes: Option<usize>) -> RingSnapshot {
         let buffered_bytes = self.buf.len();
         let take = tail_bytes.map_or(buffered_bytes, |n| n.min(buffered_bytes));
         let skip = buffered_bytes.saturating_sub(take);
@@ -179,9 +179,9 @@ impl ManagedProcess {
         rx.borrow().exit_code()
     }
 
-    pub(crate) async fn snapshot_streams(&self) -> (String, String) {
-        let stdout = self.stdout.lock().await.snapshot(None).text;
-        let stderr = self.stderr.lock().await.snapshot(None).text;
+    pub(crate) async fn snapshot_streams(&self) -> (RingSnapshot, RingSnapshot) {
+        let stdout = self.stdout.lock().await.snapshot(None);
+        let stderr = self.stderr.lock().await.snapshot(None);
         (stdout, stderr)
     }
 

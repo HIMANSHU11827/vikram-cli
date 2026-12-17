@@ -2,7 +2,7 @@
 
 use crate::bash_ast::{self, BashVerdict};
 use crate::fs::resolve_workspace_path;
-use crate::process::ProcessManager;
+use crate::process::{ProcessManager, RING_BUFFER_BYTES, RingBuffer, RingSnapshot};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -19,12 +19,19 @@ use vikram_sandbox::{Sandbox, SandboxProfile};
 /// command automatically moves to the background when a [`ProcessManager`] is attached.
 pub const DEFAULT_AUTO_BACKGROUND_MS: u64 = 15_000;
 
+/// Default foreground command deadline in milliseconds.
+pub const DEFAULT_FOREGROUND_TIMEOUT_MS: u64 = 120_000;
+
+/// Maximum foreground command deadline in milliseconds.
+pub const MAX_FOREGROUND_TIMEOUT_MS: u64 = 300_000;
+
 /// Runs workspace shell commands gated by `bash_ast` and optional OS sandboxing.
 #[derive(Debug, Clone)]
 pub struct ShellRunTool {
     sandbox_profile: SandboxProfile,
     proc_mgr: Option<Arc<ProcessManager>>,
     default_auto_bg_ms: u64,
+    default_timeout_ms: u64,
     forced_sandbox: Option<Sandbox>,
 }
 
@@ -41,6 +48,7 @@ impl ShellRunTool {
             sandbox_profile,
             proc_mgr: None,
             default_auto_bg_ms: 0,
+            default_timeout_ms: DEFAULT_FOREGROUND_TIMEOUT_MS,
             forced_sandbox: None,
         }
     }
@@ -60,6 +68,7 @@ impl ShellRunTool {
             sandbox_profile,
             proc_mgr: Some(proc_mgr),
             default_auto_bg_ms: DEFAULT_AUTO_BACKGROUND_MS,
+            default_timeout_ms: DEFAULT_FOREGROUND_TIMEOUT_MS,
             forced_sandbox: None,
         }
     }
@@ -67,6 +76,12 @@ impl ShellRunTool {
     /// Overrides the default auto-background threshold in milliseconds (`0` disables auto-backgrounding).
     pub fn with_auto_background_ms(mut self, ms: u64) -> Self {
         self.default_auto_bg_ms = ms;
+        self
+    }
+
+    /// Overrides the default foreground deadline in milliseconds.
+    pub fn with_default_timeout_ms(mut self, ms: u64) -> Self {
+        self.default_timeout_ms = ms.clamp(1, MAX_FOREGROUND_TIMEOUT_MS);
         self
     }
 
@@ -99,6 +114,12 @@ impl Tool for ShellRunTool {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Auto-background the command after this many milliseconds (0 disables auto-backgrounding)."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_FOREGROUND_TIMEOUT_MS,
+                    "description": "Foreground command deadline in milliseconds (default 120000, maximum 300000)."
                 }
             },
             "required": ["command"]
@@ -135,6 +156,7 @@ impl Tool for ShellRunTool {
             .ok_or_else(|| {
                 ToolError::InvalidArguments("missing string field `command`".to_owned())
             })?;
+        let timeout_ms = resolve_timeout_ms(&input, self.default_timeout_ms)?;
 
         let ws_root = std::fs::canonicalize(&ctx.workspace_root)
             .unwrap_or_else(|_| ctx.workspace_root.clone());
@@ -237,8 +259,17 @@ impl Tool for ShellRunTool {
                         edited_paths,
                     ))
                 }
+                _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+                    let _ = proc.kill().await;
+                    proc_mgr.remove_finished(&proc.id).await;
+                    Err(ToolError::Timeout {
+                        context: "shell.run".to_owned(),
+                        limit_ms: timeout_ms,
+                    })
+                }
                 _ = tokio::time::sleep(Duration::from_millis(bg_ms)), if bg_ms > 0 => {
-                    let streams = proc.snapshot_streams().await;
+                    let (stdout, stderr) = proc.snapshot_streams().await;
+                    let streams = (stdout.text, stderr.text);
                     Ok(backgrounded_output(
                         "auto_background",
                         Some(bg_ms),
@@ -250,7 +281,8 @@ impl Tool for ShellRunTool {
                     ))
                 }
                 _ = &mut notified_fut => {
-                    let streams = proc.snapshot_streams().await;
+                    let (stdout, stderr) = proc.snapshot_streams().await;
+                    let streams = (stdout.text, stderr.text);
                     Ok(backgrounded_output(
                         "manual_background",
                         None,
@@ -264,9 +296,34 @@ impl Tool for ShellRunTool {
             }
         } else {
             cmd.stdin(Stdio::null());
-            run_with_cancel(cmd, &ctx.cancel, command, &sandbox, edited_paths).await
+            run_with_cancel(
+                cmd,
+                &ctx.cancel,
+                timeout_ms,
+                command,
+                &sandbox,
+                edited_paths,
+            )
+            .await
         }
     }
+}
+
+fn resolve_timeout_ms(input: &Value, default_timeout_ms: u64) -> Result<u64, ToolError> {
+    let Some(value) = input.get("timeout_ms") else {
+        return Ok(default_timeout_ms);
+    };
+    let timeout_ms = value.as_u64().ok_or_else(|| {
+        ToolError::InvalidArguments(
+            "`timeout_ms` must be an integer between 1 and 300000 milliseconds".to_owned(),
+        )
+    })?;
+    if timeout_ms == 0 || timeout_ms > MAX_FOREGROUND_TIMEOUT_MS {
+        return Err(ToolError::InvalidArguments(
+            "`timeout_ms` must be an integer between 1 and 300000 milliseconds".to_owned(),
+        ));
+    }
+    Ok(timeout_ms)
 }
 
 fn backgrounded_output(
@@ -300,21 +357,31 @@ fn backgrounded_output(
 fn format_completed_output(
     command: &str,
     exit_code: Option<i32>,
-    stdout_str: &str,
-    stderr_str: &str,
+    stdout: &RingSnapshot,
+    stderr: &RingSnapshot,
     sandbox: &Sandbox,
     edited_paths: Vec<PathBuf>,
 ) -> ToolOutput {
+    let stdout_str = bounded_stream_text(&stdout.text);
+    let stderr_str = bounded_stream_text(&stderr.text);
     let mut combined = String::new();
     if !stdout_str.is_empty() {
-        combined.push_str(stdout_str);
+        if stdout.truncated {
+            combined.push_str(&truncation_marker("stdout", stdout));
+            combined.push('\n');
+        }
+        combined.push_str(&stdout_str);
     }
     if !stderr_str.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
         }
         combined.push_str("[stderr]\n");
-        combined.push_str(stderr_str);
+        if stderr.truncated {
+            combined.push_str(&truncation_marker("stderr", stderr));
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_str);
     }
 
     let code = exit_code.unwrap_or(-1);
@@ -326,7 +393,7 @@ fn format_completed_output(
             .with_edited_paths(edited_paths)
     } else {
         let denial_note = sandbox
-            .classify_denial(exit_code, stderr_str)
+            .classify_denial(exit_code, &stderr_str)
             .map(|d| format!("\n[sandbox denial] {}", d.describe()))
             .unwrap_or_default();
         ToolOutput::error(format!("exit code {code}\n{combined}{denial_note}"))
@@ -335,9 +402,28 @@ fn format_completed_output(
     }
 }
 
+fn truncation_marker(stream: &str, snapshot: &RingSnapshot) -> String {
+    format!(
+        "[truncated: {stream} exceeded {RING_BUFFER_BYTES} bytes; kept newest {} of {} bytes]",
+        snapshot.returned_bytes, snapshot.total_bytes
+    )
+}
+
+fn bounded_stream_text(text: &str) -> String {
+    if text.len() <= RING_BUFFER_BYTES {
+        return text.to_owned();
+    }
+    let mut start = text.len() - RING_BUFFER_BYTES;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
 async fn run_with_cancel(
     mut cmd: tokio::process::Command,
     cancel: &CancellationToken,
+    timeout_ms: u64,
     command: &str,
     sandbox: &Sandbox,
     edited_paths: Vec<PathBuf>,
@@ -350,45 +436,72 @@ async fn run_with_cancel(
     let stderr_pipe = child.stderr.take();
 
     let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
+        let mut ring = RingBuffer::new(RING_BUFFER_BYTES);
         if let Some(mut out) = stdout_pipe {
-            let _ = out.read_to_end(&mut buf).await;
+            let mut chunk = [0_u8; 8 * 1024];
+            loop {
+                match out.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => ring.push(&chunk[..n]),
+                }
+            }
         }
-        buf
+        ring.snapshot(None)
     });
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
+        let mut ring = RingBuffer::new(RING_BUFFER_BYTES);
         if let Some(mut err) = stderr_pipe {
-            let _ = err.read_to_end(&mut buf).await;
+            let mut chunk = [0_u8; 8 * 1024];
+            loop {
+                match err.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => ring.push(&chunk[..n]),
+                }
+            }
         }
-        buf
+        ring.snapshot(None)
     });
 
     let status = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             let _ = child.start_kill();
+            let _ = child.wait().await;
             stdout_task.abort();
             stderr_task.abort();
-            drop(child);
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
             return Err(ToolError::Cancelled);
         }
         res = child.wait() => {
             res.map_err(|e| ToolError::ExecutionFailed(format!("failed waiting on child: {e}")))?
         }
+        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(ToolError::Timeout {
+                context: "shell.run".to_owned(),
+                limit_ms: timeout_ms,
+            });
+        }
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
-
-    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
-    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+    let stdout = stdout_task
+        .await
+        .unwrap_or_else(|_| RingBuffer::new(RING_BUFFER_BYTES).snapshot(None));
+    let stderr = stderr_task
+        .await
+        .unwrap_or_else(|_| RingBuffer::new(RING_BUFFER_BYTES).snapshot(None));
 
     Ok(format_completed_output(
         command,
         status.code(),
-        &stdout_str,
-        &stderr_str,
+        &stdout,
+        &stderr,
         sandbox,
         edited_paths,
     ))
@@ -524,7 +637,10 @@ mod tests {
             .with_auto_background_ms(100);
 
         let out = shell
-            .execute(json!({ "command": "echo auto-started; sleep 5" }), ctx)
+            .execute(
+                json!({ "command": "echo auto-started; sleep 5", "timeout_ms": 1_000 }),
+                ctx,
+            )
             .await
             .unwrap();
         let payload = parse_json(&out);
@@ -541,6 +657,194 @@ mod tests {
         assert!(summaries[0].2);
 
         proc_mgr.kill_all().await;
+    }
+
+    #[tokio::test]
+    async fn foreground_stdout_and_stderr_are_bounded_with_truncation_markers() {
+        let ws = TempDir::new().unwrap();
+        let mut ctx = make_ctx(&ws).await;
+        ctx.pre_approved = true;
+        let shell = ShellRunTool::new(SandboxProfile::Off);
+
+        let out = shell
+            .execute(
+                json!({
+                    "command": "yes x | head -c 200000; yes x | head -c 200000 >&2"
+                }),
+                ctx,
+            )
+            .await
+            .unwrap();
+
+        assert!(!out.is_error);
+        assert!(out.text.contains(
+            "[truncated: stdout exceeded 131072 bytes; kept newest 131072 of 200000 bytes]"
+        ));
+        assert!(out.text.contains(
+            "[truncated: stderr exceeded 131072 bytes; kept newest 131072 of 200000 bytes]"
+        ));
+        assert!(
+            out.text.len() <= (2 * 131_072) + 1_024,
+            "foreground output was not bounded: {} bytes",
+            out.text.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_timeout_kills_standalone_command_before_side_effect_completes() {
+        let ws = TempDir::new().unwrap();
+        let mut ctx = make_ctx(&ws).await;
+        ctx.pre_approved = true;
+        let marker = ws.path().join("standalone-completed.txt");
+        let shell = ShellRunTool::new(SandboxProfile::Off);
+
+        let err = shell
+            .execute(
+                json!({
+                    "command": format!("sleep 0.5; printf done > {}", marker.display()),
+                    "timeout_ms": 100
+                }),
+                ctx,
+            )
+            .await
+            .expect_err("slow foreground command should time out");
+        assert!(
+            matches!(
+                err,
+                ToolError::Timeout { ref context, limit_ms: 100 }
+                    if context == "shell.run"
+            ),
+            "{err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out command must be killed before its side effect completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_timeout_kills_managed_command_before_side_effect_completes() {
+        let ws = TempDir::new().unwrap();
+        let mut ctx = make_ctx(&ws).await;
+        ctx.pre_approved = true;
+        let marker = ws.path().join("managed-completed.txt");
+        let proc_mgr = Arc::new(ProcessManager::new(SandboxProfile::Off));
+        let shell = ShellRunTool::with_process_manager(SandboxProfile::Off, Arc::clone(&proc_mgr))
+            .with_auto_background_ms(5_000);
+
+        let err = shell
+            .execute(
+                json!({
+                    "command": format!("sleep 0.5; printf done > {}", marker.display()),
+                    "timeout_ms": 100
+                }),
+                ctx,
+            )
+            .await
+            .expect_err("slow managed foreground command should time out");
+        assert!(
+            matches!(
+                err,
+                ToolError::Timeout { ref context, limit_ms: 100 }
+                    if context == "shell.run"
+            ),
+            "{err:?}"
+        );
+        assert!(proc_mgr.list_process_summaries().await.is_empty());
+
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out managed command must be killed before its side effect completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_default_foreground_timeout_is_enforced() {
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        let shell = ShellRunTool::new(SandboxProfile::Off).with_default_timeout_ms(100);
+
+        let err = shell
+            .execute(json!({ "command": "sleep 5" }), ctx)
+            .await
+            .expect_err("configured default foreground timeout should be enforced");
+        assert!(
+            matches!(
+                err,
+                ToolError::Timeout { ref context, limit_ms: 100 }
+                    if context == "shell.run"
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_timeout_rejects_zero_and_values_above_the_cap() {
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        let shell = ShellRunTool::new(SandboxProfile::Off);
+
+        for timeout_ms in [0, 300_001] {
+            let err = shell
+                .execute(
+                    json!({ "command": "echo invalid-timeout", "timeout_ms": timeout_ms }),
+                    ctx.clone(),
+                )
+                .await
+                .expect_err("invalid foreground timeout should be rejected");
+            assert!(
+                matches!(err, ToolError::InvalidArguments(ref message) if message.contains("timeout_ms")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_foreground_command_keeps_unchanged_output_and_success_status() {
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        let shell = ShellRunTool::new(SandboxProfile::Off);
+
+        let out = shell
+            .execute(
+                json!({ "command": "printf fast-ok", "timeout_ms": 1_000 }),
+                ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.text, "fast-ok");
+        assert!(!out.is_error);
+    }
+
+    #[tokio::test]
+    async fn managed_foreground_stdout_is_bounded_with_truncation_marker() {
+        let ws = TempDir::new().unwrap();
+        let mut ctx = make_ctx(&ws).await;
+        ctx.pre_approved = true;
+        let proc_mgr = Arc::new(ProcessManager::new(SandboxProfile::Off));
+        let shell = ShellRunTool::with_process_manager(SandboxProfile::Off, Arc::clone(&proc_mgr))
+            .with_auto_background_ms(5_000);
+
+        let out = shell
+            .execute(
+                json!({
+                    "command": "yes x | head -c 200000",
+                    "timeout_ms": 2_000
+                }),
+                ctx,
+            )
+            .await
+            .unwrap();
+
+        assert!(!out.is_error);
+        assert!(out.text.contains(
+            "[truncated: stdout exceeded 131072 bytes; kept newest 131072 of 200000 bytes]"
+        ));
+        assert!(out.text.len() <= 131_072 + 1_024);
+        assert!(proc_mgr.list_process_summaries().await.is_empty());
     }
 
     #[tokio::test]
