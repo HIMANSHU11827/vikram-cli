@@ -193,6 +193,17 @@ enum DbCommand {
         session_id: String,
         reply: oneshot::Sender<Result<(), KernelError>>,
     },
+    RewindSession {
+        session_id: String,
+        target_step_seq: Option<u64>,
+        reply: oneshot::Sender<Result<u64, KernelError>>,
+    },
+    BranchSession {
+        source_session_id: String,
+        new_session_id: String,
+        from_step_seq: Option<u64>,
+        reply: oneshot::Sender<Result<(), KernelError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -572,6 +583,44 @@ impl KernelStore {
         let session_id = session_id.to_owned();
         self.call(|reply| DbCommand::DeleteSession { session_id, reply })
             .await
+    }
+
+    /// Rewinds session history/state to `target_step_seq` (inclusive).
+    /// If `target_step_seq` is `None`, rewinds to the last safe step
+    /// (`next_step_seq.saturating_sub(1)` from session state, or derived from events).
+    /// Returns the resolved target step seq.
+    pub async fn rewind_session(
+        &self,
+        session_id: &str,
+        target_step_seq: Option<u64>,
+    ) -> Result<u64, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::RewindSession {
+            session_id,
+            target_step_seq,
+            reply,
+        })
+        .await
+    }
+
+    /// Branches a session into a new session id, copying session-scoped state.
+    /// If `from_step_seq` is `Some`, copies history/effects up to that step (inclusive).
+    /// If `None`, copies full session history/state.
+    pub async fn branch_session(
+        &self,
+        source_session_id: &str,
+        new_session_id: &str,
+        from_step_seq: Option<u64>,
+    ) -> Result<(), KernelError> {
+        let source_session_id = source_session_id.to_owned();
+        let new_session_id = new_session_id.to_owned();
+        self.call(|reply| DbCommand::BranchSession {
+            source_session_id,
+            new_session_id,
+            from_step_seq,
+            reply,
+        })
+        .await
     }
 
     pub async fn shutdown(&self) -> Result<(), KernelError> {
@@ -1493,8 +1542,332 @@ fn handle_command(
             let _ = reply.send(res);
         }
 
+        DbCommand::RewindSession {
+            session_id,
+            target_step_seq,
+            reply,
+        } => {
+            let res = (|| -> Result<u64, KernelError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let exists = session_exists_tx(&tx, &session_id)?;
+                if !exists {
+                    return Err(KernelError::NotFound(format!(
+                        "session `{session_id}` not found"
+                    )));
+                }
+
+                let state = load_session_state_tx(&tx, &session_id)?;
+                let events = load_session_events_meta_tx(&tx, &session_id)?;
+                let resolved_target = resolve_target_step(target_step_seq, state.as_ref(), &events);
+                let cutoff = cutoff_for_step(&events, Some(resolved_target));
+
+                let (cutoff_seq, cutoff_ts): (i64, Option<i64>) = match cutoff {
+                    Some(c) => (c.seq as i64, Some(c.ts_ms as i64)),
+                    None if events.is_empty() => (-1_i64, None),
+                    None => (-1_i64, Some(-1_i64)), // target before first event
+                };
+
+                tx.execute(
+                    "DELETE FROM journal_events WHERE session_id = ?1 AND seq > ?2",
+                    params![session_id, cutoff_seq],
+                )?;
+                tx.execute(
+                    "DELETE FROM effect_log WHERE session_id = ?1 AND step_seq > ?2",
+                    params![session_id, resolved_target as i64],
+                )?;
+                // Best-effort: remove session-scoped rows after cutoff timestamp.
+                // If there is no event timeline, skip time-based truncation.
+                let mut removed_awakeables: Vec<String> = Vec::new();
+                if let Some(cutoff_ts) = cutoff_ts {
+                    tx.execute(
+                        "DELETE FROM inbox_items WHERE session_id = ?1 AND created_ms > ?2",
+                        params![session_id, cutoff_ts],
+                    )?;
+                    let mut awk_stmt = tx.prepare(
+                        "SELECT id FROM awakeables WHERE session_id = ?1 AND created_ms > ?2",
+                    )?;
+                    removed_awakeables = awk_stmt
+                        .query_map(params![session_id, cutoff_ts], |row| {
+                            row.get::<_, String>(0)
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    drop(awk_stmt);
+                    tx.execute(
+                        "DELETE FROM awakeables WHERE session_id = ?1 AND created_ms > ?2",
+                        params![session_id, cutoff_ts],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM lcm_nodes WHERE session_id = ?1 AND created_ms > ?2",
+                        params![session_id, cutoff_ts],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM tool_receipts WHERE session_id = ?1 AND ts_ms > ?2",
+                        params![session_id, cutoff_ts],
+                    )?;
+                }
+
+                if let Some((_, transcript_json)) = state {
+                    let next_step_seq = resolved_target.saturating_add(1);
+                    let updated_ms = cutoff_ts.unwrap_or_else(|| crate::now_ms() as i64).max(0);
+                    tx.execute(
+                        "UPDATE session_state
+                         SET next_step_seq = ?2, updated_ms = ?3
+                         WHERE session_id = ?1",
+                        params![session_id, next_step_seq as i64, updated_ms],
+                    )?;
+                    // transcript_json preserved as-is (minimal rewind); callers may rebuild.
+                    let _ = transcript_json;
+                }
+
+                tx.commit()?;
+                for id in removed_awakeables {
+                    waiters.remove(&id);
+                }
+                Ok(resolved_target)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::BranchSession {
+            source_session_id,
+            new_session_id,
+            from_step_seq,
+            reply,
+        } => {
+            let res = (|| -> Result<(), KernelError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !session_exists_tx(&tx, &source_session_id)? {
+                    return Err(KernelError::NotFound(format!(
+                        "session `{source_session_id}` not found"
+                    )));
+                }
+                if session_exists_tx(&tx, &new_session_id)? {
+                    return Err(KernelError::InvalidState(format!(
+                        "session `{new_session_id}` already exists"
+                    )));
+                }
+
+                let events = load_session_events_meta_tx(&tx, &source_session_id)?;
+                let cutoff = cutoff_for_step(&events, from_step_seq);
+                let (event_seq_limit, time_limit): (i64, i64) = match from_step_seq {
+                    None => (i64::MAX, i64::MAX), // copy all
+                    Some(_) => match cutoff {
+                        Some(c) => (c.seq as i64, c.ts_ms as i64),
+                        None if events.is_empty() => (-1_i64, i64::MAX), // no timeline; keep time-based rows
+                        None => (-1_i64, -1_i64), // target before first event
+                    },
+                };
+
+                tx.execute(
+                    "INSERT INTO journal_events (session_id, epoch, ts_ms, payload_json)
+                     SELECT ?2, epoch, ts_ms, payload_json
+                     FROM journal_events
+                     WHERE session_id = ?1 AND seq <= ?3
+                     ORDER BY seq ASC",
+                    params![source_session_id, new_session_id, event_seq_limit],
+                )?;
+
+                if let Some((next_step_seq, transcript_json)) =
+                    load_session_state_tx(&tx, &source_session_id)?
+                {
+                    let branched_next = match from_step_seq {
+                        Some(step) => next_step_seq.min(step.saturating_add(1)),
+                        None => next_step_seq,
+                    };
+                    tx.execute(
+                        "INSERT INTO session_state (session_id, next_step_seq, transcript_json, updated_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            new_session_id,
+                            branched_next as i64,
+                            transcript_json,
+                            crate::now_ms() as i64
+                        ],
+                    )?;
+                }
+
+                let effect_step_limit = match from_step_seq {
+                    Some(step) => step as i64,
+                    None => i64::MAX,
+                };
+                tx.execute(
+                    "INSERT INTO effect_log (session_id, step_seq, op_hash, result_json, ts_ms)
+                     SELECT ?2, step_seq, op_hash, result_json, ts_ms
+                     FROM effect_log
+                     WHERE session_id = ?1 AND step_seq <= ?3",
+                    params![source_session_id, new_session_id, effect_step_limit],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO inbox_items (id, session_id, delivery, text, status, created_ms)
+                     SELECT ('branched-' || ?2 || '-' || id), ?2, delivery, text, status, created_ms
+                     FROM inbox_items
+                     WHERE session_id = ?1 AND created_ms <= ?3",
+                    params![source_session_id, new_session_id, time_limit],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO awakeables (id, session_id, label, status, payload_json, created_ms, resolved_ms)
+                     SELECT ('branched-' || ?2 || '-' || id), ?2, label, status, payload_json, created_ms, resolved_ms
+                     FROM awakeables
+                     WHERE session_id = ?1 AND created_ms <= ?3",
+                    params![source_session_id, new_session_id, time_limit],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO lcm_nodes (node_id, session_id, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms)
+                     SELECT ('branched-' || ?2 || '-' || node_id), ?2, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms
+                     FROM lcm_nodes
+                     WHERE session_id = ?1 AND created_ms <= ?3",
+                    params![source_session_id, new_session_id, time_limit],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO tool_receipts (receipt_id, lease_id, session_id, tool, input_hash, output_hash, ts_ms, ok)
+                     SELECT ('branched-' || ?2 || '-' || receipt_id), lease_id, ?2, tool, input_hash, output_hash, ts_ms, ok
+                     FROM tool_receipts
+                     WHERE session_id = ?1 AND ts_ms <= ?3",
+                    params![source_session_id, new_session_id, time_limit],
+                )?;
+
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = reply.send(res);
+        }
+
         DbCommand::Shutdown { .. } => {}
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EventMeta {
+    seq: u64,
+    ts_ms: u64,
+    step: Option<u64>,
+    is_step_started: bool,
+}
+
+fn session_exists_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> Result<bool, KernelError> {
+    let has_state = tx
+        .query_row(
+            "SELECT 1 FROM session_state WHERE session_id = ?1 LIMIT 1",
+            params![session_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_state {
+        return Ok(true);
+    }
+    let has_event = tx
+        .query_row(
+            "SELECT 1 FROM journal_events WHERE session_id = ?1 LIMIT 1",
+            params![session_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(has_event)
+}
+
+fn load_session_state_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> Result<Option<(u64, String)>, KernelError> {
+    tx.query_row(
+        "SELECT next_step_seq, transcript_json FROM session_state WHERE session_id = ?1",
+        params![session_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+    .map(|opt| opt.map(|(seq, json)| (seq.max(0) as u64, json)))
+    .map_err(KernelError::from)
+}
+
+fn load_session_events_meta_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> Result<Vec<EventMeta>, KernelError> {
+    let mut stmt = tx.prepare(
+        "SELECT seq, ts_ms, payload_json
+         FROM journal_events
+         WHERE session_id = ?1
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, ts_ms, payload_json) = row?;
+        let msg: EventMsg = serde_json::from_str(&payload_json)?;
+        let (step, is_step_started) = match msg {
+            EventMsg::StepStarted { step } => (Some(step as u64), true),
+            _ => (None, false),
+        };
+        out.push(EventMeta {
+            seq: seq.max(0) as u64,
+            ts_ms: ts_ms.max(0) as u64,
+            step,
+            is_step_started,
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_target_step(
+    target_step_seq: Option<u64>,
+    state: Option<&(u64, String)>,
+    events: &[EventMeta],
+) -> u64 {
+    if let Some(target) = target_step_seq {
+        return target;
+    }
+    if let Some((next_step_seq, _)) = state {
+        return next_step_seq.saturating_sub(1);
+    }
+    // Fallback: last step seen in events, else 0.
+    events.iter().filter_map(|e| e.step).max().unwrap_or(0)
+}
+
+fn cutoff_for_step(events: &[EventMeta], target_step_seq: Option<u64>) -> Option<EventMeta> {
+    if events.is_empty() {
+        return None;
+    }
+    let Some(target) = target_step_seq else {
+        return events.last().copied();
+    };
+
+    let mut current_step: Option<u64> = None;
+    let mut last_kept: Option<EventMeta> = None;
+    for ev in events {
+        if ev.is_step_started {
+            current_step = ev.step;
+        }
+        let event_step = ev.step.or(current_step);
+        let allowed = match event_step {
+            Some(step) => step <= target,
+            // Pre-step events (before any StepStarted) are kept.
+            None => true,
+        };
+        if allowed {
+            last_kept = Some(*ev);
+            // If this was a StepFinished, don't change current_step; next StepStarted will.
+        } else {
+            // First disallowed event: stop.
+            break;
+        }
+    }
+    last_kept
 }
 
 fn extract_session_preview(session_id: &str, raw_events: &[String]) -> String {
@@ -2161,6 +2534,271 @@ mod tests {
 
         let err = store.delete_session("ses-del").await.unwrap_err();
         assert!(matches!(err, KernelError::NotFound(_)));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewind_session_truncates_history_and_updates_state() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        store
+            .append_event("ses-rw", 0, 100, &EventMsg::TurnStarted)
+            .await
+            .unwrap();
+        store
+            .append_event("ses-rw", 0, 101, &EventMsg::StepStarted { step: 0 })
+            .await
+            .unwrap();
+        store
+            .append_event("ses-rw", 0, 102, &EventMsg::TextDelta { text: "s0".into() })
+            .await
+            .unwrap();
+        store
+            .append_event("ses-rw", 0, 103, &EventMsg::StepStarted { step: 1 })
+            .await
+            .unwrap();
+        store
+            .append_event("ses-rw", 0, 104, &EventMsg::TextDelta { text: "s1".into() })
+            .await
+            .unwrap();
+        store
+            .append_event("ses-rw", 0, 105, &EventMsg::StepStarted { step: 2 })
+            .await
+            .unwrap();
+        store
+            .append_event("ses-rw", 0, 106, &EventMsg::TextDelta { text: "s2".into() })
+            .await
+            .unwrap();
+
+        store
+            .record_effect("ses-rw", 0, "h0", r#"{"step":0}"#, 101)
+            .await
+            .unwrap();
+        store
+            .record_effect("ses-rw", 1, "h1", r#"{"step":1}"#, 103)
+            .await
+            .unwrap();
+        store
+            .record_effect("ses-rw", 2, "h2", r#"{"step":2}"#, 105)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("in-old", "ses-rw", DeliveryMode::Queue, "old", 100)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("in-new", "ses-rw", DeliveryMode::Queue, "new", 106)
+            .await
+            .unwrap();
+        let awk_old = store.create_awakeable("ses-rw", "old", 100).await.unwrap();
+        let awk_new = store.create_awakeable("ses-rw", "new", 106).await.unwrap();
+        store
+            .put_lcm_node(LcmNodeRecord {
+                node_id: "l-old".into(),
+                session_id: "ses-rw".into(),
+                depth: 0,
+                summary: "old".into(),
+                child_ids: vec![],
+                raw_artifact_uri: "cas://o".into(),
+                token_estimate: 1,
+                created_ms: 100,
+            })
+            .await
+            .unwrap();
+        store
+            .put_lcm_node(LcmNodeRecord {
+                node_id: "l-new".into(),
+                session_id: "ses-rw".into(),
+                depth: 0,
+                summary: "new".into(),
+                child_ids: vec![],
+                raw_artifact_uri: "cas://n".into(),
+                token_estimate: 1,
+                created_ms: 106,
+            })
+            .await
+            .unwrap();
+        let r_old = ToolReceipt::compute("l", "t", b"o", b"o", 100, true);
+        let r_new = ToolReceipt::compute("l", "t", b"n", b"n", 106, true);
+        store.record_tool_receipt("ses-rw", &r_old).await.unwrap();
+        store.record_tool_receipt("ses-rw", &r_new).await.unwrap();
+        store
+            .save_session_state("ses-rw", 3, r#"{"transcript":"big"}"#, 106)
+            .await
+            .unwrap();
+
+        let resolved = store.rewind_session("ses-rw", Some(1)).await.unwrap();
+        assert_eq!(resolved, 1);
+
+        let events = store.list_events("ses-rw", 0).await.unwrap();
+        assert_eq!(events.len(), 5); // TurnStarted + step0 start + s0 + step1 start + s1
+        assert!(matches!(
+            events.last().unwrap().msg,
+            EventMsg::TextDelta { ref text } if text == "s1"
+        ));
+
+        assert_eq!(
+            store.lookup_effect("ses-rw", 0, "h0").await.unwrap(),
+            Some(r#"{"step":0}"#.to_owned())
+        );
+        assert_eq!(
+            store.lookup_effect("ses-rw", 1, "h1").await.unwrap(),
+            Some(r#"{"step":1}"#.to_owned())
+        );
+        assert_eq!(store.lookup_effect("ses-rw", 2, "h2").await.unwrap(), None);
+
+        let inbox = store.drain_inbox("ses-rw", None).await.unwrap();
+        assert_eq!(
+            inbox.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["in-old"]
+        );
+        assert!(store.get_awakeable(&awk_old).await.unwrap().is_some());
+        assert!(store.get_awakeable(&awk_new).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .list_lcm_nodes("ses-rw")
+                .await
+                .unwrap()
+                .iter()
+                .map(|n| n.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["l-old"]
+        );
+        assert_eq!(
+            store.list_tool_receipts("ses-rw").await.unwrap(),
+            vec![r_old]
+        );
+        assert_eq!(
+            store.load_session_state("ses-rw").await.unwrap(),
+            Some((2, r#"{"transcript":"big"}"#.to_owned()))
+        );
+
+        // None defaults to last safe step (next_step_seq-1 from state) and is idempotent.
+        let resolved2 = store.rewind_session("ses-rw", None).await.unwrap();
+        assert_eq!(resolved2, 1);
+        let events2 = store.list_events("ses-rw", 0).await.unwrap();
+        assert_eq!(events2.len(), 5);
+
+        let err = store.rewind_session("missing", Some(0)).await.unwrap_err();
+        assert!(matches!(err, KernelError::NotFound(_)));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_session_copies_scoped_rows_and_reports_not_found() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        store
+            .append_event("ses-src", 0, 100, &EventMsg::TurnStarted)
+            .await
+            .unwrap();
+        store
+            .append_event("ses-src", 0, 101, &EventMsg::StepStarted { step: 0 })
+            .await
+            .unwrap();
+        store
+            .append_event(
+                "ses-src",
+                0,
+                102,
+                &EventMsg::TextDelta { text: "s0".into() },
+            )
+            .await
+            .unwrap();
+        store
+            .append_event("ses-src", 0, 103, &EventMsg::StepStarted { step: 1 })
+            .await
+            .unwrap();
+        store
+            .append_event(
+                "ses-src",
+                0,
+                104,
+                &EventMsg::TextDelta { text: "s1".into() },
+            )
+            .await
+            .unwrap();
+        store
+            .record_effect("ses-src", 0, "h0", r#"{"step":0}"#, 101)
+            .await
+            .unwrap();
+        store
+            .record_effect("ses-src", 1, "h1", r#"{"step":1}"#, 103)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("in-src", "ses-src", DeliveryMode::Queue, "q", 100)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("in-src2", "ses-src", DeliveryMode::Queue, "q2", 104)
+            .await
+            .unwrap();
+        let _awk = store.create_awakeable("ses-src", "awk", 100).await.unwrap();
+        store
+            .put_lcm_node(LcmNodeRecord {
+                node_id: "lcm-src".into(),
+                session_id: "ses-src".into(),
+                depth: 0,
+                summary: "s".into(),
+                child_ids: vec![],
+                raw_artifact_uri: "cas://x".into(),
+                token_estimate: 1,
+                created_ms: 100,
+            })
+            .await
+            .unwrap();
+        let receipt = ToolReceipt::compute("l", "t", b"i", b"o", 100, true);
+        store
+            .record_tool_receipt("ses-src", &receipt)
+            .await
+            .unwrap();
+        store
+            .save_session_state("ses-src", 2, r#"{"t":1}"#, 104)
+            .await
+            .unwrap();
+
+        store
+            .branch_session("ses-src", "ses-br", Some(0))
+            .await
+            .unwrap();
+
+        let src_events = store.list_events("ses-src", 0).await.unwrap();
+        assert_eq!(src_events.len(), 5); // source untouched
+        let br_events = store.list_events("ses-br", 0).await.unwrap();
+        assert_eq!(br_events.len(), 3); // TurnStarted, StepStarted(0), TextDelta(s0)
+        assert!(matches!(
+            br_events.last().unwrap().msg,
+            EventMsg::TextDelta { ref text } if text == "s0"
+        ));
+
+        assert_eq!(
+            store.lookup_effect("ses-br", 0, "h0").await.unwrap(),
+            Some(r#"{"step":0}"#.to_owned())
+        );
+        assert_eq!(store.lookup_effect("ses-br", 1, "h1").await.unwrap(), None);
+        assert_eq!(
+            store.load_session_state("ses-br").await.unwrap(),
+            Some((1, r#"{"t":1}"#.to_owned()))
+        );
+        // time-based rows: cutoff ts is 102 (last kept event), so in-src (100) kept, in-src2 (104) dropped
+        let br_inbox = store.drain_inbox("ses-br", None).await.unwrap();
+        assert_eq!(br_inbox.len(), 1);
+        assert!(br_inbox[0].id.contains("in-src"));
+        assert!(!br_inbox[0].id.contains("in-src2"));
+        assert_eq!(store.list_lcm_nodes("ses-br").await.unwrap().len(), 1);
+        assert_eq!(store.list_tool_receipts("ses-br").await.unwrap().len(), 1);
+
+        let err = store
+            .branch_session("missing", "ses-x", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KernelError::NotFound(_)));
+        let err2 = store
+            .branch_session("ses-src", "ses-br", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, KernelError::InvalidState(_)));
 
         store.shutdown().await.unwrap();
     }

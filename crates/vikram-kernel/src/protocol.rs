@@ -90,6 +90,13 @@ pub enum Op {
         enabled: bool,
         threshold_tokens: Option<usize>,
     },
+    Rewind {
+        target_step_seq: Option<u64>,
+    },
+    Branch {
+        new_session_id: String,
+        from_step_seq: Option<u64>,
+    },
     Shutdown,
 }
 
