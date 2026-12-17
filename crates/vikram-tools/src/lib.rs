@@ -1,6 +1,7 @@
 //! Core async tools, fail-closed Bash AST, `<1ms` Code Mode, and capability-sandboxed
 //! `wasmi` 6-hook plugins for Vikram.
 
+pub mod approved_targets;
 pub mod bash_ast;
 pub mod browser;
 pub mod checkpoint;
@@ -28,6 +29,7 @@ pub mod verify;
 pub mod viewport;
 pub mod web;
 
+pub use approved_targets::ApprovedWriteTarget;
 pub use bash_ast::{
     BashVerdict, PROTECTED_SUBPATHS, analyze_command, is_protected_path,
     looks_like_passing_test_command,

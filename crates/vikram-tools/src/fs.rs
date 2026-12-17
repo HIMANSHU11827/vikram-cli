@@ -1,6 +1,7 @@
 //! Workspace-contained filesystem tools with atomic writes, sorted locking,
 //! and session `FileStamp` stale-read rejection.
 
+use crate::approved_targets::ApprovedWriteTarget;
 use crate::protected_paths::is_protected_path;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -327,6 +328,77 @@ impl Tool for FsReadTool {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FsWriteTool;
 
+impl FsWriteTool {
+    pub async fn execute_approved(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+        approved: &ApprovedWriteTarget,
+    ) -> Result<ToolOutput, ToolError> {
+        let raw_path = require_string(&input, "path")?;
+        if raw_path != approved.raw_path() {
+            return Err(ToolError::InvalidArguments(
+                "approved write target changed after approval: request path does not match the bound path"
+                    .to_owned(),
+            ));
+        }
+        if !ctx.pre_approved {
+            return Err(ToolError::ApprovalRequired {
+                preview: format!("fs.write: {raw_path}"),
+            });
+        }
+        self.execute_with_target(input, ctx, Some(approved)).await
+    }
+
+    async fn execute_with_target(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+        approved: Option<&ApprovedWriteTarget>,
+    ) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let raw_path = require_string(&input, "path")?;
+        let content = require_string(&input, "content")?;
+
+        let path = match approved {
+            Some(approved) => approved.canonical_target().to_path_buf(),
+            None => resolve_workspace_path(raw_path, &ctx.workspace_root)?,
+        };
+        check_write_capability(&ctx, &path)?;
+
+        let _guards = ctx.locks.acquire_sorted(std::slice::from_ref(&path)).await;
+
+        let exists = path.exists();
+        if exists {
+            let fresh = ctx
+                .stamps
+                .check_fresh(&ctx.session_id, &path)
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            if !fresh {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "stale write rejected for `{raw_path}`: read file first or re-read after external modification"
+                )));
+            }
+        }
+
+        crate::checkpoint::record_file_snapshot(&ctx, &path, "write").await;
+        if let Some(approved) = approved {
+            approved.revalidate(&ctx.workspace_root)?;
+        }
+        atomic_write_bytes(&path, content.as_bytes()).await?;
+        ctx.stamps
+            .record_read(&ctx.session_id, &path)
+            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+
+        Ok(
+            ToolOutput::ok(format!("wrote {} bytes to {raw_path}", content.len()))
+                .with_edited_paths(vec![path]),
+        )
+    }
+}
+
 #[async_trait]
 impl Tool for FsWriteTool {
     fn name(&self) -> &str {
@@ -361,40 +433,9 @@ impl Tool for FsWriteTool {
         input: serde_json::Value,
         ctx: ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        if ctx.cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
         let raw_path = require_string(&input, "path")?;
-        let content = require_string(&input, "content")?;
-
-        let path = resolve_workspace_path(raw_path, &ctx.workspace_root)?;
-        check_write_capability(&ctx, &path)?;
-
-        let _guards = ctx.locks.acquire_sorted(std::slice::from_ref(&path)).await;
-
-        let exists = path.exists();
-        if exists {
-            let fresh = ctx
-                .stamps
-                .check_fresh(&ctx.session_id, &path)
-                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-            if !fresh {
-                return Err(ToolError::ExecutionFailed(format!(
-                    "stale write rejected for `{raw_path}`: read file first or re-read after external modification"
-                )));
-            }
-        }
-
-        crate::checkpoint::record_file_snapshot(&ctx, &path, "write").await;
-        atomic_write_bytes(&path, content.as_bytes()).await?;
-        ctx.stamps
-            .record_read(&ctx.session_id, &path)
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-
-        Ok(
-            ToolOutput::ok(format!("wrote {} bytes to {raw_path}", content.len()))
-                .with_edited_paths(vec![path]),
-        )
+        let approved = ApprovedWriteTarget::bind(raw_path, &ctx.workspace_root)?;
+        self.execute_with_target(input, ctx, Some(&approved)).await
     }
 }
 
@@ -1438,6 +1479,85 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(escape_err, ToolError::CapabilityDenied(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_write_refuses_symlink_swap_after_approval_binding() {
+        use std::os::unix::fs::symlink;
+
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("approved.txt"), b"approved").unwrap();
+        std::fs::write(ws.path().join("swapped.txt"), b"original").unwrap();
+        symlink("approved.txt", ws.path().join("target.txt")).unwrap();
+
+        let approved = ApprovedWriteTarget::bind("target.txt", ws.path()).unwrap();
+        let mut ctx = make_ctx(&ws, true).await;
+        ctx.pre_approved = true;
+        ctx.stamps
+            .record_read(&ctx.session_id, approved.canonical_target())
+            .unwrap();
+        std::fs::remove_file(ws.path().join("target.txt")).unwrap();
+        symlink("swapped.txt", ws.path().join("target.txt")).unwrap();
+
+        let err = FsWriteTool
+            .execute_approved(
+                serde_json::json!({ "path": "target.txt", "content": "payload" }),
+                ctx,
+                &approved,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, ToolError::InvalidArguments(message) if message.contains("changed after approval")),
+            "expected explicit revalidation refusal, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(ws.path().join("swapped.txt")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_write_approved_target_succeeds_when_unchanged() {
+        let ws = TempDir::new().unwrap();
+        let approved = ApprovedWriteTarget::bind("output.txt", ws.path()).unwrap();
+        let mut ctx = make_ctx(&ws, true).await;
+        ctx.pre_approved = true;
+
+        FsWriteTool
+            .execute_approved(
+                serde_json::json!({ "path": "output.txt", "content": "payload" }),
+                ctx,
+                &approved,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(ws.path().join("output.txt")).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_write_approved_target_still_requires_approval() {
+        let ws = TempDir::new().unwrap();
+        let approved = ApprovedWriteTarget::bind("output.txt", ws.path()).unwrap();
+        let ctx = make_ctx(&ws, true).await;
+
+        let err = FsWriteTool
+            .execute_approved(
+                serde_json::json!({ "path": "output.txt", "content": "payload" }),
+                ctx,
+                &approved,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ToolError::ApprovalRequired { .. }));
+        assert!(!ws.path().join("output.txt").exists());
     }
 
     #[test]
