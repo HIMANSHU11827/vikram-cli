@@ -891,6 +891,30 @@ pub async fn run_prompt(
 // chat
 // ---------------------------------------------------------------------------
 
+fn parse_chat_slash_command(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let args = parts.next().unwrap_or("").trim();
+    Some((cmd, args))
+}
+
+fn expand_chat_custom_command(
+    line: &str,
+    commands: &[crate::custom_commands::CustomSlashCommand],
+) -> Option<String> {
+    let (cmd, args) = parse_chat_slash_command(line)?;
+    let name = cmd.trim_start_matches('/').to_ascii_lowercase();
+    let found = commands.iter().find(|c| c.name == name)?;
+    Some(crate::custom_commands::expand_custom_command_template(
+        &found.template,
+        args,
+    ))
+}
+
 /// Interactive REPL with live event streaming, mid-turn steering, and `/approve`.
 pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
     let policy = TurnPolicyConfig {
@@ -905,9 +929,10 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
 
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let session_id = new_session_id("chat");
+    let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root);
 
     println!(
-        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /status  /quit",
+        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /status  /quit",
         app.workspace_root.display()
     );
 
@@ -937,6 +962,69 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
                 coord
                     .submit(submission(&session_id, 0, Op::Interrupt))
                     .await?;
+            }
+            _ if line == "/rewind" || line.starts_with("/rewind ") => {
+                let rest = line.strip_prefix("/rewind").unwrap_or("").trim();
+                let target_step_seq = if rest.is_empty() {
+                    None
+                } else {
+                    match rest.parse::<u64>() {
+                        Ok(step) => Some(step),
+                        Err(_) => {
+                            eprintln!("usage: /rewind [step]");
+                            continue;
+                        }
+                    }
+                };
+                coord
+                    .submit(submission(&session_id, 0, Op::Rewind { target_step_seq }))
+                    .await?;
+                match target_step_seq {
+                    Some(step) => println!("rewind requested: session {session_id} -> step {step}"),
+                    None => println!("rewind requested: session {session_id} -> latest checkpoint"),
+                }
+            }
+            _ if line == "/branch" || line.starts_with("/branch ") => {
+                let rest = line.strip_prefix("/branch").unwrap_or("").trim();
+                let mut parts = rest.split_whitespace();
+                let Some(new_session_id) = parts.next().map(str::to_owned) else {
+                    eprintln!("usage: /branch <new-session-id> [from-step]");
+                    continue;
+                };
+                let from_step_seq = match parts.next() {
+                    Some(raw) => match raw.parse::<u64>() {
+                        Ok(step) => Some(step),
+                        Err(_) => {
+                            eprintln!("usage: /branch <new-session-id> [from-step]");
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                if parts.next().is_some() {
+                    eprintln!("usage: /branch <new-session-id> [from-step]");
+                    continue;
+                }
+                coord
+                    .submit(submission(
+                        &session_id,
+                        0,
+                        Op::Branch {
+                            new_session_id: new_session_id.clone(),
+                            from_step_seq,
+                        },
+                    ))
+                    .await?;
+                match from_step_seq {
+                    Some(step) => {
+                        println!(
+                            "branch requested: {session_id} -> {new_session_id} (from step {step})"
+                        );
+                    }
+                    None => {
+                        println!("branch requested: {session_id} -> {new_session_id} (latest)");
+                    }
+                }
             }
             _ if line == "/approve" || line.starts_with("/approve ") => {
                 let rest = line.strip_prefix("/approve").unwrap_or("").trim();
@@ -1017,7 +1105,20 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
                     .await?;
             }
             other if other.starts_with('/') => {
-                eprintln!("unknown command `{other}`");
+                if let Some(expanded) = expand_chat_custom_command(other, &custom_commands) {
+                    coord
+                        .submit(submission(
+                            &session_id,
+                            0,
+                            Op::UserPrompt {
+                                text: expanded,
+                                delivery: DeliveryMode::Queue,
+                            },
+                        ))
+                        .await?;
+                } else {
+                    eprintln!("unknown command `{other}`");
+                }
             }
             prompt => {
                 coord
@@ -3310,5 +3411,20 @@ mod tests {
         assert_eq!(app.reflex.promoted_count(), 1);
         assert_eq!(app.reflex.dropped_count(), 0);
         app.shutdown().await;
+    }
+
+    #[test]
+    fn expand_chat_custom_command_matches_name_and_expands_args() {
+        let cmds = vec![crate::custom_commands::CustomSlashCommand {
+            name: "review".to_owned(),
+            description: "Review code".to_owned(),
+            template: "Review $ARGUMENTS carefully.".to_owned(),
+            mode: None,
+            source: PathBuf::from("review.md"),
+        }];
+        let expanded = expand_chat_custom_command("/review src/main.rs", &cmds).unwrap();
+        assert_eq!(expanded, "Review src/main.rs carefully.");
+        assert!(expand_chat_custom_command("/unknown hi", &cmds).is_none());
+        assert!(expand_chat_custom_command("/reviewing hi", &cmds).is_none());
     }
 }
