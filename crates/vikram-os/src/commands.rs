@@ -1542,9 +1542,8 @@ async fn ensure_clean_git_worktree(root: &Path, sandbox_profile: SandboxProfile)
 // ---------------------------------------------------------------------------
 
 /// Runs one 4-phase sleep-time consolidation cycle over Plane 3 memory.
-pub async fn dream(rt: &AppRuntime, session: &str) -> Result<()> {
-    let fabric = MemoryFabric::open(rt.memory_dir()).await?;
-    let report = fabric.dream(&rt.store, session, now_ms()).await?;
+pub async fn dream(app: &VikramOsApp, session: &str) -> Result<()> {
+    let report = app.memory.dream(&app.store, session, now_ms()).await?;
     println!("dream cycle for session `{session}`");
     println!("  oriented files      : {}", report.oriented_files);
     println!("  gathered events     : {}", report.gathered_events);
@@ -1554,7 +1553,6 @@ pub async fn dream(rt: &AppRuntime, session: &str) -> Result<()> {
         "  memfs commit        : {}",
         report.git_commit_sha.as_deref().unwrap_or("none")
     );
-    fabric.shutdown().await?;
     Ok(())
 }
 

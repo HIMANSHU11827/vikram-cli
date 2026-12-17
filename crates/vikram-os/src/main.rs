@@ -1134,7 +1134,7 @@ async fn main() {
                     } => {
                         commands::presence(&runtime, &session, &utterance, ambient.as_deref()).await
                     }
-                    Command::Dream { session } => commands::dream(&runtime, &session).await,
+                    Command::Dream { session } => commands::dream(&app, &session).await,
                     Command::Cron { cmd } => match cmd {
                         CronCommand::Add {
                             name,
