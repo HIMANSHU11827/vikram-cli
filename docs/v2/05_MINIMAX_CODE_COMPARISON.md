@@ -59,6 +59,14 @@ account, OAuth, marketplace, or desktop dependency is portable to a local Rust C
 | A18 | Separate steer vs follow-up queues | Two distinct queues with priority (`third_party/pi-mono/packages/coding-agent/src/core/agent-session.ts:1207,1227`) | V2 steers immediately (`crates/vikram-loop/src/coordinator.rs:225-268`) | Two queues: steer interrupts, follow-up waits |
 | A19 | ACP permission/queue parity | ACP wires permission, questions, and FIFO prompt queue (`packages/tui/src/acp/extensions.ts:146-221`) | V2 ACP exists; parity unverified (`crates/vikram-acp/src/lib.rs`) | Deny/cancel/queue semantics over ACP |
 | A20 | Session report | Per-session report artifact (`packages/agent-modules/session-report`) | Not found in V2 | Emit a durable per-session report |
+| A21 | Wider stuck detection | Runaway guard detects action/result repeats, error families, ABAB cycles, polling repeats, unchanged verified progress (`packages/agent-modules/runaway-guard/src/signals.ts:15-231`) | V2 `StuckDetector` covers action/error/alternating/monologue only (`crates/vikram-loop/src/policy.rs:79-236`) | Add result, error-family, polling, and progress fingerprints; keep one-shot steering |
+| A22 | Safety telemetry in reports | Guard summaries and partial report diagnostics (`packages/agent-modules/runaway-guard/src/contracts.ts:154-218`, `packages/agent-modules/session-report/src/session-report-service.ts:44-107`) | V2 `RunReport` carries session/outcome/text/usage only (`crates/vikram-loop/src/turn.rs:546-591`) | Add stuck-signal counts and veto reasons to events and JSON reports |
+| A23 | Verification provenance | Checker identity, scope, freshness, and settlement separated from model proposals (`packages/agent-modules/goal/src/verification/verification-policy.ts:18-26`) | V2 `VerifyResult` has passed/skipped/summary only (`crates/vikram-loop/src/policy.rs:238-405`) | Add checker identity + timestamp; skipped stays a veto |
+| A24 | Bounded reminder registry | Reminder providers gated by allowlist, criticality, and bounded schedules (`packages/agent-modules/system-reminder/src/service.ts:81-219`) | V2 stores per-turn guidance only (`crates/vikram-loop/src/policy.rs:471-537`) | Local reminder registry with allow/deny and a bounded envelope |
+| A25 | Portable session artifacts | Transcript/plan/artifact bundles with duplicate diagnostics and symlink refusal (`packages/agent-modules/session-report/src/session-report-service.ts:44-203`) | V2 has a minimal report command (`crates/vikram-os/src/commands.rs:680-708`) | Export canonical, secret-free session bundles |
+| A26 | Scheduled compatibility matrix | OS/Node matrix on a schedule with uploaded artifacts (`.github/workflows/compatibility.yml:1-44`) | Vikram CI is build/lint/test oriented (`.github/workflows/ci.yml:1-149`) | Scheduled OS/compiler/install/ACP smoke |
+| A27 | Release provenance | Versioned source-file manifest shipped beside artifacts (`release/public-source.json:1-3`) | Vikram verifies `SHA256SUMS` only when present (`install.sh:463-480`) | Publish a manifest and make checksum mismatches fatal |
+| A28 | Namespaced ACP reporting | Goal/queue/delegation ACP methods (`packages/code-acp/acp.js:60-85,870-923`) | V2 ACP implements standard session/cancel/update plumbing only (`crates/vikram-acp/src/lib.rs:1019-1095`) | Optional `vikram/session/safety` extensions without changing standard methods |
 
 ---
 
@@ -123,6 +131,10 @@ Ordered so each commit is independently verifiable and leaves the touched crates
 7. `feat(v2)` Loop: atomic effect journal, then pending/interrupted settlement
    (`vikram-contracts`, `vikram-kernel`, `vikram-loop`) — each needs a failing-test-first
    reproduction per the standing loop-change rule.
+8. `feat(v2)` Loop safety: wider `StuckDetector` signals, safety telemetry in `RunReport`, and
+   verification provenance (`crates/vikram-loop/src/policy.rs`, `crates/vikram-loop/src/turn.rs`).
+9. `feat(v2)` Packaging: release provenance manifest + scheduled compatibility matrix
+   (`install.sh`, `.github/workflows/`).
 
 Every commit follows the standing rules: failing test first where behavior changes, scoped
 `cargo fmt`, `cargo clippy --all-targets -- -D warnings` on the touched crates, the crate test
