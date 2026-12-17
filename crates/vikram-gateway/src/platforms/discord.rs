@@ -91,8 +91,6 @@ const USER_AGENT: &str = concat!(
     ")"
 );
 
-/// Characters of an error body kept in a [`SendResult::error`] message.
-
 /// Discord's documented answer for both reaction routes: `204 No Content`, with no body.
 ///
 /// Nothing else counts. A `200` is not what the API documents for `PUT`/`DELETE …/reactions/{emoji}/@me`,
@@ -384,9 +382,6 @@ fn default_media_attachment(kind: MediaKind) -> (&'static str, &'static str) {
         MediaKind::Document => ("attachment.bin", "application/octet-stream"),
     }
 }
-
-/// Longest filename kept from a caller value, so one absurd name cannot bloat a part header.
-const MAX_FILENAME_CHARS: usize = 200;
 
 /// A fresh `multipart/form-data` boundary for one upload.
 ///

@@ -79,11 +79,6 @@ const POLL_PAGE_SIZE: usize = 60;
 /// that configure a smaller limit.
 pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
-/// Longest filename kept from a caller value, so one absurd name cannot bloat a part header.
-const MAX_FILENAME_CHARS: usize = 200;
-
-/// Characters of an error body kept in a [`SendResult::error`] message.
-
 /// Mattermost platform adapter speaking REST v4 with a bot or personal-access token.
 ///
 /// Every method is stateless: `connect` only proves the token resolves to a user, so a failed

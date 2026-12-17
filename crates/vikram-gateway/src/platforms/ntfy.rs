@@ -73,8 +73,6 @@ const POLL_SINCE_ALL: &str = "all";
 /// Publish body type: ntfy treats the body as plain text unless a `Markdown` header says otherwise.
 const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
-/// Characters of an error body kept in a [`SendResult::error`] / poll error message.
-
 /// ntfy platform adapter: HTTP publish out, JSON poll in.
 ///
 /// Every method is stateless — `connect` only probes the server, so a failed `connect` can be

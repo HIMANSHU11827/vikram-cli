@@ -84,8 +84,6 @@ pub const MAX_MESSAGE_LENGTH: usize = 8000;
 /// Typing timeout advertised to the homeserver, in milliseconds (the spec's maximum is 60 s).
 const TYPING_TIMEOUT_MS: u32 = 30_000;
 
-/// Characters of an error body kept in a [`SendResult::error`] / `Err` message.
-
 /// `m.room.message` msgtype for plain text; the only msgtype this adapter sends.
 const MSGTYPE_TEXT: &str = "m.text";
 

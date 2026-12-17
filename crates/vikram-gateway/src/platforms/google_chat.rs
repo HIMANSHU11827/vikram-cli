@@ -601,7 +601,7 @@ fn parse_rfc3339_epoch_ms(stamp: &str) -> Option<i64> {
 
     let epoch_ms = (days * 86_400 + hour * 3600 + minute * 60 + second) * 1_000 + millis
         - zone_seconds * 1_000;
-    i64::try_from(epoch_ms).ok()
+    Some(epoch_ms)
 }
 
 /// The JSON type of `value`, so a refusal says what arrived instead of echoing the payload.

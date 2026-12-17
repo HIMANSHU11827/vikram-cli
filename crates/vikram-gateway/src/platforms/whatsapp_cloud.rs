@@ -44,9 +44,6 @@ pub const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 /// Meta's per-kind upload cap for documents (100 MiB, `adapter.py:72-75`).
 pub const MAX_DOCUMENT_BYTES: usize = 100 * 1024 * 1024;
 
-/// Longest filename or content type kept from a caller value, so one absurd string cannot bloat a
-/// multipart part header.
-
 pub struct WhatsAppCloudAdapter {
     transport: SharedTransport,
     access_token: String,

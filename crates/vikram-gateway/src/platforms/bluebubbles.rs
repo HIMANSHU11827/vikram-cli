@@ -54,8 +54,6 @@ use crate::platform::{
 };
 use crate::transport::{HttpRequest, HttpResponse, SharedTransport, TransportError};
 
-/// Characters of an error body kept in a [`SendResult::error`] message.
-
 /// Largest attachment this adapter uploads.
 ///
 /// The reference puts no size cap on `_send_attachment` — it only bounds the request with
@@ -63,9 +61,6 @@ use crate::transport::{HttpRequest, HttpResponse, SharedTransport, TransportErro
 /// a single attachment over 100 MB. Refusing locally keeps a doomed upload off the wire and gives
 /// the caller a `too_long` instead of an opaque server error.
 const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
-
-/// Longest filename or content type kept from a caller value, so one absurd string cannot bloat a
-/// multipart part header.
 
 /// The BlueBubbles form field carrying the uploaded file (`files={"attachment": ...}`,
 /// `adapter.py:407`).

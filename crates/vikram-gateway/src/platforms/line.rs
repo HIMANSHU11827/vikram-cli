@@ -892,8 +892,6 @@ fn parse_event(event: &Value) -> Option<MessageEvent> {
 
 // ----- webhook signature primitives -----
 
-/// Base64 alphabet (RFC 4648 §4), standard and padded — what LINE puts in `X-Line-Signature`.
-
 /// SHA-256 HMAC block size in bytes.
 const HMAC_BLOCK_SIZE: usize = 64;
 

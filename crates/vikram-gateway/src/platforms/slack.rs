@@ -1042,9 +1042,6 @@ impl PlatformAdapter for SlackAdapter {
 
 // ----- Outbound media: naming, multipart framing, receipts -----
 
-/// Longest filename kept from a caller value, so one absurd name cannot bloat a part header.
-const MAX_FILENAME_CHARS: usize = 200;
-
 /// Default filename and MIME type for a [`MediaKind`] with no caller-supplied values.
 ///
 /// The reference always receives a real path and derives both from it (`filename=

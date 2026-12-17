@@ -66,8 +66,6 @@ pub const SIGNAL_MAX_ATTACHMENT_SIZE: usize = 100 * 1024 * 1024;
 /// (`send_multiple_images`) keeps a faithful value when it is ported.
 pub const SIGNAL_MAX_ATTACHMENTS_PER_MSG: usize = 32;
 
-/// Characters of an error body kept in a [`SendResult::error`] message.
-
 /// Longest attachment filename kept after sanitising, in characters. Long enough for a real name,
 /// short enough that the staging path stays well inside every common `PATH_MAX`.
 const MAX_FILENAME_CHARS: usize = 96;
@@ -77,8 +75,6 @@ const DEFAULT_ATTACHMENT_MIME: &str = "application/octet-stream";
 
 /// How many times [`TempAttachment::create`] retries a name collision before giving up.
 const TEMP_FILE_ATTEMPTS: u8 = 3;
-
-/// RFC 4648 `base64` alphabet — the encoding `signal-cli-rest-api` decodes attachments from.
 
 /// A Signal timestamp is a millisecond epoch — 13 digits today. The accepted digit range is wider so
 /// the check survives a unit change, narrow enough that arbitrary ids (`12`, `abc`, a UUID) never

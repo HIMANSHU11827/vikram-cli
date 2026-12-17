@@ -427,8 +427,7 @@ mod tests {
             ResidentPiper::spawn(&script.to_string_lossy(), &voice, "1.00", 1.0).unwrap();
         let err = worker
             .synthesize("hello", 5, &CancelToken::new())
-            .err()
-            .expect("exiting helper must report Died");
+            .expect_err("exiting helper must report Died");
         match err {
             ResidentError::Died(detail) => {
                 assert!(detail.contains("model failed to load"), "{detail}");
