@@ -39,8 +39,8 @@ use vikram_tools::{
     sha256_hex, sign_manifest,
 };
 use vikram_tui_v2::{
-    TuiBotInfo, TuiConfig, TuiCustomCommand, TuiHiveInfo, TuiHiveMessage, TuiProviderItem,
-    TuiRuntimeInfo, TuiTaskItem, TuiTaskProvider,
+    TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomCommand, TuiEntityProvider, TuiHiveDraft,
+    TuiHiveInfo, TuiHiveMessage, TuiProviderItem, TuiRuntimeInfo, TuiTaskItem, TuiTaskProvider,
 };
 
 use crate::app::VikramOsApp;
@@ -320,6 +320,233 @@ impl TuiTaskProvider for ProcMgrTaskProvider {
     }
 }
 
+/// Adapter exposing durable bot/hive registries to `vikram-tui-v2` palettes.
+pub struct RegistryEntityProvider {
+    store: KernelStore,
+    bus: vikram_kernel::EventBus,
+    workspace_root: PathBuf,
+}
+
+impl RegistryEntityProvider {
+    pub fn new(app: &VikramOsApp) -> Self {
+        Self {
+            store: app.store.clone(),
+            bus: app.bus.clone(),
+            workspace_root: app.workspace_root.clone(),
+        }
+    }
+
+    fn parse_hive_members(&self, specs: &[String]) -> std::result::Result<Vec<HiveMember>, String> {
+        let mut parsed = Vec::new();
+        for (idx, raw) in specs.iter().enumerate() {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = raw.splitn(3, ':').collect();
+            let (kind, reference, role) = match parts.as_slice() {
+                [kind, reference, role] => (*kind, *reference, *role),
+                [kind, reference] => (*kind, *reference, "member"),
+                [only] => ("bot", *only, "member"),
+                _ => {
+                    return Err(format!("invalid member `{raw}`"));
+                }
+            };
+            if reference.trim().is_empty() {
+                return Err(format!("invalid member `{raw}`"));
+            }
+            let member_id = format!("m{idx}-{}", reference.replace(['/', ' ', ':'], "-"));
+            let member_kind = match kind.trim().to_ascii_lowercase().as_str() {
+                "bot" => HiveMemberKind::Bot {
+                    bot_name: reference.trim().to_owned(),
+                },
+                "subagent" | "agent" => HiveMemberKind::Subagent {
+                    spec: SubagentSpec {
+                        name: reference.trim().to_owned(),
+                        objective: String::new(),
+                        model_hint: None,
+                        allowed_tools: None,
+                        writable_roots: vec![self.workspace_root.clone()],
+                        use_worktree: false,
+                        max_steps: 16,
+                    },
+                },
+                other => {
+                    return Err(format!(
+                        "invalid member kind `{other}` in `{raw}`; expected bot or subagent"
+                    ));
+                }
+            };
+            parsed.push(HiveMember {
+                id: member_id,
+                role: if role.trim().is_empty() {
+                    "member".to_owned()
+                } else {
+                    role.trim().to_owned()
+                },
+                kind: member_kind,
+            });
+        }
+        Ok(parsed)
+    }
+}
+
+impl TuiEntityProvider for RegistryEntityProvider {
+    fn save_bot<'a>(
+        &'a self,
+        draft: TuiBotDraft,
+        rename_from: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let name = draft.name.trim().to_owned();
+            if name.is_empty() {
+                return Err("bot name must not be empty".to_owned());
+            }
+            let registry = BotRegistry::new(self.store.clone()).with_bus(self.bus.clone());
+            let existing = registry.list_bots().await.map_err(|e| e.to_string())?;
+            let mut bot = if let Some(old) = rename_from.as_deref() {
+                existing
+                    .iter()
+                    .find(|b| b.name == old || b.id == old)
+                    .cloned()
+                    .ok_or_else(|| format!("bot `{old}` not found"))?
+            } else {
+                existing
+                    .iter()
+                    .find(|b| b.name == name)
+                    .cloned()
+                    .unwrap_or(BotDefinition {
+                        id: format!("bot:{name}"),
+                        name: name.clone(),
+                        role: String::new(),
+                        soul_prompt: String::new(),
+                        preferred_model: None,
+                        allowed_tools: None,
+                        writable_roots: vec![self.workspace_root.clone()],
+                        allow_network: false,
+                        created_ms: now_ms(),
+                    })
+            };
+            let old_name = bot.name.clone();
+            if let Some(role) = draft.role {
+                bot.role = role;
+            }
+            if let Some(soul) = draft.soul {
+                bot.soul_prompt = soul;
+            }
+            if let Some(model) = draft.preferred_model {
+                bot.preferred_model = if model.trim().is_empty() {
+                    None
+                } else {
+                    Some(model)
+                };
+            }
+            if let Some(tools) = draft.allowed_tools {
+                let set: HashSet<String> = tools
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                bot.allowed_tools = if set.is_empty() { None } else { Some(set) };
+            }
+            bot.name = name.clone();
+            bot.id = format!("bot:{name}");
+            registry.save_bot(&bot).await.map_err(|e| e.to_string())?;
+            let mut stale = vec![old_name];
+            if let Some(old) = rename_from {
+                stale.push(old);
+            }
+            stale.sort();
+            stale.dedup();
+            for old in stale {
+                if old != name {
+                    let _ = registry.delete_bot(&old).await;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_bot<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            BotRegistry::new(self.store.clone())
+                .with_bus(self.bus.clone())
+                .delete_bot(name)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save_hive<'a>(
+        &'a self,
+        draft: TuiHiveDraft,
+        rename_from_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let name = draft.name.trim().to_owned();
+            if name.is_empty() {
+                return Err("hive name must not be empty".to_owned());
+            }
+            let registry = HiveRegistry::new(self.store.clone()).with_bus(self.bus.clone());
+            let existing = registry.list_hives().await.map_err(|e| e.to_string())?;
+            let mut hive = if let Some(target_id) = rename_from_id.as_deref() {
+                existing
+                    .iter()
+                    .find(|h| h.id == target_id || h.name == target_id)
+                    .cloned()
+                    .ok_or_else(|| format!("hive `{target_id}` not found"))?
+            } else {
+                existing
+                    .iter()
+                    .find(|h| h.name == name || h.id == format!("hive:{name}"))
+                    .cloned()
+                    .unwrap_or(HiveDefinition {
+                        id: format!("hive:{name}"),
+                        name: name.clone(),
+                        description: String::new(),
+                        members: Vec::new(),
+                        created_ms: now_ms(),
+                    })
+            };
+            hive.name = name;
+            if let Some(desc) = draft.description {
+                hive.description = desc;
+            }
+            if let Some(specs) = draft.members {
+                let parsed = self.parse_hive_members(&specs)?;
+                if parsed.is_empty() {
+                    return Err("a hive needs at least one member".to_owned());
+                }
+                hive.members = parsed;
+            }
+            registry.save_hive(&hive).await.map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    fn delete_hive<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<bool, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let registry = HiveRegistry::new(self.store.clone()).with_bus(self.bus.clone());
+            if registry.delete_hive(id).await.map_err(|e| e.to_string())? {
+                return Ok(true);
+            }
+            if !id.starts_with("hive:") {
+                return registry
+                    .delete_hive(&format!("hive:{id}"))
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+            Ok(false)
+        })
+    }
+}
+
 /// Launches the OpenCode-ditto TUI wired to `VikramOsApp`.
 pub async fn run_tui(app: &VikramOsApp, provider_label: &str, model_label: &str) -> Result<()> {
     let runtime_info = collect_tui_runtime_info(app).await;
@@ -333,13 +560,15 @@ pub async fn run_tui(app: &VikramOsApp, provider_label: &str, model_label: &str)
     };
     let task_provider: Arc<dyn TuiTaskProvider> =
         Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
-    vikram_tui_v2::run_tui_with_services(
+    let entity_provider: Arc<dyn TuiEntityProvider> = Arc::new(RegistryEntityProvider::new(app));
+    vikram_tui_v2::run_tui_with_all_services(
         config,
         app.sender(),
         app.bus.clone(),
         app.belief.clone(),
         None,
         Some(task_provider),
+        Some(entity_provider),
     )
     .await?;
     Ok(())
@@ -376,14 +605,16 @@ pub async fn run_tui_swappable(
     });
     let task_provider: Arc<dyn TuiTaskProvider> =
         Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
+    let entity_provider: Arc<dyn TuiEntityProvider> = Arc::new(RegistryEntityProvider::new(app));
 
-    vikram_tui_v2::run_tui_with_services(
+    vikram_tui_v2::run_tui_with_all_services(
         config,
         app.sender(),
         app.bus.clone(),
         app.belief.clone(),
         Some(switch_cb),
         Some(task_provider),
+        Some(entity_provider),
     )
     .await?;
     Ok(())

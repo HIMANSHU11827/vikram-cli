@@ -3,9 +3,10 @@
 use crate::plasma::PlasmaIndicator;
 use crate::spinner::ClaudeSpinner;
 use crate::state::{
-    AgentMode, AutocompleteKind, DialogState, InlinePermissionState, LiveViewportFrame,
-    QueueDialogMode, Route, SCANNER_CELLS, SessionTabState, TabUnread, TextSelection,
-    ToolRowStatus, TranscriptRow, TuiState, WorkspaceEntity, compute_tab_bar_layout,
+    AgentMode, AutocompleteKind, BotManagerMode, DialogState, HiveManagerMode,
+    InlinePermissionState, LiveViewportFrame, QueueDialogMode, Route, SCANNER_CELLS,
+    SessionTabState, TabUnread, TextSelection, ToolRowStatus, TranscriptRow, TuiState,
+    WorkspaceEntity, compute_tab_bar_layout,
 };
 use crate::theme::{ThemeName, ThemePalette, dim_color, rgb_tint};
 use crate::viewport_gfx::ViewportSlot;
@@ -3989,16 +3990,20 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
     let is_diff_viewer = matches!(dialog, DialogState::DiffViewer { .. });
     let is_ask_user = matches!(dialog, DialogState::AskUser { .. });
     let is_task_manager = matches!(dialog, DialogState::TaskManager { .. });
+    let is_palette = matches!(
+        dialog,
+        DialogState::ActionPalette(_) | DialogState::BotManager(_) | DialogState::HiveManager(_)
+    );
     let width = if is_diff_viewer {
         area.width.saturating_sub(4).clamp(44, 100).min(area.width)
-    } else if is_hive_chat || is_ask_user || is_task_manager {
+    } else if is_hive_chat || is_ask_user || is_task_manager || is_palette {
         area.width.saturating_sub(6).clamp(40, 76).min(area.width)
     } else {
         area.width.saturating_sub(4).clamp(32, 60).min(area.width)
     };
     let height = if is_diff_viewer {
         area.height.saturating_sub(4).clamp(12, 32).min(area.height)
-    } else if is_hive_chat {
+    } else if is_hive_chat || is_palette {
         area.height.saturating_sub(4).clamp(12, 24).min(area.height)
     } else if is_ask_user {
         area.height.saturating_sub(4).clamp(10, 22).min(area.height)
@@ -4033,6 +4038,43 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
     let max_w = inner.width as usize;
 
     let (header_text, header_is_query) = match dialog {
+        DialogState::ActionPalette(pal) => {
+            if pal.filterable && !pal.query.is_empty() {
+                (pal.query.clone(), true)
+            } else {
+                (pal.title.clone(), false)
+            }
+        }
+        DialogState::BotManager(mgr) => {
+            let base = match mgr.mode {
+                BotManagerMode::List => {
+                    format!("Specialist Bots ({})", state.runtime_info.bots.len())
+                }
+                BotManagerMode::CreateName => "New Bot · Name".to_owned(),
+                BotManagerMode::CreateRole => "New Bot · Role".to_owned(),
+                BotManagerMode::Rename => "Rename Bot".to_owned(),
+                BotManagerMode::EditRole => "Edit Bot Role".to_owned(),
+                BotManagerMode::ConfirmDelete => "Delete Bot".to_owned(),
+            };
+            (base, false)
+        }
+        DialogState::HiveManager(mgr) => {
+            let base = match mgr.mode {
+                HiveManagerMode::List => {
+                    format!(
+                        "Collaborative Hives ({})",
+                        state.runtime_info.hive_details.len()
+                    )
+                }
+                HiveManagerMode::CreateName => "New Hive · Name".to_owned(),
+                HiveManagerMode::CreateDescription => "New Hive · Description".to_owned(),
+                HiveManagerMode::CreateMembers => "New Hive · Members".to_owned(),
+                HiveManagerMode::Rename => "Rename Hive".to_owned(),
+                HiveManagerMode::EditDescription => "Edit Hive Description".to_owned(),
+                HiveManagerMode::ConfirmDelete => "Delete Hive".to_owned(),
+            };
+            (base, false)
+        }
         DialogState::CommandPalette { query, .. } => {
             if query.is_empty() {
                 ("Command Palette".to_owned(), false)
@@ -4134,6 +4176,287 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
 
     let list_cap = inner.height.saturating_sub(2) as usize;
     match dialog {
+        DialogState::ActionPalette(pal) => {
+            let items = state.filtered_action_items();
+            let body_cap = list_cap.saturating_sub(1).max(1);
+            if items.is_empty() {
+                let empty_text = if pal.query.trim().is_empty() {
+                    pal.empty.clone()
+                } else {
+                    format!("No matches for `{}`", pal.query.trim())
+                };
+                for line in empty_text.lines().take(body_cap) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", truncate_str(line, max_w.saturating_sub(4))),
+                        Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                    )));
+                }
+            } else {
+                let offset = (pal.selected + 1).saturating_sub(body_cap);
+                for (idx, item) in items.iter().enumerate().skip(offset).take(body_cap) {
+                    lines.push(dialog_select_row(
+                        &item.label,
+                        &item.detail,
+                        idx == pal.selected,
+                        false,
+                        max_w,
+                        theme,
+                    ));
+                }
+            }
+            if lines.len() < inner.height as usize {
+                lines.push(Line::from(Span::styled(
+                    truncate_str(&format!("  {}", pal.hint), max_w),
+                    Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                )));
+            }
+        }
+        DialogState::BotManager(mgr) => {
+            let body_cap = list_cap.saturating_sub(1).max(1);
+            let rows: Vec<(String, String)> = if !state.runtime_info.bot_details.is_empty() {
+                state
+                    .runtime_info
+                    .bot_details
+                    .iter()
+                    .map(|b| (b.name.clone(), b.role.clone()))
+                    .collect()
+            } else {
+                state.runtime_info.bots.clone()
+            };
+            match mgr.mode {
+                BotManagerMode::List => {
+                    if rows.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            "  No saved specialist bots. Press n to create one.",
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    } else {
+                        let offset = (mgr.selected + 1).saturating_sub(body_cap);
+                        for (idx, (name, role)) in
+                            rows.iter().enumerate().skip(offset).take(body_cap)
+                        {
+                            lines.push(dialog_select_row(
+                                name,
+                                role,
+                                idx == mgr.selected,
+                                matches!(&state.active_entity, WorkspaceEntity::Bot { id } if id.eq_ignore_ascii_case(name)),
+                                max_w,
+                                theme,
+                            ));
+                        }
+                    }
+                    push_manager_hint(
+                        &mut lines,
+                        "  ↑/↓ select · Enter chat · n new · r rename · e role · d delete · Esc close",
+                        inner,
+                        max_w,
+                        theme,
+                    );
+                }
+                BotManagerMode::CreateName
+                | BotManagerMode::CreateRole
+                | BotManagerMode::Rename
+                | BotManagerMode::EditRole => {
+                    let label = match mgr.mode {
+                        BotManagerMode::CreateName => "Bot name",
+                        BotManagerMode::CreateRole => "Bot role",
+                        BotManagerMode::Rename => "New name",
+                        _ => "Role",
+                    };
+                    if let Some(target) = &mgr.target {
+                        lines.push(Line::from(Span::styled(
+                            format!("  target: {target}"),
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    }
+                    if let Some(draft) = &mgr.draft_name {
+                        lines.push(Line::from(Span::styled(
+                            format!("  name: {draft}"),
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("  {label}"),
+                        Style::default()
+                            .fg(theme.text)
+                            .bg(theme.bg_panel)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "  > ",
+                            Style::default()
+                                .fg(theme.accent)
+                                .bg(theme.bg_element)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            truncate_str(&mgr.input, max_w.saturating_sub(8)),
+                            Style::default().fg(theme.text).bg(theme.bg_element),
+                        ),
+                        Span::styled("_", Style::default().fg(theme.primary).bg(theme.bg_element)),
+                    ]));
+                    if let Some(err) = &mgr.error {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {err}"),
+                            Style::default().fg(theme.error).bg(theme.bg_panel),
+                        )));
+                    }
+                    push_manager_hint(&mut lines, "  Enter save · Esc back", inner, max_w, theme);
+                }
+                BotManagerMode::ConfirmDelete => {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Delete bot `{}`? Existing tabs will close.",
+                            mgr.target.as_deref().unwrap_or("?")
+                        ),
+                        Style::default()
+                            .fg(theme.error)
+                            .bg(theme.bg_panel)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    push_manager_hint(
+                        &mut lines,
+                        "  y confirm · n/Esc cancel",
+                        inner,
+                        max_w,
+                        theme,
+                    );
+                }
+            }
+        }
+        DialogState::HiveManager(mgr) => {
+            let body_cap = list_cap.saturating_sub(1).max(1);
+            let rows: Vec<(String, String, String)> = if !state.runtime_info.hive_details.is_empty()
+            {
+                state
+                    .runtime_info
+                    .hive_details
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.id.clone(),
+                            h.name.clone(),
+                            format!("{} member(s) · {}", h.members.len(), h.description),
+                        )
+                    })
+                    .collect()
+            } else {
+                state
+                    .runtime_info
+                    .hives
+                    .iter()
+                    .map(|(name, members)| {
+                        (name.clone(), name.clone(), format!("{members} member(s)"))
+                    })
+                    .collect()
+            };
+            match mgr.mode {
+                HiveManagerMode::List => {
+                    if rows.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            "  No saved hives. Press n to create one.",
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    } else {
+                        let offset = (mgr.selected + 1).saturating_sub(body_cap);
+                        for (idx, (_id, name, detail)) in
+                            rows.iter().enumerate().skip(offset).take(body_cap)
+                        {
+                            lines.push(dialog_select_row(
+                                name,
+                                detail,
+                                idx == mgr.selected,
+                                false,
+                                max_w,
+                                theme,
+                            ));
+                        }
+                    }
+                    push_manager_hint(
+                        &mut lines,
+                        "  ↑/↓ select · Enter chat · o open tab · n new · r rename · e desc · d delete · Esc close",
+                        inner,
+                        max_w,
+                        theme,
+                    );
+                }
+                HiveManagerMode::CreateName
+                | HiveManagerMode::CreateDescription
+                | HiveManagerMode::CreateMembers
+                | HiveManagerMode::Rename
+                | HiveManagerMode::EditDescription => {
+                    let label = match mgr.mode {
+                        HiveManagerMode::CreateName => "Hive name",
+                        HiveManagerMode::CreateDescription => "Description (optional)",
+                        HiveManagerMode::CreateMembers => {
+                            "Members (comma-separated bots or bot:<name>:<role>)"
+                        }
+                        HiveManagerMode::Rename => "New name",
+                        _ => "Description",
+                    };
+                    if let Some(target) = &mgr.target_name {
+                        lines.push(Line::from(Span::styled(
+                            format!("  target: {target}"),
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    }
+                    if let Some(draft) = &mgr.draft_name {
+                        lines.push(Line::from(Span::styled(
+                            format!("  name: {draft}"),
+                            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                        )));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("  {label}"),
+                        Style::default()
+                            .fg(theme.text)
+                            .bg(theme.bg_panel)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "  > ",
+                            Style::default()
+                                .fg(theme.accent)
+                                .bg(theme.bg_element)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            truncate_str(&mgr.input, max_w.saturating_sub(8)),
+                            Style::default().fg(theme.text).bg(theme.bg_element),
+                        ),
+                        Span::styled("_", Style::default().fg(theme.primary).bg(theme.bg_element)),
+                    ]));
+                    if let Some(err) = &mgr.error {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {err}"),
+                            Style::default().fg(theme.error).bg(theme.bg_panel),
+                        )));
+                    }
+                    push_manager_hint(&mut lines, "  Enter save · Esc back", inner, max_w, theme);
+                }
+                HiveManagerMode::ConfirmDelete => {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Delete hive `{}`?",
+                            mgr.target_name.as_deref().unwrap_or("?")
+                        ),
+                        Style::default()
+                            .fg(theme.error)
+                            .bg(theme.bg_panel)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    push_manager_hint(
+                        &mut lines,
+                        "  y confirm · n/Esc cancel",
+                        inner,
+                        max_w,
+                        theme,
+                    );
+                }
+            }
+        }
         DialogState::CommandPalette { selected, .. } => {
             let cmds = state.filtered_palette_commands();
             let offset = (*selected + 1).saturating_sub(list_cap);
@@ -4740,6 +5063,28 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn push_manager_hint(
+    lines: &mut Vec<Line<'static>>,
+    hint: &str,
+    inner: Rect,
+    max_w: usize,
+    theme: &ThemePalette,
+) {
+    let target = (inner.height as usize).saturating_sub(1);
+    while lines.len() < target {
+        lines.push(Line::from(Span::styled(
+            " ".repeat(max_w),
+            Style::default().bg(theme.bg_panel),
+        )));
+    }
+    if lines.len() < inner.height as usize {
+        lines.push(Line::from(Span::styled(
+            truncate_str(hint, max_w),
+            Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+        )));
+    }
 }
 
 fn dialog_select_row(

@@ -250,12 +250,20 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Show scheduled cron & heartbeat jobs",
     },
     SlashCommandSpec {
+        name: "/bot",
+        detail: "Open bot manager (list, create, rename, chat, delete)",
+    },
+    SlashCommandSpec {
         name: "/bots",
-        detail: "List configured specialist bots",
+        detail: "Open bot manager (list, create, rename, chat, delete)",
+    },
+    SlashCommandSpec {
+        name: "/hive",
+        detail: "Open hive manager (list, create, rename, chat, delete)",
     },
     SlashCommandSpec {
         name: "/hives",
-        detail: "List configured multi-agent hives",
+        detail: "Open hive manager (list, create, rename, chat, delete)",
     },
     SlashCommandSpec {
         name: "/compact",
@@ -477,6 +485,18 @@ impl PromptState {
     /// Returns true when composer contains a single line.
     pub fn is_single_line(&self) -> bool {
         self.lines.len() == 1
+    }
+
+    /// Insert a string at the cursor position without leaving the autocomplete popup open.
+    pub fn insert_text_str(&mut self, text: &str) {
+        for c in text.chars() {
+            if c == '\n' {
+                self.insert_newline();
+            } else {
+                self.insert_char(c);
+            }
+        }
+        self.autocomplete = None;
     }
 
     /// Insert a single character at the cursor position.
@@ -857,9 +877,92 @@ pub enum QueueDialogMode {
     Edit,
 }
 
+/// Action performed when confirming a row in [`ActionPalette`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    Close,
+    InsertPrompt(String),
+    ShowNotice(String),
+    RevokeApproval(String),
+    SetAutoCompact {
+        enabled: bool,
+        threshold_tokens: Option<usize>,
+    },
+}
+
+/// One selectable row inside [`ActionPalette`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionPaletteItem {
+    pub label: String,
+    pub detail: String,
+    pub action: PaletteAction,
+}
+
+/// Generic searchable action palette used by list/inspect slash commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionPalette {
+    pub title: String,
+    pub hint: String,
+    pub items: Vec<ActionPaletteItem>,
+    pub selected: usize,
+    pub query: String,
+    pub filterable: bool,
+    pub empty: String,
+}
+
+/// Input wizard stage for the `/bot` manager palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotManagerMode {
+    List,
+    CreateName,
+    CreateRole,
+    Rename,
+    EditRole,
+    ConfirmDelete,
+}
+
+/// Interactive `/bot` manager palette state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotManagerState {
+    pub selected: usize,
+    pub mode: BotManagerMode,
+    pub input: String,
+    pub target: Option<String>,
+    pub draft_name: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Input wizard stage for the `/hive` manager palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiveManagerMode {
+    List,
+    CreateName,
+    CreateDescription,
+    CreateMembers,
+    Rename,
+    EditDescription,
+    ConfirmDelete,
+}
+
+/// Interactive `/hive` manager palette state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiveManagerState {
+    pub selected: usize,
+    pub mode: HiveManagerMode,
+    pub input: String,
+    pub target_id: Option<String>,
+    pub target_name: Option<String>,
+    pub draft_name: Option<String>,
+    pub draft_description: String,
+    pub error: Option<String>,
+}
+
 /// Centered modal selection dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogState {
+    ActionPalette(ActionPalette),
+    BotManager(BotManagerState),
+    HiveManager(HiveManagerState),
     CommandPalette {
         query: String,
         selected: usize,
@@ -922,6 +1025,12 @@ pub enum DialogState {
 /// Command palette action descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommand {
+    BotsManager,
+    HivesManager,
+    SkillsList,
+    PluginsList,
+    McpList,
+    CronList,
     Compact,
     ThemePicker,
     AgentPicker,
@@ -952,6 +1061,12 @@ pub enum PaletteCommand {
 impl PaletteCommand {
     pub fn all() -> &'static [PaletteCommand] {
         &[
+            PaletteCommand::BotsManager,
+            PaletteCommand::HivesManager,
+            PaletteCommand::SkillsList,
+            PaletteCommand::PluginsList,
+            PaletteCommand::McpList,
+            PaletteCommand::CronList,
             PaletteCommand::Compact,
             PaletteCommand::ThemePicker,
             PaletteCommand::AgentPicker,
@@ -982,6 +1097,12 @@ impl PaletteCommand {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::BotsManager => "Manage specialist bots",
+            Self::HivesManager => "Manage collaborative hives",
+            Self::SkillsList => "Browse skills",
+            Self::PluginsList => "Browse verified plugins",
+            Self::McpList => "Inspect MCP servers",
+            Self::CronList => "Inspect cron jobs",
             Self::Compact => "Compact context",
             Self::ThemePicker => "Switch theme",
             Self::AgentPicker => "Switch agent mode",
@@ -1012,6 +1133,12 @@ impl PaletteCommand {
 
     pub fn shortcut(self) -> &'static str {
         match self {
+            Self::BotsManager => "/bot",
+            Self::HivesManager => "/hive",
+            Self::SkillsList => "/skills",
+            Self::PluginsList => "/plugins",
+            Self::McpList => "/mcp",
+            Self::CronList => "/cron",
             Self::Compact => "<leader>c",
             Self::ThemePicker => "<leader>t",
             Self::AgentPicker => "shift+tab",
@@ -1385,6 +1512,10 @@ pub struct TuiState {
     pub pending_approvals_op: Option<PendingApprovalsOp>,
     pub pending_task_op: Option<PendingTaskOp>,
     pub pending_memory_query: Option<String>,
+    pub pending_bot_save: Option<(crate::TuiBotDraft, Option<String>)>,
+    pub pending_bot_delete: Option<String>,
+    pub pending_hive_save: Option<(crate::TuiHiveDraft, Option<String>)>,
+    pub pending_hive_delete: Option<String>,
     pending_mouse_ops: Vec<Op>,
 }
 
@@ -1498,6 +1629,10 @@ impl TuiState {
             pending_approvals_op: None,
             pending_task_op: None,
             pending_memory_query: None,
+            pending_bot_save: None,
+            pending_bot_delete: None,
+            pending_hive_save: None,
+            pending_hive_delete: None,
             pending_mouse_ops: Vec::new(),
         }
     }
@@ -2831,7 +2966,8 @@ impl TuiState {
                 }
             }
             KeyAction::CloseOverlay => {
-                if let Some(DialogState::Queue { mode, input, .. }) = self.dialog.as_mut()
+                if self.manager_back_to_list() {
+                } else if let Some(DialogState::Queue { mode, input, .. }) = self.dialog.as_mut()
                     && *mode != QueueDialogMode::List
                 {
                     *mode = QueueDialogMode::List;
@@ -2910,145 +3046,205 @@ impl TuiState {
             KeyAction::ExitShellMode => {
                 self.prompt.shell_mode = false;
             }
-            KeyAction::InsertChar(c) => match self.dialog.as_mut() {
-                Some(DialogState::CommandPalette { query, selected })
-                | Some(DialogState::SessionPicker { query, selected })
-                | Some(DialogState::ProviderPicker { query, selected }) => {
-                    query.push(c);
-                    *selected = 0;
+            KeyAction::InsertChar(c) => {
+                if matches!(self.dialog, Some(DialogState::BotManager(_))) {
+                    self.handle_bot_manager_char(c, now);
+                    return ops;
                 }
-                Some(DialogState::HiveChat { input, .. }) => {
-                    input.push(c);
+                if matches!(self.dialog, Some(DialogState::HiveManager(_))) {
+                    self.handle_hive_manager_char(c, now);
+                    return ops;
                 }
-                Some(DialogState::AskUser {
-                    request_id,
-                    choices,
-                    input,
-                    ..
-                }) => {
-                    if input.is_empty()
-                        && ('1'..='9').contains(&c)
-                        && let Some(idx) = c.to_digit(10).map(|d| (d - 1) as usize)
-                        && let Some(choice) = choices.get(idx).cloned()
-                    {
-                        let req_id = request_id.clone();
-                        self.dialog = None;
-                        ops.push(Op::AnswerAskUser {
-                            request_id: req_id,
-                            answer: choice,
-                        });
-                    } else {
+                if let Some(DialogState::ActionPalette(pal)) = self.dialog.as_mut() {
+                    if pal.filterable {
+                        pal.query.push(c);
+                        pal.selected = 0;
+                    }
+                    return ops;
+                }
+                match self.dialog.as_mut() {
+                    Some(DialogState::CommandPalette { query, selected })
+                    | Some(DialogState::SessionPicker { query, selected })
+                    | Some(DialogState::ProviderPicker { query, selected }) => {
+                        query.push(c);
+                        *selected = 0;
+                    }
+                    Some(DialogState::HiveChat { input, .. }) => {
                         input.push(c);
                     }
-                }
-                Some(DialogState::DiffViewer { .. }) if c == 'j' => {
-                    self.move_dialog_selection(1);
-                }
-                Some(DialogState::DiffViewer { .. }) if c == 'k' => {
-                    self.move_dialog_selection(-1);
-                }
-                Some(DialogState::TaskManager { items, selected }) => match c {
-                    'k' | 'x' | 'K' | 'X' => {
-                        if let Some(item) = items.get(*selected) {
-                            self.pending_task_op = Some(PendingTaskOp::Kill(item.id.clone()));
+                    Some(DialogState::AskUser {
+                        request_id,
+                        choices,
+                        input,
+                        ..
+                    }) => {
+                        if input.is_empty()
+                            && ('1'..='9').contains(&c)
+                            && let Some(idx) = c.to_digit(10).map(|d| (d - 1) as usize)
+                            && let Some(choice) = choices.get(idx).cloned()
+                        {
+                            let req_id = request_id.clone();
+                            self.dialog = None;
+                            ops.push(Op::AnswerAskUser {
+                                request_id: req_id,
+                                answer: choice,
+                            });
+                        } else {
+                            input.push(c);
                         }
                     }
-                    'r' | 'R' => {
-                        self.pending_task_op = Some(PendingTaskOp::Refresh);
+                    Some(DialogState::DiffViewer { .. }) if c == 'j' => {
+                        self.move_dialog_selection(1);
                     }
-                    _ => {}
-                },
-                Some(DialogState::LiveViewportModal { image_path, .. }) => match c {
-                    'q' | 'Q' => {
-                        self.dialog = None;
-                        self.viewport_zoom = 1;
-                        self.viewport_pan_x = 50;
-                        self.viewport_pan_y = 50;
-                        self.needs_terminal_clear = true;
+                    Some(DialogState::DiffViewer { .. }) if c == 'k' => {
+                        self.move_dialog_selection(-1);
                     }
-                    '+' | '=' => {
-                        self.viewport_zoom = (self.viewport_zoom + 1).min(4);
-                    }
-                    '-' => {
-                        self.viewport_zoom = self.viewport_zoom.saturating_sub(1).max(1);
-                        if self.viewport_zoom == 1 {
+                    Some(DialogState::TaskManager { items, selected }) => match c {
+                        'k' | 'x' | 'K' | 'X' => {
+                            if let Some(item) = items.get(*selected) {
+                                self.pending_task_op = Some(PendingTaskOp::Kill(item.id.clone()));
+                            }
+                        }
+                        'r' | 'R' => {
+                            self.pending_task_op = Some(PendingTaskOp::Refresh);
+                        }
+                        _ => {}
+                    },
+                    Some(DialogState::LiveViewportModal { image_path, .. }) => match c {
+                        'q' | 'Q' => {
+                            self.dialog = None;
+                            self.viewport_zoom = 1;
+                            self.viewport_pan_x = 50;
+                            self.viewport_pan_y = 50;
+                            self.needs_terminal_clear = true;
+                        }
+                        '+' | '=' => {
+                            self.viewport_zoom = (self.viewport_zoom + 1).min(4);
+                        }
+                        '-' => {
+                            self.viewport_zoom = self.viewport_zoom.saturating_sub(1).max(1);
+                            if self.viewport_zoom == 1 {
+                                self.viewport_pan_x = 50;
+                                self.viewport_pan_y = 50;
+                            }
+                        }
+                        '0' => {
+                            self.viewport_zoom = 1;
                             self.viewport_pan_x = 50;
                             self.viewport_pan_y = 50;
                         }
-                    }
-                    '0' => {
-                        self.viewport_zoom = 1;
-                        self.viewport_pan_x = 50;
-                        self.viewport_pan_y = 50;
-                    }
-                    'h' if self.viewport_zoom > 1 => {
-                        self.viewport_pan_x = self.viewport_pan_x.saturating_sub(15);
-                    }
-                    'l' if self.viewport_zoom > 1 => {
-                        self.viewport_pan_x = self.viewport_pan_x.saturating_add(15).min(100);
-                    }
-                    'k' if self.viewport_zoom > 1 => {
-                        self.viewport_pan_y = self.viewport_pan_y.saturating_sub(15);
-                    }
-                    'j' if self.viewport_zoom > 1 => {
-                        self.viewport_pan_y = self.viewport_pan_y.saturating_add(15).min(100);
-                    }
-                    ' ' if self.media_stream_active => {
-                        self.media_stream_paused = !self.media_stream_paused;
-                        let msg = if self.media_stream_paused {
-                            "Stream paused"
-                        } else {
-                            "Stream resumed"
-                        };
-                        self.toasts.push(ToastLevel::Info, msg, now);
-                    }
-                    's' | 'S' if self.media_stream_active => {
-                        self.stop_media_stream(now);
-                    }
-                    'p' | 'P' => {
-                        let proto = self.viewport_gfx.cycle_protocol();
-                        self.needs_terminal_clear = true;
-                        self.toasts
-                            .push(ToastLevel::Info, format!("Image protocol: {proto}"), now);
-                    }
-                    'o' | 'O' => {
-                        if let Some(path) = image_path.clone() {
-                            self.pending_external_open = Some(path);
+                        'h' if self.viewport_zoom > 1 => {
+                            self.viewport_pan_x = self.viewport_pan_x.saturating_sub(15);
+                        }
+                        'l' if self.viewport_zoom > 1 => {
+                            self.viewport_pan_x = self.viewport_pan_x.saturating_add(15).min(100);
+                        }
+                        'k' if self.viewport_zoom > 1 => {
+                            self.viewport_pan_y = self.viewport_pan_y.saturating_sub(15);
+                        }
+                        'j' if self.viewport_zoom > 1 => {
+                            self.viewport_pan_y = self.viewport_pan_y.saturating_add(15).min(100);
+                        }
+                        ' ' if self.media_stream_active => {
+                            self.media_stream_paused = !self.media_stream_paused;
+                            let msg = if self.media_stream_paused {
+                                "Stream paused"
+                            } else {
+                                "Stream resumed"
+                            };
+                            self.toasts.push(ToastLevel::Info, msg, now);
+                        }
+                        's' | 'S' if self.media_stream_active => {
+                            self.stop_media_stream(now);
+                        }
+                        'p' | 'P' => {
+                            let proto = self.viewport_gfx.cycle_protocol();
+                            self.needs_terminal_clear = true;
                             self.toasts.push(
                                 ToastLevel::Info,
-                                "Opening image in external viewer...",
-                                now,
-                            );
-                        } else {
-                            self.toasts.push(
-                                ToastLevel::Warning,
-                                "No saved image file path to open externally",
+                                format!("Image protocol: {proto}"),
                                 now,
                             );
                         }
+                        'o' | 'O' => {
+                            if let Some(path) = image_path.clone() {
+                                self.pending_external_open = Some(path);
+                                self.toasts.push(
+                                    ToastLevel::Info,
+                                    "Opening image in external viewer...",
+                                    now,
+                                );
+                            } else {
+                                self.toasts.push(
+                                    ToastLevel::Warning,
+                                    "No saved image file path to open externally",
+                                    now,
+                                );
+                            }
+                        }
+                        _ => {}
+                    },
+                    Some(_) => {}
+                    None => self.prompt.insert_char(c),
+                }
+            }
+            KeyAction::Backspace => {
+                if let Some(DialogState::ActionPalette(pal)) = self.dialog.as_mut() {
+                    if pal.filterable {
+                        pal.query.pop();
+                        pal.selected = 0;
                     }
-                    _ => {}
-                },
-                Some(_) => {}
-                None => self.prompt.insert_char(c),
-            },
-            KeyAction::Backspace => match self.dialog.as_mut() {
-                Some(DialogState::CommandPalette { query, selected })
-                | Some(DialogState::SessionPicker { query, selected })
-                | Some(DialogState::ProviderPicker { query, selected }) => {
-                    query.pop();
-                    *selected = 0;
+                    return ops;
                 }
-                Some(DialogState::HiveChat { input, .. })
-                | Some(DialogState::AskUser { input, .. }) => {
-                    input.pop();
+                if let Some(DialogState::BotManager(mgr)) = self.dialog.as_mut() {
+                    match mgr.mode {
+                        BotManagerMode::List => {}
+                        BotManagerMode::ConfirmDelete => {
+                            mgr.mode = BotManagerMode::List;
+                            mgr.target = None;
+                        }
+                        _ => {
+                            mgr.input.pop();
+                            mgr.error = None;
+                        }
+                    }
+                    return ops;
                 }
-                Some(DialogState::Queue { input, mode, .. }) if *mode != QueueDialogMode::List => {
-                    input.pop();
+                if let Some(DialogState::HiveManager(mgr)) = self.dialog.as_mut() {
+                    match mgr.mode {
+                        HiveManagerMode::List => {}
+                        HiveManagerMode::ConfirmDelete => {
+                            mgr.mode = HiveManagerMode::List;
+                            mgr.target_id = None;
+                            mgr.target_name = None;
+                        }
+                        _ => {
+                            mgr.input.pop();
+                            mgr.error = None;
+                        }
+                    }
+                    return ops;
                 }
-                Some(_) => {}
-                None => self.prompt.backspace(),
-            },
+                match self.dialog.as_mut() {
+                    Some(DialogState::CommandPalette { query, selected })
+                    | Some(DialogState::SessionPicker { query, selected })
+                    | Some(DialogState::ProviderPicker { query, selected }) => {
+                        query.pop();
+                        *selected = 0;
+                    }
+                    Some(DialogState::HiveChat { input, .. })
+                    | Some(DialogState::AskUser { input, .. }) => {
+                        input.pop();
+                    }
+                    Some(DialogState::Queue { input, mode, .. })
+                        if *mode != QueueDialogMode::List =>
+                    {
+                        input.pop();
+                    }
+                    Some(_) => {}
+                    None => self.prompt.backspace(),
+                }
+            }
             KeyAction::Delete => {
                 if self.dialog.is_none() {
                     self.prompt.delete();
@@ -3974,6 +4170,559 @@ impl TuiState {
         false
     }
 
+    pub fn open_bot_tab(&mut self, name_or_id: &str, now: Instant) -> bool {
+        let name = self
+            .runtime_info
+            .bot_details
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name_or_id))
+            .map(|b| b.name.clone())
+            .or_else(|| {
+                self.runtime_info
+                    .bots
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name_or_id))
+                    .map(|(n, _)| n.clone())
+            });
+        let Some(name) = name else {
+            return false;
+        };
+        self.open_entity_tab(WorkspaceEntity::Bot { id: name.clone() }, &name, now)
+    }
+
+    pub fn open_action_palette(
+        &mut self,
+        title: &str,
+        hint: &str,
+        empty: &str,
+        items: Vec<ActionPaletteItem>,
+        filterable: bool,
+    ) {
+        self.dialog = Some(DialogState::ActionPalette(ActionPalette {
+            title: title.to_owned(),
+            hint: hint.to_owned(),
+            items,
+            selected: 0,
+            query: String::new(),
+            filterable,
+            empty: empty.to_owned(),
+        }));
+    }
+
+    /// Filtered rows for the active [`ActionPalette`].
+    pub fn filtered_action_items(&self) -> Vec<ActionPaletteItem> {
+        let Some(DialogState::ActionPalette(pal)) = &self.dialog else {
+            return Vec::new();
+        };
+        let q = pal.query.trim().to_lowercase();
+        if q.is_empty() {
+            return pal.items.clone();
+        }
+        pal.items
+            .iter()
+            .filter(|item| {
+                item.label.to_lowercase().contains(&q) || item.detail.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn apply_palette_action(
+        &mut self,
+        action: PaletteAction,
+        viewport_width: u16,
+        now: Instant,
+    ) -> Vec<Op> {
+        match action {
+            PaletteAction::Close => {
+                self.dialog = None;
+                vec![]
+            }
+            PaletteAction::InsertPrompt(text) => {
+                self.dialog = None;
+                self.prompt.insert_text_str(&text);
+                self.prompt.autocomplete = None;
+                vec![]
+            }
+            PaletteAction::ShowNotice(text) => {
+                self.dialog = None;
+                self.push_notice(text, false);
+                vec![]
+            }
+            PaletteAction::RevokeApproval(tool) => {
+                self.dialog = None;
+                self.pending_approvals_op = Some(PendingApprovalsOp::Revoke(tool));
+                vec![]
+            }
+            PaletteAction::SetAutoCompact {
+                enabled,
+                threshold_tokens,
+            } => {
+                self.dialog = None;
+                let msg = if enabled {
+                    match threshold_tokens {
+                        Some(t) => format!("Auto-compaction enabled at {t} tokens"),
+                        None => "Auto-compaction enabled (default 64k)".to_owned(),
+                    }
+                } else {
+                    "Auto-compaction disabled".to_owned()
+                };
+                self.toasts.push(ToastLevel::Info, msg, now);
+                let _ = viewport_width;
+                vec![Op::SetAutoCompact {
+                    enabled,
+                    threshold_tokens,
+                }]
+            }
+        }
+    }
+
+    fn bot_rows(&self) -> Vec<(String, String)> {
+        if !self.runtime_info.bot_details.is_empty() {
+            self.runtime_info
+                .bot_details
+                .iter()
+                .map(|b| (b.name.clone(), b.role.clone()))
+                .collect()
+        } else {
+            self.runtime_info.bots.clone()
+        }
+    }
+
+    fn hive_rows(&self) -> Vec<(String, String, String)> {
+        if !self.runtime_info.hive_details.is_empty() {
+            self.runtime_info
+                .hive_details
+                .iter()
+                .map(|h| {
+                    (
+                        h.id.clone(),
+                        h.name.clone(),
+                        format!("{} member(s) · {}", h.members.len(), h.description),
+                    )
+                })
+                .collect()
+        } else {
+            self.runtime_info
+                .hives
+                .iter()
+                .map(|(name, members)| (name.clone(), name.clone(), format!("{members} member(s)")))
+                .collect()
+        }
+    }
+
+    fn bot_manager_confirm(&mut self, now: Instant) {
+        let bots = self.runtime_info.bots.clone();
+        let bot_details = self.runtime_info.bot_details.clone();
+        let mut pending_bot: Option<(crate::TuiBotDraft, Option<String>)> = None;
+        let Some(DialogState::BotManager(mgr)) = self.dialog.as_mut() else {
+            return;
+        };
+        let name_exists = |candidate: &str| {
+            bots.iter().any(|(n, _)| n.eq_ignore_ascii_case(candidate))
+                || bot_details
+                    .iter()
+                    .any(|b| b.name.eq_ignore_ascii_case(candidate))
+        };
+        match mgr.mode {
+            BotManagerMode::List => {}
+            BotManagerMode::CreateName => {
+                let name = mgr.input.trim().to_owned();
+                if name.is_empty() {
+                    mgr.error = Some("Bot name is required".to_owned());
+                } else if name_exists(&name) {
+                    mgr.error = Some(format!("Bot `{name}` already exists"));
+                } else {
+                    mgr.draft_name = Some(name);
+                    mgr.mode = BotManagerMode::CreateRole;
+                    mgr.input.clear();
+                    mgr.error = None;
+                }
+            }
+            BotManagerMode::CreateRole => {
+                let role = mgr.input.trim().to_owned();
+                if role.is_empty() {
+                    mgr.error = Some("Role is required".to_owned());
+                } else {
+                    let Some(name) = mgr.draft_name.clone() else {
+                        mgr.mode = BotManagerMode::List;
+                        return;
+                    };
+                    let draft = crate::TuiBotDraft {
+                        name,
+                        role: Some(role),
+                        ..Default::default()
+                    };
+                    mgr.mode = BotManagerMode::List;
+                    mgr.input.clear();
+                    mgr.draft_name = None;
+                    mgr.error = None;
+                    let _ = now;
+                    pending_bot = Some((draft, None));
+                }
+            }
+            BotManagerMode::Rename => {
+                let new_name = mgr.input.trim().to_owned();
+                let Some(old_name) = mgr.target.clone() else {
+                    mgr.mode = BotManagerMode::List;
+                    return;
+                };
+                if new_name.is_empty() {
+                    mgr.error = Some("Bot name is required".to_owned());
+                } else if new_name.eq_ignore_ascii_case(&old_name) {
+                    mgr.mode = BotManagerMode::List;
+                    mgr.input.clear();
+                    mgr.error = None;
+                } else if name_exists(&new_name) {
+                    mgr.error = Some(format!("Bot `{new_name}` already exists"));
+                } else {
+                    let draft = crate::TuiBotDraft {
+                        name: new_name,
+                        ..Default::default()
+                    };
+                    mgr.mode = BotManagerMode::List;
+                    mgr.input.clear();
+                    mgr.target = None;
+                    mgr.error = None;
+                    pending_bot = Some((draft, Some(old_name)));
+                }
+            }
+            BotManagerMode::EditRole => {
+                let role = mgr.input.trim().to_owned();
+                let Some(name) = mgr.target.clone() else {
+                    mgr.mode = BotManagerMode::List;
+                    return;
+                };
+                if role.is_empty() {
+                    mgr.error = Some("Role is required".to_owned());
+                } else {
+                    let draft = crate::TuiBotDraft {
+                        name,
+                        role: Some(role),
+                        ..Default::default()
+                    };
+                    mgr.mode = BotManagerMode::List;
+                    mgr.input.clear();
+                    mgr.target = None;
+                    mgr.error = None;
+                    pending_bot = Some((draft, None));
+                }
+            }
+            BotManagerMode::ConfirmDelete => {}
+        }
+        if let Some(op) = pending_bot {
+            self.pending_bot_save = Some(op);
+        }
+    }
+
+    fn hive_manager_confirm(&mut self, now: Instant) {
+        let hives = self.hive_rows();
+        let mut pending_hive: Option<(crate::TuiHiveDraft, Option<String>)> = None;
+        let Some(DialogState::HiveManager(mgr)) = self.dialog.as_mut() else {
+            return;
+        };
+        let name_exists = |candidate: &str| {
+            hives
+                .iter()
+                .any(|(_, name, _)| name.eq_ignore_ascii_case(candidate))
+        };
+        match mgr.mode {
+            HiveManagerMode::List => {}
+            HiveManagerMode::CreateName => {
+                let name = mgr.input.trim().to_owned();
+                if name.is_empty() {
+                    mgr.error = Some("Hive name is required".to_owned());
+                } else if name_exists(&name) {
+                    mgr.error = Some(format!("Hive `{name}` already exists"));
+                } else {
+                    mgr.draft_name = Some(name);
+                    mgr.mode = HiveManagerMode::CreateDescription;
+                    mgr.input.clear();
+                    mgr.error = None;
+                }
+            }
+            HiveManagerMode::CreateDescription => {
+                mgr.draft_description = mgr.input.trim().to_owned();
+                mgr.mode = HiveManagerMode::CreateMembers;
+                mgr.input.clear();
+                mgr.error = None;
+            }
+            HiveManagerMode::CreateMembers => {
+                let members: Vec<String> = mgr
+                    .input
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if members.is_empty() {
+                    mgr.error =
+                        Some("Add at least one member (bot name, or bot:<name>:<role>)".to_owned());
+                } else {
+                    let Some(name) = mgr.draft_name.clone() else {
+                        mgr.mode = HiveManagerMode::List;
+                        return;
+                    };
+                    let draft = crate::TuiHiveDraft {
+                        name,
+                        description: Some(mgr.draft_description.clone()),
+                        members: Some(members),
+                    };
+                    mgr.mode = HiveManagerMode::List;
+                    mgr.input.clear();
+                    mgr.draft_name = None;
+                    mgr.draft_description.clear();
+                    mgr.error = None;
+                    let _ = now;
+                    pending_hive = Some((draft, None));
+                }
+            }
+            HiveManagerMode::Rename => {
+                let new_name = mgr.input.trim().to_owned();
+                let Some(target_id) = mgr.target_id.clone() else {
+                    mgr.mode = HiveManagerMode::List;
+                    return;
+                };
+                let old_name = mgr.target_name.clone().unwrap_or_default();
+                if new_name.is_empty() {
+                    mgr.error = Some("Hive name is required".to_owned());
+                } else if new_name.eq_ignore_ascii_case(&old_name) {
+                    mgr.mode = HiveManagerMode::List;
+                    mgr.input.clear();
+                    mgr.error = None;
+                } else if name_exists(&new_name) {
+                    mgr.error = Some(format!("Hive `{new_name}` already exists"));
+                } else {
+                    let draft = crate::TuiHiveDraft {
+                        name: new_name,
+                        description: None,
+                        members: None,
+                    };
+                    mgr.mode = HiveManagerMode::List;
+                    mgr.input.clear();
+                    mgr.target_id = None;
+                    mgr.target_name = None;
+                    mgr.error = None;
+                    pending_hive = Some((draft, Some(target_id)));
+                }
+            }
+            HiveManagerMode::EditDescription => {
+                let Some(target_id) = mgr.target_id.clone() else {
+                    mgr.mode = HiveManagerMode::List;
+                    return;
+                };
+                let name = mgr.target_name.clone().unwrap_or_default();
+                let desc = mgr.input.trim().to_owned();
+                let draft = crate::TuiHiveDraft {
+                    name,
+                    description: Some(desc),
+                    members: None,
+                };
+                mgr.mode = HiveManagerMode::List;
+                mgr.input.clear();
+                mgr.target_id = None;
+                mgr.target_name = None;
+                mgr.error = None;
+                pending_hive = Some((draft, Some(target_id)));
+            }
+            HiveManagerMode::ConfirmDelete => {}
+        }
+        if let Some(op) = pending_hive {
+            self.pending_hive_save = Some(op);
+        }
+    }
+
+    fn handle_bot_manager_char(&mut self, c: char, now: Instant) {
+        let rows = self.bot_rows();
+        let mut delete_target: Option<String> = None;
+        let Some(DialogState::BotManager(mgr)) = self.dialog.as_mut() else {
+            return;
+        };
+        match mgr.mode {
+            BotManagerMode::List => match c {
+                'n' | 'c' | 'N' | 'C' => {
+                    mgr.mode = BotManagerMode::CreateName;
+                    mgr.input.clear();
+                    mgr.draft_name = None;
+                    mgr.target = None;
+                    mgr.error = None;
+                }
+                'r' | 'R' => {
+                    if let Some((name, _)) = rows.get(mgr.selected) {
+                        mgr.mode = BotManagerMode::Rename;
+                        mgr.target = Some(name.clone());
+                        mgr.input = name.clone();
+                        mgr.error = None;
+                    }
+                }
+                'e' | 'E' => {
+                    if let Some((name, role)) = rows.get(mgr.selected) {
+                        mgr.mode = BotManagerMode::EditRole;
+                        mgr.target = Some(name.clone());
+                        mgr.input = role.clone();
+                        mgr.error = None;
+                    }
+                }
+                'd' | 'D' => {
+                    if let Some((name, _)) = rows.get(mgr.selected) {
+                        mgr.mode = BotManagerMode::ConfirmDelete;
+                        mgr.target = Some(name.clone());
+                        mgr.input.clear();
+                        mgr.error = None;
+                    }
+                }
+                _ => {}
+            },
+            BotManagerMode::ConfirmDelete => match c {
+                'y' | 'Y' => {
+                    let target = mgr.target.take();
+                    mgr.mode = BotManagerMode::List;
+                    mgr.input.clear();
+                    mgr.error = None;
+                    if let Some(name) = target {
+                        delete_target = Some(name);
+                    }
+                }
+                'n' | 'N' => {
+                    mgr.mode = BotManagerMode::List;
+                    mgr.input.clear();
+                    mgr.target = None;
+                    mgr.error = None;
+                }
+                _ => {}
+            },
+            BotManagerMode::CreateName
+            | BotManagerMode::CreateRole
+            | BotManagerMode::Rename
+            | BotManagerMode::EditRole => {
+                mgr.input.push(c);
+                mgr.error = None;
+            }
+        }
+        if let Some(name) = delete_target {
+            self.pending_bot_delete = Some(name);
+        }
+        let _ = now;
+    }
+
+    fn handle_hive_manager_char(&mut self, c: char, now: Instant) {
+        let rows = self.hive_rows();
+        let mut open_tab: Option<(String, String)> = None;
+        let mut delete_target: Option<String> = None;
+        let Some(DialogState::HiveManager(mgr)) = self.dialog.as_mut() else {
+            return;
+        };
+        match mgr.mode {
+            HiveManagerMode::List => match c {
+                'n' | 'c' | 'N' | 'C' => {
+                    mgr.mode = HiveManagerMode::CreateName;
+                    mgr.input.clear();
+                    mgr.draft_name = None;
+                    mgr.draft_description.clear();
+                    mgr.target_id = None;
+                    mgr.target_name = None;
+                    mgr.error = None;
+                }
+                'r' | 'R' => {
+                    if let Some((id, name, _)) = rows.get(mgr.selected) {
+                        mgr.mode = HiveManagerMode::Rename;
+                        mgr.target_id = Some(id.clone());
+                        mgr.target_name = Some(name.clone());
+                        mgr.input = name.clone();
+                        mgr.error = None;
+                    }
+                }
+                'e' | 'E' => {
+                    if let Some((id, name, detail)) = rows.get(mgr.selected) {
+                        let desc = detail
+                            .split_once(" · ")
+                            .map(|(_, d)| d.to_owned())
+                            .unwrap_or_default();
+                        mgr.mode = HiveManagerMode::EditDescription;
+                        mgr.target_id = Some(id.clone());
+                        mgr.target_name = Some(name.clone());
+                        mgr.input = desc;
+                        mgr.error = None;
+                    }
+                }
+                'd' | 'D' => {
+                    if let Some((id, name, _)) = rows.get(mgr.selected) {
+                        mgr.mode = HiveManagerMode::ConfirmDelete;
+                        mgr.target_id = Some(id.clone());
+                        mgr.target_name = Some(name.clone());
+                        mgr.input.clear();
+                        mgr.error = None;
+                    }
+                }
+                'o' | 'O' => {
+                    if let Some((id, name, _)) = rows.get(mgr.selected) {
+                        open_tab = Some((id.clone(), name.clone()));
+                    }
+                }
+                _ => {}
+            },
+            HiveManagerMode::ConfirmDelete => match c {
+                'y' | 'Y' => {
+                    let target = mgr.target_id.take();
+                    mgr.mode = HiveManagerMode::List;
+                    mgr.input.clear();
+                    mgr.target_name = None;
+                    mgr.error = None;
+                    if let Some(id) = target {
+                        delete_target = Some(id);
+                    }
+                }
+                'n' | 'N' => {
+                    mgr.mode = HiveManagerMode::List;
+                    mgr.input.clear();
+                    mgr.target_id = None;
+                    mgr.target_name = None;
+                    mgr.error = None;
+                }
+                _ => {}
+            },
+            HiveManagerMode::CreateName
+            | HiveManagerMode::CreateDescription
+            | HiveManagerMode::CreateMembers
+            | HiveManagerMode::Rename
+            | HiveManagerMode::EditDescription => {
+                mgr.input.push(c);
+                mgr.error = None;
+            }
+        }
+        if let Some(id) = delete_target {
+            self.pending_hive_delete = Some(id);
+        }
+        if let Some((id, name)) = open_tab {
+            self.dialog = None;
+            self.open_entity_tab(WorkspaceEntity::Hive { id }, &name, now);
+        }
+    }
+
+    fn manager_back_to_list(&mut self) -> bool {
+        match self.dialog.as_mut() {
+            Some(DialogState::BotManager(mgr)) if mgr.mode != BotManagerMode::List => {
+                mgr.mode = BotManagerMode::List;
+                mgr.input.clear();
+                mgr.target = None;
+                mgr.draft_name = None;
+                mgr.error = None;
+                true
+            }
+            Some(DialogState::HiveManager(mgr)) if mgr.mode != HiveManagerMode::List => {
+                mgr.mode = HiveManagerMode::List;
+                mgr.input.clear();
+                mgr.target_id = None;
+                mgr.target_name = None;
+                mgr.draft_name = None;
+                mgr.draft_description.clear();
+                mgr.error = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn try_execute_slash_with_arg(
         &mut self,
         cmd: &str,
@@ -3983,26 +4732,41 @@ impl TuiState {
     ) -> Option<Vec<Op>> {
         match cmd {
             "/help" => {
-                let mut lines = vec![
-                    "Slash commands & shortcuts:".to_owned(),
-                    "  Keys: Ctrl+P palette · Ctrl+O thinking · Ctrl+T new tab · Ctrl+W close · Shift+Tab mode · Ctrl+X leader (s sessions, p providers, b sidebar, c compact, u reopen)".to_owned(),
-                ];
-                for spec in SLASH_COMMANDS {
-                    lines.push(format!("  {:<12} {}", spec.name, spec.detail));
-                }
-                if !self.runtime_info.custom_commands.is_empty() {
-                    lines.push("Custom commands:".to_owned());
-                    for custom in &self.runtime_info.custom_commands {
-                        let clean = custom.name.trim_start_matches('/');
-                        let desc = if custom.description.trim().is_empty() {
-                            "custom command"
-                        } else {
-                            custom.description.as_str()
-                        };
-                        lines.push(format!("  /{:<11} {}", clean, desc));
+                let mut items: Vec<ActionPaletteItem> = SLASH_COMMANDS
+                    .iter()
+                    .map(|spec| ActionPaletteItem {
+                        label: spec.name.to_owned(),
+                        detail: spec.detail.to_owned(),
+                        action: PaletteAction::InsertPrompt(format!("{} ", spec.name)),
+                    })
+                    .collect();
+                for custom in &self.runtime_info.custom_commands {
+                    let clean = custom.name.trim_start_matches('/');
+                    if clean.is_empty() {
+                        continue;
                     }
+                    let slash_name = format!("/{clean}");
+                    if items.iter().any(|item| item.label == slash_name) {
+                        continue;
+                    }
+                    let detail = if custom.description.trim().is_empty() {
+                        "custom command".to_owned()
+                    } else {
+                        custom.description.clone()
+                    };
+                    items.push(ActionPaletteItem {
+                        label: slash_name.clone(),
+                        detail,
+                        action: PaletteAction::InsertPrompt(format!("{slash_name} ")),
+                    });
                 }
-                self.push_notice(lines.join("\n"), false);
+                self.open_action_palette(
+                    "Slash Commands",
+                    "enter insert command · type to filter · esc close",
+                    "No commands available.",
+                    items,
+                    true,
+                );
                 Some(vec![])
             }
             "/provider" | "/connect" => {
@@ -4036,128 +4800,148 @@ impl TuiState {
                 Some(vec![])
             }
             "/skills" => {
-                if self.runtime_info.skills.is_empty() {
-                    self.push_notice(
-                        "No SKILL.md skills found in skills/, .vikram/skills/, or ~/.vikram/skills/.\nCreate one with: vikram-os skills create <name> --description \"...\"".to_owned(),
-                        false,
-                    );
-                } else {
-                    let mut lines = vec![format!(
-                        "Discovered skills ({}):",
-                        self.runtime_info.skills.len()
-                    )];
-                    for (name, desc) in &self.runtime_info.skills {
-                        lines.push(format!("  - {name}: {desc}"));
-                    }
-                    self.push_notice(lines.join("\n"), false);
-                }
+                let items: Vec<ActionPaletteItem> = self
+                    .runtime_info
+                    .skills
+                    .iter()
+                    .map(|(name, desc)| ActionPaletteItem {
+                        label: format!("@{name}"),
+                        detail: if desc.trim().is_empty() {
+                            "skill".to_owned()
+                        } else {
+                            desc.clone()
+                        },
+                        action: PaletteAction::InsertPrompt(format!("@skill:{name} ")),
+                    })
+                    .collect();
+                self.open_action_palette(
+                    "Skills",
+                    "enter insert @skill · type to filter · esc close",
+                    "No SKILL.md skills found in skills/, .vikram/skills/, or ~/.vikram/skills/.\nCreate one with: vikram-os skills create <name> --description \"...\"",
+                    items,
+                    true,
+                );
                 Some(vec![])
             }
             "/plugins" => {
-                if self.runtime_info.plugins.is_empty() {
-                    self.push_notice(
-                        "No verified Wasm plugins loaded from .vikram/plugins/ or ~/.vikram/plugins/.\nInit one with: vikram-os plugins init <name>".to_owned(),
-                        false,
-                    );
-                } else {
-                    let mut lines = vec![format!(
-                        "Verified Wasm plugins ({}):",
-                        self.runtime_info.plugins.len()
-                    )];
-                    for (name, hooks) in &self.runtime_info.plugins {
-                        lines.push(format!("  - {name} [{hooks}]"));
-                    }
-                    self.push_notice(lines.join("\n"), false);
-                }
+                let items: Vec<ActionPaletteItem> = self
+                    .runtime_info
+                    .plugins
+                    .iter()
+                    .map(|(name, hooks)| ActionPaletteItem {
+                        label: name.clone(),
+                        detail: if hooks.trim().is_empty() {
+                            "no hooks".to_owned()
+                        } else {
+                            hooks.clone()
+                        },
+                        action: PaletteAction::ShowNotice(format!(
+                            "Plugin `{name}` hooks: {}",
+                            if hooks.trim().is_empty() {
+                                "none"
+                            } else {
+                                hooks
+                            }
+                        )),
+                    })
+                    .collect();
+                self.open_action_palette(
+                    "Verified Wasm Plugins",
+                    "enter details · type to filter · esc close",
+                    "No verified Wasm plugins loaded from .vikram/plugins/ or ~/.vikram/plugins/.\nInit one with: vikram-os plugins init <name>",
+                    items,
+                    true,
+                );
                 Some(vec![])
             }
             "/mcp" => {
-                if self.runtime_info.mcp_servers.is_empty() {
-                    self.push_notice(
-                        "No external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json.\nAdd one with: vikram-os mcp add <name> --command ... (or --url ...)".to_owned(),
-                        false,
-                    );
-                } else {
-                    let mut lines = vec![format!(
-                        "Configured MCP servers ({}):",
-                        self.runtime_info.mcp_servers.len()
-                    )];
-                    for (name, count, err) in &self.runtime_info.mcp_servers {
-                        match err {
-                            Some(e) => lines.push(format!("  - {name}: error ({e})")),
-                            None => lines.push(format!("  - {name}: {count} deferred tool(s)")),
-                        }
-                    }
-                    self.push_notice(lines.join("\n"), false);
-                }
+                let items: Vec<ActionPaletteItem> = self
+                    .runtime_info
+                    .mcp_servers
+                    .iter()
+                    .map(|(name, count, err)| ActionPaletteItem {
+                        label: name.clone(),
+                        detail: match err {
+                            Some(e) => format!("error: {e}"),
+                            None => format!("{count} deferred tool(s)"),
+                        },
+                        action: PaletteAction::ShowNotice(match err {
+                            Some(e) => format!("MCP server `{name}`: error ({e})"),
+                            None => {
+                                format!("MCP server `{name}`: {count} deferred tool(s)")
+                            }
+                        }),
+                    })
+                    .collect();
+                self.open_action_palette(
+                    "MCP Servers",
+                    "enter details · type to filter · esc close",
+                    "No external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json.\nAdd one with: vikram-os mcp add <name> --command ... (or --url ...)",
+                    items,
+                    true,
+                );
                 Some(vec![])
             }
             "/cron" => {
-                if self.runtime_info.cron_jobs.is_empty() {
-                    self.push_notice("No scheduled cron jobs persisted.".to_owned(), false);
-                } else {
-                    let mut lines = vec![format!(
-                        "Cron jobs ({}):",
-                        self.runtime_info.cron_jobs.len()
-                    )];
-                    for (name, sched, enabled) in &self.runtime_info.cron_jobs {
-                        let st = if *enabled { "enabled" } else { "disabled" };
-                        lines.push(format!("  - {name} [{sched}] ({st})"));
-                    }
-                    self.push_notice(lines.join("\n"), false);
-                }
+                let items: Vec<ActionPaletteItem> = self
+                    .runtime_info
+                    .cron_jobs
+                    .iter()
+                    .map(|(name, sched, enabled)| ActionPaletteItem {
+                        label: name.clone(),
+                        detail: format!(
+                            "{sched} · {}",
+                            if *enabled { "enabled" } else { "disabled" }
+                        ),
+                        action: PaletteAction::ShowNotice(format!(
+                            "Cron job `{name}`: schedule {sched}, {}",
+                            if *enabled { "enabled" } else { "disabled" }
+                        )),
+                    })
+                    .collect();
+                self.open_action_palette(
+                    "Cron Jobs",
+                    "enter details · type to filter · esc close",
+                    "No scheduled cron jobs persisted.",
+                    items,
+                    true,
+                );
                 Some(vec![])
             }
             "/bots" | "/bot" | "/agents" | "/agent" => {
-                if self.runtime_info.bots.is_empty() {
-                    self.push_notice("No saved specialist bots.".to_owned(), false);
-                } else {
-                    let mut lines = vec![format!(
-                        "Specialist bots ({}):",
-                        self.runtime_info.bots.len()
-                    )];
-                    for (name, role) in &self.runtime_info.bots {
-                        lines.push(format!("  - {name} ({role})"));
-                    }
-                    self.push_notice(lines.join("\n"), false);
-                }
-                Some(vec![])
-            }
-            "/hives" | "/hive" | "/team" | "/teams" => {
-                if !arg.is_empty() {
-                    if !self.open_hive_chat(arg) {
-                        self.push_notice(format!("Hive `{arg}` not found."), true);
+                if !arg.trim().is_empty() {
+                    if !self.open_bot_tab(arg.trim(), now) {
+                        self.push_notice(format!("Bot `{}` not found.", arg.trim()), true);
                     }
                     return Some(vec![]);
                 }
-                if self.runtime_info.hive_details.is_empty() && self.runtime_info.hives.is_empty() {
-                    self.push_notice("No saved hives.".to_owned(), false);
-                } else if !self.runtime_info.hive_details.is_empty() {
-                    let mut lines = vec![format!(
-                        "Collaborative hives ({}):",
-                        self.runtime_info.hive_details.len()
-                    )];
-                    for hive in &self.runtime_info.hive_details {
-                        lines.push(format!(
-                            "  - {} ({} member(s)) — click in sidebar or /hives {} to chat",
-                            hive.name,
-                            hive.members.len(),
-                            hive.name
-                        ));
+                self.dialog = Some(DialogState::BotManager(BotManagerState {
+                    selected: 0,
+                    mode: BotManagerMode::List,
+                    input: String::new(),
+                    target: None,
+                    draft_name: None,
+                    error: None,
+                }));
+                Some(vec![])
+            }
+            "/hives" | "/hive" | "/team" | "/teams" => {
+                if !arg.trim().is_empty() {
+                    if !self.open_hive_chat(arg.trim()) {
+                        self.push_notice(format!("Hive `{}` not found.", arg.trim()), true);
                     }
-                    self.push_notice(lines.join("\n"), false);
-                } else {
-                    let mut lines = vec![format!(
-                        "Collaborative hives ({}):",
-                        self.runtime_info.hives.len()
-                    )];
-                    for (name, members) in &self.runtime_info.hives {
-                        lines.push(format!(
-                            "  - {name} ({members} member(s)) — click in sidebar or /hives {name} to chat"
-                        ));
-                    }
-                    self.push_notice(lines.join("\n"), false);
+                    return Some(vec![]);
                 }
+                self.dialog = Some(DialogState::HiveManager(HiveManagerState {
+                    selected: 0,
+                    mode: HiveManagerMode::List,
+                    input: String::new(),
+                    target_id: None,
+                    target_name: None,
+                    draft_name: None,
+                    draft_description: String::new(),
+                    error: None,
+                }));
                 Some(vec![])
             }
             "/export" => {
@@ -4402,11 +5186,47 @@ impl TuiState {
             }
             "/autocompact" => {
                 let trimmed = arg.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
-                    self.toasts.push(
-                        ToastLevel::Info,
-                        "Auto-compaction: 64k default (usage: /autocompact on|off|<tokens>)",
-                        now,
+                if trimmed.is_empty() {
+                    let items = vec![
+                        ActionPaletteItem {
+                            label: "On · 64k tokens".to_owned(),
+                            detail: "default threshold".to_owned(),
+                            action: PaletteAction::SetAutoCompact {
+                                enabled: true,
+                                threshold_tokens: None,
+                            },
+                        },
+                        ActionPaletteItem {
+                            label: "On · 32k tokens".to_owned(),
+                            detail: "compact earlier".to_owned(),
+                            action: PaletteAction::SetAutoCompact {
+                                enabled: true,
+                                threshold_tokens: Some(32_000),
+                            },
+                        },
+                        ActionPaletteItem {
+                            label: "On · 128k tokens".to_owned(),
+                            detail: "compact later".to_owned(),
+                            action: PaletteAction::SetAutoCompact {
+                                enabled: true,
+                                threshold_tokens: Some(128_000),
+                            },
+                        },
+                        ActionPaletteItem {
+                            label: "Off".to_owned(),
+                            detail: "disable auto-compaction".to_owned(),
+                            action: PaletteAction::SetAutoCompact {
+                                enabled: false,
+                                threshold_tokens: None,
+                            },
+                        },
+                    ];
+                    self.open_action_palette(
+                        "Auto-Compaction",
+                        "enter apply · type to filter · esc close",
+                        "No auto-compaction options available.",
+                        items,
+                        false,
                     );
                     Some(vec![])
                 } else if trimmed.eq_ignore_ascii_case("off")
@@ -4551,7 +5371,11 @@ impl TuiState {
                 vec![]
             }
             "/mode" => {
-                self.mode = self.mode.next();
+                let idx = AgentMode::all()
+                    .iter()
+                    .position(|m| *m == self.mode)
+                    .unwrap_or(0);
+                self.dialog = Some(DialogState::AgentPicker { selected: idx });
                 vec![]
             }
             "/sidebar" => {
@@ -4563,14 +5387,45 @@ impl TuiState {
                 vec![]
             }
             "/status" => {
-                let msg = format!(
-                    "Session {} · belief v{} · {} active · {} awakeables",
-                    self.session_id,
-                    self.belief_version,
-                    self.belief_snapshot.active_sessions.len(),
-                    self.belief_snapshot.pending_awakeables.len(),
+                let items = vec![
+                    ActionPaletteItem {
+                        label: "Session".to_owned(),
+                        detail: self.session_id.clone(),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
+                        label: "Model".to_owned(),
+                        detail: format!("{} ({})", self.model_label, self.provider_label),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
+                        label: "Mode".to_owned(),
+                        detail: self.mode.label().to_owned(),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
+                        label: "Belief".to_owned(),
+                        detail: format!(
+                            "v{} · {} active · {} awakeables",
+                            self.belief_version,
+                            self.belief_snapshot.active_sessions.len(),
+                            self.belief_snapshot.pending_awakeables.len()
+                        ),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
+                        label: "Workspace".to_owned(),
+                        detail: self.workspace_root.display().to_string(),
+                        action: PaletteAction::Close,
+                    },
+                ];
+                self.open_action_palette(
+                    "Session Status",
+                    "enter close · esc close",
+                    "No status available.",
+                    items,
+                    false,
                 );
-                self.toasts.push(ToastLevel::Info, msg, now);
                 vec![]
             }
             "/clear" => {
@@ -5038,6 +5893,9 @@ impl TuiState {
             Some(DialogState::Queue { mode, .. }) if *mode == QueueDialogMode::List => {
                 self.queued_messages.len()
             }
+            Some(DialogState::ActionPalette(_)) => self.filtered_action_items().len(),
+            Some(DialogState::BotManager(_)) => self.bot_rows().len(),
+            Some(DialogState::HiveManager(_)) => self.hive_rows().len(),
             Some(DialogState::DiffViewer { .. })
             | Some(DialogState::LiveViewportModal { .. })
             | Some(DialogState::HiveChat { .. })
@@ -5059,6 +5917,9 @@ impl TuiState {
             Some(DialogState::Queue { selected, mode, .. }) if *mode == QueueDialogMode::List => {
                 selected
             }
+            Some(DialogState::ActionPalette(pal)) => &mut pal.selected,
+            Some(DialogState::BotManager(mgr)) => &mut mgr.selected,
+            Some(DialogState::HiveManager(mgr)) => &mut mgr.selected,
             Some(DialogState::DiffViewer { .. })
             | Some(DialogState::LiveViewportModal { .. })
             | Some(DialogState::HiveChat { .. })
@@ -5076,6 +5937,56 @@ impl TuiState {
             return vec![];
         };
         match dialog {
+            DialogState::ActionPalette(pal) => {
+                let query = pal.query.trim().to_lowercase();
+                let item = pal
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        query.is_empty()
+                            || item.label.to_lowercase().contains(&query)
+                            || item.detail.to_lowercase().contains(&query)
+                    })
+                    .nth(pal.selected)
+                    .cloned();
+                if let Some(item) = item {
+                    return self.apply_palette_action(item.action, viewport_width, now);
+                }
+                self.dialog = None;
+                vec![]
+            }
+            DialogState::BotManager(mgr) => {
+                if mgr.mode == BotManagerMode::List {
+                    let rows = self.bot_rows();
+                    let name = rows.get(mgr.selected).map(|(name, _)| name.clone());
+                    self.dialog = None;
+                    if let Some(name) = name {
+                        self.open_bot_tab(&name, now);
+                    }
+                    vec![]
+                } else {
+                    self.bot_manager_confirm(now);
+                    vec![]
+                }
+            }
+            DialogState::HiveManager(mgr) => {
+                if mgr.mode == HiveManagerMode::List {
+                    let rows = self.hive_rows();
+                    let picked = rows
+                        .get(mgr.selected)
+                        .map(|(id, name, _)| (id.clone(), name.clone()));
+                    self.dialog = None;
+                    if let Some((id, name)) = picked
+                        && !self.open_hive_chat(&id)
+                    {
+                        self.open_hive_chat(&name);
+                    }
+                    vec![]
+                } else {
+                    self.hive_manager_confirm(now);
+                    vec![]
+                }
+            }
             DialogState::CommandPalette { selected, .. } => {
                 let cmds = self.filtered_palette_commands();
                 let Some(&cmd) = cmds.get(selected) else {
@@ -5084,6 +5995,43 @@ impl TuiState {
                 };
                 self.dialog = None;
                 match cmd {
+                    PaletteCommand::BotsManager => {
+                        self.dialog = Some(DialogState::BotManager(BotManagerState {
+                            selected: 0,
+                            mode: BotManagerMode::List,
+                            input: String::new(),
+                            target: None,
+                            draft_name: None,
+                            error: None,
+                        }));
+                        vec![]
+                    }
+                    PaletteCommand::HivesManager => {
+                        self.dialog = Some(DialogState::HiveManager(HiveManagerState {
+                            selected: 0,
+                            mode: HiveManagerMode::List,
+                            input: String::new(),
+                            target_id: None,
+                            target_name: None,
+                            draft_name: None,
+                            draft_description: String::new(),
+                            error: None,
+                        }));
+                        vec![]
+                    }
+                    PaletteCommand::SkillsList
+                    | PaletteCommand::PluginsList
+                    | PaletteCommand::McpList
+                    | PaletteCommand::CronList => {
+                        let cmd = match cmd {
+                            PaletteCommand::SkillsList => "/skills",
+                            PaletteCommand::PluginsList => "/plugins",
+                            PaletteCommand::McpList => "/mcp",
+                            _ => "/cron",
+                        };
+                        self.try_execute_slash_with_arg(cmd, "", viewport_width, now)
+                            .unwrap_or_default()
+                    }
                     PaletteCommand::Compact => {
                         self.toasts
                             .push(ToastLevel::Info, "Compacting context...", now);

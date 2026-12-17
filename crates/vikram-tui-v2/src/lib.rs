@@ -195,6 +195,47 @@ pub struct TuiRuntimeInfo {
 pub type ProviderSwitchFn =
     Arc<dyn Fn(&str, Option<&str>) -> std::result::Result<(String, String), String> + Send + Sync>;
 
+/// Draft payload for creating or updating a specialist bot from the TUI palette.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiBotDraft {
+    pub name: String,
+    pub role: Option<String>,
+    pub soul: Option<String>,
+    pub preferred_model: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+}
+
+/// Draft payload for creating or updating a hive from the TUI palette.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiHiveDraft {
+    pub name: String,
+    pub description: Option<String>,
+    /// Member specs using CLI syntax (`bot:<name>:<role>`, `subagent:<name>:<role>`).
+    pub members: Option<Vec<String>>,
+}
+
+/// Async bridge for durable bot/hive registry mutations from the TUI palettes.
+pub trait TuiEntityProvider: Send + Sync {
+    fn save_bot<'a>(
+        &'a self,
+        draft: TuiBotDraft,
+        rename_from: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    fn delete_bot<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+    fn save_hive<'a>(
+        &'a self,
+        draft: TuiHiveDraft,
+        rename_from_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    fn delete_hive<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+}
+
 /// Async bridge for listing, inspecting, and killing background processes from the TUI.
 pub trait TuiTaskProvider: Send + Sync {
     fn list_tasks(&self) -> Pin<Box<dyn Future<Output = Vec<TuiTaskItem>> + Send + '_>>;
@@ -308,6 +349,28 @@ pub async fn run_tui_with_services(
     on_provider_switch: Option<ProviderSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
 ) -> Result<(), TuiError> {
+    run_tui_with_all_services(
+        config,
+        submit_tx,
+        bus,
+        belief,
+        on_provider_switch,
+        task_provider,
+        None,
+    )
+    .await
+}
+
+/// Run the interactive TUI with provider/model switching, task manager, and bot/hive registry services.
+pub async fn run_tui_with_all_services(
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    on_provider_switch: Option<ProviderSwitchFn>,
+    task_provider: Option<Arc<dyn TuiTaskProvider>>,
+    entity_provider: Option<Arc<dyn TuiEntityProvider>>,
+) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter()?;
     // Probe Sixel/Kitty/iTerm2 capabilities AFTER entering raw mode and BEFORE creating EventStream.
     let probed_gfx = viewport_gfx::ViewportGraphics::probe_terminal();
@@ -323,6 +386,7 @@ pub async fn run_tui_with_services(
         belief,
         on_provider_switch,
         task_provider,
+        entity_provider,
         probed_gfx,
     )
     .await
@@ -337,6 +401,7 @@ async fn run_tui_loop(
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
+    entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     probed_gfx: viewport_gfx::ViewportGraphics,
 ) -> Result<(), TuiError> {
     let mut state = TuiState::new(config.clone());
@@ -553,6 +618,9 @@ async fn run_tui_loop(
                     state.apply_provider_switch_result(outcome);
                     dirty = true;
                 }
+                if process_pending_entity_ops(&mut state, entity_provider.as_deref()).await {
+                    dirty = true;
+                }
                 if process_pending_store_ops(&mut state, bus.store()).await? {
                     dirty = true;
                 }
@@ -612,14 +680,16 @@ async fn run_tui_loop(
                             state.apply_belief(&belief.load());
                             render_kind = RenderEventKind::Urgent;
                         }
+                        let entity_changed =
+                            process_pending_entity_ops(&mut state, entity_provider.as_deref()).await;
                         let store_changed = process_pending_store_ops(&mut state, bus.store()).await?;
                         let task_changed = process_pending_task_op(&mut state, task_provider.as_deref()).await;
-                        if store_changed || task_changed {
+                        if entity_changed || store_changed || task_changed {
                             // Store/task work can open or change a dialog, so it is
                             // urgent even when the triggering kernel event was a delta.
                             render_kind = RenderEventKind::Urgent;
                         }
-                        if applied_event || saw_belief || store_changed || task_changed {
+                        if applied_event || saw_belief || entity_changed || store_changed || task_changed {
                             if should_draw_now(
                                 render_kind,
                                 last_draw_at,
@@ -790,6 +860,152 @@ async fn process_pending_store_ops(
     }
 
     Ok(changed)
+}
+
+pub(crate) async fn process_pending_entity_ops(
+    state: &mut TuiState,
+    provider: Option<&dyn TuiEntityProvider>,
+) -> bool {
+    let mut changed = false;
+    let now = std::time::Instant::now();
+
+    if let Some((draft, rename_from)) = state.pending_bot_save.take() {
+        changed = true;
+        let label = draft.name.clone();
+        match provider {
+            Some(p) => match p.save_bot(draft, rename_from).await {
+                Ok(()) => {
+                    state.toasts.push(
+                        state::ToastLevel::Success,
+                        format!("Saved bot `{label}`"),
+                        now,
+                    );
+                    state.pending_registry_refresh = true;
+                }
+                Err(err) => {
+                    state.toasts.push(
+                        state::ToastLevel::Error,
+                        format!("Bot save failed: {err}"),
+                        now,
+                    );
+                }
+            },
+            None => {
+                state.toasts.push(
+                    state::ToastLevel::Warning,
+                    "Bot registry is not wired in this session".to_owned(),
+                    now,
+                );
+            }
+        }
+    }
+
+    if let Some(name) = state.pending_bot_delete.take() {
+        changed = true;
+        match provider {
+            Some(p) => match p.delete_bot(&name).await {
+                Ok(true) => {
+                    state.toasts.push(
+                        state::ToastLevel::Success,
+                        format!("Deleted bot `{name}`"),
+                        now,
+                    );
+                    state.pending_registry_refresh = true;
+                }
+                Ok(false) => {
+                    state.toasts.push(
+                        state::ToastLevel::Warning,
+                        format!("Bot `{name}` not found"),
+                        now,
+                    );
+                }
+                Err(err) => {
+                    state.toasts.push(
+                        state::ToastLevel::Error,
+                        format!("Bot delete failed: {err}"),
+                        now,
+                    );
+                }
+            },
+            None => {
+                state.toasts.push(
+                    state::ToastLevel::Warning,
+                    "Bot registry is not wired in this session".to_owned(),
+                    now,
+                );
+            }
+        }
+    }
+
+    if let Some((draft, rename_from_id)) = state.pending_hive_save.take() {
+        changed = true;
+        let label = draft.name.clone();
+        match provider {
+            Some(p) => match p.save_hive(draft, rename_from_id).await {
+                Ok(()) => {
+                    state.toasts.push(
+                        state::ToastLevel::Success,
+                        format!("Saved hive `{label}`"),
+                        now,
+                    );
+                    state.pending_registry_refresh = true;
+                }
+                Err(err) => {
+                    state.toasts.push(
+                        state::ToastLevel::Error,
+                        format!("Hive save failed: {err}"),
+                        now,
+                    );
+                }
+            },
+            None => {
+                state.toasts.push(
+                    state::ToastLevel::Warning,
+                    "Hive registry is not wired in this session".to_owned(),
+                    now,
+                );
+            }
+        }
+    }
+
+    if let Some(id) = state.pending_hive_delete.take() {
+        changed = true;
+        match provider {
+            Some(p) => match p.delete_hive(&id).await {
+                Ok(true) => {
+                    state.toasts.push(
+                        state::ToastLevel::Success,
+                        format!("Deleted hive `{id}`"),
+                        now,
+                    );
+                    state.pending_registry_refresh = true;
+                }
+                Ok(false) => {
+                    state.toasts.push(
+                        state::ToastLevel::Warning,
+                        format!("Hive `{id}` not found"),
+                        now,
+                    );
+                }
+                Err(err) => {
+                    state.toasts.push(
+                        state::ToastLevel::Error,
+                        format!("Hive delete failed: {err}"),
+                        now,
+                    );
+                }
+            },
+            None => {
+                state.toasts.push(
+                    state::ToastLevel::Warning,
+                    "Hive registry is not wired in this session".to_owned(),
+                    now,
+                );
+            }
+        }
+    }
+
+    changed
 }
 
 pub(crate) async fn process_pending_task_op(
@@ -1294,41 +1510,47 @@ pub(crate) async fn push_usage_summary_from_store(
         total_usage.cache_read_tokens,
     );
 
-    let mut lines = vec![
-        format!(
-            "Token usage summary ({} session(s), {} turn(s)):",
-            sessions.len(),
-            total_turns
-        ),
-        format!(
-            "  {:<18} in={:<8} out={:<8} cache_r={:<8} cache_w={:<8} est=${:.4}",
-            "Active session",
-            state.usage.input_tokens,
-            state.usage.output_tokens,
-            state.usage.cache_read_tokens,
-            state.usage.cache_write_tokens,
-            active_cost,
-        ),
-        format!(
-            "  {:<18} in={:<8} out={:<8} cache_r={:<8} cache_w={:<8} est=${:.4}",
-            "Recent total",
-            total_usage.input_tokens,
-            total_usage.output_tokens,
-            total_usage.cache_read_tokens,
-            total_usage.cache_write_tokens,
-            total_cost,
-        ),
+    let mut items = vec![
+        state::ActionPaletteItem {
+            label: "Active session".to_owned(),
+            detail: format!(
+                "in={} out={} cache_r={} est=${:.4}",
+                state.usage.input_tokens,
+                state.usage.output_tokens,
+                state.usage.cache_read_tokens,
+                active_cost
+            ),
+            action: state::PaletteAction::Close,
+        },
+        state::ActionPaletteItem {
+            label: format!("Recent total · {} session(s)", sessions.len()),
+            detail: format!(
+                "{} turn(s) · in={} out={} est=${:.4}",
+                total_turns, total_usage.input_tokens, total_usage.output_tokens, total_cost
+            ),
+            action: state::PaletteAction::Close,
+        },
     ];
 
     for (sid, turns, u) in per_session.iter().take(8) {
         let cost = render::estimate_cost_usd(u.input_tokens, u.output_tokens, u.cache_read_tokens);
-        lines.push(format!(
-            "  {:<18} {:>2}t  in={:<8} out={:<8} est=${:.4}",
-            sid, turns, u.input_tokens, u.output_tokens, cost
-        ));
+        items.push(state::ActionPaletteItem {
+            label: sid.clone(),
+            detail: format!(
+                "{turns}t · in={} out={} est=${:.4}",
+                u.input_tokens, u.output_tokens, cost
+            ),
+            action: state::PaletteAction::Close,
+        });
     }
 
-    state.push_notice(lines.join("\n"), false);
+    state.open_action_palette(
+        "Token Usage",
+        "type to filter · enter close · esc close",
+        "No token usage recorded yet.",
+        items,
+        true,
+    );
     Ok(())
 }
 
@@ -1347,19 +1569,33 @@ pub(crate) async fn process_approvals_op_from_store(
                 state.push_notice("No permanent tool approvals recorded.".to_owned(), false);
                 return Ok(());
             }
-            let mut lines = vec![format!("Permanent tool approvals ({}):", tuples.len())];
-            for t in &tuples {
-                let tool = t
-                    .payload
-                    .get("tool")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| t.id.strip_prefix("approval_rule:").unwrap_or(&t.id));
-                match t.payload.get("preview").and_then(|v| v.as_str()) {
-                    Some(preview) => lines.push(format!("  - {tool}: {preview} (id: {})", t.id)),
-                    None => lines.push(format!("  - {tool} (id: {})", t.id)),
-                }
-            }
-            state.push_notice(lines.join("\n"), false);
+            let items: Vec<state::ActionPaletteItem> = tuples
+                .iter()
+                .map(|t| {
+                    let tool = t
+                        .payload
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| t.id.strip_prefix("approval_rule:").unwrap_or(&t.id))
+                        .to_owned();
+                    let detail = match t.payload.get("preview").and_then(|v| v.as_str()) {
+                        Some(preview) => format!("{preview} · {}", t.id),
+                        None => t.id.clone(),
+                    };
+                    state::ActionPaletteItem {
+                        label: tool.clone(),
+                        detail,
+                        action: state::PaletteAction::RevokeApproval(tool),
+                    }
+                })
+                .collect();
+            state.open_action_palette(
+                "Permanent Tool Approvals",
+                "enter revoke selected · type to filter · esc close",
+                "No permanent tool approvals recorded.",
+                items,
+                true,
+            );
         }
         PendingApprovalsOp::Clear => {
             if tuples.is_empty() {
@@ -1456,50 +1692,68 @@ pub(crate) async fn push_memory_summary_from_workspace(state: &mut TuiState, que
     }
 
     if query_owned.is_empty() {
-        let mut lines = vec![format!("Memory files ({}):", files.len())];
-        for (rel, content) in files.iter().take(20) {
-            let line_count = content.lines().count();
-            let preview = content
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("(empty)");
-            let clipped: String = preview.chars().take(80).collect();
-            lines.push(format!("  - {rel} ({line_count} lines): {clipped}"));
-        }
-        if files.len() > 20 {
-            lines.push(format!("  ... and {} more file(s)", files.len() - 20));
-        }
-        state.push_notice(lines.join("\n"), false);
+        let items: Vec<state::ActionPaletteItem> = files
+            .iter()
+            .map(|(rel, content)| {
+                let line_count = content.lines().count();
+                let preview = content
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("(empty)");
+                let clipped: String = preview.chars().take(80).collect();
+                state::ActionPaletteItem {
+                    label: rel.clone(),
+                    detail: format!("{line_count} lines · {clipped}"),
+                    action: state::PaletteAction::ShowNotice(content.clone()),
+                }
+            })
+            .collect();
+        state.open_action_palette(
+            "Memory Files",
+            "enter view contents · type to filter · esc close",
+            "Memory is empty (no .md files in .vikram/memory/).",
+            items,
+            true,
+        );
         return;
     }
 
     let q_lower = query_owned.to_lowercase();
-    let mut matches = Vec::new();
+    let mut items = Vec::new();
     for (rel, content) in &files {
         for (idx, line) in content.lines().enumerate() {
             if line.to_lowercase().contains(&q_lower) {
                 let clipped: String = line.trim().chars().take(100).collect();
-                matches.push(format!("  {rel}:{}: {clipped}", idx + 1));
-                if matches.len() >= 50 {
+                items.push(state::ActionPaletteItem {
+                    label: format!("{rel}:{}", idx + 1),
+                    detail: clipped.clone(),
+                    action: state::PaletteAction::ShowNotice(format!(
+                        "{rel}:{}\n{}",
+                        idx + 1,
+                        line.trim()
+                    )),
+                });
+                if items.len() >= 50 {
                     break;
                 }
             }
         }
-        if matches.len() >= 50 {
+        if items.len() >= 50 {
             break;
         }
     }
 
-    if matches.is_empty() {
+    if items.is_empty() {
         state.push_notice(format!("No memory matches for `{query_owned}`."), false);
     } else {
-        let mut lines = vec![format!(
-            "Memory matches for `{query_owned}` ({}):",
-            matches.len()
-        )];
-        lines.extend(matches);
-        state.push_notice(lines.join("\n"), false);
+        state.open_action_palette(
+            &format!("Memory Matches · `{query_owned}`"),
+            "enter view match · type to filter · esc close",
+            "No memory matches.",
+            items,
+            true,
+        );
     }
 }
 
@@ -1518,40 +1772,60 @@ pub(crate) async fn push_tickets_summary_from_store(
         return Ok(());
     }
 
-    let mut lines = vec![format!("Tickets ({}):", tuples.len())];
+    let mut items = Vec::with_capacity(tuples.len());
     for t in tuples {
         let id = t
             .payload
             .get("id")
             .and_then(|v| v.as_str())
-            .unwrap_or(&t.id);
+            .unwrap_or(&t.id)
+            .to_owned();
         let status = t
             .payload
             .get("status")
             .and_then(|v| v.as_str())
-            .unwrap_or("open");
+            .unwrap_or("open")
+            .to_owned();
         let priority = t
             .payload
             .get("priority")
             .and_then(|v| v.as_str())
-            .unwrap_or("normal");
+            .unwrap_or("normal")
+            .to_owned();
         let title = t
             .payload
             .get("title")
             .and_then(|v| v.as_str())
-            .unwrap_or("(untitled)");
+            .unwrap_or("(untitled)")
+            .to_owned();
         let assignee = t
             .payload
             .get("assignee")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match assignee {
-            Some(a) => lines.push(format!("  [{status}] [{priority}] {id} · {title} (@{a})")),
-            None => lines.push(format!("  [{status}] [{priority}] {id} · {title}")),
-        }
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let detail = match &assignee {
+            Some(a) => format!("[{status}] [{priority}] @{a}"),
+            None => format!("[{status}] [{priority}]"),
+        };
+        let full = match &assignee {
+            Some(a) => format!("Ticket {id}: [{status}] [{priority}] {title} (@{a})"),
+            None => format!("Ticket {id}: [{status}] [{priority}] {title}"),
+        };
+        items.push(state::ActionPaletteItem {
+            label: format!("{id} · {title}"),
+            detail,
+            action: state::PaletteAction::ShowNotice(full),
+        });
     }
-    state.push_notice(lines.join("\n"), false);
+    state.open_action_palette(
+        "Tickets",
+        "enter details · type to filter · esc close",
+        "No tickets recorded.",
+        items,
+        true,
+    );
     Ok(())
 }
 
@@ -3052,15 +3326,28 @@ mod tests {
                     && text.contains("Review src/lib.rs focus=perf all=(src/lib.rs perf)")
         ));
 
-        // `/help` lists custom commands.
+        // `/help` opens the searchable command palette including custom commands.
         for ch in "/help".chars() {
             state.handle_key(key(KeyCode::Char(ch)), 100);
         }
         state.handle_key(key(KeyCode::Enter), 100);
-        assert!(state.transcript.iter().any(|r| {
-            matches!(r, TranscriptRow::SystemNotice { text, .. }
-                if text.contains("Custom commands:") && text.contains("/review") && text.contains("Review target file"))
-        }));
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let help_items = state.filtered_action_items();
+        assert!(
+            help_items
+                .iter()
+                .any(|item| { item.label == "/review" && item.detail == "Review target file" })
+        );
+        assert!(help_items.iter().any(|item| item.label == "/bot"));
+        for ch in "review".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        assert!(
+            state
+                .filtered_action_items()
+                .iter()
+                .any(|item| item.label == "/review")
+        );
     }
 
     #[test]
@@ -5032,16 +5319,16 @@ mod tests {
         assert!(state.pending_usage_refresh);
         assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
         assert!(!state.pending_usage_refresh);
-        assert!(state.transcript.iter().any(|r| {
-            matches!(
-                r,
-                TranscriptRow::SystemNotice { text, is_error: false }
-                if text.contains("Token usage summary")
-                    && text.contains("in=2000")
-                    && text.contains("out=500")
-                    && text.contains("ses-alpha")
-            )
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let usage_items = state.filtered_action_items();
+        assert!(usage_items.iter().any(|item| {
+            item.label.starts_with("Recent total")
+                && item.detail.contains("in=2000")
+                && item.detail.contains("out=500")
         }));
+        assert!(usage_items.iter().any(|item| item.label == "ses-alpha"));
+        assert!(usage_items.iter().any(|item| item.label == "ses-beta"));
+        state.dialog = None;
 
         // Run `/tickets`.
         for ch in "/tickets".chars() {
@@ -5051,13 +5338,151 @@ mod tests {
         assert!(state.pending_tickets_refresh);
         assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
         assert!(!state.pending_tickets_refresh);
-        assert!(state.transcript.iter().any(|r| {
-            matches!(
-                r,
-                TranscriptRow::SystemNotice { text, is_error: false }
-                if text.contains("[in_progress] [high] tkt-42 · Wire TUI v2 modals (@coder)")
-            )
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let ticket_items = state.filtered_action_items();
+        assert!(ticket_items.iter().any(|item| {
+            item.label.contains("tkt-42")
+                && item.label.contains("Wire TUI v2 modals")
+                && item.detail.contains("[in_progress] [high] @coder")
         }));
+    }
+
+    fn type_cmd(state: &mut TuiState, cmd: &str) {
+        for ch in cmd.chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+    }
+
+    #[test]
+    fn bot_and_hive_managers_and_action_palettes_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.bots = vec![
+            ("coder".into(), "Write code".into()),
+            ("qa".into(), "Test code".into()),
+        ];
+        cfg.runtime_info.bot_details = vec![
+            TuiBotInfo {
+                name: "coder".into(),
+                role: "Write code".into(),
+                ..Default::default()
+            },
+            TuiBotInfo {
+                name: "qa".into(),
+                role: "Test code".into(),
+                ..Default::default()
+            },
+        ];
+        cfg.runtime_info.skills = vec![("rust-audit".into(), "Audit safety".into())];
+        cfg.runtime_info.hive_details = vec![TuiHiveInfo {
+            id: "hive:alpha".into(),
+            name: "alpha".into(),
+            description: "team".into(),
+            members: vec![("m0-coder".into(), "bot · dev".into())],
+            messages: Vec::new(),
+        }];
+        let mut state = TuiState::new(cfg);
+
+        // `/bot` opens the manager palette; `n` starts create wizard.
+        type_cmd(&mut state, "/bot");
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::BotManager(ref m)) if m.mode == crate::state::BotManagerMode::List
+        ));
+        state.handle_key(key(KeyCode::Char('n')), 120);
+        type_cmd(&mut state, "ops");
+        type_cmd(&mut state, "Deploy");
+        assert_eq!(
+            state.pending_bot_save,
+            Some((
+                crate::TuiBotDraft {
+                    name: "ops".into(),
+                    role: Some("Deploy".into()),
+                    ..Default::default()
+                },
+                None
+            ))
+        );
+        state.pending_bot_save = None;
+
+        // Rename selected coder -> coder2.
+        state.handle_key(key(KeyCode::Char('r')), 120);
+        for _ in 0..5 {
+            state.handle_key(key(KeyCode::Backspace), 120);
+        }
+        type_cmd(&mut state, "coder2");
+        assert_eq!(
+            state.pending_bot_save,
+            Some((
+                crate::TuiBotDraft {
+                    name: "coder2".into(),
+                    ..Default::default()
+                },
+                Some("coder".into())
+            ))
+        );
+        state.pending_bot_save = None;
+
+        // Delete selected coder -> confirm with y.
+        state.handle_key(key(KeyCode::Char('d')), 120);
+        state.handle_key(key(KeyCode::Char('y')), 120);
+        assert_eq!(state.pending_bot_delete.as_deref(), Some("coder"));
+        state.pending_bot_delete = None;
+        state.dialog = None;
+
+        // `/hive` opens hive manager with create wizard.
+        type_cmd(&mut state, "/hive");
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::HiveManager(ref m)) if m.mode == crate::state::HiveManagerMode::List
+        ));
+        state.handle_key(key(KeyCode::Char('n')), 120);
+        type_cmd(&mut state, "beta");
+        type_cmd(&mut state, "new team");
+        type_cmd(&mut state, "coder, qa");
+        assert_eq!(
+            state.pending_hive_save,
+            Some((
+                crate::TuiHiveDraft {
+                    name: "beta".into(),
+                    description: Some("new team".into()),
+                    members: Some(vec!["coder".into(), "qa".into()]),
+                },
+                None
+            ))
+        );
+        state.pending_hive_save = None;
+        let buf = render_to_buffer(&state, 120, 32);
+        assert!(buffer_text(&buf).contains("Collaborative Hives"));
+        state.dialog = None;
+
+        // `/skills` opens searchable palette and Enter inserts @skill.
+        type_cmd(&mut state, "/skills");
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let items = state.filtered_action_items();
+        assert!(items.iter().any(|i| i.label == "@rust-audit"));
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.dialog.is_none());
+        assert!(state.prompt.lines[0].contains("@skill:rust-audit"));
+        state.prompt.lines = vec![String::new()];
+        state.prompt.cursor_col = 0;
+
+        // `/mode` opens picker instead of cycling silently.
+        type_cmd(&mut state, "/mode");
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::AgentPicker { .. })
+        ));
+        state.dialog = None;
+
+        // `/autocompact` opens action palette and Enter emits SetAutoCompact.
+        type_cmd(&mut state, "/autocompact");
+        let ops = state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            ops.as_slice(),
+            [Op::SetAutoCompact { enabled: true, .. }]
+        ));
     }
 
     #[test]
@@ -5833,16 +6258,16 @@ And a compact summary:
             state.handle_key(key(KeyCode::Enter), 120);
         };
 
-        // /approvals lists active rules
+        // /approvals opens an action palette listing active rules
         run_cmd(&mut state, "/approvals");
         assert_eq!(state.pending_approvals_op, Some(PendingApprovalsOp::List));
         assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
         assert!(state.pending_approvals_op.is_none());
-        let last = match state.transcript.last() {
-            Some(TranscriptRow::SystemNotice { text, .. }) => text.clone(),
-            other => panic!("expected SystemNotice, got {other:?}"),
-        };
-        assert!(last.contains("shell.run") && last.contains("fs.write"));
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let approval_items = state.filtered_action_items();
+        assert!(approval_items.iter().any(|item| item.label == "shell.run"));
+        assert!(approval_items.iter().any(|item| item.label == "fs.write"));
+        state.dialog = None;
 
         // /approvals revoke shell.run expires only shell.run
         run_cmd(&mut state, "/approvals revoke shell.run");
@@ -5863,24 +6288,30 @@ And a compact summary:
             .unwrap();
         assert!(after_clear.is_empty());
 
-        // /memory lists .md files and /memory <query> searches them
+        // /memory opens a palette of .md files and /memory <query> searches them
         run_cmd(&mut state, "/memory");
         assert_eq!(state.pending_memory_query.as_deref(), Some(""));
         assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
-        let mem_summary = match state.transcript.last() {
-            Some(TranscriptRow::SystemNotice { text, .. }) => text.clone(),
-            other => panic!("expected SystemNotice, got {other:?}"),
-        };
-        assert!(mem_summary.contains("MEMORY.md") && mem_summary.contains("projects/notes.md"));
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let mem_items = state.filtered_action_items();
+        assert!(mem_items.iter().any(|item| item.label == "MEMORY.md"));
+        assert!(
+            mem_items
+                .iter()
+                .any(|item| item.label == "projects/notes.md")
+        );
+        state.dialog = None;
 
         run_cmd(&mut state, "/memory clippy");
         assert_eq!(state.pending_memory_query.as_deref(), Some("clippy"));
         assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
-        let mem_search = match state.transcript.last() {
-            Some(TranscriptRow::SystemNotice { text, .. }) => text.clone(),
-            other => panic!("expected SystemNotice, got {other:?}"),
-        };
-        assert!(mem_search.contains("MEMORY.md:2:") && mem_search.contains("clippy"));
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let mem_search = state.filtered_action_items();
+        assert!(
+            mem_search
+                .iter()
+                .any(|item| { item.label == "MEMORY.md:2" && item.detail.contains("clippy") })
+        );
     }
 
     #[test]
