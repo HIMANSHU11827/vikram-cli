@@ -3,13 +3,15 @@
 use crate::KernelError;
 use crate::capability::{ToolReceipt, sha256_hex};
 use crate::protocol::{DeliveryMode, Event, EventMsg};
-use crate::redact::{redact_event_msg, redact_json_or_text};
+use crate::redact::{redact_event_msg, redact_json_or_text, redact_json_value};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+use vikram_contracts::ids::{EffectId, SessionId};
+use vikram_contracts::journal::{EffectEntry, EffectRegistration, EffectState};
 
 const STORE_CHANNEL_CAPACITY: usize = 512;
 
@@ -88,6 +90,36 @@ enum DbCommand {
         step_seq: u64,
         op_hash: String,
         reply: oneshot::Sender<Result<Option<String>, KernelError>>,
+    },
+    BeginEffect {
+        session_id: String,
+        step_seq: u64,
+        effect_key: String,
+        intent_json: String,
+        ts_ms: u64,
+        reply: oneshot::Sender<Result<EffectRegistration, KernelError>>,
+    },
+    LookupEffectEntry {
+        session_id: String,
+        step_seq: u64,
+        effect_key: String,
+        reply: oneshot::Sender<Result<Option<EffectEntry>, KernelError>>,
+    },
+    SettleEffect {
+        session_id: String,
+        step_seq: u64,
+        effect_key: String,
+        result_json: String,
+        ts_ms: u64,
+        reply: oneshot::Sender<Result<EffectEntry, KernelError>>,
+    },
+    MarkEffectUnknown {
+        session_id: String,
+        step_seq: u64,
+        effect_key: String,
+        detail_json: String,
+        ts_ms: u64,
+        reply: oneshot::Sender<Result<EffectEntry, KernelError>>,
     },
     RecordEffect {
         session_id: String,
@@ -321,6 +353,95 @@ impl KernelStore {
             session_id,
             step_seq,
             op_hash,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn begin_effect(
+        &self,
+        session_id: &str,
+        step_seq: u64,
+        effect_key: &str,
+        intent: &serde_json::Value,
+        ts_ms: u64,
+    ) -> Result<EffectRegistration, KernelError> {
+        let mut intent = intent.clone();
+        redact_json_value(&mut intent);
+        let intent_json = serde_json::to_string(&intent)?;
+        let session_id = session_id.to_owned();
+        let effect_key = effect_key.to_owned();
+        self.call(|reply| DbCommand::BeginEffect {
+            session_id,
+            step_seq,
+            effect_key,
+            intent_json,
+            ts_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn lookup_effect_entry(
+        &self,
+        session_id: &str,
+        step_seq: u64,
+        effect_key: &str,
+    ) -> Result<Option<EffectEntry>, KernelError> {
+        let session_id = session_id.to_owned();
+        let effect_key = effect_key.to_owned();
+        self.call(|reply| DbCommand::LookupEffectEntry {
+            session_id,
+            step_seq,
+            effect_key,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn settle_effect(
+        &self,
+        session_id: &str,
+        step_seq: u64,
+        effect_key: &str,
+        result: &serde_json::Value,
+        ts_ms: u64,
+    ) -> Result<EffectEntry, KernelError> {
+        let mut result = result.clone();
+        redact_json_value(&mut result);
+        let result_json = serde_json::to_string(&result)?;
+        let session_id = session_id.to_owned();
+        let effect_key = effect_key.to_owned();
+        self.call(|reply| DbCommand::SettleEffect {
+            session_id,
+            step_seq,
+            effect_key,
+            result_json,
+            ts_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn mark_effect_unknown(
+        &self,
+        session_id: &str,
+        step_seq: u64,
+        effect_key: &str,
+        detail: &serde_json::Value,
+        ts_ms: u64,
+    ) -> Result<EffectEntry, KernelError> {
+        let mut detail = detail.clone();
+        redact_json_value(&mut detail);
+        let detail_json = serde_json::to_string(&detail)?;
+        let session_id = session_id.to_owned();
+        let effect_key = effect_key.to_owned();
+        self.call(|reply| DbCommand::MarkEffectUnknown {
+            session_id,
+            step_seq,
+            effect_key,
+            detail_json,
+            ts_ms,
             reply,
         })
         .await
@@ -674,6 +795,8 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
             op_hash TEXT NOT NULL,
             result_json TEXT NOT NULL,
             ts_ms INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'settled',
+            intent_json TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY (session_id, step_seq, op_hash)
         );
 
@@ -754,7 +877,81 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
         "#,
     )?;
 
+    ensure_effect_column(&conn, "state", "TEXT NOT NULL DEFAULT 'settled'")?;
+    ensure_effect_column(&conn, "intent_json", "TEXT NOT NULL DEFAULT '{}'")?;
+
     Ok(conn)
+}
+
+fn ensure_effect_column(
+    conn: &Connection,
+    column: &str,
+    definition: &str,
+) -> Result<(), KernelError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(effect_log)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    conn.execute(
+        &format!("ALTER TABLE effect_log ADD COLUMN {column} {definition}"),
+        [],
+    )?;
+    Ok(())
+}
+
+fn load_effect_entry(
+    conn: &Connection,
+    session_id: &str,
+    step_seq: u64,
+    effect_key: &str,
+) -> Result<Option<EffectEntry>, KernelError> {
+    let row = conn
+        .query_row(
+            "SELECT state, intent_json, result_json FROM effect_log
+             WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3",
+            params![session_id, step_seq as i64, effect_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state, intent_json, result_json)) = row else {
+        return Ok(None);
+    };
+    let state = match state.as_str() {
+        "pending" => EffectState::Pending,
+        "settled" => EffectState::Settled,
+        "unknown" => EffectState::Unknown,
+        other => {
+            return Err(KernelError::InvalidState(format!(
+                "invalid effect state `{other}`"
+            )));
+        }
+    };
+    let intent = serde_json::from_str(&intent_json)?;
+    let result = if result_json.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(&result_json)?)
+    };
+    Ok(Some(EffectEntry {
+        session: SessionId::new(session_id),
+        step_seq,
+        effect: EffectId::new(effect_key),
+        state,
+        intent,
+        result,
+    }))
 }
 
 fn handle_command(
@@ -829,12 +1026,111 @@ fn handle_command(
             let res = conn
                 .query_row(
                     "SELECT result_json FROM effect_log
-                     WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3",
+                     WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3
+                     AND state = 'settled'",
                     params![session_id, step_seq as i64, op_hash],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
                 .map_err(KernelError::from);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::BeginEffect {
+            session_id,
+            step_seq,
+            effect_key,
+            intent_json,
+            ts_ms,
+            reply,
+        } => {
+            let res = (|| {
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO effect_log
+                     (session_id, step_seq, op_hash, result_json, ts_ms, state, intent_json)
+                     VALUES (?1, ?2, ?3, '', ?4, 'pending', ?5)",
+                    params![
+                        session_id,
+                        step_seq as i64,
+                        effect_key,
+                        ts_ms as i64,
+                        intent_json
+                    ],
+                )?;
+                let entry = load_effect_entry(conn, &session_id, step_seq, &effect_key)?
+                    .ok_or_else(|| KernelError::NotFound("effect intent not found".to_owned()))?;
+                Ok(if inserted == 1 {
+                    EffectRegistration::Started(entry)
+                } else {
+                    EffectRegistration::Existing(entry)
+                })
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::LookupEffectEntry {
+            session_id,
+            step_seq,
+            effect_key,
+            reply,
+        } => {
+            let res = load_effect_entry(conn, &session_id, step_seq, &effect_key);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SettleEffect {
+            session_id,
+            step_seq,
+            effect_key,
+            result_json,
+            ts_ms,
+            reply,
+        } => {
+            let res = (|| {
+                conn.execute(
+                    "UPDATE effect_log
+                     SET state = 'settled', result_json = ?4, ts_ms = ?5
+                     WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3
+                     AND state = 'pending'",
+                    params![
+                        session_id,
+                        step_seq as i64,
+                        effect_key,
+                        result_json,
+                        ts_ms as i64
+                    ],
+                )?;
+                load_effect_entry(conn, &session_id, step_seq, &effect_key)?
+                    .ok_or_else(|| KernelError::NotFound("effect intent not found".to_owned()))
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::MarkEffectUnknown {
+            session_id,
+            step_seq,
+            effect_key,
+            detail_json,
+            ts_ms,
+            reply,
+        } => {
+            let res = (|| {
+                conn.execute(
+                    "UPDATE effect_log
+                     SET state = 'unknown', result_json = ?4, ts_ms = ?5
+                     WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3
+                     AND state = 'pending'",
+                    params![
+                        session_id,
+                        step_seq as i64,
+                        effect_key,
+                        detail_json,
+                        ts_ms as i64
+                    ],
+                )?;
+                load_effect_entry(conn, &session_id, step_seq, &effect_key)?
+                    .ok_or_else(|| KernelError::NotFound("effect intent not found".to_owned()))
+            })();
             let _ = reply.send(res);
         }
 
@@ -849,8 +1145,8 @@ fn handle_command(
             let res = conn
                 .execute(
                     "INSERT OR IGNORE INTO effect_log
-                     (session_id, step_seq, op_hash, result_json, ts_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                     (session_id, step_seq, op_hash, result_json, ts_ms, state, intent_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'settled', '{}')",
                     params![
                         session_id,
                         step_seq as i64,
@@ -1691,8 +1987,9 @@ fn handle_command(
                     None => i64::MAX,
                 };
                 tx.execute(
-                    "INSERT INTO effect_log (session_id, step_seq, op_hash, result_json, ts_ms)
-                     SELECT ?2, step_seq, op_hash, result_json, ts_ms
+                    "INSERT INTO effect_log
+                     (session_id, step_seq, op_hash, result_json, ts_ms, state, intent_json)
+                     SELECT ?2, step_seq, op_hash, result_json, ts_ms, state, intent_json
                      FROM effect_log
                      WHERE session_id = ?1 AND step_seq <= ?3",
                     params![source_session_id, new_session_id, effect_step_limit],
@@ -1960,6 +2257,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tail.len(), 5);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn effect_intent_is_durable_and_a_duplicate_begin_does_not_start_again() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let intent = serde_json::json!({"tool": "fs.write", "args": {"path": "main.rs"}});
+
+        let started = store
+            .begin_effect("ses-effect", 4, "effect-1", &intent, 5_000)
+            .await
+            .unwrap();
+        let EffectRegistration::Started(entry) = started else {
+            panic!("first begin must start the effect");
+        };
+        assert_eq!(entry.state, EffectState::Pending);
+        assert_eq!(entry.intent, intent);
+        assert_eq!(entry.result, None);
+
+        let persisted = store
+            .lookup_effect_entry("ses-effect", 4, "effect-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.state, EffectState::Pending);
+        assert_eq!(persisted.intent, intent);
+
+        let duplicate = store
+            .begin_effect("ses-effect", 4, "effect-1", &intent, 5_001)
+            .await
+            .unwrap();
+        let EffectRegistration::Existing(entry) = duplicate else {
+            panic!("duplicate begin must expose the existing effect");
+        };
+        assert_eq!(entry.state, EffectState::Pending);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_idempotency_key_settles_once_and_preserves_the_first_result() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        store
+            .begin_effect(
+                "ses-effect",
+                4,
+                "effect-1",
+                &serde_json::json!({"tool": "fs.write"}),
+                5_000,
+            )
+            .await
+            .unwrap();
+
+        let settled = store
+            .settle_effect(
+                "ses-effect",
+                4,
+                "effect-1",
+                &serde_json::json!({"text": "first", "is_error": false}),
+                5_001,
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.state, EffectState::Settled);
+        assert_eq!(
+            settled.result,
+            Some(serde_json::json!({"text": "first", "is_error": false}))
+        );
+
+        let duplicate = store
+            .settle_effect(
+                "ses-effect",
+                4,
+                "effect-1",
+                &serde_json::json!({"text": "second", "is_error": false}),
+                5_002,
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate.state, EffectState::Settled);
+        assert_eq!(
+            duplicate.result,
+            Some(serde_json::json!({"text": "first", "is_error": false}))
+        );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_effect_is_never_promoted_to_settled() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        store
+            .begin_effect(
+                "ses-effect",
+                4,
+                "effect-1",
+                &serde_json::json!({"tool": "fs.write"}),
+                5_000,
+            )
+            .await
+            .unwrap();
+
+        let unknown = store
+            .mark_effect_unknown(
+                "ses-effect",
+                4,
+                "effect-1",
+                &serde_json::json!({"reason": "tool outcome was not established"}),
+                5_001,
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.state, EffectState::Unknown);
+
+        let settled = store
+            .settle_effect(
+                "ses-effect",
+                4,
+                "effect-1",
+                &serde_json::json!({"text": "must not settle", "is_error": false}),
+                5_002,
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.state, EffectState::Unknown);
+        assert_eq!(
+            settled.result,
+            Some(serde_json::json!({"reason": "tool outcome was not established"}))
+        );
 
         store.shutdown().await.unwrap();
     }

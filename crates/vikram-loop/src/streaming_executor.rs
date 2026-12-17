@@ -25,9 +25,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use vikram_kernel::{
-    ActivityState, ApprovalDecision, BlackboardTuple, CapabilityLease, EntityActivityEvent,
-    EventBus, EventMsg, KernelStore, PendingAwakeable, SessionBelief, SessionState,
-    SharedBeliefStore, ToolReceipt, activity_for_tool, classify_session_entity, now_ms,
+    ActivityState, ApprovalDecision, BlackboardTuple, CapabilityLease, EffectRegistration,
+    EffectState, EntityActivityEvent, EventBus, EventMsg, KernelStore, PendingAwakeable,
+    SessionBelief, SessionState, SharedBeliefStore, ToolReceipt, activity_for_tool,
+    classify_session_entity, now_ms,
 };
 
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
@@ -43,6 +44,12 @@ pub struct ExecutedToolResult {
     pub aborted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExecutionOutcome {
+    pub result: ExecutedToolResult,
+    pub effect_state: Option<EffectState>,
+}
+
 #[derive(Default)]
 struct LaneState {
     last_exclusive: Option<watch::Receiver<bool>>,
@@ -50,9 +57,9 @@ struct LaneState {
 }
 
 struct TrackedTask {
-    rx: oneshot::Receiver<ExecutedToolResult>,
+    rx: oneshot::Receiver<ToolExecutionOutcome>,
     handle: Option<JoinHandle<()>>,
-    completed: Option<ExecutedToolResult>,
+    completed: Option<ToolExecutionOutcome>,
 }
 
 struct GateDropGuard(Option<watch::Sender<bool>>);
@@ -309,6 +316,13 @@ impl StreamingToolExecutor {
 
     /// Non-blocking check for any tool executions that have finished mid-stream.
     pub fn drain_completed(&mut self) -> Vec<ExecutedToolResult> {
+        self.drain_completed_outcomes()
+            .into_iter()
+            .map(|outcome| outcome.result)
+            .collect()
+    }
+
+    pub fn drain_completed_outcomes(&mut self) -> Vec<ToolExecutionOutcome> {
         let mut ready = Vec::new();
         for task in &mut self.tasks {
             if task.completed.is_some() {
@@ -323,7 +337,16 @@ impl StreamingToolExecutor {
     }
 
     /// Awaits all spawned tool executions and returns results in submission order.
-    pub async fn finish_all(mut self) -> Vec<ExecutedToolResult> {
+    pub async fn finish_all(self) -> Vec<ExecutedToolResult> {
+        self.finish_all_outcomes()
+            .await
+            .into_iter()
+            .map(|outcome| outcome.result)
+            .collect()
+    }
+
+    /// Awaits all spawned tool executions and exposes the journal state for each result.
+    pub async fn finish_all_outcomes(mut self) -> Vec<ToolExecutionOutcome> {
         let mut results = Vec::with_capacity(self.tasks.len());
         for mut task in self.tasks.drain(..) {
             if let Some(done) = task.completed.take() {
@@ -336,14 +359,17 @@ impl StreamingToolExecutor {
 
             let res = match task.rx.await {
                 Ok(res) => res,
-                Err(_) => ExecutedToolResult {
-                    call_id: String::new(),
-                    tool: String::new(),
-                    output: ToolOutput::error("tool task panicked or dropped"),
-                    duration_ms: 0,
-                    artifact_uri: None,
-                    from_effect_log: false,
-                    aborted: true,
+                Err(_) => ToolExecutionOutcome {
+                    result: ExecutedToolResult {
+                        call_id: String::new(),
+                        tool: String::new(),
+                        output: ToolOutput::error("tool task panicked or dropped"),
+                        duration_ms: 0,
+                        artifact_uri: None,
+                        from_effect_log: false,
+                        aborted: true,
+                    },
+                    effect_state: None,
                 },
             };
             if let Some(handle) = task.handle.take() {
@@ -378,14 +404,17 @@ impl StreamingToolExecutor {
         self.tasks.push(TrackedTask {
             rx,
             handle: None,
-            completed: Some(ExecutedToolResult {
-                call_id: call.id.clone(),
-                tool: call.name.clone(),
-                output: ToolOutput::error(reason),
-                duration_ms: 0,
-                artifact_uri: None,
-                from_effect_log: false,
-                aborted: true,
+            completed: Some(ToolExecutionOutcome {
+                result: ExecutedToolResult {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    output: ToolOutput::error(reason),
+                    duration_ms: 0,
+                    artifact_uri: None,
+                    from_effect_log: false,
+                    aborted: true,
+                },
+                effect_state: None,
             }),
         });
     }
@@ -454,7 +483,7 @@ async fn execute_task(
     permissions: PermissionPosture,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
-) -> ExecutedToolResult {
+) -> ToolExecutionOutcome {
     for gate in wait_gates {
         if !wait_gate(gate, &task_cancel).await {
             return abort_result(&call, &session_id, epoch, &bus, "cancelled while queued").await;
@@ -534,62 +563,123 @@ async fn execute_task(
     .await;
 
     let canonical_args = canonical_json(&call.arguments);
-    let op_hash = if effect_class == ToolEffectClass::Mutating {
-        let mut hasher_input = String::with_capacity(call.name.len() + 1 + canonical_args.len());
-        hasher_input.push_str(&call.name);
-        hasher_input.push(':');
-        hasher_input.push_str(&canonical_args);
-        let hash = sha256_hex(hasher_input.as_bytes());
-        match store.lookup_effect(&session_id, step_seq, &hash).await {
-            Ok(Some(cached_json)) => match serde_json::from_str::<ToolOutput>(&cached_json) {
-                Ok(cached_output) => {
-                    debug!(tool = %call.name, step_seq, "replaying mutating tool result from effect log");
-                    let output_preview = format_tool_output_preview(&cached_output.text);
-                    let _ = bus
-                        .publish(
+    let mut effect_key = None;
+    if effect_class == ToolEffectClass::Mutating {
+        let key = derive_effect_key(&call.name, &call.arguments);
+        let intent = serde_json::json!({
+            "tool": call.name,
+            "arguments": call.arguments,
+        });
+        match store
+            .begin_effect(&session_id, step_seq, &key, &intent, now_ms())
+            .await
+        {
+            Ok(EffectRegistration::Started(_)) => effect_key = Some(key),
+            Ok(EffectRegistration::Existing(entry)) => {
+                return match entry.state {
+                    EffectState::Settled => {
+                        let cached_output = entry
+                            .result
+                            .as_ref()
+                            .and_then(|result| {
+                                serde_json::from_value::<ToolOutput>(result.clone()).ok()
+                            })
+                            .ok_or_else(|| {
+                                warn!(
+                                    tool = %call.name,
+                                    step_seq,
+                                    "settled effect entry has no valid tool result"
+                                );
+                                "effect state: settled; stored result is unavailable"
+                            });
+                        match cached_output {
+                            Ok(cached_output) => {
+                                debug!(
+                                    tool = %call.name,
+                                    step_seq,
+                                    "replaying settled mutating tool result"
+                                );
+                                let output_preview =
+                                    format_tool_output_preview(&cached_output.text);
+                                let _ = bus
+                                    .publish(
+                                        &session_id,
+                                        epoch,
+                                        EventMsg::ToolCallCompleted {
+                                            call_id: call.id.clone(),
+                                            tool: call.name.clone(),
+                                            ok: !cached_output.is_error,
+                                            duration_ms: 0,
+                                            artifact_uri: None,
+                                            output_preview,
+                                        },
+                                    )
+                                    .await;
+                                publish_entity_activity(
+                                    &bus,
+                                    &session_id,
+                                    epoch,
+                                    ActivityState::Thinking,
+                                    None,
+                                )
+                                .await;
+                                ToolExecutionOutcome {
+                                    result: ExecutedToolResult {
+                                        call_id: call.id,
+                                        tool: call.name,
+                                        output: cached_output,
+                                        duration_ms: 0,
+                                        artifact_uri: None,
+                                        from_effect_log: true,
+                                        aborted: false,
+                                    },
+                                    effect_state: Some(EffectState::Settled),
+                                }
+                            }
+                            Err(reason) => {
+                                blocked_effect_outcome(
+                                    &call,
+                                    &session_id,
+                                    epoch,
+                                    &bus,
+                                    entry.state,
+                                    reason,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    EffectState::Pending | EffectState::Unknown => {
+                        let reason = format!(
+                            "effect state: {}; refusing to execute the mutating tool again",
+                            effect_state_label(entry.state)
+                        );
+                        blocked_effect_outcome(
+                            &call,
                             &session_id,
                             epoch,
-                            EventMsg::ToolCallCompleted {
-                                call_id: call.id.clone(),
-                                tool: call.name.clone(),
-                                ok: !cached_output.is_error,
-                                duration_ms: 0,
-                                artifact_uri: None,
-                                output_preview,
-                            },
+                            &bus,
+                            entry.state,
+                            &reason,
                         )
-                        .await;
-                    publish_entity_activity(
-                        &bus,
-                        &session_id,
-                        epoch,
-                        ActivityState::Thinking,
-                        None,
-                    )
-                    .await;
-                    return ExecutedToolResult {
-                        call_id: call.id,
-                        tool: call.name,
-                        output: cached_output,
-                        duration_ms: 0,
-                        artifact_uri: None,
-                        from_effect_log: true,
-                        aborted: false,
-                    };
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to deserialize cached effect_log entry");
-                }
-            },
-            Ok(None) => {}
+                        .await
+                    }
+                };
+            }
             Err(err) => {
-                warn!(error = %err, "effect_log lookup failed");
+                warn!(tool = %call.name, step_seq, error = %err, "failed to record effect intent");
+                return blocked_effect_outcome(
+                    &call,
+                    &session_id,
+                    epoch,
+                    &bus,
+                    EffectState::Unknown,
+                    &format!("failed to record effect intent: {err}"),
+                )
+                .await;
             }
         }
-        Some(hash)
-    } else {
-        None
-    };
+    }
 
     let _active_guard =
         ActiveToolGuard::enter(belief.clone(), session_id.clone(), epoch, call.name.clone());
@@ -618,6 +708,19 @@ async fn execute_task(
         Verdict::Allow => None,
         Verdict::Ask => Some(posture_preview_for(&call)),
         Verdict::Deny(reason) => {
+            if let Some(key) = effect_key.as_deref() {
+                return abort_started_effect(
+                    &call,
+                    &session_id,
+                    epoch,
+                    &bus,
+                    &store,
+                    step_seq,
+                    key,
+                    reason,
+                )
+                .await;
+            }
             return abort_result(&call, &session_id, epoch, &bus, reason).await;
         }
     };
@@ -656,6 +759,19 @@ async fn execute_task(
             if is_shell && !parent_cancel.is_cancelled() && !shell_abort.is_cancelled() {
                 shell_abort.cancel();
             }
+            if let Some(key) = effect_key.as_deref() {
+                return abort_started_effect(
+                    &call,
+                    &session_id,
+                    epoch,
+                    &bus,
+                    &store,
+                    step_seq,
+                    key,
+                    "cancelled during execution",
+                )
+                .await;
+            }
             return abort_result(
                 &call,
                 &session_id,
@@ -682,6 +798,19 @@ async fn execute_task(
                         if is_shell && !parent_cancel.is_cancelled() && !shell_abort.is_cancelled()
                         {
                             shell_abort.cancel();
+                        }
+                        if let Some(key) = effect_key.as_deref() {
+                            return abort_started_effect(
+                                &call,
+                                &session_id,
+                                epoch,
+                                &bus,
+                                &store,
+                                step_seq,
+                                key,
+                                "cancelled during execution",
+                            )
+                            .await;
                         }
                         return abort_result(
                             &call,
@@ -721,6 +850,19 @@ async fn execute_task(
                                 {
                                     shell_abort.cancel();
                                 }
+                                if let Some(key) = effect_key.as_deref() {
+                                    return abort_started_effect(
+                                        &call,
+                                        &session_id,
+                                        epoch,
+                                        &bus,
+                                        &store,
+                                        step_seq,
+                                        key,
+                                        "cancelled during execution",
+                                    )
+                                    .await;
+                                }
                                 return abort_result(
                                     &call,
                                     &session_id,
@@ -737,6 +879,19 @@ async fn execute_task(
                         if is_shell && !parent_cancel.is_cancelled() && !shell_abort.is_cancelled()
                         {
                             shell_abort.cancel();
+                        }
+                        if let Some(key) = effect_key.as_deref() {
+                            return abort_started_effect(
+                                &call,
+                                &session_id,
+                                epoch,
+                                &bus,
+                                &store,
+                                step_seq,
+                                key,
+                                "cancelled while awaiting approval",
+                            )
+                            .await;
                         }
                         return abort_result(
                             &call,
@@ -786,13 +941,63 @@ async fn execute_task(
         warn!(tool = %call.name, error = %err, "failed to record tool receipt");
     }
 
-    if let Some(hash) = op_hash
-        && let Ok(json_payload) = serde_json::to_string(&output)
-    {
-        let _ = store
-            .record_effect(&session_id, step_seq, &hash, &json_payload, now_ms())
-            .await;
-    }
+    let effect_state = if let Some(key) = effect_key.as_deref() {
+        if output.is_error {
+            let reason = output.text.clone();
+            let state = mark_effect_unknown(&store, &session_id, step_seq, key, &reason).await;
+            output.text = format!(
+                "effect state: {}; {}",
+                effect_state_label(state),
+                output.text
+            );
+            Some(state)
+        } else {
+            match serde_json::to_value(&output) {
+                Ok(result) => match store
+                    .settle_effect(&session_id, step_seq, key, &result, now_ms())
+                    .await
+                {
+                    Ok(entry) => Some(entry.state),
+                    Err(err) => {
+                        warn!(tool = %call.name, error = %err, "failed to settle effect");
+                        let state = mark_effect_unknown(
+                            &store,
+                            &session_id,
+                            step_seq,
+                            key,
+                            &format!("failed to settle effect: {err}"),
+                        )
+                        .await;
+                        output.text = format!(
+                            "effect state: {}; failed to settle effect: {err}",
+                            effect_state_label(state)
+                        );
+                        output.is_error = true;
+                        Some(state)
+                    }
+                },
+                Err(err) => {
+                    warn!(tool = %call.name, error = %err, "failed to serialize effect result");
+                    let state = mark_effect_unknown(
+                        &store,
+                        &session_id,
+                        step_seq,
+                        key,
+                        &format!("failed to serialize effect result: {err}"),
+                    )
+                    .await;
+                    output.text = format!(
+                        "effect state: {}; failed to serialize effect result: {err}",
+                        effect_state_label(state)
+                    );
+                    output.is_error = true;
+                    Some(state)
+                }
+            }
+        }
+    } else {
+        None
+    };
 
     let aborted = false;
     let output_preview = format_tool_output_preview(&output.text);
@@ -830,14 +1035,17 @@ async fn execute_task(
         .await;
     publish_entity_activity(&bus, &session_id, epoch, ActivityState::Thinking, None).await;
 
-    ExecutedToolResult {
-        call_id: call.id,
-        tool: call.name,
-        output,
-        duration_ms,
-        artifact_uri,
-        from_effect_log: false,
-        aborted,
+    ToolExecutionOutcome {
+        result: ExecutedToolResult {
+            call_id: call.id,
+            tool: call.name,
+            output,
+            duration_ms,
+            artifact_uri,
+            from_effect_log: false,
+            aborted,
+        },
+        effect_state,
     }
 }
 
@@ -1240,7 +1448,7 @@ async fn abort_result(
     epoch: u64,
     bus: &EventBus,
     reason: &str,
-) -> ExecutedToolResult {
+) -> ToolExecutionOutcome {
     let _ = bus
         .publish(
             session_id,
@@ -1253,15 +1461,118 @@ async fn abort_result(
         )
         .await;
 
-    ExecutedToolResult {
-        call_id: call.id.clone(),
-        tool: call.name.clone(),
-        output: ToolOutput::error(format!("tool aborted: {reason}")),
-        duration_ms: 0,
-        artifact_uri: None,
-        from_effect_log: false,
-        aborted: true,
+    ToolExecutionOutcome {
+        result: ExecutedToolResult {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            output: ToolOutput::error(format!("tool aborted: {reason}")),
+            duration_ms: 0,
+            artifact_uri: None,
+            from_effect_log: false,
+            aborted: true,
+        },
+        effect_state: None,
     }
+}
+
+async fn blocked_effect_outcome(
+    call: &ToolCall,
+    session_id: &str,
+    epoch: u64,
+    bus: &EventBus,
+    state: EffectState,
+    reason: &str,
+) -> ToolExecutionOutcome {
+    let _ = bus
+        .publish(
+            session_id,
+            epoch,
+            EventMsg::ToolCallAborted {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                reason: reason.to_owned(),
+            },
+        )
+        .await;
+
+    ToolExecutionOutcome {
+        result: ExecutedToolResult {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            output: ToolOutput::error(format!("tool aborted: {reason}")),
+            duration_ms: 0,
+            artifact_uri: None,
+            from_effect_log: false,
+            aborted: true,
+        },
+        effect_state: Some(state),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn abort_started_effect(
+    call: &ToolCall,
+    session_id: &str,
+    epoch: u64,
+    bus: &EventBus,
+    store: &KernelStore,
+    step_seq: u64,
+    effect_key: &str,
+    reason: &str,
+) -> ToolExecutionOutcome {
+    let state = mark_effect_unknown(store, session_id, step_seq, effect_key, reason).await;
+    blocked_effect_outcome(
+        call,
+        session_id,
+        epoch,
+        bus,
+        state,
+        &format!("effect state: {}; {}", effect_state_label(state), reason),
+    )
+    .await
+}
+
+async fn mark_effect_unknown(
+    store: &KernelStore,
+    session_id: &str,
+    step_seq: u64,
+    effect_key: &str,
+    reason: &str,
+) -> EffectState {
+    match store
+        .mark_effect_unknown(
+            session_id,
+            step_seq,
+            effect_key,
+            &serde_json::json!({"reason": reason}),
+            now_ms(),
+        )
+        .await
+    {
+        Ok(entry) => entry.state,
+        Err(err) => {
+            warn!(error = %err, "failed to mark effect unknown");
+            match store
+                .lookup_effect_entry(session_id, step_seq, effect_key)
+                .await
+            {
+                Ok(Some(entry)) => entry.state,
+                _ => EffectState::Unknown,
+            }
+        }
+    }
+}
+
+fn effect_state_label(state: EffectState) -> &'static str {
+    match state {
+        EffectState::Pending => "pending",
+        EffectState::Settled => "settled",
+        EffectState::Unknown => "unknown",
+    }
+}
+
+fn derive_effect_key(tool: &str, arguments: &serde_json::Value) -> String {
+    sha256_hex(format!("{}:{}", tool, canonical_json(arguments)).as_bytes())
 }
 
 async fn wait_gate(mut rx: watch::Receiver<bool>, cancel: &CancellationToken) -> bool {
@@ -2203,5 +2514,498 @@ mod summarize_tests {
         let capped_chars = format_tool_output_preview(&long_utf8).unwrap();
         assert!(capped_chars.ends_with('…'));
         assert_eq!(capped_chars.chars().count(), 4097);
+    }
+}
+
+#[cfg(test)]
+mod effect_journal_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+    use vikram_kernel::CapabilityLease;
+
+    struct CrashAfterEffectTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CrashAfterEffectTool {
+        fn name(&self) -> &str {
+            "fs.write"
+        }
+
+        fn description(&self) -> &str {
+            "Mutating test tool that crashes after applying its effect"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::Mutating
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            let execution = self.executions.fetch_add(1, Ordering::SeqCst);
+            if execution == 0 {
+                panic!("simulated crash after external effect");
+            }
+            Ok(ToolOutput::ok("mutated"))
+        }
+    }
+
+    struct AssertPendingIntentTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for AssertPendingIntentTool {
+        fn name(&self) -> &str {
+            "fs.write"
+        }
+
+        fn description(&self) -> &str {
+            "Mutating test tool that verifies its intent is durable"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::Mutating
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            let key = effect_key("fs.write", &input);
+            let entry = ctx
+                .store
+                .lookup_effect_entry(&ctx.session_id, ctx.step_seq, &key)
+                .await
+                .map_err(ToolError::Kernel)?
+                .ok_or_else(|| ToolError::ExecutionFailed("effect intent missing".to_owned()))?;
+            if entry.state != EffectState::Pending {
+                return Err(ToolError::ExecutionFailed(
+                    "effect intent was not pending".to_owned(),
+                ));
+            }
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("mutated"))
+        }
+    }
+
+    struct FailingAfterEffectTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for FailingAfterEffectTool {
+        fn name(&self) -> &str {
+            "fs.write"
+        }
+
+        fn description(&self) -> &str {
+            "Mutating test tool whose outcome is uncertain"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::Mutating
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Err(ToolError::ExecutionFailed(
+                "external effect outcome is uncertain".to_owned(),
+            ))
+        }
+    }
+
+    struct SuccessfulMutatingTool {
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for SuccessfulMutatingTool {
+        fn name(&self) -> &str {
+            "fs.write"
+        }
+
+        fn description(&self) -> &str {
+            "Successful mutating test tool"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::Mutating
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("mutated"))
+        }
+    }
+
+    fn effect_key(tool: &str, arguments: &serde_json::Value) -> String {
+        sha256_hex(format!("{}:{}", tool, canonical_json(arguments)).as_bytes())
+    }
+
+    fn executor(
+        session_id: &str,
+        workspace_root: PathBuf,
+        registry: Arc<ToolRegistry>,
+        store: KernelStore,
+    ) -> StreamingToolExecutor {
+        let now = now_ms();
+        let lease = CapabilityLease::new_root(
+            now,
+            now + 3_600_000,
+            None,
+            vec![workspace_root.clone()],
+            true,
+            3,
+        );
+        StreamingToolExecutor::new(
+            session_id,
+            1,
+            1,
+            workspace_root,
+            registry,
+            store.clone(),
+            EventBus::new(store),
+            Arc::new(PathLockTable::new()),
+            Arc::new(FileStampTracker::new()),
+            lease,
+            CancellationToken::new(),
+            4,
+        )
+    }
+
+    #[tokio::test]
+    async fn mutating_intent_is_durable_before_the_effect_runs() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(AssertPendingIntentTool {
+            executions: executions.clone(),
+        }));
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let call = ToolCall {
+            id: "call-intent".into(),
+            name: "fs.write".into(),
+            arguments: serde_json::json!({"path": "main.rs", "content": "once"}),
+        };
+
+        let mut ex = executor(
+            "ses-intent",
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+        );
+        ex.enqueue(call.clone()).await;
+        let outcomes = ex.finish_all_outcomes().await;
+        let results = outcomes
+            .iter()
+            .map(|outcome| &outcome.result)
+            .collect::<Vec<_>>();
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].output.is_error, "{:?}", results[0].output);
+        assert_eq!(outcomes[0].effect_state, Some(EffectState::Settled));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        let entry = store
+            .lookup_effect_entry("ses-intent", 1, &effect_key(&call.name, &call.arguments))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.state, EffectState::Settled);
+        assert_eq!(
+            entry.intent,
+            serde_json::json!({"tool": call.name, "arguments": call.arguments})
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn crash_after_external_effect_is_not_replayed_on_resume() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("journal.db");
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(CrashAfterEffectTool {
+            executions: executions.clone(),
+        }));
+        let call = ToolCall {
+            id: "call-crash".into(),
+            name: "fs.write".into(),
+            arguments: serde_json::json!({"path": "main.rs", "content": "once"}),
+        };
+        let key = effect_key(&call.name, &call.arguments);
+
+        {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            let mut ex = executor(
+                "ses-crash",
+                dir.path().to_path_buf(),
+                registry.clone(),
+                store.clone(),
+            );
+            ex.enqueue(call.clone()).await;
+            let outcomes = ex.finish_all_outcomes().await;
+            let results = outcomes
+                .iter()
+                .map(|outcome| &outcome.result)
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].aborted);
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+            let entry = store
+                .lookup_effect_entry("ses-crash", 1, &key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.state, EffectState::Pending);
+            store.shutdown().await.unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let mut ex = executor(
+            "ses-crash",
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+        );
+        ex.enqueue(call).await;
+        let outcomes = ex.finish_all_outcomes().await;
+        let results = outcomes
+            .iter()
+            .map(|outcome| &outcome.result)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].output.text.contains("effect state: pending"),
+            "{:?}",
+            results[0].output
+        );
+        assert_eq!(outcomes[0].effect_state, Some(EffectState::Pending));
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            1,
+            "a crash after the external effect must not replay it on resume"
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncertain_failure_is_unknown_and_is_not_retried() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("journal.db");
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(FailingAfterEffectTool {
+            executions: executions.clone(),
+        }));
+        let call = ToolCall {
+            id: "call-unknown".into(),
+            name: "fs.write".into(),
+            arguments: serde_json::json!({"path": "main.rs", "content": "once"}),
+        };
+        let key = effect_key(&call.name, &call.arguments);
+
+        {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            let mut ex = executor(
+                "ses-unknown",
+                dir.path().to_path_buf(),
+                registry.clone(),
+                store.clone(),
+            );
+            ex.enqueue(call.clone()).await;
+            let outcomes = ex.finish_all_outcomes().await;
+            let results = outcomes
+                .iter()
+                .map(|outcome| &outcome.result)
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 1);
+            assert!(
+                results[0].output.text.contains("effect state: unknown"),
+                "{:?}",
+                results[0].output
+            );
+            assert_eq!(outcomes[0].effect_state, Some(EffectState::Unknown));
+            let entry = store
+                .lookup_effect_entry("ses-unknown", 1, &key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.state, EffectState::Unknown);
+            store.shutdown().await.unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let mut ex = executor(
+            "ses-unknown",
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+        );
+        ex.enqueue(call).await;
+        let outcomes = ex.finish_all_outcomes().await;
+        let results = outcomes
+            .iter()
+            .map(|outcome| &outcome.result)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].output.text.contains("effect state: unknown"),
+            "{:?}",
+            results[0].output
+        );
+        assert_eq!(outcomes[0].effect_state, Some(EffectState::Unknown));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settled_effect_replays_without_a_second_execution() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("journal.db");
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(SuccessfulMutatingTool {
+            executions: executions.clone(),
+        }));
+        let call = ToolCall {
+            id: "call-settled".into(),
+            name: "fs.write".into(),
+            arguments: serde_json::json!({"path": "main.rs", "content": "once"}),
+        };
+
+        {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            let mut ex = executor(
+                "ses-settled",
+                dir.path().to_path_buf(),
+                registry.clone(),
+                store.clone(),
+            );
+            ex.enqueue(call.clone()).await;
+            let outcomes = ex.finish_all_outcomes().await;
+            let results = outcomes
+                .iter()
+                .map(|outcome| &outcome.result)
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 1);
+            assert!(!results[0].from_effect_log);
+            assert_eq!(outcomes[0].effect_state, Some(EffectState::Settled));
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+            store.shutdown().await.unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let mut ex = executor(
+            "ses-settled",
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+        );
+        ex.enqueue(call).await;
+        let outcomes = ex.finish_all_outcomes().await;
+        let results = outcomes
+            .iter()
+            .map(|outcome| &outcome.result)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].from_effect_log);
+        assert_eq!(results[0].output.text, "mutated");
+        assert_eq!(outcomes[0].effect_state, Some(EffectState::Settled));
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_idempotency_key_cannot_produce_two_effects() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(SuccessfulMutatingTool {
+            executions: executions.clone(),
+        }));
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut ex = executor(
+            "ses-one-effect",
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+        );
+        let arguments = serde_json::json!({"path": "main.rs", "content": "once"});
+        ex.enqueue(ToolCall {
+            id: "call-one".into(),
+            name: "fs.write".into(),
+            arguments: arguments.clone(),
+        })
+        .await;
+        ex.enqueue(ToolCall {
+            id: "call-two".into(),
+            name: "fs.write".into(),
+            arguments,
+        })
+        .await;
+
+        let outcomes = ex.finish_all_outcomes().await;
+        let results = outcomes
+            .iter()
+            .map(|outcome| &outcome.result)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 2);
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        assert!(results.iter().any(|result| !result.from_effect_log));
+        assert!(results.iter().any(|result| result.from_effect_log));
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.effect_state == Some(EffectState::Settled))
+        );
+        store.shutdown().await.unwrap();
     }
 }

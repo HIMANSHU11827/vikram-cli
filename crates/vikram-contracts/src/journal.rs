@@ -85,6 +85,35 @@ pub enum Appended {
     AlreadyApplied(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectState {
+    /// The intent is durable, but the effect outcome has not been recorded.
+    Pending,
+    /// The effect completed and its result is durable.
+    Settled,
+    /// The effect may have happened, but its outcome could not be established.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectEntry {
+    pub session: SessionId,
+    pub step_seq: u64,
+    pub effect: EffectId,
+    pub state: EffectState,
+    pub intent: serde_json::Value,
+    pub result: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EffectRegistration {
+    /// This caller created the pending intent and may attempt the effect once.
+    Started(EffectEntry),
+    /// The idempotency key already existed; the caller must not attempt the effect.
+    Existing(EffectEntry),
+}
+
 pub trait JournalSink {
     fn contract(&self) -> ContractDecl;
 
@@ -233,5 +262,31 @@ mod tests {
         };
         let json = serde_json::to_string(&rec).unwrap();
         assert_eq!(serde_json::from_str::<JournalRecord>(&json).unwrap(), rec);
+    }
+
+    #[test]
+    fn effect_states_and_entries_round_trip_on_the_wire() {
+        assert_eq!(
+            serde_json::to_string(&EffectState::Pending).unwrap(),
+            "\"pending\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EffectState::Settled).unwrap(),
+            "\"settled\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EffectState::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        let entry = EffectEntry {
+            session: SessionId::new("ses-1"),
+            step_seq: 4,
+            effect: EffectId::new("effect-1"),
+            state: EffectState::Pending,
+            intent: serde_json::json!({"tool": "fs.write"}),
+            result: None,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(serde_json::from_str::<EffectEntry>(&json).unwrap(), entry);
     }
 }

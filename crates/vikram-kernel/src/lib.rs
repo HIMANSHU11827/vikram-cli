@@ -23,6 +23,7 @@ pub use redact::{redact_json_value, redact_secrets};
 pub use store::{
     AwakeableRecord, BlackboardTuple, InboxItem, KernelStore, LcmNodeRecord, SessionSummary,
 };
+pub use vikram_contracts::journal::{EffectEntry, EffectRegistration, EffectState};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
