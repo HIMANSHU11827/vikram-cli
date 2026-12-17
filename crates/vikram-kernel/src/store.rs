@@ -6,7 +6,7 @@ use crate::protocol::{DeliveryMode, Event, EventMsg};
 use crate::redact::{redact_event_msg, redact_json_or_text, redact_json_value};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -65,6 +65,49 @@ pub struct BlackboardTuple {
     pub owner: String,
     pub expires_ms: u64,
     pub created_ms: u64,
+}
+
+/// What a transcript entry records. The kind is stored verbatim so a resumed session can
+/// rebuild the same path without re-deriving what each entry meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptEntryKind {
+    Message,
+    Compaction,
+    Summary,
+    BranchMarker,
+}
+
+impl TranscriptEntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Compaction => "compaction",
+            Self::Summary => "summary",
+            Self::BranchMarker => "branch_marker",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "message" => Some(Self::Message),
+            "compaction" => Some(Self::Compaction),
+            "summary" => Some(Self::Summary),
+            "branch_marker" => Some(Self::BranchMarker),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of the append-only session transcript. `parent_id` names the entry this one was
+/// appended after; `None` marks a root entry. Entries are never rewritten once stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub kind: TranscriptEntryKind,
+    pub ts_ms: u64,
+    pub payload: serde_json::Value,
 }
 
 enum AwakeableWait {
@@ -235,6 +278,28 @@ enum DbCommand {
         new_session_id: String,
         from_step_seq: Option<u64>,
         reply: oneshot::Sender<Result<(), KernelError>>,
+    },
+    AppendTranscriptEntry {
+        session_id: String,
+        entry_id: Option<String>,
+        kind: TranscriptEntryKind,
+        payload_json: String,
+        ts_ms: u64,
+        reply: oneshot::Sender<Result<TranscriptEntry, KernelError>>,
+    },
+    BranchTranscript {
+        session_id: String,
+        entry_id: String,
+        reply: oneshot::Sender<Result<(), KernelError>>,
+    },
+    ReadTranscriptPath {
+        session_id: String,
+        leaf_id: Option<String>,
+        reply: oneshot::Sender<Result<Vec<TranscriptEntry>, KernelError>>,
+    },
+    TranscriptLeaf {
+        session_id: String,
+        reply: oneshot::Sender<Result<Option<String>, KernelError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -744,6 +809,97 @@ impl KernelStore {
         .await
     }
 
+    /// Appends a transcript entry as a child of the session's current leaf and advances the leaf.
+    pub async fn append_transcript_entry(
+        &self,
+        session_id: &str,
+        kind: TranscriptEntryKind,
+        payload: &serde_json::Value,
+        ts_ms: u64,
+    ) -> Result<TranscriptEntry, KernelError> {
+        self.append_transcript_entry_with_id(session_id, None, kind, payload, ts_ms)
+            .await
+    }
+
+    /// Appends a transcript entry under a caller-chosen id. Re-appending an id that is already
+    /// stored returns that entry unchanged instead of writing a second copy.
+    pub async fn append_transcript_entry_with_id(
+        &self,
+        session_id: &str,
+        entry_id: Option<&str>,
+        kind: TranscriptEntryKind,
+        payload: &serde_json::Value,
+        ts_ms: u64,
+    ) -> Result<TranscriptEntry, KernelError> {
+        let mut payload = payload.clone();
+        redact_json_value(&mut payload);
+        let payload_json = serde_json::to_string(&payload)?;
+        let session_id = session_id.to_owned();
+        let entry_id = entry_id.map(str::to_owned);
+        self.call(|reply| DbCommand::AppendTranscriptEntry {
+            session_id,
+            entry_id,
+            kind,
+            payload_json,
+            ts_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Moves the session's leaf pointer to an earlier entry. Stored entries are never modified.
+    pub async fn branch_transcript(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<(), KernelError> {
+        let session_id = session_id.to_owned();
+        let entry_id = entry_id.to_owned();
+        self.call(|reply| DbCommand::BranchTranscript {
+            session_id,
+            entry_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Reconstructs the path from the root to the session's current leaf, in order.
+    pub async fn transcript_path(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<TranscriptEntry>, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::ReadTranscriptPath {
+            session_id,
+            leaf_id: None,
+            reply,
+        })
+        .await
+    }
+
+    /// Reconstructs the path from the root to a specific entry, in order.
+    pub async fn transcript_path_at(
+        &self,
+        session_id: &str,
+        leaf_id: &str,
+    ) -> Result<Vec<TranscriptEntry>, KernelError> {
+        let session_id = session_id.to_owned();
+        let leaf_id = leaf_id.to_owned();
+        self.call(|reply| DbCommand::ReadTranscriptPath {
+            session_id,
+            leaf_id: Some(leaf_id),
+            reply,
+        })
+        .await
+    }
+
+    /// The session's current leaf entry id, or `None` when the session has no transcript yet.
+    pub async fn transcript_leaf(&self, session_id: &str) -> Result<Option<String>, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::TranscriptLeaf { session_id, reply })
+            .await
+    }
+
     pub async fn shutdown(&self) -> Result<(), KernelError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -872,6 +1028,23 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
             session_id TEXT PRIMARY KEY,
             next_step_seq INTEGER NOT NULL,
             transcript_json TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_transcript_entries (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            parent_id TEXT,
+            kind TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_transcript_entries_session
+            ON session_transcript_entries(session_id, ts_ms);
+
+        CREATE TABLE IF NOT EXISTS session_transcript_heads (
+            session_id TEXT PRIMARY KEY,
+            leaf_id TEXT,
             updated_ms INTEGER NOT NULL
         );
         "#,
@@ -1820,6 +1993,14 @@ fn handle_command(
                     "DELETE FROM session_state WHERE session_id = ?1",
                     params![session_id],
                 )?;
+                deleted += tx.execute(
+                    "DELETE FROM session_transcript_entries WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM session_transcript_heads WHERE session_id = ?1",
+                    params![session_id],
+                )?;
 
                 if deleted == 0 {
                     return Err(KernelError::NotFound(format!(
@@ -2033,6 +2214,122 @@ fn handle_command(
             let _ = reply.send(res);
         }
 
+        DbCommand::AppendTranscriptEntry {
+            session_id,
+            entry_id,
+            kind,
+            payload_json,
+            ts_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<TranscriptEntry, KernelError> {
+                let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let requested_id = entry_id.unwrap_or_else(|| format!("tx-{}", Uuid::new_v4()));
+
+                if let Some(existing) = load_transcript_entry(&tx, &requested_id)? {
+                    if existing.session_id != session_id {
+                        return Err(KernelError::InvalidState(format!(
+                            "transcript entry `{requested_id}` belongs to session `{}`",
+                            existing.session_id
+                        )));
+                    }
+                    tx.commit()?;
+                    return Ok(existing.entry);
+                }
+
+                let parent_id = transcript_leaf(&tx, &session_id)?;
+                if let Some(parent) = parent_id.as_deref()
+                    && load_transcript_entry(&tx, parent)?.is_none()
+                {
+                    return Err(KernelError::InvalidState(format!(
+                        "transcript leaf `{parent}` is missing"
+                    )));
+                }
+
+                tx.execute(
+                    "INSERT INTO session_transcript_entries
+                     (id, session_id, parent_id, kind, ts_ms, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        requested_id,
+                        session_id,
+                        parent_id,
+                        kind.as_str(),
+                        ts_ms as i64,
+                        payload_json
+                    ],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO session_transcript_heads (session_id, leaf_id, updated_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(session_id) DO UPDATE SET leaf_id = ?2, updated_ms = ?3",
+                    params![session_id, requested_id, ts_ms as i64],
+                )?;
+
+                tx.commit()?;
+
+                Ok(TranscriptEntry {
+                    id: requested_id,
+                    parent_id,
+                    kind,
+                    ts_ms,
+                    payload,
+                })
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::BranchTranscript {
+            session_id,
+            entry_id,
+            reply,
+        } => {
+            let res = (|| -> Result<(), KernelError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(existing) = load_transcript_entry(&tx, &entry_id)? else {
+                    return Err(KernelError::NotFound(format!(
+                        "transcript entry `{entry_id}` not found"
+                    )));
+                };
+                if existing.session_id != session_id {
+                    return Err(KernelError::NotFound(format!(
+                        "transcript entry `{entry_id}` not found"
+                    )));
+                }
+                tx.execute(
+                    "INSERT INTO session_transcript_heads (session_id, leaf_id, updated_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(session_id) DO UPDATE SET leaf_id = ?2, updated_ms = ?3",
+                    params![session_id, entry_id, crate::now_ms() as i64],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ReadTranscriptPath {
+            session_id,
+            leaf_id,
+            reply,
+        } => {
+            let res = (|| -> Result<Vec<TranscriptEntry>, KernelError> {
+                let leaf = match leaf_id {
+                    Some(id) => Some(id),
+                    None => transcript_leaf(conn, &session_id)?,
+                };
+                read_transcript_path(conn, &session_id, leaf.as_deref())
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::TranscriptLeaf { session_id, reply } => {
+            let res = transcript_leaf(conn, &session_id);
+            let _ = reply.send(res);
+        }
+
         DbCommand::Shutdown { .. } => {}
     }
 }
@@ -2212,6 +2509,102 @@ fn extract_session_preview(session_id: &str, raw_events: &[String]) -> String {
         clipped.push(ch);
     }
     clipped
+}
+
+struct TranscriptEntryRow {
+    session_id: String,
+    entry: TranscriptEntry,
+}
+
+fn load_transcript_entry(
+    conn: &Connection,
+    entry_id: &str,
+) -> Result<Option<TranscriptEntryRow>, KernelError> {
+    let row = conn
+        .query_row(
+            "SELECT session_id, parent_id, kind, ts_ms, payload_json
+             FROM session_transcript_entries
+             WHERE id = ?1",
+            params![entry_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((session_id, parent_id, kind, ts_ms, payload_json)) = row else {
+        return Ok(None);
+    };
+    let kind = TranscriptEntryKind::parse(&kind).ok_or_else(|| {
+        KernelError::InvalidState(format!("invalid transcript entry kind `{kind}`"))
+    })?;
+
+    Ok(Some(TranscriptEntryRow {
+        session_id,
+        entry: TranscriptEntry {
+            id: entry_id.to_owned(),
+            parent_id,
+            kind,
+            ts_ms: ts_ms.max(0) as u64,
+            payload: serde_json::from_str(&payload_json)?,
+        },
+    }))
+}
+
+fn transcript_leaf(conn: &Connection, session_id: &str) -> Result<Option<String>, KernelError> {
+    conn.query_row(
+        "SELECT leaf_id FROM session_transcript_heads WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(|opt| opt.flatten())
+    .map_err(KernelError::from)
+}
+
+fn read_transcript_path(
+    conn: &Connection,
+    session_id: &str,
+    leaf_id: Option<&str>,
+) -> Result<Vec<TranscriptEntry>, KernelError> {
+    let Some(mut current) = leaf_id.map(str::to_owned) else {
+        return Ok(Vec::new());
+    };
+
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(current.clone()) {
+            return Err(KernelError::InvalidState(format!(
+                "transcript path revisits entry `{current}`"
+            )));
+        }
+        let Some(row) = load_transcript_entry(conn, &current)? else {
+            return Err(KernelError::NotFound(format!(
+                "transcript entry `{current}` not found"
+            )));
+        };
+        if row.session_id != session_id {
+            return Err(KernelError::NotFound(format!(
+                "transcript entry `{current}` not found"
+            )));
+        }
+        let parent_id = row.entry.parent_id.clone();
+        path.push(row.entry);
+        match parent_id {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+
+    path.reverse();
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -3226,6 +3619,297 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, KernelError::InvalidState(_)));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_older_database_gains_the_append_only_transcript_tables() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("kernel.db");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_state (
+                    session_id TEXT PRIMARY KEY,
+                    next_step_seq INTEGER NOT NULL,
+                    transcript_json TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_state (session_id, next_step_seq, transcript_json, updated_ms)
+                 VALUES ('ses-legacy', 3, '[]', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tables = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            tables.iter().any(|t| t == "session_transcript_entries"),
+            "expected an append-only transcript table, found {tables:?}"
+        );
+        assert!(
+            tables.iter().any(|t| t == "session_transcript_heads"),
+            "expected a transcript leaf-pointer table, found {tables:?}"
+        );
+
+        assert_eq!(
+            store.load_session_state("ses-legacy").await.unwrap(),
+            Some((3, "[]".to_owned()))
+        );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn append_only_transcript_reconstructs_the_root_to_leaf_path() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        let first = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "one"}),
+                1_000,
+            )
+            .await
+            .unwrap();
+        let second = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "two"}),
+                2_000,
+            )
+            .await
+            .unwrap();
+        let third = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Summary,
+                &serde_json::json!({"text": "three"}),
+                3_000,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(first.parent_id, None);
+        assert_eq!(second.parent_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(third.parent_id.as_deref(), Some(second.id.as_str()));
+
+        let path = store.transcript_path("ses-transcript").await.unwrap();
+        assert_eq!(path.len(), 3);
+        assert_eq!(
+            path.iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str(), second.id.as_str(), third.id.as_str()]
+        );
+        assert_eq!(path[0].payload["text"], "one");
+        assert_eq!(path[1].payload["text"], "two");
+        assert_eq!(path[2].payload["text"], "three");
+        assert_eq!(path[2].kind, TranscriptEntryKind::Summary);
+        assert_eq!(path[2].ts_ms, 3_000);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn append_only_transcript_branching_keeps_the_original_entries_unmodified() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        let first = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "one"}),
+                1_000,
+            )
+            .await
+            .unwrap();
+        let second = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "two"}),
+                2_000,
+            )
+            .await
+            .unwrap();
+        let third = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "three"}),
+                3_000,
+            )
+            .await
+            .unwrap();
+
+        store
+            .branch_transcript("ses-transcript", &first.id)
+            .await
+            .unwrap();
+        let branch = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::BranchMarker,
+                &serde_json::json!({"text": "branch"}),
+                4_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(branch.parent_id.as_deref(), Some(first.id.as_str()));
+
+        let current = store.transcript_path("ses-transcript").await.unwrap();
+        assert_eq!(
+            current
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str(), branch.id.as_str()]
+        );
+        assert_eq!(current[1].payload["text"], "branch");
+
+        let original = store
+            .transcript_path_at("ses-transcript", &third.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            original
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.id.as_str(), second.id.as_str(), third.id.as_str()]
+        );
+        assert_eq!(original[1].payload["text"], "two");
+        assert_eq!(original[2].payload["text"], "three");
+        assert_eq!(original[2].parent_id.as_deref(), Some(second.id.as_str()));
+
+        let missing = store
+            .branch_transcript("ses-transcript", "entry-does-not-exist")
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, KernelError::NotFound(_)));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn append_only_transcript_survives_close_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("kernel.db");
+
+        let first_id;
+        let second_id;
+        {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            let first = store
+                .append_transcript_entry(
+                    "ses-transcript",
+                    TranscriptEntryKind::Message,
+                    &serde_json::json!({"text": "one"}),
+                    1_000,
+                )
+                .await
+                .unwrap();
+            let second = store
+                .append_transcript_entry(
+                    "ses-transcript",
+                    TranscriptEntryKind::Message,
+                    &serde_json::json!({"text": "two"}),
+                    2_000,
+                )
+                .await
+                .unwrap();
+            first_id = first.id.clone();
+            second_id = second.id.clone();
+            store.shutdown().await.unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        assert_eq!(
+            store.transcript_leaf("ses-transcript").await.unwrap(),
+            Some(second_id.clone())
+        );
+        let path = store.transcript_path("ses-transcript").await.unwrap();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].id, first_id);
+        assert_eq!(path[1].id, second_id);
+        assert_eq!(path[1].payload["text"], "two");
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn append_only_transcript_redacts_payload_secrets_before_persisting() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        let entry = store
+            .append_transcript_entry(
+                "ses-transcript",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "key sk-proj-secret1234567890abcdef"}),
+                1_000,
+            )
+            .await
+            .unwrap();
+        let stored = entry.payload["text"].as_str().unwrap();
+        assert!(!stored.contains("secret1234567890abcdef"));
+        assert!(stored.contains("[REDACTED]"));
+
+        let path = store.transcript_path("ses-transcript").await.unwrap();
+        let persisted = path[0].payload["text"].as_str().unwrap();
+        assert!(!persisted.contains("secret1234567890abcdef"));
+        assert!(persisted.contains("[REDACTED]"));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn append_only_transcript_accepts_a_caller_supplied_entry_id_without_duplicating() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        let first = store
+            .append_transcript_entry_with_id(
+                "ses-transcript",
+                Some("entry-1"),
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "one"}),
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.id, "entry-1");
+
+        let repeat = store
+            .append_transcript_entry_with_id(
+                "ses-transcript",
+                Some("entry-1"),
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"text": "one"}),
+                1_100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeat.id, "entry-1");
+        assert_eq!(repeat.ts_ms, 1_000);
+
+        let path = store.transcript_path("ses-transcript").await.unwrap();
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].id, "entry-1");
 
         store.shutdown().await.unwrap();
     }
