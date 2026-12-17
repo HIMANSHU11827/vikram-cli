@@ -2481,7 +2481,7 @@ impl Store {
         steps: &str,
         now_ms: u64,
     ) -> Result<()> {
-        let mut conn = self.lock();
+        let conn = self.lock();
         // Like `set_session_workspace`, a plan for a session that does not exist is a caller
         // bug, not a row to keep: the upsert would otherwise orphan `session_plans` forever.
         let exists: bool = conn.query_row(
