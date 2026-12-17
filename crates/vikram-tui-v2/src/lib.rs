@@ -1,6 +1,7 @@
 //! OpenCode v2 pixel-faithful terminal UI over `vikram-kernel` (`Op`/`EventMsg` + `SharedBeliefStore`).
 
 pub mod clipboard;
+pub mod doctor;
 pub mod keymap;
 pub mod media_stream;
 pub mod plasma;
@@ -11,6 +12,7 @@ pub mod theme;
 pub mod viewport_gfx;
 
 pub use clipboard::{copy_to_clipboard, osc52_sequence};
+pub use doctor::{TuiDoctorCheck, TuiDoctorProvider, TuiDoctorStatus};
 pub use keymap::KeyAction;
 pub use plasma::PlasmaIndicator;
 pub use render::SidebarHitTarget;
@@ -371,6 +373,33 @@ pub async fn run_tui_with_all_services(
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
 ) -> Result<(), TuiError> {
+    run_tui_with_full_services(
+        config,
+        submit_tx,
+        bus,
+        belief,
+        on_provider_switch,
+        task_provider,
+        entity_provider,
+        None,
+    )
+    .await
+}
+
+/// Run the interactive TUI with an additional read-only doctor provider.
+///
+/// The doctor provider only supplies check results; the TUI exposes no repair action.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tui_with_full_services(
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    on_provider_switch: Option<ProviderSwitchFn>,
+    task_provider: Option<Arc<dyn TuiTaskProvider>>,
+    entity_provider: Option<Arc<dyn TuiEntityProvider>>,
+    doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
+) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter()?;
     // Probe Sixel/Kitty/iTerm2 capabilities AFTER entering raw mode and BEFORE creating EventStream.
     let probed_gfx = viewport_gfx::ViewportGraphics::probe_terminal();
@@ -387,6 +416,7 @@ pub async fn run_tui_with_all_services(
         on_provider_switch,
         task_provider,
         entity_provider,
+        doctor_provider,
         probed_gfx,
     )
     .await
@@ -402,6 +432,7 @@ async fn run_tui_loop(
     on_provider_switch: Option<ProviderSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
+    doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
     probed_gfx: viewport_gfx::ViewportGraphics,
 ) -> Result<(), TuiError> {
     let mut state = TuiState::new(config.clone());
@@ -627,6 +658,9 @@ async fn run_tui_loop(
                 if process_pending_task_op(&mut state, task_provider.as_deref()).await {
                     dirty = true;
                 }
+                if process_pending_doctor_op(&mut state, doctor_provider.as_deref()).await {
+                    dirty = true;
+                }
             }
             bus_res = event_rx.recv(), if !bus_closed => {
                 match bus_res {
@@ -684,12 +718,20 @@ async fn run_tui_loop(
                             process_pending_entity_ops(&mut state, entity_provider.as_deref()).await;
                         let store_changed = process_pending_store_ops(&mut state, bus.store()).await?;
                         let task_changed = process_pending_task_op(&mut state, task_provider.as_deref()).await;
-                        if entity_changed || store_changed || task_changed {
+                        let doctor_changed =
+                            process_pending_doctor_op(&mut state, doctor_provider.as_deref()).await;
+                        if entity_changed || store_changed || task_changed || doctor_changed {
                             // Store/task work can open or change a dialog, so it is
                             // urgent even when the triggering kernel event was a delta.
                             render_kind = RenderEventKind::Urgent;
                         }
-                        if applied_event || saw_belief || entity_changed || store_changed || task_changed {
+                        if applied_event
+                            || saw_belief
+                            || entity_changed
+                            || store_changed
+                            || task_changed
+                            || doctor_changed
+                        {
                             if should_draw_now(
                                 render_kind,
                                 last_draw_at,
@@ -1101,6 +1143,44 @@ pub(crate) async fn process_pending_task_op(
                 }
                 Err(err) => {
                     state.push_notice(format!("Failed reading task `{id}`: {err}"), true);
+                }
+            }
+        }
+    }
+
+    true
+}
+
+pub(crate) async fn process_pending_doctor_op(
+    state: &mut TuiState,
+    doctor_provider: Option<&dyn TuiDoctorProvider>,
+) -> bool {
+    let Some(op) = state.pending_doctor_op.take() else {
+        return false;
+    };
+
+    match op {
+        state::PendingDoctorOp::Load => {
+            let Some(provider) = doctor_provider else {
+                state.set_doctor_panel(
+                    Vec::new(),
+                    Some(state::DoctorPanelNote::Unavailable(
+                        "doctor data unavailable".to_owned(),
+                    )),
+                );
+                return true;
+            };
+            match provider.doctor_checks().await {
+                Ok(checks) => {
+                    state.set_doctor_panel(checks, None);
+                }
+                Err(err) => {
+                    state.set_doctor_panel(
+                        Vec::new(),
+                        Some(state::DoctorPanelNote::Unavailable(format!(
+                            "doctor data unavailable: {err}"
+                        ))),
+                    );
                 }
             }
         }
@@ -2081,7 +2161,7 @@ async fn dispatch_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{DialogState, TranscriptRow};
+    use crate::state::{DialogState, PaletteCommand, PendingDoctorOp, TranscriptRow};
     use crate::theme::{dim_color, rgb_tint};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -6814,5 +6894,181 @@ And a compact summary:
         state.open_image_file(&img_path.to_string_lossy(), std::time::Instant::now());
         assert_eq!(state.viewport_zoom, 1);
         assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+    }
+
+    #[test]
+    fn doctor_slash_command_opens_read_only_panel() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for ch in "/doctor".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        let txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(
+            txt.contains("Doctor"),
+            "expected a doctor panel to open:\n{txt}"
+        );
+        assert!(
+            !txt.contains("Unknown command"),
+            "/doctor must be registered in the TUI command catalog:\n{txt}"
+        );
+    }
+
+    struct MockDoctorProvider {
+        checks: Vec<TuiDoctorCheck>,
+        failure: Option<String>,
+    }
+
+    impl TuiDoctorProvider for MockDoctorProvider {
+        fn doctor_checks(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<TuiDoctorCheck>, String>> + Send + '_>>
+        {
+            let checks = self.checks.clone();
+            let failure = self.failure.clone();
+            Box::pin(async move {
+                match failure {
+                    Some(err) => Err(err),
+                    None => Ok(checks),
+                }
+            })
+        }
+    }
+
+    fn run_doctor_command(state: &mut TuiState) -> Vec<Op> {
+        for ch in "/doctor".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120)
+    }
+
+    #[tokio::test]
+    async fn doctor_panel_renders_failing_check_as_failure() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let provider = MockDoctorProvider {
+            checks: vec![
+                TuiDoctorCheck::new("provider", TuiDoctorStatus::Ok, "anthropic key configured"),
+                TuiDoctorCheck::new(
+                    "sandbox",
+                    TuiDoctorStatus::Warn,
+                    "strict profile unavailable",
+                ),
+                TuiDoctorCheck::new("database", TuiDoctorStatus::Fail, "cannot open kernel.db"),
+            ],
+            failure: None,
+        };
+
+        let ops = run_doctor_command(&mut state);
+        assert!(ops.is_empty(), "doctor must not emit kernel ops: {ops:?}");
+        assert_eq!(state.pending_doctor_op, Some(PendingDoctorOp::Load));
+        assert!(process_pending_doctor_op(&mut state, Some(&provider)).await);
+
+        let txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(txt.contains("Doctor"), "{txt}");
+        assert!(txt.contains("[OK] provider"), "{txt}");
+        assert!(txt.contains("[WARN] sandbox"), "{txt}");
+        assert!(txt.contains("[FAIL] database"), "{txt}");
+        assert!(txt.contains("cannot open kernel.db"), "{txt}");
+    }
+
+    #[tokio::test]
+    async fn doctor_command_offers_no_repair_action() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let provider = MockDoctorProvider {
+            checks: vec![TuiDoctorCheck::new(
+                "database",
+                TuiDoctorStatus::Fail,
+                "cannot open kernel.db",
+            )],
+            failure: None,
+        };
+
+        let ops = run_doctor_command(&mut state);
+        assert!(ops.is_empty(), "doctor must not emit kernel ops: {ops:?}");
+        assert!(process_pending_doctor_op(&mut state, Some(&provider)).await);
+
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('f'),
+            KeyCode::Char('r'),
+            KeyCode::Char('x'),
+            KeyCode::Char('y'),
+        ] {
+            let ops = state.handle_key(key(code), 120);
+            assert!(
+                ops.is_empty(),
+                "doctor panel key {code:?} must not emit ops: {ops:?}"
+            );
+        }
+
+        let doctor_cmd = PaletteCommand::all()
+            .iter()
+            .find(|cmd| cmd.shortcut() == "/doctor")
+            .expect("doctor palette command");
+        let label = doctor_cmd.label().to_lowercase();
+        assert!(
+            !label.contains("fix"),
+            "doctor command must not offer a fix action: {label}"
+        );
+        assert!(
+            !label.contains("repair"),
+            "doctor command must not offer a repair action: {label}"
+        );
+
+        let rendered = buffer_text(&render_to_buffer(&state, 120, 32)).to_lowercase();
+        assert!(
+            !rendered.contains("--fix"),
+            "doctor panel must not offer a fix flag:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("repair"),
+            "doctor panel must not offer a repair action:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_panel_degrades_when_provider_unwired() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        run_doctor_command(&mut state);
+        assert!(process_pending_doctor_op(&mut state, None).await);
+        let txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(
+            txt.contains("doctor data unavailable"),
+            "unwired doctor provider must degrade gracefully:\n{txt}"
+        );
+
+        let failing = MockDoctorProvider {
+            checks: Vec::new(),
+            failure: Some("provider unavailable".to_owned()),
+        };
+        state.handle_key(key(KeyCode::Esc), 120);
+        assert!(state.dialog.is_none());
+        run_doctor_command(&mut state);
+        assert!(process_pending_doctor_op(&mut state, Some(&failing)).await);
+        let failed_txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(
+            failed_txt.contains("doctor data unavailable"),
+            "failed doctor load must degrade gracefully:\n{failed_txt}"
+        );
+    }
+
+    #[test]
+    fn doctor_command_palette_entry_opens_panel() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.handle_key(ctrl('p'), 120);
+        for ch in "Check runtime health".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::DoctorPanel { .. })
+        ));
+        assert_eq!(state.pending_doctor_op, Some(PendingDoctorOp::Load));
     }
 }

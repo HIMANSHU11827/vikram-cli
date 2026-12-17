@@ -338,6 +338,10 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Manage running & background processes",
     },
     SlashCommandSpec {
+        name: "/doctor",
+        detail: "Show read-only runtime health checks",
+    },
+    SlashCommandSpec {
         name: "/kill",
         detail: "Kill a background process (/kill <proc-id>)",
     },
@@ -857,6 +861,19 @@ pub enum PendingTaskOp {
     InspectTail(String),
 }
 
+/// Queued read-only doctor load executed by `TuiDoctorProvider` in the main event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDoctorOp {
+    Load,
+}
+
+/// Message shown in the doctor panel when no check results are available yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoctorPanelNote {
+    Loading,
+    Unavailable(String),
+}
+
 /// Recorded pre-mutation file snapshot entry displayed in the `/undo` checkpoint picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuiCheckpointItem {
@@ -1015,6 +1032,11 @@ pub enum DialogState {
         items: Vec<TuiTaskItem>,
         selected: usize,
     },
+    DoctorPanel {
+        checks: Vec<crate::TuiDoctorCheck>,
+        note: Option<DoctorPanelNote>,
+        scroll: usize,
+    },
     Queue {
         selected: usize,
         mode: QueueDialogMode,
@@ -1044,6 +1066,7 @@ pub enum PaletteCommand {
     MemoryInspect,
     ApprovalsList,
     TaskManager,
+    DoctorPanel,
     ToggleSidebar,
     ToggleThinking,
     CopyLastResponse,
@@ -1080,6 +1103,7 @@ impl PaletteCommand {
             PaletteCommand::MemoryInspect,
             PaletteCommand::ApprovalsList,
             PaletteCommand::TaskManager,
+            PaletteCommand::DoctorPanel,
             PaletteCommand::ToggleSidebar,
             PaletteCommand::ToggleThinking,
             PaletteCommand::CopyLastResponse,
@@ -1116,6 +1140,7 @@ impl PaletteCommand {
             Self::MemoryInspect => "Inspect workspace memory",
             Self::ApprovalsList => "List permanent tool approvals",
             Self::TaskManager => "Manage background tasks",
+            Self::DoctorPanel => "Check runtime health",
             Self::ToggleSidebar => "Toggle sidebar",
             Self::ToggleThinking => "Toggle thinking blocks",
             Self::CopyLastResponse => "Copy last response",
@@ -1152,6 +1177,7 @@ impl PaletteCommand {
             Self::MemoryInspect => "/memory",
             Self::ApprovalsList => "/approvals",
             Self::TaskManager => "/tasks",
+            Self::DoctorPanel => "/doctor",
             Self::ToggleSidebar => "<leader>b",
             Self::ToggleThinking => "ctrl+o",
             Self::CopyLastResponse => "<leader>y",
@@ -1511,6 +1537,7 @@ pub struct TuiState {
     pub pending_images: Vec<(String, vikram_kernel::ImageAttachment)>,
     pub pending_approvals_op: Option<PendingApprovalsOp>,
     pub pending_task_op: Option<PendingTaskOp>,
+    pub pending_doctor_op: Option<PendingDoctorOp>,
     pub pending_memory_query: Option<String>,
     pub pending_bot_save: Option<(crate::TuiBotDraft, Option<String>)>,
     pub pending_bot_delete: Option<String>,
@@ -1628,6 +1655,7 @@ impl TuiState {
             pending_images: Vec::new(),
             pending_approvals_op: None,
             pending_task_op: None,
+            pending_doctor_op: None,
             pending_memory_query: None,
             pending_bot_save: None,
             pending_bot_delete: None,
@@ -4190,6 +4218,28 @@ impl TuiState {
         self.open_entity_tab(WorkspaceEntity::Bot { id: name.clone() }, &name, now)
     }
 
+    /// Open the read-only doctor panel; check data is filled in by the event loop.
+    pub fn open_doctor_panel(&mut self) {
+        self.dialog = Some(DialogState::DoctorPanel {
+            checks: Vec::new(),
+            note: Some(DoctorPanelNote::Loading),
+            scroll: 0,
+        });
+    }
+
+    /// Replace the doctor panel contents, keeping the panel open.
+    pub fn set_doctor_panel(
+        &mut self,
+        checks: Vec<crate::TuiDoctorCheck>,
+        note: Option<DoctorPanelNote>,
+    ) {
+        self.dialog = Some(DialogState::DoctorPanel {
+            checks,
+            note,
+            scroll: 0,
+        });
+    }
+
     pub fn open_action_palette(
         &mut self,
         title: &str,
@@ -5106,6 +5156,11 @@ impl TuiState {
                 self.pending_task_op = Some(PendingTaskOp::ListAndOpen);
                 Some(vec![])
             }
+            "/doctor" => {
+                self.open_doctor_panel();
+                self.pending_doctor_op = Some(PendingDoctorOp::Load);
+                Some(vec![])
+            }
             "/kill" => {
                 let id = arg.trim();
                 if id.is_empty() {
@@ -5871,6 +5926,15 @@ impl TuiState {
             }
             return;
         }
+        if let Some(DialogState::DoctorPanel { checks, scroll, .. }) = self.dialog.as_mut() {
+            let max_idx = checks.len().saturating_sub(1);
+            if delta >= 0 {
+                *scroll = scroll.saturating_add(delta as usize).min(max_idx);
+            } else {
+                *scroll = scroll.saturating_sub((-delta) as usize);
+            }
+            return;
+        }
         if let Some(DialogState::HiveChat { scroll, .. }) = self.dialog.as_mut() {
             if delta < 0 {
                 *scroll = scroll.saturating_add((-delta) as usize);
@@ -5900,6 +5964,7 @@ impl TuiState {
             | Some(DialogState::LiveViewportModal { .. })
             | Some(DialogState::HiveChat { .. })
             | Some(DialogState::Queue { .. })
+            | Some(DialogState::DoctorPanel { .. })
             | None => 0,
         };
         if len == 0 {
@@ -5924,6 +5989,7 @@ impl TuiState {
             | Some(DialogState::LiveViewportModal { .. })
             | Some(DialogState::HiveChat { .. })
             | Some(DialogState::Queue { .. })
+            | Some(DialogState::DoctorPanel { .. })
             | None => {
                 return;
             }
@@ -6097,6 +6163,11 @@ impl TuiState {
                     }
                     PaletteCommand::TaskManager => {
                         self.pending_task_op = Some(PendingTaskOp::ListAndOpen);
+                        vec![]
+                    }
+                    PaletteCommand::DoctorPanel => {
+                        self.open_doctor_panel();
+                        self.pending_doctor_op = Some(PendingDoctorOp::Load);
                         vec![]
                     }
                     PaletteCommand::ToggleSidebar => {
@@ -6320,6 +6391,7 @@ impl TuiState {
                 }
                 vec![]
             }
+            DialogState::DoctorPanel { .. } => vec![],
         }
     }
 }
