@@ -286,6 +286,12 @@ enum Command {
         #[command(subcommand)]
         cmd: ConfigCommand,
     },
+
+    /// Inspect the effective OS sandbox rules and inherited environment (read-only).
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -296,6 +302,14 @@ enum MemoryCommand {
     Search { query: String },
     /// Remove a MemFS file by relative path.
     Forget { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxCommand {
+    /// Show the resolved sandbox filesystem/network rules for this workspace.
+    Rules,
+    /// Show the environment variables a sandboxed command would receive (values redacted).
+    Env,
 }
 
 #[derive(Debug, Subcommand)]
@@ -964,6 +978,15 @@ async fn main() {
                 exit_with(err);
             }
         }
+        Command::Sandbox { cmd } => {
+            let result = match cmd {
+                SandboxCommand::Rules => commands::sandbox_rules(&cli.workspace, sandbox),
+                SandboxCommand::Env => commands::sandbox_env(&cli.workspace, sandbox),
+            };
+            if let Err(err) = result {
+                exit_with(err);
+            }
+        }
         Command::Completions { shell } => {
             commands::completions(shell, &mut Cli::command());
         }
@@ -1214,6 +1237,7 @@ async fn main() {
                     | Command::Provider { .. }
                     | Command::Init { .. }
                     | Command::Config { .. }
+                    | Command::Sandbox { .. }
                     | Command::Completions { .. }
                     | Command::Memory { .. }
                     | Command::Approvals { .. }
@@ -1338,5 +1362,35 @@ mod tests {
         ] {
             assert!(help.contains(flag), "help is missing {flag}:\n{help}");
         }
+    }
+
+    #[test]
+    fn sandbox_rules_and_env_parse() {
+        let rules = Cli::try_parse_from(["vikram-os", "sandbox", "rules"]).expect("rules parse");
+        assert!(matches!(
+            rules.command,
+            Some(Command::Sandbox {
+                cmd: SandboxCommand::Rules
+            })
+        ));
+
+        let env = Cli::try_parse_from([
+            "vikram-os",
+            "--sandbox",
+            "build",
+            "--workspace",
+            "/tmp/ws",
+            "sandbox",
+            "env",
+        ])
+        .expect("env parse");
+        assert_eq!(env.sandbox, "build");
+        assert_eq!(env.workspace, PathBuf::from("/tmp/ws"));
+        assert!(matches!(
+            env.command,
+            Some(Command::Sandbox {
+                cmd: SandboxCommand::Env
+            })
+        ));
     }
 }

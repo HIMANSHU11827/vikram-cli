@@ -2599,6 +2599,25 @@ pub fn config_list(home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Prints the effective sandbox rules for `workspace_root` (read-only; no commands executed).
+pub fn sandbox_rules(workspace_root: &Path, profile: SandboxProfile) -> Result<()> {
+    let allow_net = profile.wants_network() || matches!(profile, SandboxProfile::Off);
+    let sandbox = Sandbox::detect_with_profile(profile, allow_net, Vec::new());
+    println!("{}", sandbox.rules_report_for(workspace_root).to_prose());
+    Ok(())
+}
+
+/// Prints the environment a sandboxed command would receive (values redacted; read-only).
+pub fn sandbox_env(workspace_root: &Path, profile: SandboxProfile) -> Result<()> {
+    let allow_net = profile.wants_network() || matches!(profile, SandboxProfile::Off);
+    let sandbox = Sandbox::detect_with_profile(profile, allow_net, Vec::new());
+    println!(
+        "{}",
+        sandbox.rules_for(workspace_root).env_report().to_prose()
+    );
+    Ok(())
+}
+
 fn render_setting(value: &serde_json::Value) -> String {
     value
         .as_str()
