@@ -50,6 +50,55 @@ use vikram_kernel::{
 
 const MAX_EVENT_COALESCE_BATCH: usize = 256;
 
+/// Minimum time between streaming-delta presentations while output is arriving.
+const STREAM_RENDER_BUDGET: Duration = Duration::from_millis(50);
+
+/// Redraw classification for kernel events.
+///
+/// Only append-only assistant text and thinking chunks are incremental. Every
+/// other kernel event can change interaction state or signal completion/failure,
+/// so it must be presented immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderEventKind {
+    StreamingDelta,
+    Urgent,
+}
+
+impl RenderEventKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Urgent, _) | (_, Self::Urgent) => Self::Urgent,
+            _ => Self::StreamingDelta,
+        }
+    }
+}
+
+fn render_event_kind(msg: &EventMsg) -> RenderEventKind {
+    match msg {
+        EventMsg::TextDelta { .. } | EventMsg::ThinkingDelta { .. } => {
+            RenderEventKind::StreamingDelta
+        }
+        _ => RenderEventKind::Urgent,
+    }
+}
+
+/// Decide whether an event may be presented now.
+///
+/// Urgent events always draw immediately. Streaming deltas draw immediately when
+/// no frame has been drawn yet, otherwise only after the render budget elapsed.
+fn should_draw_now(
+    kind: RenderEventKind,
+    last_draw_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    match kind {
+        RenderEventKind::Urgent => true,
+        RenderEventKind::StreamingDelta => last_draw_at.is_none_or(|last_draw_at| {
+            now.saturating_duration_since(last_draw_at) >= STREAM_RENDER_BUDGET
+        }),
+    }
+}
+
 /// Custom slash command loaded from `.vikram/commands/` or `~/.vikram/commands/`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiCustomCommand {
@@ -309,6 +358,9 @@ async fn run_tui_loop(
 
     let mut bus_closed = false;
     let mut dirty = true;
+    // Streaming state stays pending when its presentation is budgeted out.
+    let mut streaming_dirty = false;
+    let mut last_draw_at = None;
     let mut mouse_enabled = state.mouse_capture_enabled;
     let (encode_tx, mut encode_rx) = mpsc::unbounded_channel::<viewport_gfx::EncodeResult>();
     let mut inflight_encode: Option<viewport_gfx::EncodeKey> = None;
@@ -415,9 +467,17 @@ async fn run_tui_loop(
             dirty = true;
         }
 
-        if dirty {
+        let now = std::time::Instant::now();
+        let streaming_due =
+            streaming_dirty && should_draw_now(RenderEventKind::StreamingDelta, last_draw_at, now);
+        // Exit is the one exception to the budget: never discard the final
+        // streaming state merely because the budget window is still open.
+        let final_flush = state.should_quit && streaming_dirty;
+        if dirty || streaming_due || final_flush {
             terminal.draw(|frame| render::render_tui(frame, &state))?;
             dirty = false;
+            streaming_dirty = false;
+            last_draw_at = Some(std::time::Instant::now());
         }
 
         if state.should_quit {
@@ -433,7 +493,10 @@ async fn run_tui_loop(
         tokio::select! {
             maybe_term = term_events.next() => {
                 let Some(Ok(term_ev)) = maybe_term else {
-                    break;
+                    // Route EOF through the normal exit path so pending streaming
+                    // state is flushed before the loop terminates.
+                    state.should_quit = true;
+                    continue;
                 };
                 let size = terminal.size().ok();
                 let width = size.map(|s| s.width).unwrap_or(100);
@@ -501,8 +564,12 @@ async fn run_tui_loop(
                 match bus_res {
                     Ok(ev) => {
                         let mut saw_belief = matches!(ev.msg, vikram_kernel::EventMsg::BeliefUpdated { .. });
+                        let mut render_kind = RenderEventKind::StreamingDelta;
+                        let mut applied_event = false;
                         if ev.seq > last_seq {
                             last_seq = ev.seq;
+                            applied_event = true;
+                            render_kind = render_kind.merge(render_event_kind(&ev.msg));
                             state.apply_event(&ev);
                         }
                         for _ in 0..MAX_EVENT_COALESCE_BATCH {
@@ -513,6 +580,8 @@ async fn run_tui_loop(
                                     }
                                     if more.seq > last_seq {
                                         last_seq = more.seq;
+                                        applied_event = true;
+                                        render_kind = render_kind.merge(render_event_kind(&more.msg));
                                         state.apply_event(&more);
                                     }
                                 }
@@ -521,10 +590,28 @@ async fn run_tui_loop(
                         }
                         if saw_belief {
                             state.apply_belief(&belief.load());
+                            render_kind = RenderEventKind::Urgent;
                         }
-                        let _ = process_pending_store_ops(&mut state, bus.store()).await?;
-                        let _ = process_pending_task_op(&mut state, task_provider.as_deref()).await;
-                        dirty = true;
+                        let store_changed = process_pending_store_ops(&mut state, bus.store()).await?;
+                        let task_changed = process_pending_task_op(&mut state, task_provider.as_deref()).await;
+                        if store_changed || task_changed {
+                            // Store/task work can open or change a dialog, so it is
+                            // urgent even when the triggering kernel event was a delta.
+                            render_kind = RenderEventKind::Urgent;
+                        }
+                        if applied_event || saw_belief || store_changed || task_changed {
+                            if should_draw_now(
+                                render_kind,
+                                last_draw_at,
+                                std::time::Instant::now(),
+                            ) {
+                                dirty = true;
+                            } else {
+                                // Keep the state pending; the trailing deadline
+                                // below guarantees it is not stranded.
+                                streaming_dirty = true;
+                            }
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         state.apply_belief(&belief.load());
@@ -535,6 +622,14 @@ async fn run_tui_loop(
                     }
                 }
             }
+            // Wake at the streaming budget deadline so a suppressed frame is
+            // always presented, even if no further kernel event arrives.
+            _ = async {
+                let deadline = last_draw_at
+                    .map(|last_draw_at| last_draw_at + STREAM_RENDER_BUDGET)
+                    .unwrap_or_else(std::time::Instant::now);
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            }, if streaming_dirty => {}
             _ = anim_tick.tick() => {
                 let snap = belief.load();
                 if snap.version != state.belief_version {
@@ -1753,6 +1848,81 @@ mod tests {
             ts_ms: 1_700_000_000_000 + seq,
             msg,
         }
+    }
+
+    #[test]
+    fn render_budget_coalesces_streaming_deltas_inside_one_window() {
+        let started = Instant::now();
+        let last_draw = Some(started);
+        let mut draws = 0;
+
+        for offset_ms in [1, 10, 25, 49] {
+            if should_draw_now(
+                RenderEventKind::StreamingDelta,
+                last_draw,
+                started + Duration::from_millis(offset_ms),
+            ) {
+                draws += 1;
+            }
+        }
+
+        assert_eq!(draws, 0);
+        assert!(should_draw_now(
+            RenderEventKind::StreamingDelta,
+            last_draw,
+            started + Duration::from_millis(50),
+        ));
+    }
+
+    #[test]
+    fn render_budget_urgent_event_forces_an_immediate_draw() {
+        let started = Instant::now();
+
+        assert_eq!(
+            render_event_kind(&EventMsg::TextDelta {
+                text: "stream".into(),
+            }),
+            RenderEventKind::StreamingDelta,
+        );
+        assert_eq!(
+            render_event_kind(&EventMsg::ThinkingDelta {
+                text: "think".into(),
+            }),
+            RenderEventKind::StreamingDelta,
+        );
+        assert_eq!(
+            render_event_kind(&EventMsg::Error {
+                message: "failed".into(),
+            }),
+            RenderEventKind::Urgent,
+        );
+        assert!(should_draw_now(
+            RenderEventKind::Urgent,
+            Some(started),
+            started + Duration::from_millis(1),
+        ));
+    }
+
+    #[test]
+    fn render_budget_keeps_suppressed_stream_pending_for_final_flush() {
+        let started = Instant::now();
+        let last_draw = Some(started);
+        let mut pending = true;
+
+        if should_draw_now(
+            RenderEventKind::StreamingDelta,
+            last_draw,
+            started + Duration::from_millis(10),
+        ) {
+            pending = false;
+        }
+
+        assert!(pending, "suppressed stream must remain pending");
+        assert!(should_draw_now(
+            RenderEventKind::StreamingDelta,
+            last_draw,
+            started + Duration::from_millis(50),
+        ));
     }
 
     #[test]
