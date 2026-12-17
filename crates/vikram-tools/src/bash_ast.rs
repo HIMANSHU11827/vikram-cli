@@ -402,22 +402,76 @@ fn dangerous_readonly_flag(cmd_name: &str, args: &[&str]) -> Option<String> {
         "fd" | "fdfind" => args.iter().find(|a| {
             **a == "--exec"
                 || **a == "--exec-batch"
+                || a.starts_with("--exec=")
+                || a.starts_with("--exec-batch=")
                 || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['x', 'X']))
         }),
         "rg" => args
             .iter()
             .find(|a| **a == "--pre" || a.starts_with("--pre=")),
         "sort" | "tree" => args.iter().find(|a| {
-            **a == "--output"
-                || a.starts_with("--output=")
-                || a.starts_with("-o")
-                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
+            let a = **a;
+            a == "-o"
+                || a.starts_with("-o") && !a.starts_with("--")
+                || a.starts_with("--out")
+                || a.starts_with("--comp")
+                || a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o')
         }),
         _ => return None,
     }?;
     Some(format!(
         "`{cmd_name} {flag}` can execute commands or write files and requires approval"
     ))
+}
+
+fn is_find_dangerous_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
+    ) || arg.starts_with("-fprint")
+        || arg.starts_with("-fprintf")
+}
+
+/// `git grep` options that launch an arbitrary pager/program.
+fn git_grep_pager_flag(args: &[&str]) -> Option<String> {
+    args.iter()
+        .find(|a| {
+            **a == "-O"
+                || a.starts_with("-O")
+                || **a == "--open-files-in-pager"
+                || a.starts_with("--open-files-in-pager=")
+        })
+        .map(|flag| (*flag).to_owned())
+}
+
+/// `git branch` is read-only only for pure inspection flags; any operand or
+/// unknown flag is treated as a workspace mutation (fail closed).
+fn git_branch_is_readonly(args: &[&str]) -> bool {
+    args.iter().filter(|a| **a != "branch").all(|a| {
+        matches!(
+            *a,
+            "-a" | "-r"
+                | "-v"
+                | "-vv"
+                | "--all"
+                | "--remotes"
+                | "--verbose"
+                | "--list"
+                | "--show-current"
+                | "--contains"
+                | "--no-contains"
+                | "--merged"
+                | "--no-merged"
+                | "--omit-empty"
+                | "--color"
+                | "--no-color"
+        ) || a.starts_with("--format=")
+            || a.starts_with("--sort=")
+            || a.starts_with("--contains=")
+            || a.starts_with("--merged=")
+            || a.starts_with("--no-merged=")
+            || a.starts_with("--points-at=")
+    })
 }
 
 fn classify_command_syntax_only(cmd_name: &str, args: &[&str]) -> SyntaxClass {
@@ -429,39 +483,30 @@ fn classify_command_syntax_only(cmd_name: &str, args: &[&str]) -> SyntaxClass {
     }
     match cmd_name {
         "find" => {
-            let dangerous = args.iter().any(|a| {
-                matches!(
-                    *a,
-                    "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-delete"
-                        | "-fls"
-                        | "-fprint"
-                        | "-fprintf"
-                )
-            });
-            if dangerous {
+            if args.iter().any(|a| is_find_dangerous_flag(a)) {
                 SyntaxClass::Other
             } else {
                 SyntaxClass::ReadOnly
             }
         }
-        "sed" => {
-            if args
-                .iter()
-                .any(|a| *a == "-i" || a.starts_with("-i") || *a == "--in-place")
-            {
-                SyntaxClass::Other
-            } else {
-                SyntaxClass::ReadOnly
-            }
-        }
+        // GNU sed scripts can execute commands (`e`) and write files (`w`/`W`),
+        // and `--in-place=SUFFIX` edits files; treat all sed as non-read-only.
+        "sed" => SyntaxClass::Other,
         "git" => match first_non_flag(args) {
+            Some("grep") => {
+                if args
+                    .iter()
+                    .any(|a| *a == "--output" || a.starts_with("--output="))
+                    || git_grep_pager_flag(args).is_some()
+                {
+                    SyntaxClass::Other
+                } else {
+                    SyntaxClass::ReadOnly
+                }
+            }
             Some(
                 "status" | "log" | "diff" | "show" | "fetch" | "rev-parse" | "ls-files" | "ls-tree"
-                | "blame" | "grep" | "shortlog" | "describe",
+                | "blame" | "shortlog" | "describe",
             ) => {
                 if args
                     .iter()
@@ -473,16 +518,10 @@ fn classify_command_syntax_only(cmd_name: &str, args: &[&str]) -> SyntaxClass {
                 }
             }
             Some("branch") => {
-                let mutating = args.iter().any(|a| {
-                    matches!(
-                        *a,
-                        "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
-                    )
-                });
-                if mutating {
-                    SyntaxClass::Other
-                } else {
+                if git_branch_is_readonly(args) {
                     SyntaxClass::ReadOnly
+                } else {
+                    SyntaxClass::Other
                 }
             }
             _ => SyntaxClass::Other,
@@ -520,41 +559,16 @@ fn classify_command(
 
     match cmd_name {
         "find" => {
-            if let Some(flag) = args.iter().find(|a| {
-                matches!(
-                    **a,
-                    "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-delete"
-                        | "-fls"
-                        | "-fprint"
-                        | "-fprintf"
-                )
-            }) {
+            if let Some(flag) = args.iter().find(|a| is_find_dangerous_flag(a)) {
                 return SegmentClass::RequireApproval(format!(
                     "`find {flag}` can mutate or execute arbitrary commands"
                 ));
             }
             SegmentClass::ReadOnly
         }
-        "sed" => {
-            let in_place = args
-                .iter()
-                .any(|a| *a == "-i" || a.starts_with("-i") || *a == "--in-place");
-            if in_place {
-                let paths = collect_path_args(args, workspace_root);
-                if paths.is_empty() {
-                    return SegmentClass::RequireApproval(
-                        "sed -i without explicit target path".to_owned(),
-                    );
-                }
-                SegmentClass::Mutation(paths)
-            } else {
-                SegmentClass::ReadOnly
-            }
-        }
+        // GNU sed can execute arbitrary commands (`e`) and write files (`w`/`W`),
+        // including under `-i`/`--in-place=SUFFIX`; require approval for every sed.
+        "sed" => SegmentClass::RequireApproval("`sed` requires approval".to_owned()),
         "git" => classify_git(args, workspace_root),
         "cargo" => classify_cargo(args, workspace_root),
         "go" => match first_non_flag(args) {
@@ -654,9 +668,22 @@ fn git_has_output_flag(args: &[&str]) -> bool {
 fn classify_git(args: &[&str], workspace_root: &Path) -> SegmentClass {
     let ws_canon = canonical_or_lexical(workspace_root);
     match first_non_flag(args) {
+        Some("grep") => {
+            if let Some(flag) = git_grep_pager_flag(args) {
+                SegmentClass::RequireApproval(format!(
+                    "`git grep {flag}` can execute arbitrary programs and requires approval"
+                ))
+            } else if git_has_output_flag(args) {
+                SegmentClass::RequireApproval(
+                    "`git ... --output` can write files and requires approval".to_owned(),
+                )
+            } else {
+                SegmentClass::ReadOnly
+            }
+        }
         Some(
             "status" | "log" | "diff" | "show" | "fetch" | "rev-parse" | "ls-files" | "ls-tree"
-            | "blame" | "grep" | "shortlog" | "describe",
+            | "blame" | "shortlog" | "describe",
         ) => {
             if git_has_output_flag(args) {
                 SegmentClass::RequireApproval(
@@ -667,16 +694,10 @@ fn classify_git(args: &[&str], workspace_root: &Path) -> SegmentClass {
             }
         }
         Some("branch") => {
-            let mutating = args.iter().any(|a| {
-                matches!(
-                    *a,
-                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
-                )
-            });
-            if mutating {
-                SegmentClass::Mutation(vec![ws_canon])
-            } else {
+            if git_branch_is_readonly(args) {
                 SegmentClass::ReadOnly
+            } else {
+                SegmentClass::Mutation(vec![ws_canon])
             }
         }
         Some("reset") => {

@@ -1203,3 +1203,38 @@ async fn wasm_plugin_host_invoked_as_loop_hook() {
     let stop = loop_hook.on_stop("s1", "done", &state).await.unwrap();
     assert!(matches!(stop, vikram_loop::HookDecision::Deny(_)));
 }
+
+#[test]
+fn bash_ast_security_review_regressions_are_not_readonly() {
+    let ws = TempDir::new().unwrap();
+    let lease = default_lease(&ws);
+
+    for cmd in [
+        "fd --exec=./prog.sh --max-depth 1 .",
+        "fd --exec-batch=./prog.sh --max-depth 1 .",
+        "sort -S 1K --compress-program=./prog.sh big.txt",
+        "sort --out=pwn sortme",
+        "tree --out=pwn .",
+        "sed -n 'e echo pwned' f.txt",
+        "sed 's/x/y/e' f.txt",
+        "sed --in-place=.bak 's/x/y/' f.txt",
+        "git grep --open-files-in-pager=./prog.sh MATCH",
+        "git grep -O ./prog.sh MATCH",
+        "find . -fprint0 overwrite.txt",
+        "find . -fprintf0 overwrite.txt fmt",
+    ] {
+        assert!(
+            matches!(
+                analyze_command(cmd, ws.path(), &lease),
+                BashVerdict::RequireApproval { .. }
+            ),
+            "expected RequireApproval for `{cmd}`, got {:?}",
+            analyze_command(cmd, ws.path(), &lease)
+        );
+    }
+
+    assert!(matches!(
+        analyze_command("git branch newbranch", ws.path(), &lease),
+        BashVerdict::WorkspaceMutation { .. }
+    ));
+}
