@@ -147,6 +147,54 @@ impl VerifyRunner for CargoCheckRunner {
     }
 }
 
+/// Verification runner that executes one operator-supplied shell command
+/// (`vikram-os run --verify-command <CMD>`) instead of the built-in checkers.
+#[derive(Debug, Clone)]
+pub struct CommandVerifyRunner {
+    command: String,
+    sandbox_profile: SandboxProfile,
+    pub timeout: Option<Duration>,
+}
+
+impl CommandVerifyRunner {
+    /// Creates a verifier that runs `command` through the platform shell under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile, command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            sandbox_profile,
+            timeout: None,
+        }
+    }
+
+    fn budget(&self) -> Duration {
+        self.timeout.unwrap_or(VERIFY_TIMEOUT)
+    }
+}
+
+#[async_trait]
+impl VerifyRunner for CommandVerifyRunner {
+    async fn verify(
+        &self,
+        workspace_root: &Path,
+        edited_paths: &[PathBuf],
+    ) -> Result<VerifyResult, LoopError> {
+        if edited_paths.is_empty() {
+            return Ok(VerifyResult {
+                passed: true,
+                skipped: true,
+                summary: "no edited paths to verify".to_owned(),
+            });
+        }
+        Ok(run_verify_command(
+            workspace_root,
+            &self.command,
+            self.sandbox_profile,
+            self.budget(),
+        )
+        .await)
+    }
+}
+
 #[async_trait]
 impl WorkspaceCheck for CargoCheckRunner {
     async fn verify(&self, repo_root: &Path) -> std::result::Result<(), String> {
@@ -260,6 +308,29 @@ async fn run_cargo_check(
         sandbox_profile,
         timeout,
         "cargo check",
+    )
+    .await
+}
+
+/// Runs `command` through the platform shell with the same sandbox wrap, bounded capture,
+/// and scrubbed environment as the built-in checkers.
+async fn run_verify_command(
+    workspace_root: &Path,
+    command: &str,
+    sandbox_profile: SandboxProfile,
+    timeout: Duration,
+) -> VerifyResult {
+    #[cfg(windows)]
+    let (program, args) = ("cmd", ["/C", command]);
+    #[cfg(not(windows))]
+    let (program, args) = ("sh", ["-c", command]);
+    run_verify_cmd(
+        workspace_root,
+        program,
+        &args,
+        sandbox_profile,
+        timeout,
+        "verify command",
     )
     .await
 }
@@ -475,6 +546,35 @@ mod tests {
             "large output should be reported as truncated: {}",
             res.summary
         );
+    }
+
+    #[tokio::test]
+    async fn command_verify_runner_runs_the_supplied_shell_command() {
+        let runner = CommandVerifyRunner::new(SandboxProfile::Off, "exit 0");
+        let dir = tempfile::TempDir::new().unwrap();
+        let res = VerifyRunner::verify(&runner, dir.path(), &[dir.path().join("app.txt")])
+            .await
+            .unwrap();
+        assert!(res.passed, "unexpected failure: {}", res.summary);
+        assert!(!res.skipped, "executed checker pass must not be skipped");
+        assert!(res.summary.contains("passed"), "got: {}", res.summary);
+
+        let failing = CommandVerifyRunner::new(SandboxProfile::Off, "echo boom >&2; exit 3");
+        let res = VerifyRunner::verify(&failing, dir.path(), &[dir.path().join("app.txt")])
+            .await
+            .unwrap();
+        assert!(!res.passed, "a non-zero exit must fail verification");
+        assert!(res.summary.contains("boom"), "got: {}", res.summary);
+    }
+
+    #[tokio::test]
+    async fn command_verify_runner_skips_without_edited_paths() {
+        let runner = CommandVerifyRunner::new(SandboxProfile::Off, "exit 0");
+        let res = VerifyRunner::verify(&runner, Path::new("/nonexistent-workspace"), &[])
+            .await
+            .unwrap();
+        assert!(res.passed);
+        assert!(res.skipped);
     }
 
     #[test]

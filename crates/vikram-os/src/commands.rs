@@ -25,7 +25,7 @@ use vikram_hive::{
 };
 use vikram_kernel::{
     ApprovalDecision, BlackboardTuple, DeliveryMode, EventMsg, ImageAttachment, KernelStore, Op,
-    Submission, TurnOutcome, now_ms,
+    Submission, TokenUsage, TurnOutcome, now_ms,
 };
 use vikram_loop::{TurnPolicyConfig, VerifyRunner};
 use vikram_memory::MemoryFabric;
@@ -576,6 +576,138 @@ pub fn load_image_attachments(paths: &[PathBuf]) -> Result<Vec<ImageAttachment>>
     Ok(attachments)
 }
 
+/// Prompt plus appendable file context, with `-` meaning stdin.
+fn read_stdin_text(stdin: &mut impl std::io::Read) -> Result<String> {
+    let mut buf = String::new();
+    stdin.read_to_string(&mut buf)?;
+    let trimmed = buf.trim_end();
+    if trimmed.is_empty() {
+        return Err(OsError::Config(
+            "stdin was empty; expected the prompt or file content on stdin".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds the effective `run` prompt from the positional prompt and `--file` paths.
+///
+/// A prompt (or file path) of `-` reads stdin. File contents are appended as clearly
+/// delimited context blocks; stdin may only be consumed once.
+pub fn build_run_prompt(prompt: &str, files: &[PathBuf]) -> Result<String> {
+    build_run_prompt_with_stdin(prompt, files, &mut std::io::stdin())
+}
+
+/// [`build_run_prompt`] with an injectable stdin reader (for tests).
+pub fn build_run_prompt_with_stdin(
+    prompt: &str,
+    files: &[PathBuf],
+    stdin: &mut impl std::io::Read,
+) -> Result<String> {
+    let mut stdin_used = false;
+    let mut text = if prompt.trim() == "-" {
+        stdin_used = true;
+        read_stdin_text(stdin)?
+    } else {
+        prompt.to_owned()
+    };
+
+    for path in files {
+        let (label, content) = if path.as_os_str() == "-" {
+            if stdin_used {
+                return Err(OsError::Config(
+                    "stdin (`-`) can only be read once; it was used for both the prompt and a \
+                     `--file`"
+                        .to_owned(),
+                ));
+            }
+            stdin_used = true;
+            ("stdin".to_owned(), read_stdin_text(stdin)?)
+        } else {
+            let content = std::fs::read_to_string(path).map_err(|err| {
+                OsError::Config(format!(
+                    "failed reading prompt file `{}`: {err}",
+                    path.display()
+                ))
+            })?;
+            (path.display().to_string(), content)
+        };
+        text.push_str(&format!(
+            "\n\n--- file: {label} ---\n{content}\n--- end file: {label} ---\n"
+        ));
+    }
+
+    Ok(text)
+}
+
+/// Chooses the session id for a `run` invocation.
+///
+/// `--continue` resumes `session` when both are given, otherwise the most recently
+/// updated session in the kernel store. Without `--continue`, an explicit `session`
+/// wins over a freshly generated `run-*` id.
+pub async fn resolve_run_session(
+    store: &KernelStore,
+    session: Option<String>,
+    continue_session: bool,
+) -> Result<String> {
+    if continue_session {
+        if let Some(id) = session {
+            return Ok(id);
+        }
+        return match store.list_sessions(1).await?.into_iter().next() {
+            Some(summary) => Ok(summary.session_id),
+            None => Err(OsError::Config(
+                "cannot --continue: no prior session exists in the kernel store; run without \
+                 --continue to start a new one"
+                    .to_owned(),
+            )),
+        };
+    }
+    Ok(session.unwrap_or_else(|| new_session_id("run")))
+}
+
+/// Options for one `vikram-os run` invocation.
+pub struct RunOptions<'a> {
+    pub prompt: &'a str,
+    pub images: &'a [ImageAttachment],
+    pub max_steps: u32,
+    pub session_id: String,
+    pub json: bool,
+    pub verify_runner: Option<Arc<dyn VerifyRunner>>,
+}
+
+/// Final result of one `vikram-os run` invocation.
+#[derive(Debug, Clone, Default)]
+pub struct RunReport {
+    pub session_id: String,
+    pub outcome: Option<TurnOutcome>,
+    pub text: String,
+    pub usage: TokenUsage,
+}
+
+impl RunReport {
+    /// Machine-readable representation printed by `run --json`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let outcome = match &self.outcome {
+            None => serde_json::Value::Null,
+            Some(TurnOutcome::Completed) => serde_json::json!("completed"),
+            Some(TurnOutcome::Cancelled) => serde_json::json!("cancelled"),
+            Some(TurnOutcome::Refused) => serde_json::json!("refused"),
+            Some(TurnOutcome::BudgetExhausted { reason }) => {
+                serde_json::json!({ "budget_exhausted": { "reason": reason } })
+            }
+            Some(TurnOutcome::Failed { error }) => {
+                serde_json::json!({ "failed": { "error": error } })
+            }
+        };
+        serde_json::json!({
+            "session_id": self.session_id,
+            "outcome": outcome,
+            "text": self.text,
+            "usage": self.usage,
+        })
+    }
+}
+
 /// Runs one autonomous turn using the full 4-plane `VikramOsApp` container.
 pub async fn run_app_prompt(
     app: &VikramOsApp,
@@ -594,30 +726,55 @@ pub async fn run_app_prompt_with_images(
     max_steps: u32,
     with_verify: bool,
 ) -> Result<()> {
+    let verify: Option<Arc<dyn VerifyRunner>> = with_verify
+        .then(|| Arc::new(CargoCheckRunner::new(app.sandbox_profile)) as Arc<dyn VerifyRunner>);
+    run_app_prompt_with_options(
+        app,
+        RunOptions {
+            prompt,
+            images,
+            max_steps,
+            session_id: new_session_id("run"),
+            json: false,
+            verify_runner: verify,
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Runs one autonomous turn with full `run` options and returns its final report.
+///
+/// In `json` mode assistant text is collected into the report instead of being
+/// printed to stdout; diagnostics still stream to stderr.
+pub async fn run_app_prompt_with_options(
+    app: &VikramOsApp,
+    opts: RunOptions<'_>,
+) -> Result<RunReport> {
     let policy = TurnPolicyConfig {
-        max_steps,
+        max_steps: opts.max_steps,
         permissions: app.permissions,
         ..TurnPolicyConfig::default()
     };
-    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
-        std::sync::Arc::new(CargoCheckRunner::new(app.sandbox_profile))
-            as std::sync::Arc<dyn VerifyRunner>
-    });
-    let coord = app.coordinator_with(policy, verify)?;
+    let coord = app.coordinator_with(policy, opts.verify_runner)?;
 
-    let session_id = new_session_id("run");
+    let session_id = opts.session_id;
     let mut rx = app.bus.subscribe();
     let renderer = EventRenderer::new(false);
+    let mut report = RunReport {
+        session_id: session_id.clone(),
+        ..RunReport::default()
+    };
 
-    let op = if images.is_empty() {
+    let op = if opts.images.is_empty() {
         Op::UserPrompt {
-            text: prompt.to_owned(),
+            text: opts.prompt.to_owned(),
             delivery: DeliveryMode::Queue,
         }
     } else {
         Op::UserPromptMultimodal {
-            text: prompt.to_owned(),
-            images: images.to_vec(),
+            text: opts.prompt.to_owned(),
+            images: opts.images.to_vec(),
             delivery: DeliveryMode::Queue,
         }
     };
@@ -640,8 +797,27 @@ pub async fn run_app_prompt_with_images(
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
             Ok(Ok(event)) => {
-                if event.session_id == session_id && renderer.render(&event) {
-                    break;
+                if event.session_id != session_id {
+                    continue;
+                }
+                match &event.msg {
+                    EventMsg::TextDelta { text } => {
+                        report.text.push_str(text);
+                        if !opts.json {
+                            renderer.render(&event);
+                        }
+                    }
+                    EventMsg::TurnFinished { outcome, usage } => {
+                        report.outcome = Some(outcome.clone());
+                        report.usage = *usage;
+                        if !opts.json {
+                            renderer.render(&event);
+                        }
+                        break;
+                    }
+                    _ => {
+                        renderer.render(&event);
+                    }
                 }
             }
         }
@@ -649,7 +825,7 @@ pub async fn run_app_prompt_with_images(
 
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
-    Ok(())
+    Ok(report)
 }
 
 /// Executes one autonomous turn and streams its events until the turn terminates.
@@ -2812,4 +2988,125 @@ pub async fn approvals_clear(data_dir: &Path) -> Result<()> {
     println!("cleared {count} permanent approval rule(s)");
     let _ = store.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_run_prompt_appends_files_with_delimiters() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ctx = dir.path().join("ctx.txt");
+        std::fs::write(&ctx, "file body").unwrap();
+
+        let prompt =
+            build_run_prompt_with_stdin("do the thing", std::slice::from_ref(&ctx), &mut &b""[..])
+                .unwrap();
+        assert!(prompt.starts_with("do the thing"));
+        assert!(
+            prompt.contains(&format!("--- file: {} ---\nfile body\n", ctx.display())),
+            "missing file block: {prompt}"
+        );
+        assert!(prompt.contains("--- end file:"));
+    }
+
+    #[test]
+    fn build_run_prompt_reads_prompt_and_file_from_stdin() {
+        let prompt = build_run_prompt_with_stdin("-", &[], &mut &b"from stdin\n"[..]).unwrap();
+        assert_eq!(prompt, "from stdin");
+
+        let combined =
+            build_run_prompt_with_stdin("base", &[PathBuf::from("-")], &mut &b"extra"[..]).unwrap();
+        assert!(
+            combined.contains("--- file: stdin ---\nextra\n"),
+            "{combined}"
+        );
+
+        let err = build_run_prompt_with_stdin("-", &[PathBuf::from("-")], &mut &b"once"[..])
+            .expect_err("stdin used twice must fail");
+        assert!(err.to_string().contains("only be read once"), "{err}");
+    }
+
+    #[test]
+    fn build_run_prompt_errors_on_missing_or_empty_input() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing.txt");
+        let err = build_run_prompt_with_stdin("hi", &[missing], &mut &b""[..])
+            .expect_err("missing file must fail");
+        assert!(
+            err.to_string().contains("failed reading prompt file"),
+            "{err}"
+        );
+
+        let err = build_run_prompt_with_stdin("-", &[], &mut &b"  \n"[..])
+            .expect_err("empty stdin must fail");
+        assert!(err.to_string().contains("stdin was empty"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_run_session_honors_explicit_and_continue() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let fresh = resolve_run_session(&store, None, false).await.unwrap();
+        assert!(fresh.starts_with("run-"), "got: {fresh}");
+        assert_eq!(
+            resolve_run_session(&store, Some("ses-x".into()), false)
+                .await
+                .unwrap(),
+            "ses-x"
+        );
+        assert_eq!(
+            resolve_run_session(&store, Some("ses-x".into()), true)
+                .await
+                .unwrap(),
+            "ses-x"
+        );
+
+        let err = resolve_run_session(&store, None, true)
+            .await
+            .expect_err("continue without any session must fail");
+        assert!(err.to_string().contains("no prior session"), "{err}");
+
+        store
+            .append_event("ses-old", 0, 1_000, &EventMsg::TurnStarted)
+            .await
+            .unwrap();
+        store
+            .append_event("ses-new", 0, 2_000, &EventMsg::TurnStarted)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_run_session(&store, None, true).await.unwrap(),
+            "ses-new"
+        );
+    }
+
+    #[test]
+    fn run_report_json_includes_session_outcome_text_and_usage() {
+        let report = RunReport {
+            session_id: "run-abc".into(),
+            outcome: Some(TurnOutcome::Completed),
+            text: "answer".into(),
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 2,
+                cache_write_tokens: 0,
+            },
+        };
+        let json = report.to_json();
+        assert_eq!(json["session_id"], "run-abc");
+        assert_eq!(json["outcome"], "completed");
+        assert_eq!(json["text"], "answer");
+        assert_eq!(json["usage"]["input_tokens"], 10);
+        assert_eq!(json["usage"]["output_tokens"], 5);
+
+        let failed = RunReport {
+            outcome: Some(TurnOutcome::Failed {
+                error: "boom".into(),
+            }),
+            ..RunReport::default()
+        };
+        assert_eq!(failed.to_json()["outcome"]["failed"]["error"], "boom");
+    }
 }

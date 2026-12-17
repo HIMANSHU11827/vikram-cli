@@ -9,7 +9,7 @@ use vikram_loop::TurnPolicyConfig;
 use vikram_os::app::VikramOsApp;
 use vikram_os::commands;
 use vikram_os::runtime::{effective_profile, parse_sandbox_profile, resolve_provider};
-use vikram_os::verify::CargoCheckRunner;
+use vikram_os::verify::{CargoCheckRunner, CommandVerifyRunner};
 use vikram_providers::vikram_home_dir;
 use vikram_sandbox::ConfinementMode;
 
@@ -81,7 +81,7 @@ enum Command {
 
     /// Run one autonomous turn and stream its output.
     Run {
-        /// The task for the agent.
+        /// The task for the agent. Use `-` to read the prompt from stdin.
         prompt: String,
 
         /// Repeatable image file attachment (png, jpg, jpeg, webp, gif).
@@ -92,9 +92,29 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         max_steps: u32,
 
-        /// Skip the `cargo check` verification gate.
-        #[arg(long)]
+        /// Skip the verification gate entirely.
+        #[arg(long, conflicts_with = "verify_command")]
         no_verify: bool,
+
+        /// Run in this explicit session id instead of generating a new one.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+
+        /// Resume the most recently updated session (or the explicit `--session` id).
+        #[arg(long = "continue")]
+        continue_session: bool,
+
+        /// Repeatable file appended to the prompt as context (`-` reads stdin).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+
+        /// Print the final result as machine-readable JSON instead of streaming the answer.
+        #[arg(long)]
+        json: bool,
+
+        /// Shell command run in the workspace as the verification gate instead of `cargo check`.
+        #[arg(long = "verify-command", value_name = "CMD")]
+        verify_command: Option<String>,
     },
 
     /// Interactive REPL with live streaming, /steer, /interrupt, /compact, /approve, /status.
@@ -627,7 +647,16 @@ async fn main() {
             images,
             max_steps,
             no_verify,
+            session,
+            continue_session,
+            files,
+            json,
+            verify_command,
         } => {
+            let prompt = match commands::build_run_prompt(&prompt, &files) {
+                Ok(prompt) => prompt,
+                Err(err) => exit_with(err),
+            };
             let attachments = match commands::load_image_attachments(&images) {
                 Ok(v) => v,
                 Err(err) => exit_with(err),
@@ -640,6 +669,15 @@ async fn main() {
                 Ok(v) => v,
                 Err(err) => exit_with(err),
             };
+            let verify: Option<std::sync::Arc<dyn vikram_loop::VerifyRunner>> = if no_verify {
+                None
+            } else if let Some(command) = verify_command {
+                Some(std::sync::Arc::new(CommandVerifyRunner::new(
+                    sandbox, command,
+                )))
+            } else {
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox)))
+            };
             let app = match VikramOsApp::open_with_options(
                 &cli.workspace,
                 &data_dir,
@@ -647,27 +685,44 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 base_policy.clone(),
-                (!no_verify).then(|| {
-                    std::sync::Arc::new(CargoCheckRunner::new(sandbox))
-                        as std::sync::Arc<dyn vikram_loop::VerifyRunner>
-                }),
+                verify.clone(),
             )
             .await
             {
                 Ok(app) => app,
                 Err(err) => exit_with(err),
             };
-            let res = commands::run_app_prompt_with_images(
+            let session_id =
+                match commands::resolve_run_session(&app.store, session, continue_session).await {
+                    Ok(id) => id,
+                    Err(err) => {
+                        app.shutdown().await;
+                        exit_with(err);
+                    }
+                };
+            let res = commands::run_app_prompt_with_options(
                 &app,
-                &prompt,
-                &attachments,
-                max_steps,
-                !no_verify,
+                commands::RunOptions {
+                    prompt: &prompt,
+                    images: &attachments,
+                    max_steps,
+                    session_id,
+                    json,
+                    verify_runner: verify,
+                },
             )
             .await;
             app.shutdown().await;
-            if let Err(err) = res {
-                exit_with(err);
+            match res {
+                Ok(report) => {
+                    if json {
+                        match serde_json::to_string_pretty(&report.to_json()) {
+                            Ok(out) => println!("{out}"),
+                            Err(err) => exit_with(err.into()),
+                        }
+                    }
+                }
+                Err(err) => exit_with(err),
             }
         }
         Command::Chat { max_steps } => {
@@ -1203,4 +1258,85 @@ fn runs_agent_commands(command: &Command) -> bool {
 fn exit_with(err: vikram_os::OsError) -> ! {
     eprintln!("error: {err}");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_parses_session_continue_files_json_and_verify_command() {
+        let cli = Cli::try_parse_from([
+            "vikram-os",
+            "run",
+            "summarize",
+            "--session",
+            "custom-id",
+            "--continue",
+            "--file",
+            "a.txt",
+            "--file",
+            "-",
+            "--json",
+            "--verify-command",
+            "cargo test",
+        ])
+        .expect("flags should parse");
+
+        let Some(Command::Run {
+            prompt,
+            session,
+            continue_session,
+            files,
+            json,
+            verify_command,
+            no_verify,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(prompt, "summarize");
+        assert_eq!(session.as_deref(), Some("custom-id"));
+        assert!(continue_session);
+        assert_eq!(files, vec![PathBuf::from("a.txt"), PathBuf::from("-")]);
+        assert!(json);
+        assert_eq!(verify_command.as_deref(), Some("cargo test"));
+        assert!(!no_verify);
+    }
+
+    #[test]
+    fn run_rejects_no_verify_with_verify_command() {
+        let err = Cli::try_parse_from([
+            "vikram-os",
+            "run",
+            "hi",
+            "--no-verify",
+            "--verify-command",
+            "true",
+        ])
+        .expect_err("conflicting verification flags must be rejected");
+        assert!(
+            err.to_string().contains("cannot be used with"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn run_help_mentions_new_flags() {
+        let mut cmd = Cli::command();
+        let run = cmd
+            .find_subcommand_mut("run")
+            .expect("run subcommand exists");
+        let help = run.render_long_help().to_string();
+        for flag in [
+            "--session",
+            "--continue",
+            "--file",
+            "--json",
+            "--verify-command",
+        ] {
+            assert!(help.contains(flag), "help is missing {flag}:\n{help}");
+        }
+    }
 }
