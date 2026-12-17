@@ -371,6 +371,24 @@ enum SessionsCommand {
         /// Session id to delete.
         id: String,
     },
+    /// Rewind a session's history/state to a target step (or latest checkpoint).
+    Rewind {
+        /// Session id to rewind.
+        id: String,
+        /// Step sequence to rewind to (inclusive). Defaults to the latest checkpoint.
+        #[arg(long)]
+        step: Option<u64>,
+    },
+    /// Branch a session into a new session id, copying history/state.
+    Branch {
+        /// Source session id to branch from.
+        id: String,
+        /// New session id to create.
+        new_id: String,
+        /// Step sequence to branch from (inclusive). Defaults to full history.
+        #[arg(long)]
+        from_step: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1284,6 +1302,14 @@ async fn main() {
                         SessionsCommand::Delete { id } => {
                             commands::sessions_delete(&runtime, &id).await
                         }
+                        SessionsCommand::Rewind { id, step } => {
+                            commands::sessions_rewind(&runtime, &id, step).await
+                        }
+                        SessionsCommand::Branch {
+                            id,
+                            new_id,
+                            from_step,
+                        } => commands::sessions_branch(&runtime, &id, &new_id, from_step).await,
                     },
                     Command::Usage { limit } => commands::usage(&runtime, limit).await,
                     Command::Undo { id, list, limit } => {
@@ -1537,6 +1563,75 @@ mod tests {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Delete { id },
             }) => assert_eq!(id, "ses-123"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rewind = Cli::try_parse_from(["vikram-os", "sessions", "rewind", "ses-123"])
+            .expect("rewind parse");
+        match rewind.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::Rewind { id, step },
+            }) => {
+                assert_eq!(id, "ses-123");
+                assert_eq!(step, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rewind_step =
+            Cli::try_parse_from(["vikram-os", "sessions", "rewind", "ses-123", "--step", "7"])
+                .expect("rewind --step parse");
+        match rewind_step.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::Rewind { id, step },
+            }) => {
+                assert_eq!(id, "ses-123");
+                assert_eq!(step, Some(7));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let branch = Cli::try_parse_from(["vikram-os", "sessions", "branch", "ses-123", "ses-new"])
+            .expect("branch parse");
+        match branch.command {
+            Some(Command::Sessions {
+                cmd:
+                    SessionsCommand::Branch {
+                        id,
+                        new_id,
+                        from_step,
+                    },
+            }) => {
+                assert_eq!(id, "ses-123");
+                assert_eq!(new_id, "ses-new");
+                assert_eq!(from_step, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let branch_from = Cli::try_parse_from([
+            "vikram-os",
+            "sessions",
+            "branch",
+            "ses-123",
+            "ses-new",
+            "--from-step",
+            "3",
+        ])
+        .expect("branch --from-step parse");
+        match branch_from.command {
+            Some(Command::Sessions {
+                cmd:
+                    SessionsCommand::Branch {
+                        id,
+                        new_id,
+                        from_step,
+                    },
+            }) => {
+                assert_eq!(id, "ses-123");
+                assert_eq!(new_id, "ses-new");
+                assert_eq!(from_step, Some(3));
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

@@ -3378,6 +3378,41 @@ pub async fn sessions_delete(runtime: &AppRuntime, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rewinds a persisted session to a target step (inclusive).
+///
+/// When `target_step` is `None`, the kernel resolves to the latest checkpoint.
+pub async fn sessions_rewind(
+    runtime: &AppRuntime,
+    id: &str,
+    target_step: Option<u64>,
+) -> Result<()> {
+    let resolved_step = runtime.store.rewind_session(id, target_step).await?;
+    println!("rewound session {id} to step {resolved_step}");
+    Ok(())
+}
+
+/// Branches a persisted session into a new session id.
+pub async fn sessions_branch(
+    runtime: &AppRuntime,
+    source_id: &str,
+    new_session_id: &str,
+    from_step: Option<u64>,
+) -> Result<()> {
+    runtime
+        .store
+        .branch_session(source_id, new_session_id, from_step)
+        .await?;
+    match from_step {
+        Some(step) => {
+            println!("branched session {source_id} -> {new_session_id} from step {step}");
+        }
+        None => {
+            println!("branched session {source_id} -> {new_session_id} (full history)");
+        }
+    }
+    Ok(())
+}
+
 fn compact_event_msg(msg: &EventMsg) -> String {
     match msg {
         EventMsg::TextDelta { text } => format!("text_delta: {}", compact_preview(text, 80)),
