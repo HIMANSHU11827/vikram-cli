@@ -163,7 +163,7 @@ pub struct VikramOsApp {
     pub gateway_state: GatewayState,
     pub provider: Option<Arc<dyn Provider>>,
     pub sandbox_profile: SandboxProfile,
-    pub permissions: PermissionPosture,
+    pub permissions: Arc<std::sync::Mutex<PermissionPosture>>,
     submit_tx: mpsc::Sender<Submission>,
     cron_notify: Arc<Notify>,
     forwarder_cancel: CancellationToken,
@@ -209,7 +209,7 @@ impl VikramOsApp {
             lease: self.root_lease.clone(),
             sandbox: self.sandbox_profile,
             allow_code_mode: false,
-            permissions: self.permissions,
+            permissions: self.permission_posture(),
         }
     }
 
@@ -281,7 +281,7 @@ impl VikramOsApp {
         let bus = base.bus;
         let belief = base.belief;
         let root_lease = base.lease;
-        let permissions = policy.permissions;
+        let initial_permissions = policy.permissions;
         let memory = MemoryFabric::open(data_dir.join("memory")).await?;
         let bots = BotRegistry::new(store.clone()).with_bus(bus.clone());
         let hives = HiveRegistry::new(store.clone()).with_bus(bus.clone());
@@ -553,7 +553,7 @@ impl VikramOsApp {
             gateway_state,
             provider,
             sandbox_profile,
-            permissions,
+            permissions: Arc::new(std::sync::Mutex::new(initial_permissions)),
             submit_tx,
             cron_notify,
             forwarder_cancel,
@@ -567,6 +567,19 @@ impl VikramOsApp {
     /// Returns a submission sender wired to `self.coordinator`.
     pub fn sender(&self) -> mpsc::Sender<Submission> {
         self.submit_tx.clone()
+    }
+
+    /// Current permission posture for this app.
+    pub fn permission_posture(&self) -> PermissionPosture {
+        *self.permissions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Changes the permission posture for subsequent turns and persists it in the coordinator.
+    pub fn set_permissions(&self, posture: PermissionPosture) {
+        *self.permissions.lock().unwrap_or_else(|e| e.into_inner()) = posture;
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.set_permissions(posture);
+        }
     }
 
     /// Wakes the background Cron & Heartbeat scheduler immediately after a schedule mutation.

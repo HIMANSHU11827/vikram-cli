@@ -90,6 +90,91 @@ impl AgentMode {
     }
 }
 
+/// Permission posture mirrored from `vikram_loop::PermissionPosture`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiPermissionPosture {
+    Ask,
+    #[default]
+    AcceptEdits,
+    Plan,
+    Auto,
+    Unattended,
+    Bypass,
+    AllowList,
+}
+
+impl TuiPermissionPosture {
+    pub const ALL: [Self; 7] = [
+        Self::Ask,
+        Self::AcceptEdits,
+        Self::Plan,
+        Self::Auto,
+        Self::Unattended,
+        Self::Bypass,
+        Self::AllowList,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AcceptEdits => "accept edit",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+            Self::Unattended => "unattended",
+            Self::Bypass => "bypass",
+            Self::AllowList => "allow list",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::AcceptEdits => "Accept edit",
+            Self::Plan => "Plan",
+            Self::Auto => "Auto",
+            Self::Unattended => "Unattended",
+            Self::Bypass => "Bypass",
+            Self::AllowList => "Allow list",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Ask => "Reads run; writes, shell and delegation ask first",
+            Self::AcceptEdits => "Writes run; shell and delegation ask first (default)",
+            Self::Plan => "Read-only; mutations are refused",
+            Self::Auto => "Everything runs except destructive commands, which ask",
+            Self::Unattended => "Anything that would prompt is refused instead",
+            Self::Bypass => "All prompts approved; hardline commands are still refused",
+            Self::AllowList => "Only saved allow-list rules run; everything else asks",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let folded: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+            .collect();
+        match folded
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str()
+        {
+            "ask" => Some(Self::Ask),
+            "accept edit" | "acceptedits" => Some(Self::AcceptEdits),
+            "plan" => Some(Self::Plan),
+            "auto" => Some(Self::Auto),
+            "unattended" => Some(Self::Unattended),
+            "bypass" | "yolo" => Some(Self::Bypass),
+            "allow list" | "allowlist" => Some(Self::AllowList),
+            _ => None,
+        }
+    }
+}
+
 /// Lifecycle state for an inline tool execution row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolRowStatus {
@@ -350,8 +435,8 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Open theme picker",
     },
     SlashCommandSpec {
-        name: "/mode",
-        detail: "Cycle Build / Plan / Hive mode",
+        name: "/permissions",
+        detail: "Select permission posture (ask, accept edit, plan, auto, unattended, bypass, allow list)",
     },
     SlashCommandSpec {
         name: "/sidebar",
@@ -990,6 +1075,9 @@ pub enum DialogState {
     AgentPicker {
         selected: usize,
     },
+    PermissionPicker {
+        selected: usize,
+    },
     SessionPicker {
         query: String,
         selected: usize,
@@ -1056,6 +1144,7 @@ pub enum PaletteCommand {
     Compact,
     ThemePicker,
     AgentPicker,
+    PermissionPicker,
     SessionPicker,
     ProviderPicker,
     DiffViewer,
@@ -1093,6 +1182,7 @@ impl PaletteCommand {
             PaletteCommand::Compact,
             PaletteCommand::ThemePicker,
             PaletteCommand::AgentPicker,
+            PaletteCommand::PermissionPicker,
             PaletteCommand::SessionPicker,
             PaletteCommand::ProviderPicker,
             PaletteCommand::DiffViewer,
@@ -1129,7 +1219,8 @@ impl PaletteCommand {
             Self::CronList => "Inspect cron jobs",
             Self::Compact => "Compact context",
             Self::ThemePicker => "Switch theme",
-            Self::AgentPicker => "Switch agent mode",
+            Self::AgentPicker => "Switch agent mode (Build / Plan / Hive)",
+            Self::PermissionPicker => "Switch permission posture",
             Self::SessionPicker => "Resume past session",
             Self::ProviderPicker => "Switch provider / model",
             Self::DiffViewer => "View workspace git diff",
@@ -1167,6 +1258,7 @@ impl PaletteCommand {
             Self::Compact => "<leader>c",
             Self::ThemePicker => "<leader>t",
             Self::AgentPicker => "shift+tab",
+            Self::PermissionPicker => "/permissions",
             Self::SessionPicker => "<leader>s",
             Self::ProviderPicker => "<leader>p",
             Self::DiffViewer => "/diff",
@@ -1469,6 +1561,7 @@ pub struct TuiState {
     pub theme: ThemePalette,
     pub route: Route,
     pub mode: AgentMode,
+    pub permission_posture: TuiPermissionPosture,
     pub transcript: Vec<TranscriptRow>,
     pub prompt: PromptState,
     pub pending_approval: Option<InlinePermissionState>,
@@ -1513,6 +1606,7 @@ pub struct TuiState {
     pub media_stream_paused: bool,
     pub pending_resume_session: Option<String>,
     pub pending_provider_switch: Option<(String, Option<String>)>,
+    pub pending_permission_switch: Option<TuiPermissionPosture>,
     pub pending_hive_refresh: Option<String>,
     pub pending_hive_post: Option<(String, String)>,
     pub active_entity: WorkspaceEntity,
@@ -1587,6 +1681,7 @@ impl TuiState {
             theme,
             route: Route::Home,
             mode: AgentMode::Build,
+            permission_posture: config.permission_posture,
             transcript: Vec::new(),
             prompt,
             pending_approval: None,
@@ -1631,6 +1726,7 @@ impl TuiState {
             media_stream_paused: false,
             pending_resume_session: None,
             pending_provider_switch: None,
+            pending_permission_switch: None,
             pending_hive_refresh: None,
             pending_hive_post: None,
             active_entity: initial_entity,
@@ -3712,6 +3808,28 @@ impl TuiState {
         }
     }
 
+    /// Applies the outcome of a permission posture change triggered from `/permissions`.
+    pub fn apply_permission_switch_result(
+        &mut self,
+        posture: TuiPermissionPosture,
+        res: std::result::Result<(), String>,
+    ) {
+        let now = Instant::now();
+        match res {
+            Ok(()) => {
+                self.permission_posture = posture;
+                self.toasts.push(
+                    ToastLevel::Success,
+                    format!("Permissions: {}", posture.label()),
+                    now,
+                );
+            }
+            Err(err) => {
+                self.toasts.push(ToastLevel::Error, err, now);
+            }
+        }
+    }
+
     /// Opens or switches to a session tab hydrated from `KernelStore` replay `events`.
     pub fn resume_session_from_events(&mut self, session_id: &str, events: &[Event]) {
         self.save_active_tab();
@@ -4842,6 +4960,27 @@ impl TuiState {
                 }
                 Some(vec![])
             }
+            "/permissions" | "/permission" => {
+                if arg.trim().is_empty() {
+                    let idx = TuiPermissionPosture::ALL
+                        .iter()
+                        .position(|p| *p == self.permission_posture)
+                        .unwrap_or(0);
+                    self.dialog = Some(DialogState::PermissionPicker { selected: idx });
+                } else if let Some(posture) = TuiPermissionPosture::parse(arg) {
+                    self.pending_permission_switch = Some(posture);
+                } else {
+                    self.toasts.push(
+                        ToastLevel::Warning,
+                        format!(
+                            "Unknown permission posture `{}`. Use one of: ask, accept edit, plan, auto, unattended, bypass, allow list",
+                            arg.trim()
+                        ),
+                        now,
+                    );
+                }
+                Some(vec![])
+            }
             "/sessions" => {
                 self.dialog = Some(DialogState::SessionPicker {
                     query: String::new(),
@@ -5377,8 +5516,8 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/compact" | "/theme" | "/mode" | "/sidebar" | "/status" | "/clear" | "/thinking"
-            | "/new" | "/close" | "/reopen" | "/tabs" | "/quit" => {
+            "/compact" | "/theme" | "/sidebar" | "/status" | "/clear" | "/thinking" | "/new"
+            | "/close" | "/reopen" | "/tabs" | "/quit" => {
                 Some(self.execute_slash_command(cmd, viewport_width, now))
             }
             _ => {
@@ -5425,12 +5564,12 @@ impl TuiState {
                 self.dialog = Some(DialogState::ThemePicker { selected: idx });
                 vec![]
             }
-            "/mode" => {
-                let idx = AgentMode::all()
+            "/permissions" | "/permission" => {
+                let idx = TuiPermissionPosture::ALL
                     .iter()
-                    .position(|m| *m == self.mode)
+                    .position(|p| *p == self.permission_posture)
                     .unwrap_or(0);
-                self.dialog = Some(DialogState::AgentPicker { selected: idx });
+                self.dialog = Some(DialogState::PermissionPicker { selected: idx });
                 vec![]
             }
             "/sidebar" => {
@@ -5454,8 +5593,13 @@ impl TuiState {
                         action: PaletteAction::Close,
                     },
                     ActionPaletteItem {
-                        label: "Mode".to_owned(),
+                        label: "Agent mode".to_owned(),
                         detail: self.mode.label().to_owned(),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
+                        label: "Permissions".to_owned(),
+                        detail: self.permission_posture.label().to_owned(),
                         action: PaletteAction::Close,
                     },
                     ActionPaletteItem {
@@ -5947,6 +6091,7 @@ impl TuiState {
             Some(DialogState::CommandPalette { .. }) => self.filtered_palette_commands().len(),
             Some(DialogState::ThemePicker { .. }) => ThemeName::all().len(),
             Some(DialogState::AgentPicker { .. }) => AgentMode::all().len(),
+            Some(DialogState::PermissionPicker { .. }) => TuiPermissionPosture::ALL.len(),
             Some(DialogState::SessionPicker { .. }) => {
                 self.filtered_sessions().len() + usize::from(self.session_picker_has_new_option())
             }
@@ -5974,6 +6119,7 @@ impl TuiState {
             Some(DialogState::CommandPalette { selected, .. })
             | Some(DialogState::ThemePicker { selected })
             | Some(DialogState::AgentPicker { selected })
+            | Some(DialogState::PermissionPicker { selected })
             | Some(DialogState::SessionPicker { selected, .. })
             | Some(DialogState::ProviderPicker { selected, .. })
             | Some(DialogState::CheckpointPicker { selected, .. })
@@ -6119,6 +6265,14 @@ impl TuiState {
                         self.dialog = Some(DialogState::AgentPicker { selected: idx });
                         vec![]
                     }
+                    PaletteCommand::PermissionPicker => {
+                        let idx = TuiPermissionPosture::ALL
+                            .iter()
+                            .position(|p| *p == self.permission_posture)
+                            .unwrap_or(0);
+                        self.dialog = Some(DialogState::PermissionPicker { selected: idx });
+                        vec![]
+                    }
                     PaletteCommand::SessionPicker => {
                         self.dialog = Some(DialogState::SessionPicker {
                             query: String::new(),
@@ -6239,10 +6393,20 @@ impl TuiState {
             DialogState::AgentPicker { selected } => {
                 if let Some(&mode) = AgentMode::all().get(selected) {
                     self.mode = mode;
-                    self.toasts
-                        .push(ToastLevel::Info, format!("Mode: {}", mode.label()), now);
+                    self.toasts.push(
+                        ToastLevel::Info,
+                        format!("Agent mode: {}", mode.label()),
+                        now,
+                    );
                 }
                 self.dialog = None;
+                vec![]
+            }
+            DialogState::PermissionPicker { selected } => {
+                self.dialog = None;
+                if let Some(&posture) = TuiPermissionPosture::ALL.get(selected) {
+                    self.pending_permission_switch = Some(posture);
+                }
                 vec![]
             }
             DialogState::SessionPicker { selected, .. } => {

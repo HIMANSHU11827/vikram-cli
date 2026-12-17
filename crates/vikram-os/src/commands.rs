@@ -28,8 +28,8 @@ use vikram_kernel::{
     Submission, TokenUsage, TurnOutcome, now_ms,
 };
 use vikram_loop::{
-    HookDecision, LoopError, LoopHook, TurnPolicyConfig, TurnPolicyState, VerifyRunner,
-    policy::VerificationProvenance, turn::SafetyTelemetry,
+    HookDecision, LoopError, LoopHook, PermissionPosture, TurnPolicyConfig, TurnPolicyState,
+    VerifyRunner, policy::VerificationProvenance, turn::SafetyTelemetry,
 };
 use vikram_memory::MemoryFabric;
 use vikram_providers::catalog::{
@@ -44,7 +44,8 @@ use vikram_tools::{
 };
 use vikram_tui_v2::{
     TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomCommand, TuiEntityProvider, TuiHiveDraft,
-    TuiHiveInfo, TuiHiveMessage, TuiProviderItem, TuiRuntimeInfo, TuiTaskItem, TuiTaskProvider,
+    TuiHiveInfo, TuiHiveMessage, TuiPermissionPosture, TuiProviderItem, TuiRuntimeInfo,
+    TuiTaskItem, TuiTaskProvider,
 };
 
 use crate::app::VikramOsApp;
@@ -551,6 +552,47 @@ impl TuiEntityProvider for RegistryEntityProvider {
     }
 }
 
+fn to_tui_permission(posture: PermissionPosture) -> TuiPermissionPosture {
+    match posture {
+        PermissionPosture::Ask => TuiPermissionPosture::Ask,
+        PermissionPosture::AcceptEdits => TuiPermissionPosture::AcceptEdits,
+        PermissionPosture::Plan => TuiPermissionPosture::Plan,
+        PermissionPosture::Auto => TuiPermissionPosture::Auto,
+        PermissionPosture::Unattended => TuiPermissionPosture::Unattended,
+        PermissionPosture::Bypass => TuiPermissionPosture::Bypass,
+        PermissionPosture::AllowList => TuiPermissionPosture::AllowList,
+    }
+}
+
+fn from_tui_permission(posture: TuiPermissionPosture) -> PermissionPosture {
+    match posture {
+        TuiPermissionPosture::Ask => PermissionPosture::Ask,
+        TuiPermissionPosture::AcceptEdits => PermissionPosture::AcceptEdits,
+        TuiPermissionPosture::Plan => PermissionPosture::Plan,
+        TuiPermissionPosture::Auto => PermissionPosture::Auto,
+        TuiPermissionPosture::Unattended => PermissionPosture::Unattended,
+        TuiPermissionPosture::Bypass => PermissionPosture::Bypass,
+        TuiPermissionPosture::AllowList => PermissionPosture::AllowList,
+    }
+}
+
+fn permission_switch_fn(app: &VikramOsApp) -> vikram_tui_v2::PermissionSwitchFn {
+    let home = vikram_home_dir();
+    let shared = Arc::clone(&app.permissions);
+    let coordinator = app.coordinator.clone();
+    Arc::new(move |posture: TuiPermissionPosture| {
+        let mapped = from_tui_permission(posture);
+        if let Some(home) = home.as_deref() {
+            settings::persist_permissions(home, mapped)?;
+        }
+        *shared.lock().unwrap_or_else(|e| e.into_inner()) = mapped;
+        if let Some(coordinator) = &coordinator {
+            coordinator.set_permissions(mapped);
+        }
+        Ok(())
+    })
+}
+
 /// Launches the OpenCode-ditto TUI wired to `VikramOsApp`.
 pub async fn run_tui(app: &VikramOsApp, provider_label: &str, model_label: &str) -> Result<()> {
     let runtime_info = collect_tui_runtime_info(app).await;
@@ -560,17 +602,20 @@ pub async fn run_tui(app: &VikramOsApp, provider_label: &str, model_label: &str)
         model_label: model_label.to_owned(),
         provider_label: provider_label.to_owned(),
         theme_name: "default".to_owned(),
+        permission_posture: to_tui_permission(app.permission_posture()),
         runtime_info,
     };
     let task_provider: Arc<dyn TuiTaskProvider> =
         Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
     let entity_provider: Arc<dyn TuiEntityProvider> = Arc::new(RegistryEntityProvider::new(app));
+    let permission_switch = permission_switch_fn(app);
     vikram_tui_v2::run_tui_with_all_services(
         config,
         app.sender(),
         app.bus.clone(),
         app.belief.clone(),
         None,
+        Some(permission_switch),
         Some(task_provider),
         Some(entity_provider),
     )
@@ -592,6 +637,7 @@ pub async fn run_tui_swappable(
         model_label: model_label.to_owned(),
         provider_label: provider_label.to_owned(),
         theme_name: "default".to_owned(),
+        permission_posture: to_tui_permission(app.permission_posture()),
         runtime_info,
     };
     let switch_cb: vikram_tui_v2::ProviderSwitchFn = Arc::new(move |id, model_opt| {
@@ -610,6 +656,7 @@ pub async fn run_tui_swappable(
     let task_provider: Arc<dyn TuiTaskProvider> =
         Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
     let entity_provider: Arc<dyn TuiEntityProvider> = Arc::new(RegistryEntityProvider::new(app));
+    let permission_switch = permission_switch_fn(app);
 
     vikram_tui_v2::run_tui_with_all_services(
         config,
@@ -617,6 +664,7 @@ pub async fn run_tui_swappable(
         app.bus.clone(),
         app.belief.clone(),
         Some(switch_cb),
+        Some(permission_switch),
         Some(task_provider),
         Some(entity_provider),
     )
@@ -1137,7 +1185,7 @@ pub async fn run_app_prompt_with_options(
 ) -> Result<RunResult> {
     let mut policy = TurnPolicyConfig {
         max_steps: opts.max_steps,
-        permissions: app.permissions,
+        permissions: app.permission_posture(),
         ..TurnPolicyConfig::default()
     };
     let telemetry = RunTelemetryCollector::new(&policy);
@@ -1392,7 +1440,7 @@ fn expand_chat_custom_command(
 pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
     let policy = TurnPolicyConfig {
         max_steps,
-        permissions: app.permissions,
+        permissions: app.permission_posture(),
         ..TurnPolicyConfig::default()
     };
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = Some(std::sync::Arc::new(

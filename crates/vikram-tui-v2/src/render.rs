@@ -5,8 +5,8 @@ use crate::spinner::ClaudeSpinner;
 use crate::state::{
     AgentMode, AutocompleteKind, BotManagerMode, DialogState, HiveManagerMode,
     InlinePermissionState, LiveViewportFrame, QueueDialogMode, Route, SCANNER_CELLS,
-    SessionTabState, TabUnread, TextSelection, ToolRowStatus, TranscriptRow, TuiState,
-    WorkspaceEntity, compute_tab_bar_layout,
+    SessionTabState, TabUnread, TextSelection, ToolRowStatus, TranscriptRow, TuiPermissionPosture,
+    TuiState, WorkspaceEntity, compute_tab_bar_layout,
 };
 use crate::theme::{ThemeName, ThemePalette, dim_color, rgb_tint};
 use crate::viewport_gfx::ViewportSlot;
@@ -4085,6 +4085,7 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
         }
         DialogState::ThemePicker { .. } => ("Select Theme".to_owned(), false),
         DialogState::AgentPicker { .. } => ("Select Agent Mode".to_owned(), false),
+        DialogState::PermissionPicker { .. } => ("Select Permission Posture".to_owned(), false),
         DialogState::SessionPicker { query, .. } => {
             let label = match &state.active_entity {
                 WorkspaceEntity::Bot { id } => format!("Bot Sessions · {id}"),
@@ -4510,6 +4511,24 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                     m.description(),
                     idx == *selected,
                     m == state.mode,
+                    max_w,
+                    theme,
+                ));
+            }
+        }
+        DialogState::PermissionPicker { selected } => {
+            let offset = (*selected + 1).saturating_sub(list_cap);
+            for (idx, &posture) in TuiPermissionPosture::ALL
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(list_cap)
+            {
+                lines.push(dialog_select_row(
+                    posture.label(),
+                    posture.description(),
+                    idx == *selected,
+                    posture == state.permission_posture,
                     max_w,
                     theme,
                 ));

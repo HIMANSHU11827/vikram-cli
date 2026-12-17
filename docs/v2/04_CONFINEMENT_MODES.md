@@ -177,6 +177,35 @@ Skipped verification is never a pass: `VerifyRunner` returning `passed && skippe
 | D7 | Verification under `strict` | Refuse before the spawn and name `--sandbox build`; never escalate the profile silently |
 | D8 | Permission axis (2026-12-15) | Seven postures `ask, accept edit, plan, auto, unattended, bypass, allow list` (default `accept edit`); `auto safe` dropped into the shared two-tier floor; axes fully independent; `vikram-os setup` + first-run ask both axes; headless worker turns run `bypass` internally (spawn already judged) |
 
+### 3.6 TUI `/permissions` picker and OpenCode comparison (2026-12-18)
+
+The interactive TUI now exposes the posture axis directly: `/permissions` (alias `/permission`; the old
+`/mode` command is removed) opens a picker over the seven postures in `PermissionPosture::ALL` order,
+showing each posture's label and what it allows. Confirming a posture immediately updates the
+running coordinator via `SessionCoordinator::set_permissions`, so the next turn uses it without a
+restart, and persists the choice to `config.json` (`settings::persist_permissions`). `/status` shows
+the current posture beside the agent mode. Saved permanent approvals remain under `/approvals`;
+the `allow list` posture uses those saved rules.
+
+OpenCode comparison (fetched 2026-12-18 from <https://opencode.ai/docs/permissions?format=md> and
+<https://github.com/anomalyco/opencode/blob/dev/packages/core/src/permission/policy.ts>):
+OpenCode V2 has no seven-posture picker. Its permission model is an ordered ruleset
+(`action`/`resource`/`effect`) with `allow`, `ask`, and `deny` effects, last-match-wins layers
+(defaults -> global -> agent -> session), simple `*`/`?` wildcards, a base policy that allows
+everything except `.env` reads, per-agent policies (for example `plan` denies edits),
+`--auto` to auto-approve asks, and saved `allow always` patterns scoped to the project.
+Its implementation is a composable policy algebra in TypeScript with override and fallback
+layers, reachable-effect analysis, and scanner extraction for shell commands.
+
+Conclusion: keep our approved seven postures (D8) and independent confinement axis; do not
+collapse them into an OpenCode-style allow/ask/deny rule list. The parity gaps worth considering
+later are ordered wildcard rules per action/resource (currently our approvals are per tool and
+per exact action fingerprint), project-scoped saved patterns proposed by tools, and per-agent
+permission defaults such as a truly read-only plan agent. Introducing a full pattern rule engine
+would be a large change: it needs a resource string on every `PermissionRequest` (73 tools), a
+wildcard matcher, layered evaluation, and its own security tests. This change is limited to the
+picker, live posture update, persistence, and command rename.
+
 ## 5. What v1 keeps (no regressions)
 
 - Fail-closed policy layer.

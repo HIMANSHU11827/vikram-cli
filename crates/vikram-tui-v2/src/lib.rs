@@ -19,7 +19,8 @@ pub use render::SidebarHitTarget;
 pub use spinner::{CLAUDE_SPINNER_FRAMES, CLAUDE_SPINNER_INTERVAL_MS, ClaudeSpinner};
 pub use state::{
     AgentMode, LiveViewportFrame, LiveViewportKind, PendingApprovalsOp, PendingTaskOp, Route,
-    TabSnapshot, TextSelection, TuiCheckpointItem, TuiState, TuiTaskItem, WorkspaceEntity,
+    TabSnapshot, TextSelection, TuiCheckpointItem, TuiPermissionPosture, TuiState, TuiTaskItem,
+    WorkspaceEntity,
 };
 pub use theme::{ThemeName, ThemePalette};
 pub use viewport_gfx::{ViewportGraphics, ViewportSlot};
@@ -197,6 +198,10 @@ pub struct TuiRuntimeInfo {
 pub type ProviderSwitchFn =
     Arc<dyn Fn(&str, Option<&str>) -> std::result::Result<(String, String), String> + Send + Sync>;
 
+/// Callback invoked when the user changes the permission posture inside the TUI (`/permissions`).
+pub type PermissionSwitchFn =
+    Arc<dyn Fn(TuiPermissionPosture) -> std::result::Result<(), String> + Send + Sync>;
+
 /// Draft payload for creating or updating a specialist bot from the TUI palette.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiBotDraft {
@@ -269,6 +274,7 @@ pub struct TuiConfig {
     pub model_label: String,
     pub provider_label: String,
     pub theme_name: String,
+    pub permission_posture: TuiPermissionPosture,
     pub runtime_info: TuiRuntimeInfo,
 }
 
@@ -357,6 +363,7 @@ pub async fn run_tui_with_services(
         bus,
         belief,
         on_provider_switch,
+        None,
         task_provider,
         None,
     )
@@ -364,12 +371,14 @@ pub async fn run_tui_with_services(
 }
 
 /// Run the interactive TUI with provider/model switching, task manager, and bot/hive registry services.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_tui_with_all_services(
     config: TuiConfig,
     submit_tx: mpsc::Sender<Submission>,
     bus: EventBus,
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
+    on_permission_switch: Option<PermissionSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
 ) -> Result<(), TuiError> {
@@ -379,6 +388,7 @@ pub async fn run_tui_with_all_services(
         bus,
         belief,
         on_provider_switch,
+        on_permission_switch,
         task_provider,
         entity_provider,
         None,
@@ -396,6 +406,7 @@ pub async fn run_tui_with_full_services(
     bus: EventBus,
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
+    on_permission_switch: Option<PermissionSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
@@ -414,6 +425,7 @@ pub async fn run_tui_with_full_services(
         bus,
         belief,
         on_provider_switch,
+        on_permission_switch,
         task_provider,
         entity_provider,
         doctor_provider,
@@ -430,6 +442,7 @@ async fn run_tui_loop(
     bus: EventBus,
     belief: SharedBeliefStore,
     on_provider_switch: Option<ProviderSwitchFn>,
+    on_permission_switch: Option<PermissionSwitchFn>,
     task_provider: Option<Arc<dyn TuiTaskProvider>>,
     entity_provider: Option<Arc<dyn TuiEntityProvider>>,
     doctor_provider: Option<Arc<dyn TuiDoctorProvider>>,
@@ -647,6 +660,14 @@ async fn run_tui_loop(
                         None => Err("live provider switching not wired in this session".to_owned()),
                     };
                     state.apply_provider_switch_result(outcome);
+                    dirty = true;
+                }
+                if let Some(posture) = state.pending_permission_switch.take() {
+                    let outcome = match &on_permission_switch {
+                        Some(cb) => cb(posture),
+                        None => Err("permission switching not wired in this session".to_owned()),
+                    };
+                    state.apply_permission_switch_result(posture, outcome);
                     dirty = true;
                 }
                 if process_pending_entity_ops(&mut state, entity_provider.as_deref()).await {
@@ -2181,6 +2202,7 @@ mod tests {
             model_label: "claude-sonnet-4".into(),
             provider_label: "anthropic".into(),
             theme_name: "opencode-v2-dark".into(),
+            permission_posture: TuiPermissionPosture::AcceptEdits,
             runtime_info: TuiRuntimeInfo::default(),
         }
     }
@@ -5548,13 +5570,36 @@ mod tests {
         state.prompt.lines = vec![String::new()];
         state.prompt.cursor_col = 0;
 
-        // `/mode` opens picker instead of cycling silently.
-        type_cmd(&mut state, "/mode");
-        assert!(matches!(
-            state.dialog,
-            Some(DialogState::AgentPicker { .. })
-        ));
-        state.dialog = None;
+        // `/permissions` opens the seven-posture picker.
+        type_cmd(&mut state, "/permissions");
+        let rendered = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(rendered.contains("Select Permission Posture"), "{rendered}");
+        assert!(rendered.contains("Allow list"), "{rendered}");
+        let dialog = state.dialog.take().expect("permission picker");
+        match dialog {
+            DialogState::PermissionPicker { selected } => {
+                state.dialog = Some(DialogState::PermissionPicker { selected });
+            }
+            other => panic!("expected PermissionPicker, got {other:?}"),
+        }
+        // Move down twice from `accept edit` to `auto` and confirm; queued for the host callback.
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(
+            state.pending_permission_switch,
+            Some(TuiPermissionPosture::Auto)
+        );
+        let posture = state.pending_permission_switch.take().unwrap();
+        state.apply_permission_switch_result(posture, Ok(()));
+        assert_eq!(state.permission_posture, TuiPermissionPosture::Auto);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Permissions: Auto")
+        );
 
         // `/autocompact` opens action palette and Enter emits SetAutoCompact.
         type_cmd(&mut state, "/autocompact");
