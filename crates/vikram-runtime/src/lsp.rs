@@ -363,6 +363,14 @@ impl LspClient {
         root: &Path,
         timeout: Duration,
     ) -> Result<Self, LspError> {
+        crate::sandbox::Sandbox::disabled(
+            "lsp server has no sandbox context; external tool process",
+        )
+        .require_enforced()
+        .map_err(|e| LspError::Spawn {
+            command: server.display(),
+            reason: e.to_string(),
+        })?;
         let mut command = Command::new(&server.program);
         command
             .args(&server.args)

@@ -75,6 +75,11 @@ impl Tool for Process {
                     c.arg("aux");
                     c
                 };
+                ctx.sandbox
+                    .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+                    .map_err(|e| {
+                        VikramError::ToolInput(format!("process list refused by sandbox: {e}"))
+                    })?;
                 let output = cmd
                     .output()
                     .map_err(|e| VikramError::EffectFailed(e.to_string()))?;
@@ -121,6 +126,11 @@ impl Tool for Process {
                     c.arg(pid.to_string());
                     c
                 };
+                ctx.sandbox
+                    .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+                    .map_err(|e| {
+                        VikramError::ToolInput(format!("process kill refused by sandbox: {e}"))
+                    })?;
                 let output = cmd
                     .output()
                     .map_err(|e| VikramError::EffectFailed(e.to_string()))?;

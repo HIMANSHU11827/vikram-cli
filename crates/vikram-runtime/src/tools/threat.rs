@@ -193,7 +193,12 @@ fn read_journald(since_minutes: u64, ctx: &ToolContext) -> Reading {
         .arg(format!("-{since_minutes} min"))
         .args(["--no-pager", "--output", "short-iso", "--lines"])
         .arg(MAX_JOURNAL_LINES.to_string());
-    ctx.sandbox.wrap_command(&mut command, &ctx.workspace_root);
+    if let Err(err) = ctx
+        .sandbox
+        .wrap_command_enforced(&mut command, &ctx.workspace_root)
+    {
+        return Reading::Unavailable(format!("journald refused by sandbox: {err}"));
+    }
     match crate::verification::wait_with_timeout(&mut command, JOURNAL_TIMEOUT, ctx.cancel.as_ref())
     {
         Ok(crate::verification::WaitOutcome::Finished(output)) if output.status.success() => {

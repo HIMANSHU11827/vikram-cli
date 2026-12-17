@@ -52,7 +52,7 @@ impl Tool for SystemStatus {
 }
 
 fn report(workspace: &Path, database: &Path, ctx: &ToolContext) -> String {
-    report_with(workspace, database, probe_gpu(), ctx)
+    report_with(workspace, database, probe_gpu(&ctx.sandbox, workspace), ctx)
 }
 
 fn report_with(
@@ -100,12 +100,18 @@ fn gpu_section(gpus: Option<Vec<String>>) -> String {
 /// `name, utilization.gpu, memory.used, memory.total` per card, straight from `nvidia-smi`.
 /// `None` covers every way the probe can decline to answer: absent binary, non-zero exit, or a
 /// timeout.
-fn probe_gpu() -> Option<Vec<String>> {
+fn probe_gpu(sandbox: &crate::sandbox::Sandbox, workspace_root: &Path) -> Option<Vec<String>> {
     let mut command = std::process::Command::new("nvidia-smi");
     command.args([
         "--query-gpu=name,utilization.gpu,memory.used,memory.total",
         "--format=csv,noheader",
     ]);
+    if sandbox
+        .wrap_command_enforced(&mut command, workspace_root)
+        .is_err()
+    {
+        return None;
+    }
     match crate::verification::wait_with_timeout(&mut command, GPU_TIMEOUT, None) {
         Ok(crate::verification::WaitOutcome::Finished(output)) if output.status.success() => Some(
             String::from_utf8_lossy(&output.stdout)

@@ -72,6 +72,11 @@ fn shadow_git_dir(project: &Path) -> PathBuf {
 }
 
 fn git(workspace: &Path, git_dir: &Path, args: &[&str]) -> Result<Output> {
+    crate::sandbox::Sandbox::disabled(
+        "checkpoint git plumbing has no sandbox context; internal host read",
+    )
+    .require_enforced()
+    .map_err(|e| RuntimeError::Io(e.to_string()))?;
     let mut cmd = Command::new("git");
     cmd.arg("-c")
         .arg("core.hooksPath=/dev/null")
@@ -138,6 +143,11 @@ fn ensure_repo(workspace: &Path, git_dir: &Path) -> Result<()> {
     if let Some(parent) = git_dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    crate::sandbox::Sandbox::disabled(
+        "checkpoint git plumbing has no sandbox context; internal host read",
+    )
+    .require_enforced()
+    .map_err(|e| RuntimeError::Io(e.to_string()))?;
     let output = Command::new("git")
         .args(["init", "--bare", "-q"])
         .arg(git_dir)

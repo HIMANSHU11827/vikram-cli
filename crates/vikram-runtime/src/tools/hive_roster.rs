@@ -841,7 +841,11 @@ impl Tool for Diagnostics {
         cmd.args(&args).current_dir(&ctx.workspace_root);
         // Wrap before stdio is configured: the wrapper rebuilds the command and only carries
         // program, argv and working directory across.
-        ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+        ctx.sandbox
+            .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+            .map_err(|e| {
+                VikramError::ToolInput(format!("diagnostics.collect refused by sandbox: {e}"))
+            })?;
 
         // `wait_with_timeout` drains the pipes from the first moment the child exists: a
         // `cargo check` that writes more than a pipe buffer blocks on its next write, and a

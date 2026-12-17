@@ -132,7 +132,15 @@ fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
     // Wrap before touching the environment: `env_clear`/`env` must land on the final command
     // (the sandbox wrapper), or under Seatbelt the child would inherit the runtime's whole
     // environment — provider keys included — instead of the allowlist below.
-    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+    if let Err(err) = ctx
+        .sandbox
+        .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+    {
+        return ToolOutput {
+            content: format!("git refused by sandbox: {err}"),
+            ok: false,
+        };
+    }
     match git_env(argv) {
         Some(allowlist) => {
             cmd.env_clear();

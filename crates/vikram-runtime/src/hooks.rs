@@ -878,6 +878,11 @@ pub(crate) fn plugin_command(
     entry: &str,
     inherit_env: bool,
 ) -> Result<Command, String> {
+    crate::sandbox::Sandbox::disabled(
+        "plugin hook command has no sandbox context; external plugin process",
+    )
+    .require_enforced()
+    .map_err(|e| format!("plugin `{plugin}`: {e}"))?;
     let path = entry_path(dir, entry.trim()).map_err(|e| format!("plugin `{plugin}`: {e}"))?;
     let extension = path
         .extension()

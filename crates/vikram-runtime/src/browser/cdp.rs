@@ -1512,6 +1512,9 @@ fn profile_dir() -> Result<PathBuf, String> {
 
 /// Spawn headless Chromium with the debugger on port 0 (the OS picks a free one).
 fn spawn(bin: &Path, profile: &Path) -> Result<Child, String> {
+    vikram_sandbox::session_sockets_needed(
+        "browser cdp needs host display and dbus session sockets",
+    );
     let log = std::fs::File::create(profile.join(STDERR_FILE)).map_err(|e| {
         format!(
             "cannot write `{}`: {e}",
@@ -2526,6 +2529,9 @@ const LIGHTHOUSE_TIMEOUT: Duration = Duration::from_secs(180);
 fn run_lighthouse(url: &str, categories: Option<&str>) -> Result<String, String> {
     use std::process::{Command, Stdio};
 
+    vikram_sandbox::session_sockets_needed(
+        "lighthouse audit needs host display and dbus session sockets",
+    );
     validate_url(url)?;
     let output_path = std::env::temp_dir().join(format!(
         "vikram-lighthouse-{}-{}.json",

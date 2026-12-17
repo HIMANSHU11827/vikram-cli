@@ -256,19 +256,27 @@ fn check_expectations(
 /// against the changed files' current content. Paths in `files` are
 /// repository-root relative; `declared` entries are matched against both that
 /// form and the workspace-relative form.
-fn collect_changes(workspace_root: &Path, declared: &[String], expect: &[String]) -> ChangeReport {
+fn collect_changes(
+    workspace_root: &Path,
+    declared: &[String],
+    expect: &[String],
+    sandbox: &Sandbox,
+) -> ChangeReport {
     let (patterns, bound_note) = bound_expectations(expect);
-    let inside = Command::new("git")
-        .arg("-C")
-        .arg(workspace_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output();
+    let run_git = |args: &[&str]| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(workspace_root).args(args);
+        sandbox
+            .wrap_command_enforced(&mut cmd, workspace_root)
+            .map_err(|e| format!("git evidence refused by sandbox: {e}"))?;
+        cmd.output().map_err(|e| e.to_string())
+    };
+    let inside = run_git(&["rev-parse", "--is-inside-work-tree"]);
     let available = inside.as_ref().map(|o| o.status.success()).unwrap_or(false);
     if !available {
-        let note = if inside.is_err() {
-            "git is not available; change evidence unavailable".to_owned()
-        } else {
-            "workspace is not a git repository; change evidence unavailable".to_owned()
+        let note = match inside {
+            Err(err) => err,
+            Ok(_) => "workspace is not a git repository; change evidence unavailable".to_owned(),
         };
         let mut report = ChangeReport {
             note: Some(note),
@@ -299,19 +307,11 @@ fn collect_changes(workspace_root: &Path, declared: &[String], expect: &[String]
         return report;
     }
 
-    let prefix = Command::new("git")
-        .arg("-C")
-        .arg(workspace_root)
-        .args(["rev-parse", "--show-prefix"])
-        .output()
+    let prefix = run_git(&["rev-parse", "--show-prefix"])
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_default();
 
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(workspace_root)
-        .args(["status", "--porcelain"])
-        .output();
+    let status = run_git(&["status", "--porcelain"]);
     let (files, note) = match status {
         Err(_) => (
             Vec::new(),
@@ -546,8 +546,20 @@ fn run_step(
             timed_out: false,
         };
     }
-    let mut cmd = shell_cmd(&step.command);
-    sandbox.wrap_command(&mut cmd, workspace_root);
+    let mut cmd = match shell_cmd(&step.command, sandbox, workspace_root) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return StepResult {
+                name: step.name.clone(),
+                command: step.command.clone(),
+                ok: false,
+                exit_code: None,
+                output: err,
+                duration_ms: 0,
+                timed_out: false,
+            };
+        }
+    };
     cmd.current_dir(workspace_root);
     let sandbox_note = sandbox.enforcement_notice();
 
@@ -599,7 +611,11 @@ fn run_step(
     }
 }
 
-pub(crate) fn shell_cmd(command: &str) -> Command {
+pub(crate) fn shell_cmd(
+    command: &str,
+    sandbox: &Sandbox,
+    workspace_root: &Path,
+) -> Result<Command, String> {
     #[cfg(windows)]
     {
         let comspec = std::env::var("COMSPEC")
@@ -609,7 +625,10 @@ pub(crate) fn shell_cmd(command: &str) -> Command {
             .unwrap_or_else(|| "cmd".to_owned());
         let mut c = Command::new(&comspec);
         c.args(["/C", command]);
-        c
+        sandbox
+            .wrap_command_enforced(&mut c, workspace_root)
+            .map_err(|e| format!("verification command refused by sandbox: {e}"))?;
+        Ok(c)
     }
     #[cfg(not(windows))]
     {
@@ -620,7 +639,10 @@ pub(crate) fn shell_cmd(command: &str) -> Command {
             .unwrap_or_else(|| "sh".to_owned());
         let mut c = Command::new(&shell);
         c.args(["-c", command]);
-        c
+        sandbox
+            .wrap_command_enforced(&mut c, workspace_root)
+            .map_err(|e| format!("verification command refused by sandbox: {e}"))?;
+        Ok(c)
     }
 }
 
@@ -940,6 +962,7 @@ pub fn verify_with_cancel(
         workspace_root,
         &expectations.expected_changes,
         &expectations.expect,
+        sandbox,
     );
     if expectations.strict {
         let changes = outcome.changes.clone();
@@ -1112,23 +1135,33 @@ fn verify_attempts(
 
 /// Isolate per-attempt work via `git worktree` when the workspace is a git repo; otherwise the
 /// caller's tree is used as-is (that limitation is reported, not hidden).
-pub fn isolate_attempts(workspace_root: &Path, base: &str) -> Result<Option<PathBuf>, VikramError> {
-    let ok = Command::new("git")
+pub fn isolate_attempts(
+    workspace_root: &Path,
+    base: &str,
+    sandbox: &Sandbox,
+) -> Result<Option<PathBuf>, VikramError> {
+    let mut probe = Command::new("git");
+    probe
         .arg("-C")
         .arg(workspace_root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .args(["rev-parse", "--is-inside-work-tree"]);
+    sandbox
+        .wrap_command_enforced(&mut probe, workspace_root)
+        .map_err(|e| VikramError::InvalidState(e.to_string()))?;
+    let ok = probe.output().map(|o| o.status.success()).unwrap_or(false);
     if !ok {
         return Ok(None);
     }
     let dir = std::env::temp_dir().join(format!("vikram-verify-{}-{}", std::process::id(), base));
-    let out = Command::new("git")
-        .arg("-C")
+    let mut add = Command::new("git");
+    add.arg("-C")
         .arg(workspace_root)
         .args(["worktree", "add", "--detach"])
-        .arg(&dir)
+        .arg(&dir);
+    sandbox
+        .wrap_command_enforced(&mut add, workspace_root)
+        .map_err(|e| VikramError::InvalidState(e.to_string()))?;
+    let out = add
         .output()
         .map_err(|e| VikramError::InvalidState(e.to_string()))?;
     if !out.status.success() {
@@ -1140,17 +1173,17 @@ pub fn isolate_attempts(workspace_root: &Path, base: &str) -> Result<Option<Path
     Ok(Some(dir))
 }
 
-pub fn remove_isolation(isolate_dir: &Path) {
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(isolate_dir)
-        .args([
-            "worktree",
-            "remove",
-            "--force",
-            isolate_dir.to_string_lossy().as_ref(),
-        ])
-        .output();
+pub fn remove_isolation(isolate_dir: &Path, sandbox: &Sandbox) {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(isolate_dir).args([
+        "worktree",
+        "remove",
+        "--force",
+        isolate_dir.to_string_lossy().as_ref(),
+    ]);
+    if sandbox.wrap_command_enforced(&mut cmd, isolate_dir).is_ok() {
+        let _ = cmd.output();
+    }
 }
 
 #[cfg(test)]
@@ -1304,7 +1337,12 @@ mod tests {
         });
         // The command would write the marker two seconds in; a live process means the cancel
         // only abandoned the wait, a dead one means the tree was actually killed.
-        let mut cmd = shell_cmd(&format!("sleep 2; touch {}", marker.display()));
+        let mut cmd = shell_cmd(
+            &format!("sleep 2; touch {}", marker.display()),
+            &Sandbox::disabled("test"),
+            &dir,
+        )
+        .unwrap();
         let started = Instant::now();
         let result = wait_with_timeout(&mut cmd, Duration::from_secs(60), Some(&token));
         killer.join().unwrap();
@@ -1322,7 +1360,8 @@ mod tests {
 
     #[test]
     fn a_command_emitting_more_than_the_pipe_buffer_completes() {
-        let mut cmd = shell_cmd("yes x | head -c 70000");
+        let dir = std::env::temp_dir();
+        let mut cmd = shell_cmd("yes x | head -c 70000", &Sandbox::disabled("test"), &dir).unwrap();
         let started = Instant::now();
         let result = wait_with_timeout(&mut cmd, Duration::from_secs(10), None);
         let Ok(WaitOutcome::Finished(output)) = result else {
@@ -1342,7 +1381,9 @@ mod tests {
 
     #[test]
     fn a_command_emitting_200k_completes() {
-        let mut cmd = shell_cmd("yes x | head -c 200000");
+        let dir = std::env::temp_dir();
+        let mut cmd =
+            shell_cmd("yes x | head -c 200000", &Sandbox::disabled("test"), &dir).unwrap();
         let result = wait_with_timeout(&mut cmd, Duration::from_secs(10), None);
         let Ok(WaitOutcome::Finished(output)) = result else {
             panic!("200000 bytes must complete, not deadlock the wait");
@@ -1356,7 +1397,9 @@ mod tests {
     /// exact-length assertions above pin.
     #[test]
     fn capture_past_the_cap_carries_an_elision_marker_after_the_intact_prefix() {
-        let mut cmd = shell_cmd("yes x | head -c 5000000");
+        let dir = std::env::temp_dir();
+        let mut cmd =
+            shell_cmd("yes x | head -c 5000000", &Sandbox::disabled("test"), &dir).unwrap();
         let result = wait_with_timeout(&mut cmd, Duration::from_secs(10), None);
         let Ok(WaitOutcome::Finished(output)) = result else {
             panic!("5MB must complete, not deadlock the wait");
@@ -1398,7 +1441,13 @@ mod tests {
     /// never wrote.
     #[test]
     fn capture_past_the_cap_marks_the_stream_that_overflowed() {
-        let mut cmd = shell_cmd("yes y | head -c 5000000 >&2");
+        let dir = std::env::temp_dir();
+        let mut cmd = shell_cmd(
+            "yes y | head -c 5000000 >&2",
+            &Sandbox::disabled("test"),
+            &dir,
+        )
+        .unwrap();
         let result = wait_with_timeout(&mut cmd, Duration::from_secs(10), None);
         let Ok(WaitOutcome::Finished(output)) = result else {
             panic!("5MB on stderr must complete, not deadlock the wait");
@@ -1421,7 +1470,8 @@ mod tests {
 
     #[test]
     fn a_genuinely_hung_command_times_out_with_its_partial_output() {
-        let mut cmd = shell_cmd("echo started; sleep 5");
+        let dir = std::env::temp_dir();
+        let mut cmd = shell_cmd("echo started; sleep 5", &Sandbox::disabled("test"), &dir).unwrap();
         let started = Instant::now();
         let result = wait_with_timeout(&mut cmd, Duration::from_millis(250), None);
         let Ok(WaitOutcome::TimedOut(partial)) = result else {
@@ -1470,7 +1520,7 @@ mod tests {
         };
         std::fs::write(dir.join("a.txt"), "two").unwrap();
         std::fs::write(dir.join("b.txt"), "new").unwrap();
-        let report = collect_changes(&dir, &[], &[]);
+        let report = collect_changes(&dir, &[], &[], &Sandbox::disabled("test"));
         assert!(report.files.contains(&"a.txt".to_owned()), "{report:?}");
         assert!(report.files.contains(&"b.txt".to_owned()), "{report:?}");
         assert!(report.note.is_none(), "{report:?}");
@@ -1480,7 +1530,12 @@ mod tests {
     #[test]
     fn a_non_git_workspace_reports_the_limitation_not_a_crash() {
         let dir = workspace_with("changes-no-git", "");
-        let report = collect_changes(&dir, &["anything.rs".to_owned()], &["x".to_owned()]);
+        let report = collect_changes(
+            &dir,
+            &["anything.rs".to_owned()],
+            &["x".to_owned()],
+            &Sandbox::disabled("test"),
+        );
         assert!(report.files.is_empty(), "{report:?}");
         assert!(
             report
@@ -1559,6 +1614,7 @@ mod tests {
                 "POLL_MARKER".to_owned(),
                 "ABSENT_SYMBOL".to_owned(),
             ],
+            &Sandbox::disabled("test"),
         );
         assert_eq!(report.expectations.len(), 3, "{report:?}");
         let found = &report.expectations[0];
@@ -1573,7 +1629,12 @@ mod tests {
             "missing expectation must warn: {report:?}"
         );
         // Matching is case-sensitive: a differently-cased pattern is absent.
-        let report = collect_changes(&dir, &[], &["poll_marker".to_owned()]);
+        let report = collect_changes(
+            &dir,
+            &[],
+            &["poll_marker".to_owned()],
+            &Sandbox::disabled("test"),
+        );
         assert!(!report.expectations[0].found, "{report:?}");
     }
 
@@ -1587,7 +1648,12 @@ mod tests {
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-qm", "needle"]);
         std::fs::write(dir.join("other.txt"), "no needle here").unwrap();
-        let report = collect_changes(&dir, &[], &["NEEDLE".to_owned()]);
+        let report = collect_changes(
+            &dir,
+            &[],
+            &["NEEDLE".to_owned()],
+            &Sandbox::disabled("test"),
+        );
         assert!(!report.expectations[0].found, "{report:?}");
         assert!(
             report.expectations[0].found_in.is_empty(),
@@ -1599,7 +1665,12 @@ mod tests {
     fn expect_on_a_non_git_workspace_is_unchecked_not_missing() {
         let dir = workspace_with("expect-no-git", "");
         std::fs::write(dir.join("a.txt"), "handle_poll\n").unwrap();
-        let report = collect_changes(&dir, &[], &["handle_poll".to_owned()]);
+        let report = collect_changes(
+            &dir,
+            &[],
+            &["handle_poll".to_owned()],
+            &Sandbox::disabled("test"),
+        );
         assert_eq!(report.expectations.len(), 1, "{report:?}");
         assert!(!report.expectations[0].checked, "{report:?}");
         assert!(!report.expectations[0].found, "{report:?}");

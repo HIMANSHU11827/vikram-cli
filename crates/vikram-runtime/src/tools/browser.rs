@@ -1571,19 +1571,21 @@ impl Tool for CodeReview {
         let mut stat_args = base_args.clone();
         stat_args.push("--stat".to_string());
 
-        let run_git = |gargs: &[String]| -> Result<std::process::Output, std::io::Error> {
+        let run_git = |gargs: &[String]| -> Result<std::process::Output, String> {
             // `git diff` can run repository-configured diff drivers; the sandbox contains them.
             let mut cmd = std::process::Command::new("git");
             cmd.args(gargs).current_dir(&ctx.workspace_root);
-            ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
-            cmd.output()
+            ctx.sandbox
+                .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+                .map_err(|e| format!("git diff refused by sandbox: {e}"))?;
+            cmd.output().map_err(|e| format!("failed to run git: {e}"))
         };
 
         let stat_out = match run_git(&stat_args) {
             Ok(o) => o,
             Err(e) => {
                 return Ok(ToolOutput {
-                    content: format!("failed to run git: {e}"),
+                    content: e,
                     ok: false,
                 });
             }
@@ -1592,7 +1594,7 @@ impl Tool for CodeReview {
             Ok(o) => o,
             Err(e) => {
                 return Ok(ToolOutput {
-                    content: format!("failed to run git: {e}"),
+                    content: e,
                     ok: false,
                 });
             }

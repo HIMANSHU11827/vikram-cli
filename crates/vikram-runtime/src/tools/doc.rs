@@ -197,7 +197,9 @@ fn run_helper(
 ) -> Result<String, String> {
     let mut command = Command::new(program);
     command.args(args);
-    ctx.sandbox.wrap_command(&mut command, &ctx.workspace_root);
+    ctx.sandbox
+        .wrap_command_enforced(&mut command, &ctx.workspace_root)
+        .map_err(|e| format!("`{program}` refused by sandbox: {e}"))?;
     match crate::verification::wait_with_timeout(&mut command, HELPER_TIMEOUT, ctx.cancel.as_ref())
     {
         Ok(crate::verification::WaitOutcome::Finished(output)) => {

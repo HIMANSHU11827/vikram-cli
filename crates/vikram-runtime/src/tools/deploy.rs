@@ -303,8 +303,18 @@ fn run_step(command: &str, cwd: &Path, ctx: &ToolContext) -> StepOutcome {
     let (program, args) = shell_invocation(command);
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args);
+    if let Err(err) = ctx
+        .sandbox
+        .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+    {
+        return StepOutcome {
+            body: carried(format!("deploy step refused by sandbox: {err}"), ctx),
+            ok: false,
+            exit_code: -1,
+            timed_out: false,
+        };
+    }
     cmd.current_dir(cwd);
-    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
     match crate::verification::wait_with_timeout(&mut cmd, STEP_TIMEOUT, ctx.cancel.as_ref()) {
         Ok(crate::verification::WaitOutcome::Finished(output)) => StepOutcome {
             body: step_body(&output, false, ctx),

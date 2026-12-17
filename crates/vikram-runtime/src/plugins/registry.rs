@@ -229,6 +229,11 @@ impl PluginRegistry {
         let manifest = PluginManifest::from_dir(&plugin.path)
             .map_err(|e| format!("cannot read the manifest of plugin `{plugin_name}`: {e}"))?;
         ensure_execution_permitted(plugin_name, &manifest)?;
+        crate::sandbox::Sandbox::disabled(
+            "plugin execute has no sandbox context; external plugin process",
+        )
+        .require_enforced()
+        .map_err(|e| format!("plugin `{plugin_name}`: {e}"))?;
         let entry = plugin
             .entry
             .clone()

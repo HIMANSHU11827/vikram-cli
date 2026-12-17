@@ -205,16 +205,22 @@ fn stage_stdin(text: &str) -> Result<(std::fs::File, std::path::PathBuf), String
     Ok((file, path))
 }
 
-fn shell_command(call: &ShellCall, ctx: &ToolContext) -> std::process::Command {
+fn shell_command(call: &ShellCall, ctx: &ToolContext) -> Result<std::process::Command, ToolOutput> {
     let (program, args) = shell_invocation(&call.command);
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args);
-    sandbox_for(call, ctx).wrap_command(&mut cmd, &ctx.workspace_root);
+    let sandbox = sandbox_for(call, ctx);
+    sandbox
+        .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+        .map_err(|e| ToolOutput {
+            content: format!("shell.run refused by sandbox: {e}"),
+            ok: false,
+        })?;
     cmd.current_dir(call.cwd.as_deref().unwrap_or(&ctx.workspace_root));
     for (key, value) in &call.env {
         cmd.env(key, value);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// The policy verdict on a declared check, as a failed output when it must not run.
@@ -329,8 +335,11 @@ fn run_shell_command(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
     if call.background {
         return spawn_in_background(call, ctx).output;
     }
-    let mut cmd = shell_command(call, ctx);
-    let sandbox_note = ctx.sandbox.enforcement_notice();
+    let mut cmd = match shell_command(call, ctx) {
+        Ok(cmd) => cmd,
+        Err(out) => return out,
+    };
+    let sandbox_note = sandbox_for(call, ctx).enforcement_notice();
     let mut staged: Option<std::path::PathBuf> = None;
     match &call.stdin {
         Some(text) => match stage_stdin(text) {
@@ -460,8 +469,11 @@ pub(crate) fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> Backgr
     // The header makes the log self-describing: found in the store an hour later it still names the
     // command that wrote it.
     let _ = writeln!(file, "[background] {}", call.command);
-    let mut cmd = shell_command(call, ctx);
-    let sandbox_note = ctx.sandbox.enforcement_notice();
+    let mut cmd = match shell_command(call, ctx) {
+        Ok(cmd) => cmd,
+        Err(out) => return BackgroundSpawn::failed(out.content),
+    };
+    let sandbox_note = sandbox_for(call, ctx).enforcement_notice();
     match file.try_clone() {
         Ok(stdout) => cmd.stdout(std::process::Stdio::from(stdout)),
         Err(e) => {

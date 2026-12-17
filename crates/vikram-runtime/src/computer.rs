@@ -330,6 +330,9 @@ fn run_raw(
     timeout: Duration,
     input: Option<&[u8]>,
 ) -> Result<Output, String> {
+    vikram_sandbox::session_sockets_needed(
+        "desktop automation needs host x11 or wayland session sockets",
+    );
     let mut command = Command::new(program);
     command
         .args(args)

@@ -269,6 +269,13 @@ fn platform_line() -> String {
 /// half — the dirty counts — which the caller sends after the transcript. No repository, or no
 /// `git` on the machine, reads as "not a git repository" rather than as a silent omission.
 fn git_facts(dir: &Path) -> (String, Option<String>) {
+    if let Err(_e) = crate::sandbox::Sandbox::disabled(
+        "context git probe has no sandbox context; internal host read",
+    )
+    .require_enforced()
+    {
+        return ("not a git repository".to_owned(), None);
+    }
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -329,6 +336,14 @@ fn git_summary(porcelain: &str) -> Option<(String, String)> {
 }
 
 fn branch_name(dir: &Path) -> Option<String> {
+    if crate::sandbox::Sandbox::disabled(
+        "context git probe has no sandbox context; internal host read",
+    )
+    .require_enforced()
+    .is_err()
+    {
+        return None;
+    }
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)

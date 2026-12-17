@@ -139,7 +139,9 @@ pub fn open_sandboxed(
     // to the CommandBuilder below.
     // Reuse the sandbox wrapper on a throwaway Command to learn the wrapper argv.
     let mut probe = std::process::Command::new(&inner_shell);
-    sandbox.wrap_command(&mut probe, workspace_root);
+    sandbox
+        .wrap_command_enforced(&mut probe, workspace_root)
+        .map_err(|err| format!("PTY sandbox unavailable: {err}"))?;
     let program = probe.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = probe
         .get_args()

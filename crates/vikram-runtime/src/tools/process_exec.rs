@@ -100,7 +100,12 @@ fn launch(call: ShellCall, ctx: &ToolContext) -> (Option<u32>, ToolOutput) {
 }
 
 #[cfg(unix)]
-fn signal_pid(pid: u32, sig: i32) -> Result<(), String> {
+fn signal_pid(
+    pid: u32,
+    sig: i32,
+    _sandbox: &crate::sandbox::Sandbox,
+    _workspace_root: &std::path::Path,
+) -> Result<(), String> {
     // SAFETY: `kill` is a plain syscall wrapper; pid and sig are validated by the caller.
     if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 {
         Ok(())
@@ -119,31 +124,43 @@ fn pid_alive(pid: u32) -> bool {
 /// SIGTERM, then SIGKILL if the process has not left after a short grace period — the same
 /// escalation `process.restart` needs before it can start a replacement.
 #[cfg(unix)]
-fn terminate_pid(pid: u32) -> Result<String, String> {
-    signal_pid(pid, libc::SIGTERM)?;
+fn terminate_pid(
+    pid: u32,
+    sandbox: &crate::sandbox::Sandbox,
+    workspace_root: &std::path::Path,
+) -> Result<String, String> {
+    signal_pid(pid, libc::SIGTERM, sandbox, workspace_root)?;
     for _ in 0..40 {
         if !pid_alive(pid) {
             return Ok(format!("sent SIGTERM to pid {pid}; it exited"));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    signal_pid(pid, libc::SIGKILL)?;
+    signal_pid(pid, libc::SIGKILL, sandbox, workspace_root)?;
     Ok(format!("pid {pid} ignored SIGTERM; sent SIGKILL"))
 }
 
 #[cfg(windows)]
-fn terminate_pid(pid: u32) -> Result<String, String> {
-    let termed = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string()])
-        .output()
-        .map_err(|e| e.to_string())?;
+fn terminate_pid(
+    pid: u32,
+    sandbox: &crate::sandbox::Sandbox,
+    workspace_root: &std::path::Path,
+) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string()]);
+    sandbox
+        .wrap_command_enforced(&mut cmd, workspace_root)
+        .map_err(|e| format!("taskkill refused by sandbox: {e}"))?;
+    let termed = cmd.output().map_err(|e| e.to_string())?;
     if termed.status.success() {
         return Ok(format!("taskkill /PID {pid}"));
     }
-    let killed = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/F"]);
+    sandbox
+        .wrap_command_enforced(&mut cmd, workspace_root)
+        .map_err(|e| format!("taskkill refused by sandbox: {e}"))?;
+    let killed = cmd.output().map_err(|e| e.to_string())?;
     if killed.status.success() {
         Ok(format!("taskkill /PID {pid} /F"))
     } else {
@@ -289,7 +306,7 @@ impl Tool for ProcessRestart {
                 }
             },
         };
-        let stopped = match terminate_pid(pid) {
+        let stopped = match terminate_pid(pid, &ctx.sandbox, &ctx.workspace_root) {
             Ok(note) => note,
             Err(error) => {
                 return Ok(ToolOutput {
@@ -430,8 +447,8 @@ impl Tool for ProcessSignal {
             }
         }
         #[cfg(unix)]
-        let result =
-            signal_pid(pid, sig).map(|()| format!("sent {} to pid {pid}", signal.as_str()));
+        let result = signal_pid(pid, sig, &ctx.sandbox, &ctx.workspace_root)
+            .map(|()| format!("sent {} to pid {pid}", signal.as_str()));
         #[cfg(windows)]
         let result = {
             let mut cmd = std::process::Command::new("taskkill");
@@ -439,23 +456,27 @@ impl Tool for ProcessSignal {
             if matches!(signal, Signal::Kill) {
                 cmd.arg("/F");
             }
-            cmd.output().map_err(|e| e.to_string()).and_then(|output| {
-                if output.status.success() {
-                    Ok(format!(
-                        "taskkill /PID {pid}{}",
-                        if matches!(signal, Signal::Kill) {
-                            " /F"
-                        } else {
-                            ""
-                        }
-                    ))
-                } else {
-                    Err(format!(
-                        "taskkill failed for pid {pid}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ))
-                }
-            })
+            ctx.sandbox
+                .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+                .map_err(|e| format!("taskkill refused by sandbox: {e}"))
+                .and_then(|()| cmd.output().map_err(|e| e.to_string()))
+                .and_then(|output| {
+                    if output.status.success() {
+                        Ok(format!(
+                            "taskkill /PID {pid}{}",
+                            if matches!(signal, Signal::Kill) {
+                                " /F"
+                            } else {
+                                ""
+                            }
+                        ))
+                    } else {
+                        Err(format!(
+                            "taskkill failed for pid {pid}: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ))
+                    }
+                })
         };
         Ok(match result {
             Ok(note) => ToolOutput {

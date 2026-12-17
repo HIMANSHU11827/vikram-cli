@@ -200,6 +200,9 @@ fn require(program: &str, hint: &str, path: Option<&OsStr>) -> Result<PathBuf, S
 fn resolve_video(yt_dlp: &Path, query: &str, ctx: &ToolContext) -> Result<String, String> {
     let mut cmd = Command::new(yt_dlp);
     cmd.args(yt_dlp_argv(query));
+    ctx.sandbox
+        .wrap_command_enforced(&mut cmd, &ctx.workspace_root)
+        .map_err(|e| format!("`yt-dlp` refused by sandbox: {e}"))?;
     let output = match crate::verification::wait_with_timeout(
         &mut cmd,
         RESOLVE_TIMEOUT,
@@ -260,6 +263,8 @@ fn log_tail(path: &Path) -> String {
 /// Spawn the player detached in its own process group, with every stream attached to the log and
 /// never to the agent's terminal. The output is kept so a player that died has a reason to quote.
 fn spawn_player(mpv: &Path, url: &str, ctx: &ToolContext) -> Result<(Child, PathBuf), String> {
+    // mpv renders audio/video on the host session; sandbox profiles cannot bind display/audio sockets.
+    vikram_sandbox::session_sockets_needed("mpv needs the host display and audio session");
     let log = media_log()?;
     let log_path = crate::config::vikram_home().join("media.log");
     let stderr = log
@@ -367,6 +372,8 @@ fn open_search(query: &str, path: Option<&OsStr>) -> Result<String, String> {
     let url = search_url(query);
     let opener = locate("xdg-open", path)
         .ok_or_else(|| format!("`xdg-open` is not installed either; the search page is {url}"))?;
+    // Opening a browser is an operator UI action, not agent code execution.
+    vikram_sandbox::host_ui("opening a browser search page is an operator UI action");
     Command::new(opener)
         .arg(&url)
         .stdin(Stdio::null())

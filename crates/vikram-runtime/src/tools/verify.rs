@@ -623,8 +623,19 @@ macro_rules! cmd_check_tool {
                     .unwrap_or(120_000)
                     .clamp(1_000, 300_000);
 
-                let mut cmd = crate::verification::shell_cmd(&command);
-                ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+                let mut cmd = match crate::verification::shell_cmd(
+                    &command,
+                    &ctx.sandbox,
+                    &ctx.workspace_root,
+                ) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        return Ok(ToolOutput {
+                            content: err,
+                            ok: false,
+                        });
+                    }
+                };
                 cmd.current_dir(&ctx.workspace_root);
                 let sandbox_note = ctx.sandbox.enforcement_notice();
 

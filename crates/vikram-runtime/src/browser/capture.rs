@@ -139,6 +139,9 @@ pub(crate) fn browser_args(extra: &[&str], url: &str) -> Vec<String> {
 
 /// Spawn the browser, wait for it under `timeout_ms`, and collect both pipes.
 fn run(bin: &Path, args: &[String], timeout_ms: u64) -> Result<Capture, String> {
+    vikram_sandbox::session_sockets_needed(
+        "browser capture needs host display and dbus session sockets",
+    );
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())

@@ -28,7 +28,13 @@ use std::path::{Path, PathBuf};
 use proc_macro2::LineColumn;
 use syn::spanned::Spanned;
 
-const SCANNED_CRATES: &[&str] = &["vikram-tools", "vikram-mcp", "vikram-hive", "vikram-os"];
+const SCANNED_CRATES: &[&str] = &[
+    "vikram-tools",
+    "vikram-mcp",
+    "vikram-hive",
+    "vikram-os",
+    "vikram-runtime",
+];
 
 /// Markers proving a body passed the gate. Keep in sync with `vikram-sandbox`.
 const GATE_MARKERS: &[&str] = &["wrap_command_enforced(", "require_enforced("];
