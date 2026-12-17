@@ -189,6 +189,10 @@ enum DbCommand {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<SessionSummary>, KernelError>>,
     },
+    DeleteSession {
+        session_id: String,
+        reply: oneshot::Sender<Result<(), KernelError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -561,6 +565,12 @@ impl KernelStore {
 
     pub async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, KernelError> {
         self.call(|reply| DbCommand::ListSessions { limit, reply })
+            .await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::DeleteSession { session_id, reply })
             .await
     }
 
@@ -1425,6 +1435,64 @@ fn handle_command(
             let _ = reply.send(res);
         }
 
+        DbCommand::DeleteSession { session_id, reply } => {
+            let res = (|| -> Result<(), KernelError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+                let mut awakeable_stmt =
+                    tx.prepare("SELECT id FROM awakeables WHERE session_id = ?1")?;
+                let awakeable_ids = awakeable_stmt
+                    .query_map(params![session_id], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(awakeable_stmt);
+
+                let mut deleted: usize = 0;
+                deleted += tx.execute(
+                    "DELETE FROM journal_events WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM effect_log WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM inbox_items WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM awakeables WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM lcm_nodes WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM tool_receipts WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM session_state WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+
+                if deleted == 0 {
+                    return Err(KernelError::NotFound(format!(
+                        "session `{session_id}` not found"
+                    )));
+                }
+
+                tx.commit()?;
+
+                for id in awakeable_ids {
+                    waiters.remove(&id);
+                }
+
+                Ok(())
+            })();
+            let _ = reply.send(res);
+        }
+
         DbCommand::Shutdown { .. } => {}
     }
 }
@@ -1935,6 +2003,164 @@ mod tests {
         assert_eq!(list[0].preview, "Cargo workspace summary");
         assert_eq!(list[1].session_id, "ses-old");
         assert_eq!(list[1].event_count, 1);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_session_cascades_session_scoped_rows_and_reports_not_found() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        // Populate session to delete across all session-scoped tables.
+        store
+            .append_event(
+                "ses-del",
+                0,
+                1_000,
+                &EventMsg::TextDelta {
+                    text: "delete me".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_effect("ses-del", 1, "hash-del", r#"{"ok":true}"#, 1_001)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("in-del", "ses-del", DeliveryMode::Queue, "queued", 1_002)
+            .await
+            .unwrap();
+        let awakeable_id = store
+            .create_awakeable("ses-del", "needs-approval", 1_003)
+            .await
+            .unwrap();
+        store
+            .put_lcm_node(LcmNodeRecord {
+                node_id: "lcm-del".into(),
+                session_id: "ses-del".into(),
+                depth: 0,
+                summary: "summary".into(),
+                child_ids: vec![],
+                raw_artifact_uri: "cas://deadbeef".into(),
+                token_estimate: 1,
+                created_ms: 1_004,
+            })
+            .await
+            .unwrap();
+        let receipt = ToolReceipt::compute("lease-del", "fs.read", b"in", b"out", 1_005, true);
+        store
+            .record_tool_receipt("ses-del", &receipt)
+            .await
+            .unwrap();
+        store
+            .save_session_state("ses-del", 7, r#"[{"role":"user","text":"hi"}]"#, 1_006)
+            .await
+            .unwrap();
+
+        // Populate a different session that must survive.
+        store
+            .append_event(
+                "ses-keep",
+                0,
+                2_000,
+                &EventMsg::TextDelta {
+                    text: "keep me".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_effect("ses-keep", 1, "hash-keep", r#"{"ok":true}"#, 2_001)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("in-keep", "ses-keep", DeliveryMode::Queue, "queued", 2_002)
+            .await
+            .unwrap();
+        let keep_awakeable = store
+            .create_awakeable("ses-keep", "keep", 2_003)
+            .await
+            .unwrap();
+        store
+            .put_lcm_node(LcmNodeRecord {
+                node_id: "lcm-keep".into(),
+                session_id: "ses-keep".into(),
+                depth: 0,
+                summary: "keep".into(),
+                child_ids: vec![],
+                raw_artifact_uri: "cas://cafebabe".into(),
+                token_estimate: 2,
+                created_ms: 2_004,
+            })
+            .await
+            .unwrap();
+        let keep_receipt =
+            ToolReceipt::compute("lease-keep", "fs.read", b"kin", b"kout", 2_005, true);
+        store
+            .record_tool_receipt("ses-keep", &keep_receipt)
+            .await
+            .unwrap();
+        store
+            .save_session_state("ses-keep", 3, r#"[{"role":"user","text":"keep"}]"#, 2_006)
+            .await
+            .unwrap();
+
+        store.delete_session("ses-del").await.unwrap();
+
+        assert!(store.list_events("ses-del", 0).await.unwrap().is_empty());
+        assert_eq!(
+            store.lookup_effect("ses-del", 1, "hash-del").await.unwrap(),
+            None
+        );
+        assert!(store.drain_inbox("ses-del", None).await.unwrap().is_empty());
+        assert_eq!(store.get_awakeable(&awakeable_id).await.unwrap(), None);
+        assert!(store.list_lcm_nodes("ses-del").await.unwrap().is_empty());
+        assert!(
+            store
+                .list_tool_receipts("ses-del")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.load_session_state("ses-del").await.unwrap(), None);
+        assert!(
+            store
+                .list_sessions(10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.session_id != "ses-del")
+        );
+
+        // Other session remains intact.
+        assert_eq!(store.list_events("ses-keep", 0).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .lookup_effect("ses-keep", 1, "hash-keep")
+                .await
+                .unwrap(),
+            Some(r#"{"ok":true}"#.to_owned())
+        );
+        let keep_inbox = store.drain_inbox("ses-keep", None).await.unwrap();
+        assert_eq!(keep_inbox.len(), 1);
+        assert_eq!(keep_inbox[0].id, "in-keep");
+        assert!(
+            store
+                .get_awakeable(&keep_awakeable)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.list_lcm_nodes("ses-keep").await.unwrap().len(), 1);
+        assert_eq!(store.list_tool_receipts("ses-keep").await.unwrap().len(), 1);
+        assert_eq!(
+            store.load_session_state("ses-keep").await.unwrap(),
+            Some((3, r#"[{"role":"user","text":"keep"}]"#.to_owned()))
+        );
+
+        let err = store.delete_session("ses-del").await.unwrap_err();
+        assert!(matches!(err, KernelError::NotFound(_)));
 
         store.shutdown().await.unwrap();
     }
