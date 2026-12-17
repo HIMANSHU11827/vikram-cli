@@ -7,9 +7,10 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
@@ -26,7 +27,10 @@ use vikram_kernel::{
     ApprovalDecision, BlackboardTuple, DeliveryMode, EventMsg, ImageAttachment, KernelStore, Op,
     Submission, TokenUsage, TurnOutcome, now_ms,
 };
-use vikram_loop::{TurnPolicyConfig, VerifyRunner};
+use vikram_loop::{
+    HookDecision, LoopError, LoopHook, TurnPolicyConfig, TurnPolicyState, VerifyRunner,
+    policy::VerificationProvenance, turn::SafetyTelemetry,
+};
 use vikram_memory::MemoryFabric;
 use vikram_providers::catalog::{
     CustomProvider, add_custom_provider, effective_providers, fetch_provider_models, find_provider,
@@ -949,13 +953,97 @@ pub struct RunOptions<'a> {
     pub verify_runner: Option<Arc<dyn VerifyRunner>>,
 }
 
+#[derive(Clone)]
+struct RunTelemetryCollector {
+    state: Arc<StdMutex<RunTelemetryState>>,
+}
+
+struct RunTelemetryState {
+    safety: SafetyTelemetry,
+    verification_provenance: Option<VerificationProvenance>,
+}
+
+impl RunTelemetryCollector {
+    fn new(policy: &TurnPolicyConfig) -> Self {
+        let state = TurnPolicyState::from_config(policy);
+        Self {
+            state: Arc::new(StdMutex::new(RunTelemetryState {
+                safety: SafetyTelemetry::from_policy(&state),
+                verification_provenance: None,
+            })),
+        }
+    }
+
+    fn capture(&self, policy: &TurnPolicyState) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.safety = SafetyTelemetry::from_policy(policy);
+        state.verification_provenance = policy.verification_provenance.clone();
+    }
+
+    fn record_veto(&self, reason: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.safety.veto_reasons.push(reason.to_owned());
+    }
+
+    fn safety(&self) -> SafetyTelemetry {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .safety
+            .clone()
+    }
+
+    fn verification_provenance(&self) -> Option<VerificationProvenance> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .verification_provenance
+            .clone()
+    }
+}
+
+impl Default for RunTelemetryCollector {
+    fn default() -> Self {
+        Self::new(&TurnPolicyConfig::default())
+    }
+}
+
+#[async_trait]
+impl LoopHook for RunTelemetryCollector {
+    async fn on_stop(
+        &self,
+        _session_id: &str,
+        _assistant_text: &str,
+        state: &TurnPolicyState,
+    ) -> std::result::Result<HookDecision, LoopError> {
+        self.capture(state);
+        Ok(HookDecision::Continue)
+    }
+}
+
 /// Final result of one `vikram-os run` invocation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RunReport {
     pub session_id: String,
     pub outcome: Option<TurnOutcome>,
     pub text: String,
     pub usage: TokenUsage,
+    pub safety: SafetyTelemetry,
+    pub verification_provenance: Option<VerificationProvenance>,
+}
+
+impl Default for RunReport {
+    fn default() -> Self {
+        let policy = TurnPolicyState::from_config(&TurnPolicyConfig::default());
+        Self {
+            session_id: String::new(),
+            outcome: None,
+            text: String::new(),
+            usage: TokenUsage::default(),
+            safety: SafetyTelemetry::from_policy(&policy),
+            verification_provenance: None,
+        }
+    }
 }
 
 impl RunReport {
@@ -978,7 +1066,18 @@ impl RunReport {
             "outcome": outcome,
             "text": self.text,
             "usage": self.usage,
+            "safety": self.safety.to_json(),
+            "verification_provenance": &self.verification_provenance,
         })
+    }
+
+    fn apply_telemetry(
+        &mut self,
+        safety: SafetyTelemetry,
+        verification_provenance: Option<VerificationProvenance>,
+    ) {
+        self.safety = safety;
+        self.verification_provenance = verification_provenance;
     }
 }
 
@@ -1036,11 +1135,13 @@ pub async fn run_app_prompt_with_options(
     app: &VikramOsApp,
     opts: RunOptions<'_>,
 ) -> Result<RunResult> {
-    let policy = TurnPolicyConfig {
+    let mut policy = TurnPolicyConfig {
         max_steps: opts.max_steps,
         permissions: app.permissions,
         ..TurnPolicyConfig::default()
     };
+    let telemetry = RunTelemetryCollector::new(&policy);
+    policy.hooks.push(Arc::new(telemetry.clone()));
     let coord = app.coordinator_with(policy, opts.verify_runner)?;
 
     let session_id = opts.session_id;
@@ -1109,6 +1210,7 @@ pub async fn run_app_prompt_with_options(
                         }
                         break;
                     }
+                    EventMsg::StopVetoed { reason, .. } => telemetry.record_veto(reason),
                     _ => {
                         renderer.render(&event);
                     }
@@ -1119,6 +1221,7 @@ pub async fn run_app_prompt_with_options(
 
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
+    report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
 
     if let Some(mut emitter) = emitter {
         let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
@@ -1162,11 +1265,13 @@ pub async fn run_prompt_with_format(
     output_format: RunOutputFormat,
     writer: &mut dyn std::io::Write,
 ) -> Result<RunResult> {
-    let policy = TurnPolicyConfig {
+    let mut policy = TurnPolicyConfig {
         max_steps,
         permissions: rt.permissions,
         ..TurnPolicyConfig::default()
     };
+    let telemetry = RunTelemetryCollector::new(&policy);
+    policy.hooks.push(Arc::new(telemetry.clone()));
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
         std::sync::Arc::new(CargoCheckRunner::new(rt.sandbox)) as std::sync::Arc<dyn VerifyRunner>
     });
@@ -1234,6 +1339,7 @@ pub async fn run_prompt_with_format(
                         }
                         break;
                     }
+                    EventMsg::StopVetoed { reason, .. } => telemetry.record_veto(reason),
                     _ => {
                         renderer.render(&event);
                     }
@@ -1244,6 +1350,7 @@ pub async fn run_prompt_with_format(
 
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
+    report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
 
     if let Some(mut emitter) = emitter {
         let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
@@ -3860,6 +3967,7 @@ mod tests {
             outcome: Some(TurnOutcome::Completed),
             text: "hello".into(),
             usage: TokenUsage::default(),
+            ..RunReport::default()
         };
         emitter
             .emit_terminal(
@@ -3900,6 +4008,37 @@ mod tests {
         assert_eq!(lines[2]["result"], report.to_json());
         assert_eq!(lines[2]["result"]["session_id"], "ses-1");
         assert_eq!(lines[2]["result"]["outcome"], "completed");
+    }
+
+    #[test]
+    fn stream_json_terminal_includes_safety_and_verification_provenance() {
+        use crate::stream_json::{StreamJsonEmitter, TerminalStatus};
+
+        let mut emitter = StreamJsonEmitter::new(Vec::new());
+        emitter
+            .emit_terminal(
+                &RunReport::default(),
+                TerminalStatus::Succeeded,
+                1_700_000_000_002,
+            )
+            .unwrap();
+
+        let output = String::from_utf8(emitter.into_inner()).unwrap();
+        let terminal: serde_json::Value =
+            serde_json::from_str(output.lines().next().unwrap()).unwrap();
+        assert_eq!(terminal["safety"]["outcome"], "no_safety_signal");
+        assert_eq!(
+            terminal["safety"]["stuck_signal_counts"]["repeating_action"],
+            0
+        );
+        assert_eq!(terminal["safety"]["veto_reasons"], serde_json::json!([]));
+        assert!(terminal.get("verification_provenance").is_some());
+        assert!(terminal["verification_provenance"].is_null());
+        assert_eq!(terminal["result"]["safety"], terminal["safety"]);
+        assert_eq!(
+            terminal["result"]["verification_provenance"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
@@ -4052,6 +4191,7 @@ mod tests {
                 cache_read_tokens: 2,
                 cache_write_tokens: 0,
             },
+            ..RunReport::default()
         };
         let json = report.to_json();
         assert_eq!(json["session_id"], "run-abc");
@@ -4067,6 +4207,51 @@ mod tests {
             ..RunReport::default()
         };
         assert_eq!(failed.to_json()["outcome"]["failed"]["error"], "boom");
+    }
+
+    #[test]
+    fn run_report_json_includes_safety_and_verification_provenance() {
+        let json = RunReport::default().to_json();
+
+        assert_eq!(json["safety"]["outcome"], "no_safety_signal");
+        assert_eq!(json["safety"]["stuck_signal_counts"]["repeating_action"], 0);
+        assert_eq!(json["safety"]["veto_reasons"], serde_json::json!([]));
+        assert!(json.get("verification_provenance").is_some());
+        assert!(json["verification_provenance"].is_null());
+    }
+
+    #[tokio::test]
+    async fn run_telemetry_collector_captures_loop_safety_and_verification_provenance() {
+        let mut state = vikram_loop::policy::TurnPolicyState::from_config(
+            &vikram_loop::TurnPolicyConfig::default(),
+        );
+        state.record_veto("operator denied completion".to_owned());
+        state.verification_provenance = Some(vikram_loop::policy::VerificationProvenance {
+            checker: "cargo-check".to_owned(),
+            scope: vec!["/workspace/src/main.rs".to_owned()],
+            checked_at_ms: 1_700_000_000_000,
+        });
+        let collector = RunTelemetryCollector::default();
+        collector.on_stop("ses-1", "answer", &state).await.unwrap();
+
+        let mut report = RunReport::default();
+        report.apply_telemetry(collector.safety(), collector.verification_provenance());
+        let json = report.to_json();
+
+        assert_eq!(json["safety"]["outcome"], "safety_signal_fired");
+        assert_eq!(
+            json["safety"]["veto_reasons"],
+            serde_json::json!(["operator denied completion"])
+        );
+        assert_eq!(json["verification_provenance"]["checker"], "cargo-check");
+        assert_eq!(
+            json["verification_provenance"]["scope"],
+            serde_json::json!(["/workspace/src/main.rs"])
+        );
+        assert_eq!(
+            json["verification_provenance"]["checked_at_ms"],
+            1_700_000_000_000_u64
+        );
     }
 
     #[tokio::test]

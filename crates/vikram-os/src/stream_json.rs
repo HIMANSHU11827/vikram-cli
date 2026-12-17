@@ -125,6 +125,9 @@ impl<W: Write> StreamJsonEmitter<W> {
         timestamp_ms: u64,
     ) -> io::Result<()> {
         let sequence = self.next_sequence();
+        let result = report.to_json();
+        let safety = result["safety"].clone();
+        let verification_provenance = result["verification_provenance"].clone();
         let envelope = serde_json::json!({
             "schemaVersion": SCHEMA_VERSION,
             "sequence": sequence,
@@ -132,7 +135,9 @@ impl<W: Write> StreamJsonEmitter<W> {
             "session_id": report.session_id,
             "type": "run.completed",
             "status": status.as_str(),
-            "result": report.to_json(),
+            "safety": safety,
+            "verification_provenance": verification_provenance,
+            "result": result,
         });
         self.write_line(&envelope)
     }
