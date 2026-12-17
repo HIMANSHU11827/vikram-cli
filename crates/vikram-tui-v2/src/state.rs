@@ -849,6 +849,14 @@ pub struct TuiCheckpointItem {
     pub created_ms: u64,
 }
 
+/// Queue panel input mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueDialogMode {
+    List,
+    Add,
+    Edit,
+}
+
 /// Centered modal selection dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogState {
@@ -903,6 +911,11 @@ pub enum DialogState {
     TaskManager {
         items: Vec<TuiTaskItem>,
         selected: usize,
+    },
+    Queue {
+        selected: usize,
+        mode: QueueDialogMode,
+        input: String,
     },
 }
 
@@ -1113,6 +1126,7 @@ pub struct SessionTabState {
     pub entity_removed: bool,
     pub last_hydrated_seq: u64,
     pub backgrounded: bool,
+    pub queued_messages: Vec<String>,
 }
 
 /// Snapshot of a closed tab kept on the recently-closed stack for `/reopen`.
@@ -1311,6 +1325,7 @@ pub struct TuiState {
     pub belief_version: u64,
     pub usage: TokenUsage,
     pub is_running: bool,
+    pub queued_messages: Vec<String>,
     pub active_step: u32,
     pub sidebar_override: Option<bool>,
     pub scroll_from_bottom: usize,
@@ -1403,6 +1418,7 @@ impl TuiState {
             entity_removed: false,
             last_hydrated_seq: 0,
             backgrounded: false,
+            queued_messages: Vec::new(),
         };
         Self {
             session_id: config.session_id.clone(),
@@ -1422,6 +1438,7 @@ impl TuiState {
             belief_version: 0,
             usage: TokenUsage::default(),
             is_running: false,
+            queued_messages: Vec::new(),
             active_step: 0,
             sidebar_override: None,
             scroll_from_bottom: 0,
@@ -1501,6 +1518,7 @@ impl TuiState {
             tab.unread = None;
             tab.entity_removed = self.active_entity_removed;
             tab.last_hydrated_seq = self.last_hydrated_seq;
+            tab.queued_messages = self.queued_messages.clone();
         }
     }
 
@@ -1522,6 +1540,7 @@ impl TuiState {
             self.current_epoch = tab.current_epoch;
             self.active_entity_removed = tab.entity_removed;
             self.last_hydrated_seq = tab.last_hydrated_seq;
+            self.queued_messages = tab.queued_messages.clone();
         }
     }
 
@@ -1545,6 +1564,7 @@ impl TuiState {
             entity_removed: false,
             last_hydrated_seq: 0,
             backgrounded: false,
+            queued_messages: Vec::new(),
         }
     }
 
@@ -1619,6 +1639,7 @@ impl TuiState {
             entity_removed: false,
             last_hydrated_seq: 0,
             backgrounded: false,
+            queued_messages: Vec::new(),
         };
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
@@ -2646,6 +2667,12 @@ impl TuiState {
         }
 
         let mut ops = Vec::new();
+        if let KeyAction::InsertChar(c) = action
+            && matches!(self.dialog, Some(DialogState::Queue { .. }))
+        {
+            self.handle_queue_insert_char(c, &mut ops);
+            return ops;
+        }
         match action {
             KeyAction::None | KeyAction::CancelLeader => {}
             KeyAction::Quit => {
@@ -2685,6 +2712,13 @@ impl TuiState {
                 self.dialog = Some(DialogState::ProviderPicker {
                     query: String::new(),
                     selected: 0,
+                });
+            }
+            KeyAction::OpenQueue => {
+                self.dialog = Some(DialogState::Queue {
+                    selected: 0,
+                    mode: QueueDialogMode::List,
+                    input: String::new(),
                 });
             }
             KeyAction::ToggleSidebar => {
@@ -2797,7 +2831,12 @@ impl TuiState {
                 }
             }
             KeyAction::CloseOverlay => {
-                if let Some(dlg) = self.dialog.take() {
+                if let Some(DialogState::Queue { mode, input, .. }) = self.dialog.as_mut()
+                    && *mode != QueueDialogMode::List
+                {
+                    *mode = QueueDialogMode::List;
+                    input.clear();
+                } else if let Some(dlg) = self.dialog.take() {
                     match dlg {
                         DialogState::LiveViewportModal { .. } => {
                             self.reset_viewport_zoom();
@@ -3002,6 +3041,9 @@ impl TuiState {
                 }
                 Some(DialogState::HiveChat { input, .. })
                 | Some(DialogState::AskUser { input, .. }) => {
+                    input.pop();
+                }
+                Some(DialogState::Queue { input, mode, .. }) if *mode != QueueDialogMode::List => {
                     input.pop();
                 }
                 Some(_) => {}
@@ -3480,6 +3522,7 @@ impl TuiState {
                 entity_removed: false,
                 last_hydrated_seq: 0,
                 backgrounded: false,
+                queued_messages: Vec::new(),
             };
             self.tabs.push(tab);
             self.active_tab = self.tabs.len() - 1;
@@ -4890,6 +4933,88 @@ impl TuiState {
         }
     }
 
+    fn handle_queue_insert_char(&mut self, c: char, ops: &mut Vec<Op>) -> bool {
+        let Some(DialogState::Queue { mode, selected, .. }) = self.dialog.as_ref() else {
+            return false;
+        };
+        let mode = *mode;
+        let selected = *selected;
+
+        if mode != QueueDialogMode::List {
+            if let Some(DialogState::Queue { input, .. }) = self.dialog.as_mut() {
+                input.push(c);
+            }
+            return true;
+        }
+
+        match c.to_ascii_lowercase() {
+            'a' => self.set_queue_dialog_mode(QueueDialogMode::Add, String::new()),
+            'e' => {
+                let Some(text) = self.queued_messages.get(selected).cloned() else {
+                    return true;
+                };
+                self.set_queue_dialog_mode(QueueDialogMode::Edit, text);
+            }
+            'd' => {
+                if selected < self.queued_messages.len() {
+                    self.queued_messages.remove(selected);
+                }
+                self.clamp_queue_selection();
+            }
+            'p' if selected < self.queued_messages.len() => {
+                let text = self.queued_messages.remove(selected);
+                self.clamp_queue_selection();
+                ops.push(Op::UserPrompt {
+                    text,
+                    delivery: DeliveryMode::Steer,
+                });
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn set_queue_dialog_mode(&mut self, mode: QueueDialogMode, input: String) {
+        if let Some(DialogState::Queue {
+            mode: dialog_mode,
+            input: dialog_input,
+            ..
+        }) = self.dialog.as_mut()
+        {
+            *dialog_mode = mode;
+            *dialog_input = input;
+        }
+    }
+
+    fn clamp_queue_selection(&mut self) {
+        let len = self.queued_messages.len();
+        if let Some(DialogState::Queue { selected, .. }) = self.dialog.as_mut() {
+            *selected = if len == 0 {
+                0
+            } else {
+                (*selected).min(len - 1)
+            };
+        }
+    }
+
+    /// Take queued follow-up messages once the active turn is no longer running.
+    pub fn take_ready_queue_ops(&mut self) -> Vec<Op> {
+        if self.is_running {
+            return Vec::new();
+        }
+        let messages = std::mem::take(&mut self.queued_messages);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.queued_messages.clear();
+        }
+        messages
+            .into_iter()
+            .map(|text| Op::UserPrompt {
+                text,
+                delivery: DeliveryMode::Queue,
+            })
+            .collect()
+    }
+
     fn move_dialog_selection(&mut self, delta: isize) {
         if let Some(DialogState::DiffViewer { lines, scroll, .. }) = self.dialog.as_mut() {
             let max_idx = lines.len().saturating_sub(1);
@@ -4919,9 +5044,13 @@ impl TuiState {
             Some(DialogState::CheckpointPicker { items, .. }) => items.len(),
             Some(DialogState::AskUser { choices, .. }) => choices.len(),
             Some(DialogState::TaskManager { items, .. }) => items.len(),
+            Some(DialogState::Queue { mode, .. }) if *mode == QueueDialogMode::List => {
+                self.queued_messages.len()
+            }
             Some(DialogState::DiffViewer { .. })
             | Some(DialogState::LiveViewportModal { .. })
             | Some(DialogState::HiveChat { .. })
+            | Some(DialogState::Queue { .. })
             | None => 0,
         };
         if len == 0 {
@@ -4936,9 +5065,13 @@ impl TuiState {
             | Some(DialogState::CheckpointPicker { selected, .. })
             | Some(DialogState::AskUser { selected, .. })
             | Some(DialogState::TaskManager { selected, .. }) => selected,
+            Some(DialogState::Queue { selected, mode, .. }) if *mode == QueueDialogMode::List => {
+                selected
+            }
             Some(DialogState::DiffViewer { .. })
             | Some(DialogState::LiveViewportModal { .. })
             | Some(DialogState::HiveChat { .. })
+            | Some(DialogState::Queue { .. })
             | None => {
                 return;
             }
@@ -5204,6 +5337,41 @@ impl TuiState {
                 };
                 self.dialog = None;
                 vec![Op::AnswerAskUser { request_id, answer }]
+            }
+            DialogState::Queue {
+                selected,
+                mode,
+                input,
+            } => {
+                match mode {
+                    QueueDialogMode::List => {
+                        if let Some(text) = self.queued_messages.get(selected).cloned() {
+                            self.set_queue_dialog_mode(QueueDialogMode::Edit, text);
+                        }
+                    }
+                    QueueDialogMode::Add => {
+                        let text = input.trim().to_owned();
+                        if !text.is_empty() {
+                            self.queued_messages.push(text);
+                            let new_selected = self.queued_messages.len().saturating_sub(1);
+                            if let Some(DialogState::Queue { selected, .. }) = self.dialog.as_mut()
+                            {
+                                *selected = new_selected;
+                            }
+                        }
+                        self.set_queue_dialog_mode(QueueDialogMode::List, String::new());
+                    }
+                    QueueDialogMode::Edit => {
+                        let text = input.trim().to_owned();
+                        if !text.is_empty()
+                            && let Some(queued) = self.queued_messages.get_mut(selected)
+                        {
+                            *queued = text;
+                        }
+                        self.set_queue_dialog_mode(QueueDialogMode::List, String::new());
+                    }
+                }
+                vec![]
             }
             DialogState::TaskManager { items, selected } => {
                 let picked = items.get(selected).map(|item| item.id.clone());

@@ -42,6 +42,7 @@ pub enum KeyAction {
     CopyLastResponse,
     MoveToBackground,
     OpenLiveViewport,
+    OpenQueue,
     NewSessionView,
     NewTab,
     CloseTab,
@@ -93,7 +94,7 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         return KeyAction::Quit;
     }
 
-    // Leader chord resolution (`Ctrl+X` followed by b/c/t/m/n/w/q/[ / ]).
+    // Leader chord resolution (`Ctrl+X` followed by the listed action keys).
     if ctx.leader_active {
         return match key.code {
             KeyCode::Char(c) if !ctrl && !alt => match c.to_ascii_lowercase() {
@@ -105,6 +106,7 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
                 'y' => KeyAction::CopyLastResponse,
                 'z' => KeyAction::MoveToBackground,
                 'l' => KeyAction::OpenLiveViewport,
+                'k' => KeyAction::OpenQueue,
                 'n' => KeyAction::NewTab,
                 'w' => KeyAction::CloseTab,
                 'u' => KeyAction::ReopenTab,

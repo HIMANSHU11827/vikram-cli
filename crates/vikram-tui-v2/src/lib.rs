@@ -566,10 +566,16 @@ async fn run_tui_loop(
                         let mut saw_belief = matches!(ev.msg, vikram_kernel::EventMsg::BeliefUpdated { .. });
                         let mut render_kind = RenderEventKind::StreamingDelta;
                         let mut applied_event = false;
+                        let mut active_turn_finished = false;
                         if ev.seq > last_seq {
                             last_seq = ev.seq;
                             applied_event = true;
                             render_kind = render_kind.merge(render_event_kind(&ev.msg));
+                            if ev.session_id == state.session_id
+                                && matches!(&ev.msg, EventMsg::TurnFinished { .. })
+                            {
+                                active_turn_finished = true;
+                            }
                             state.apply_event(&ev);
                         }
                         for _ in 0..MAX_EVENT_COALESCE_BATCH {
@@ -582,10 +588,24 @@ async fn run_tui_loop(
                                         last_seq = more.seq;
                                         applied_event = true;
                                         render_kind = render_kind.merge(render_event_kind(&more.msg));
+                                        if more.session_id == state.session_id
+                                            && matches!(&more.msg, EventMsg::TurnFinished { .. })
+                                        {
+                                            active_turn_finished = true;
+                                        }
                                         state.apply_event(&more);
                                     }
                                 }
                                 Err(_) => break,
+                            }
+                        }
+                        if active_turn_finished {
+                            let queue_ops = state.take_ready_queue_ops();
+                            if !queue_ops.is_empty() {
+                                if dispatch_ops(&mut state, &submit_tx, queue_ops).await.is_err() {
+                                    return Err(TuiError::ChannelClosed);
+                                }
+                                dirty = true;
                             }
                         }
                         if saw_belief {
@@ -1848,6 +1868,108 @@ mod tests {
             ts_ms: 1_700_000_000_000 + seq,
             msg,
         }
+    }
+
+    fn open_queue_panel(state: &mut TuiState) {
+        state.handle_key(ctrl('x'), 120);
+        state.handle_key(key(KeyCode::Char('k')), 120);
+    }
+
+    #[test]
+    fn editable_queue_panel_enqueues_edits_and_removes_messages() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.is_running = true;
+
+        open_queue_panel(&mut state);
+        assert!(state.dialog.is_some(), "queue panel should open");
+
+        state.handle_key(key(KeyCode::Char('a')), 120);
+        for ch in "follow upx".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+
+        let queued = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(
+            queued.contains("Queue"),
+            "queue panel should render:\n{queued}"
+        );
+        assert!(
+            queued.contains("follow upx"),
+            "queued message should render:\n{queued}"
+        );
+
+        state.handle_key(key(KeyCode::Char('e')), 120);
+        state.handle_key(key(KeyCode::Backspace), 120);
+        state.handle_key(key(KeyCode::Char('!')), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+
+        let edited = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(
+            edited.contains("follow up!"),
+            "edited message should render:\n{edited}"
+        );
+
+        state.handle_key(key(KeyCode::Char('d')), 120);
+        let removed = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(
+            !removed.contains("follow up!"),
+            "removed message should not render:\n{removed}"
+        );
+    }
+
+    #[test]
+    fn queue_panel_promotes_message_to_immediate_steer() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.is_running = true;
+
+        open_queue_panel(&mut state);
+        state.handle_key(key(KeyCode::Char('a')), 120);
+        for ch in "urgent".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+
+        let ops = state.handle_key(key(KeyCode::Char('p')), 120);
+        assert_eq!(
+            ops,
+            vec![Op::UserPrompt {
+                text: "urgent".into(),
+                delivery: vikram_kernel::DeliveryMode::Steer,
+            }]
+        );
+    }
+
+    #[test]
+    fn queued_message_is_released_after_turn_finishes() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.is_running = true;
+
+        open_queue_panel(&mut state);
+        state.handle_key(key(KeyCode::Char('a')), 120);
+        for ch in "follow up".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage::default(),
+            },
+        ));
+
+        assert_eq!(
+            state.take_ready_queue_ops(),
+            vec![Op::UserPrompt {
+                text: "follow up".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            }]
+        );
     }
 
     #[test]

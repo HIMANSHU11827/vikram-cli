@@ -3,9 +3,9 @@
 use crate::plasma::PlasmaIndicator;
 use crate::spinner::ClaudeSpinner;
 use crate::state::{
-    AgentMode, AutocompleteKind, DialogState, InlinePermissionState, LiveViewportFrame, Route,
-    SCANNER_CELLS, SessionTabState, TabUnread, TextSelection, ToolRowStatus, TranscriptRow,
-    TuiState, WorkspaceEntity, compute_tab_bar_layout,
+    AgentMode, AutocompleteKind, DialogState, InlinePermissionState, LiveViewportFrame,
+    QueueDialogMode, Route, SCANNER_CELLS, SessionTabState, TabUnread, TextSelection,
+    ToolRowStatus, TranscriptRow, TuiState, WorkspaceEntity, compute_tab_bar_layout,
 };
 use crate::theme::{ThemeName, ThemePalette, dim_color, rgb_tint};
 use crate::viewport_gfx::ViewportSlot;
@@ -4087,6 +4087,14 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                 (format!("Background Tasks ({})", items.len()), false)
             }
         }
+        DialogState::Queue { mode, .. } => {
+            let label = match mode {
+                QueueDialogMode::List => format!("Queue ({})", state.queued_messages.len()),
+                QueueDialogMode::Add => "Queue · Add".to_owned(),
+                QueueDialogMode::Edit => "Queue · Edit".to_owned(),
+            };
+            (label, false)
+        }
     };
 
     let esc_hint = "esc  ";
@@ -4594,6 +4602,93 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                 )));
             }
         }
+        DialogState::Queue {
+            selected,
+            mode,
+            input,
+        } => match mode {
+            QueueDialogMode::List => {
+                if state.queued_messages.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  No queued messages",
+                        Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                    )));
+                } else {
+                    let queue_cap = (inner.height as usize).saturating_sub(3).max(1);
+                    let offset = (*selected + 1).saturating_sub(queue_cap);
+                    for (idx, message) in state
+                        .queued_messages
+                        .iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(queue_cap)
+                    {
+                        let label = format!("{}. {}", idx + 1, message);
+                        lines.push(dialog_select_row(
+                            &label,
+                            "",
+                            idx == *selected,
+                            false,
+                            max_w,
+                            theme,
+                        ));
+                    }
+                }
+                while lines.len() < (inner.height as usize).saturating_sub(1) {
+                    lines.push(Line::from(Span::styled(
+                        " ".repeat(max_w),
+                        Style::default().bg(theme.bg_panel),
+                    )));
+                }
+                if lines.len() < inner.height as usize {
+                    let hint = "  a add · e edit · d remove · p steer · Esc close";
+                    lines.push(Line::from(Span::styled(
+                        truncate_str(hint, max_w),
+                        Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                    )));
+                }
+            }
+            QueueDialogMode::Add | QueueDialogMode::Edit => {
+                let label = if *mode == QueueDialogMode::Add {
+                    "Add queued message"
+                } else {
+                    "Edit queued message"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  {label}"),
+                    Style::default()
+                        .fg(theme.text)
+                        .bg(theme.bg_panel)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    " ".repeat(max_w),
+                    Style::default().bg(theme.bg_panel),
+                )));
+                let input_budget = max_w.saturating_sub(6);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "  > ",
+                        Style::default()
+                            .fg(theme.accent)
+                            .bg(theme.bg_element)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_str(input, input_budget),
+                        Style::default().fg(theme.text).bg(theme.bg_element),
+                    ),
+                    Span::styled("_", Style::default().fg(theme.primary).bg(theme.bg_element)),
+                ]));
+                if lines.len() < inner.height as usize {
+                    let hint = "  Enter save · Esc cancel";
+                    lines.push(Line::from(Span::styled(
+                        truncate_str(hint, max_w),
+                        Style::default().fg(theme.text_muted).bg(theme.bg_panel),
+                    )));
+                }
+            }
+        },
         DialogState::TaskManager { items, selected } => {
             let task_cap = (inner.height as usize).saturating_sub(3).max(1);
             if items.is_empty() {
