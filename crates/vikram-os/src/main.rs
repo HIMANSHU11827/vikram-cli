@@ -8,9 +8,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use vikram_loop::TurnPolicyConfig;
 use vikram_os::app::VikramOsApp;
 use vikram_os::commands;
-use vikram_os::runtime::{
-    AppRuntime, RuntimeOptions, effective_profile, parse_sandbox_profile, resolve_provider,
-};
+use vikram_os::runtime::{effective_profile, parse_sandbox_profile, resolve_provider};
 use vikram_os::verify::CargoCheckRunner;
 use vikram_providers::vikram_home_dir;
 use vikram_sandbox::ConfinementMode;
@@ -951,7 +949,7 @@ async fn main() {
             // Run commands execute on the NEW loop's full wiring (VikramOsApp:
             // full tool registry incl. bot/hive/memory/cron/MCP tools, coordinator,
             // hooks, verify runner) — not the lean AppRuntime registry. CRUD/info
-            // commands below stay on AppRuntime and keep working without credentials.
+            // commands below use the kernel-only app and keep working without credentials.
             let full_run_cmd = matches!(
                 &other_cmd,
                 Command::Subagent { .. }
@@ -1032,21 +1030,8 @@ async fn main() {
                 return;
             }
 
-            // Kernel-only path (no provider credentials required): selected CRUD/info commands.
-            if matches!(
-                &other_cmd,
-                Command::Doctor { .. }
-                    | Command::Usage { .. }
-                    | Command::Skills {
-                        cmd: SkillsCommand::List
-                    }
-                    | Command::Plugins {
-                        cmd: PluginsCommand::List
-                    }
-                    | Command::Mcp {
-                        cmd: McpCommand::List
-                    }
-            ) {
+            // Kernel-only path (no provider credentials required): CRUD/info commands.
+            {
                 let app = match VikramOsApp::open_kernel_only(
                     cli.workspace.clone(),
                     data_dir.clone(),
@@ -1058,181 +1043,137 @@ async fn main() {
                     Err(err) => exit_with(err),
                 };
                 let runtime = app.to_runtime();
-                let result = match &other_cmd {
+                let result = match other_cmd {
                     Command::Doctor { .. } => {
                         commands::doctor_with_fixes(&runtime, &pre_fixes).await
                     }
-                    Command::Usage { limit } => commands::usage(&runtime, *limit).await,
-                    Command::Skills {
-                        cmd: SkillsCommand::List,
-                    } => commands::skills_list(&runtime),
-                    Command::Plugins {
-                        cmd: PluginsCommand::List,
-                    } => commands::plugins_list(&runtime),
-                    Command::Mcp {
-                        cmd: McpCommand::List,
-                    } => commands::mcp_list(&runtime).await,
-                    _ => Ok(()),
+                    Command::Setup => Ok(()),
+                    Command::Bot { cmd } => match cmd {
+                        BotCommand::List => commands::bot_list(&runtime).await,
+                        BotCommand::Create {
+                            name,
+                            role,
+                            soul,
+                            model,
+                            tools,
+                        } => {
+                            commands::bot_create(&runtime, &name, &role, &soul, model, tools).await
+                        }
+                        BotCommand::Delete { name } => commands::bot_delete(&runtime, &name).await,
+                        BotCommand::Run { .. } => unreachable!(),
+                    },
+                    Command::Hive { cmd } => match cmd {
+                        HiveCommand::List => commands::hive_list(&runtime).await,
+                        HiveCommand::Create {
+                            name,
+                            description,
+                            members,
+                        } => commands::hive_create(&runtime, &name, &description, &members).await,
+                        HiveCommand::Status { name } => commands::hive_show(&runtime, &name).await,
+                        HiveCommand::Run { .. } => unreachable!(),
+                    },
+                    Command::Presence {
+                        utterance,
+                        session,
+                        ambient,
+                    } => {
+                        commands::presence(&runtime, &session, &utterance, ambient.as_deref()).await
+                    }
+                    Command::Dream { session } => commands::dream(&runtime, &session).await,
+                    Command::Cron { cmd } => match cmd {
+                        CronCommand::Add {
+                            name,
+                            schedule,
+                            prompt,
+                            bot,
+                        } => commands::cron_add(&runtime, &name, &schedule, &prompt, bot).await,
+                        CronCommand::List => commands::cron_list(&runtime).await,
+                        CronCommand::Remove { id } => commands::cron_remove(&runtime, &id).await,
+                        CronCommand::Enable { id } => {
+                            commands::cron_set_enabled(&runtime, &id, true).await
+                        }
+                        CronCommand::Disable { id } => {
+                            commands::cron_set_enabled(&runtime, &id, false).await
+                        }
+                        CronCommand::Run { .. } => unreachable!(),
+                    },
+                    Command::Skills { cmd } => match cmd {
+                        SkillsCommand::List => commands::skills_list(&runtime),
+                        SkillsCommand::Show { name } => commands::skills_show(&runtime, &name),
+                        SkillsCommand::Create {
+                            name,
+                            description,
+                            globs,
+                            body,
+                            global,
+                        } => commands::skills_create(
+                            &runtime,
+                            &name,
+                            &description,
+                            globs.as_deref(),
+                            body.as_deref(),
+                            global,
+                        ),
+                    },
+                    Command::Plugins { cmd } => match cmd {
+                        PluginsCommand::List => commands::plugins_list(&runtime),
+                        PluginsCommand::Init {
+                            name,
+                            hooks,
+                            global,
+                        } => commands::plugins_init(&runtime, &name, &hooks, global),
+                        PluginsCommand::Verify { name } => {
+                            commands::plugins_verify(&runtime, &name)
+                        }
+                    },
+                    Command::Mcp { cmd } => match cmd {
+                        McpCommand::List => commands::mcp_list(&runtime).await,
+                        McpCommand::Add {
+                            name,
+                            command,
+                            args,
+                            url,
+                            global,
+                        } => commands::mcp_add(
+                            &runtime,
+                            &name,
+                            command.as_deref(),
+                            &args,
+                            url.as_deref(),
+                            global,
+                        ),
+                        McpCommand::Remove { name, global } => {
+                            commands::mcp_remove(&runtime, &name, global)
+                        }
+                        McpCommand::Call {
+                            server,
+                            tool,
+                            input,
+                        } => commands::mcp_call(&runtime, &server, &tool, &input).await,
+                    },
+                    Command::Usage { limit } => commands::usage(&runtime, limit).await,
+                    Command::Undo { id, list, limit } => {
+                        commands::undo(&runtime, id.as_deref(), list, limit).await
+                    }
+                    Command::Subagent { .. }
+                    | Command::Provider { .. }
+                    | Command::Init { .. }
+                    | Command::Config { .. }
+                    | Command::Completions { .. }
+                    | Command::Memory { .. }
+                    | Command::Approvals { .. }
+                    | Command::Tui
+                    | Command::Run { .. }
+                    | Command::Chat { .. }
+                    | Command::Serve { .. }
+                    | Command::Web { .. }
+                    | Command::Acp => unreachable!(),
                 };
                 app.shutdown().await;
                 if let Err(err) = result {
                     exit_with(err);
                 }
                 return;
-            }
-
-            let mut opts = RuntimeOptions::new(cli.workspace.clone(), data_dir);
-            let needs_model_override = matches!(
-                &other_cmd,
-                Command::Subagent { .. }
-                    | Command::Presence { .. }
-                    | Command::Dream { .. }
-                    | Command::Bot {
-                        cmd: BotCommand::Run { .. }
-                    }
-                    | Command::Hive {
-                        cmd: HiveCommand::Run { .. }
-                    }
-            );
-            opts.model = if needs_model_override {
-                cli.model.clone()
-            } else {
-                None
-            };
-            opts.sandbox = sandbox;
-            opts.allow_code_mode = cli.allow_code_mode;
-            opts.permissions = permissions;
-
-            let runtime = match AppRuntime::open(opts).await {
-                Ok(runtime) => runtime,
-                Err(err) => exit_with(err),
-            };
-
-            let result = match other_cmd {
-                Command::Doctor { .. } => commands::doctor_with_fixes(&runtime, &pre_fixes).await,
-                // handled by the setup arm above; unreachable here
-                Command::Setup => Ok(()),
-                // handled by the full-run VikramOsApp path above; unreachable here
-                Command::Subagent { .. } => Ok(()),
-                Command::Bot { cmd } => match cmd {
-                    BotCommand::List => commands::bot_list(&runtime).await,
-                    BotCommand::Create {
-                        name,
-                        role,
-                        soul,
-                        model,
-                        tools,
-                    } => commands::bot_create(&runtime, &name, &role, &soul, model, tools).await,
-                    // handled by the full-run VikramOsApp path above; unreachable here
-                    BotCommand::Run { .. } => Ok(()),
-                    BotCommand::Delete { name } => commands::bot_delete(&runtime, &name).await,
-                },
-                Command::Hive { cmd } => match cmd {
-                    HiveCommand::List => commands::hive_list(&runtime).await,
-                    HiveCommand::Create {
-                        name,
-                        description,
-                        members,
-                    } => commands::hive_create(&runtime, &name, &description, &members).await,
-                    HiveCommand::Status { name } => commands::hive_show(&runtime, &name).await,
-                    // handled by the full-run VikramOsApp path above; unreachable here
-                    HiveCommand::Run { .. } => Ok(()),
-                },
-                Command::Presence {
-                    utterance,
-                    session,
-                    ambient,
-                } => commands::presence(&runtime, &session, &utterance, ambient.as_deref()).await,
-                Command::Dream { session } => commands::dream(&runtime, &session).await,
-                Command::Cron { cmd } => match cmd {
-                    CronCommand::Add {
-                        name,
-                        schedule,
-                        prompt,
-                        bot,
-                    } => commands::cron_add(&runtime, &name, &schedule, &prompt, bot).await,
-                    CronCommand::List => commands::cron_list(&runtime).await,
-                    CronCommand::Remove { id } => commands::cron_remove(&runtime, &id).await,
-                    CronCommand::Enable { id } => {
-                        commands::cron_set_enabled(&runtime, &id, true).await
-                    }
-                    CronCommand::Disable { id } => {
-                        commands::cron_set_enabled(&runtime, &id, false).await
-                    }
-                    CronCommand::Run { .. } => unreachable!(),
-                },
-                Command::Skills { cmd } => match cmd {
-                    SkillsCommand::List => commands::skills_list(&runtime),
-                    SkillsCommand::Show { name } => commands::skills_show(&runtime, &name),
-                    SkillsCommand::Create {
-                        name,
-                        description,
-                        globs,
-                        body,
-                        global,
-                    } => commands::skills_create(
-                        &runtime,
-                        &name,
-                        &description,
-                        globs.as_deref(),
-                        body.as_deref(),
-                        global,
-                    ),
-                },
-                Command::Plugins { cmd } => match cmd {
-                    PluginsCommand::List => commands::plugins_list(&runtime),
-                    PluginsCommand::Init {
-                        name,
-                        hooks,
-                        global,
-                    } => commands::plugins_init(&runtime, &name, &hooks, global),
-                    PluginsCommand::Verify { name } => commands::plugins_verify(&runtime, &name),
-                },
-                Command::Mcp { cmd } => match cmd {
-                    McpCommand::List => commands::mcp_list(&runtime).await,
-                    McpCommand::Add {
-                        name,
-                        command,
-                        args,
-                        url,
-                        global,
-                    } => commands::mcp_add(
-                        &runtime,
-                        &name,
-                        command.as_deref(),
-                        &args,
-                        url.as_deref(),
-                        global,
-                    ),
-                    McpCommand::Remove { name, global } => {
-                        commands::mcp_remove(&runtime, &name, global)
-                    }
-                    McpCommand::Call {
-                        server,
-                        tool,
-                        input,
-                    } => commands::mcp_call(&runtime, &server, &tool, &input).await,
-                },
-                Command::Usage { limit } => commands::usage(&runtime, limit).await,
-                Command::Undo { id, list, limit } => {
-                    commands::undo(&runtime, id.as_deref(), list, limit).await
-                }
-                Command::Provider { .. }
-                | Command::Init { .. }
-                | Command::Config { .. }
-                | Command::Completions { .. }
-                | Command::Memory { .. }
-                | Command::Approvals { .. }
-                | Command::Tui
-                | Command::Run { .. }
-                | Command::Chat { .. }
-                | Command::Serve { .. }
-                | Command::Web { .. }
-                | Command::Acp => unreachable!(),
-            };
-
-            if let Err(err) = result {
-                exit_with(err);
             }
         }
     }
