@@ -1,0 +1,141 @@
+# Durable Goal Contract (A15)
+
+## Scope
+
+This increment adds a durable, serializable goal contract to `vikram-loop`. It is a
+self-contained state machine with no dependency on the session store or the turn runner.
+The loop's existing hard `max_steps` wall and deny-first permission floor remain
+authoritative and unchanged.
+
+## Contract shape
+
+`GoalState` is the durable record:
+
+| Field | Meaning |
+|---|---|
+| `goal_id: String` | Stable goal identity. |
+| `completion_condition: String` | The declared condition that must be met. |
+| `status: GoalStatus` | `Active`, `Satisfied`, `Failed`, or `Abandoned`. |
+| `budget: GoalBudget` | The goal-carried step budget and its usage. |
+| `epoch: u64` | Monotonically increasing mutation epoch. |
+| `verification: Option<GoalVerification>` | Latest declared verification outcome: `Passed`, `Failed`, or `Skipped`. |
+
+The record derives `Serialize` and `Deserialize`. Its fields are read-only outside the
+module; callers use accessors and guarded mutation methods.
+
+### Budget invariant
+
+`GoalBudget` carries `max_steps` and `steps_used`. `GoalState::consume_step` accepts
+one step only while `steps_used < max_steps`. Once the limit is reached, the next step
+returns `GoalError::BudgetExhausted` and does not change the goal. This budget is
+additive: it cannot raise or bypass the turn's separate hard `max_steps` limit.
+
+### Epoch invariant
+
+Every mutating method requires the caller's expected epoch and rejects a mismatch with
+`GoalError::StaleEpoch`. Every accepted mutation increments the epoch.
+`advance_epoch` lets a current resumed writer invalidate all older turn, run, and event
+writers. A stale writer therefore cannot consume budget, record verification, or change
+the lifecycle status.
+
+### Completion invariant
+
+A goal may become `Satisfied` only after `GoalVerification::Passed` has been recorded.
+A `Skipped` or `Failed` verification returns `GoalError::VerificationNotPassed` and
+leaves the goal active. A missing verification returns `GoalError::VerificationMissing`.
+Satisfaction is one-way and can succeed only once; a second attempt returns
+`GoalError::AlreadySatisfied`.
+
+`GoalCompletionGate::evaluate_final_reply` is the final-reply/completion-gate path. It
+allows a final reply only when the current goal is both `Satisfied` and has a recorded
+passing verification. Active, failed, abandoned, stale, or inconsistent states are vetoed.
+
+## MiniMax evidence
+
+Reference: MiniMax Code commit `787f87a`.
+
+- `packages/agent-modules/goal/src/types.ts:272-300` defines terminal goal statuses and
+  the canonical `ThreadGoalState` record.
+- `packages/agent-modules/goal/src/types.ts:310` carries the durable goal status;
+  `packages/agent-modules/goal/src/types.ts:346` carries the goal-owned token budget;
+  `packages/agent-modules/goal/src/types.ts:371` carries the latest verification.
+- `packages/agent-modules/goal/src/store-port.ts:53-71` requires guarded budget writes
+  to compare the exact decision epoch. The guarded settlement and breaker inputs carry
+  `expectedEpoch` at `packages/agent-modules/goal/src/store-port.ts:105`,
+  `packages/agent-modules/goal/src/store-port.ts:143`, and
+  `packages/agent-modules/goal/src/store-port.ts:187`.
+- `packages/agent-modules/goal/src/store-port.ts:363-373` rejects a write when the goal
+  decision epoch changed.
+- `packages/agent-modules/goal/src/final-reply.ts:101-160` recognizes only an accepted
+  goal completion result and applies the final-reply tool-call and response gate.
+- `packages/agent-modules/goal/src/verification/verification-policy.ts:18-26` separates
+  verification routing from the goal's durable state.
+
+Vikram's existing safety behavior remains intact:
+
+- `crates/vikram-loop/src/turn.rs:184-188` retains the hard `max_steps` wall.
+- `crates/vikram-loop/src/policy.rs:570-598` retains the skip-is-a-veto and failed-check
+  stop-chain behavior.
+- `crates/vikram-loop/src/permissions.rs` was not changed, so the deny-first floor is
+  unaffected.
+
+## Files changed
+
+- `crates/vikram-loop/src/goal.rs` — new durable goal state, budget, epoch guards,
+  completion gate, final-reply gate, and unit tests.
+- `crates/vikram-loop/src/lib.rs` — module registration only.
+- `docs/v2/19_DURABLE_GOAL_CONTRACT.md` — this design and verification record.
+
+No dependency was added.
+
+## RED evidence
+
+All commands used `CARGO_TARGET_DIR=/home/himanshu/Work/vikram-v2-goal-target`.
+
+1. With the invariant tests present and no contract implementation, the first
+   `cargo test -p vikram-loop` run exited 101 with 35 `E0433` errors for the missing
+   `GoalState`, `GoalBudget`, `GoalStatus`, `GoalVerification`, `GoalError`, and
+   completion-gate API.
+2. With API-only stubs, the behavioral RED run executed 63 tests: 56 existing tests passed
+   and all 7 goal invariant tests failed with `not yet implemented`.
+3. The added terminal-status test was independently confirmed RED: 1 selected test failed,
+   0 passed, and 63 were filtered out.
+
+## GREEN results
+
+The required final commands all exited 0:
+
+- `cargo fmt --manifest-path /home/himanshu/Work/vikram-v2-goal/Cargo.toml -p vikram-loop`
+  — success.
+- `cargo clippy --manifest-path /home/himanshu/Work/vikram-v2-goal/Cargo.toml -p vikram-loop --all-targets -- -D warnings`
+  — success, including all targets.
+- `cargo test --manifest-path /home/himanshu/Work/vikram-v2-goal/Cargo.toml -p vikram-loop`
+  — 64 unit tests passed, 26 integration tests passed, 0 doc tests, 0 failures (90 total).
+  The new `goal::tests` group contains 8 passing tests.
+
+Cargo also printed the workspace's pre-existing warning that a profile under
+`vendor/wavo/Cargo.toml` is ignored because it is not a root package. It did not affect
+the format, clippy, or test result.
+
+## Remaining loop wiring
+
+The contract is registered and unit-testable, but it is not yet the authority inside a
+live turn. The remaining integration requires edits to files owned by other workers:
+
+1. Persist and reload `GoalState` in the session/goal store, including its epoch.
+2. Admit a goal into `turn.rs`, consume its step budget before each admitted step, and
+   keep the existing `ctx.config.max_steps` check as an independent wall.
+3. Map the existing `VerifyResult` to `GoalVerification`: a real pass becomes
+   `Passed`, a failed check becomes `Failed`, and a skipped check becomes `Skipped`.
+   The existing skip-is-a-veto behavior must remain unchanged.
+4. Route the turn's final-reply completion decision through
+   `GoalCompletionGate::evaluate_final_reply`, and persist `Satisfied`, `Failed`, or
+   `Abandoned` only through the guarded goal methods.
+
+## Limitations
+
+- The first contract uses a step budget. Token budgeting can be added as another budget
+  dimension later; it is not part of this increment.
+- Serde support makes the state persistable, but this increment does not add a database
+  table, store adapter, or restart integration.
+- The final-reply gate is implemented and tested but is not yet called by `turn.rs`.

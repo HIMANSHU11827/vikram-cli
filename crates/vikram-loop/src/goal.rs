@@ -1,0 +1,396 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalStatus {
+    Active,
+    Satisfied,
+    Failed,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalVerification {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalBudget {
+    max_steps: u32,
+    steps_used: u32,
+}
+
+impl GoalBudget {
+    pub fn new(max_steps: u32) -> Self {
+        Self {
+            max_steps,
+            steps_used: 0,
+        }
+    }
+
+    pub fn max_steps(&self) -> u32 {
+        self.max_steps
+    }
+
+    pub fn steps_used(&self) -> u32 {
+        self.steps_used
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalState {
+    goal_id: String,
+    completion_condition: String,
+    status: GoalStatus,
+    budget: GoalBudget,
+    epoch: u64,
+    verification: Option<GoalVerification>,
+}
+
+impl GoalState {
+    pub fn new(
+        goal_id: impl Into<String>,
+        completion_condition: impl Into<String>,
+        budget: GoalBudget,
+    ) -> Self {
+        Self {
+            goal_id: goal_id.into(),
+            completion_condition: completion_condition.into(),
+            status: GoalStatus::Active,
+            budget,
+            epoch: 0,
+            verification: None,
+        }
+    }
+
+    pub fn goal_id(&self) -> &str {
+        &self.goal_id
+    }
+
+    pub fn completion_condition(&self) -> &str {
+        &self.completion_condition
+    }
+
+    pub fn status(&self) -> GoalStatus {
+        self.status
+    }
+
+    pub fn budget(&self) -> &GoalBudget {
+        &self.budget
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn verification(&self) -> Option<GoalVerification> {
+        self.verification
+    }
+
+    pub fn advance_epoch(&mut self, expected_epoch: u64) -> Result<u64, GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        let next_epoch = self.next_epoch()?;
+        self.epoch = next_epoch;
+        Ok(next_epoch)
+    }
+
+    pub fn consume_step(&mut self, expected_epoch: u64) -> Result<(), GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        self.ensure_active()?;
+        if self.budget.steps_used >= self.budget.max_steps {
+            return Err(GoalError::BudgetExhausted {
+                limit: self.budget.max_steps,
+                used: self.budget.steps_used,
+            });
+        }
+        let next_epoch = self.next_epoch()?;
+        self.budget.steps_used += 1;
+        self.epoch = next_epoch;
+        Ok(())
+    }
+
+    pub fn record_verification(
+        &mut self,
+        expected_epoch: u64,
+        verification: GoalVerification,
+    ) -> Result<(), GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        self.ensure_active()?;
+        let next_epoch = self.next_epoch()?;
+        self.verification = Some(verification);
+        self.epoch = next_epoch;
+        Ok(())
+    }
+
+    pub fn mark_satisfied(&mut self, expected_epoch: u64) -> Result<(), GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        match self.status {
+            GoalStatus::Satisfied => return Err(GoalError::AlreadySatisfied),
+            GoalStatus::Active => {}
+            status => return Err(GoalError::NotActive(status)),
+        }
+        let next_epoch = self.next_epoch()?;
+        match self.verification {
+            Some(GoalVerification::Passed) => {
+                self.status = GoalStatus::Satisfied;
+                self.epoch = next_epoch;
+                Ok(())
+            }
+            Some(verification) => Err(GoalError::VerificationNotPassed(verification)),
+            None => Err(GoalError::VerificationMissing),
+        }
+    }
+
+    pub fn mark_failed(&mut self, expected_epoch: u64) -> Result<(), GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        self.ensure_active()?;
+        let next_epoch = self.next_epoch()?;
+        self.status = GoalStatus::Failed;
+        self.epoch = next_epoch;
+        Ok(())
+    }
+
+    pub fn mark_abandoned(&mut self, expected_epoch: u64) -> Result<(), GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        self.ensure_active()?;
+        let next_epoch = self.next_epoch()?;
+        self.status = GoalStatus::Abandoned;
+        self.epoch = next_epoch;
+        Ok(())
+    }
+
+    fn ensure_epoch(&self, expected_epoch: u64) -> Result<(), GoalError> {
+        if expected_epoch == self.epoch {
+            Ok(())
+        } else {
+            Err(GoalError::StaleEpoch {
+                expected: expected_epoch,
+                current: self.epoch,
+            })
+        }
+    }
+
+    fn ensure_active(&self) -> Result<(), GoalError> {
+        if self.status == GoalStatus::Active {
+            Ok(())
+        } else {
+            Err(GoalError::NotActive(self.status))
+        }
+    }
+
+    fn next_epoch(&self) -> Result<u64, GoalError> {
+        self.epoch.checked_add(1).ok_or(GoalError::EpochExhausted)
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GoalError {
+    #[error("stale goal epoch: expected {expected}, current {current}")]
+    StaleEpoch { expected: u64, current: u64 },
+    #[error("goal step budget exhausted: {used}/{limit}")]
+    BudgetExhausted { limit: u32, used: u32 },
+    #[error("goal verification has not passed: {0:?}")]
+    VerificationNotPassed(GoalVerification),
+    #[error("goal verification has not run")]
+    VerificationMissing,
+    #[error("goal is already satisfied")]
+    AlreadySatisfied,
+    #[error("goal is not active: {0:?}")]
+    NotActive(GoalStatus),
+    #[error("goal epoch is exhausted")]
+    EpochExhausted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalFinalReplyDecision {
+    Allow,
+    Veto { reason: String },
+}
+
+pub struct GoalCompletionGate;
+
+impl GoalCompletionGate {
+    pub fn evaluate_final_reply(
+        state: &GoalState,
+        expected_epoch: u64,
+    ) -> Result<GoalFinalReplyDecision, GoalError> {
+        state.ensure_epoch(expected_epoch)?;
+        match state.status {
+            GoalStatus::Satisfied if state.verification == Some(GoalVerification::Passed) => {
+                Ok(GoalFinalReplyDecision::Allow)
+            }
+            GoalStatus::Satisfied => Ok(GoalFinalReplyDecision::Veto {
+                reason: "goal completion verification did not pass".to_owned(),
+            }),
+            GoalStatus::Active => Ok(GoalFinalReplyDecision::Veto {
+                reason: "goal is active and has not been satisfied".to_owned(),
+            }),
+            GoalStatus::Failed => Ok(GoalFinalReplyDecision::Veto {
+                reason: "goal has failed".to_owned(),
+            }),
+            GoalStatus::Abandoned => Ok(GoalFinalReplyDecision::Veto {
+                reason: "goal has been abandoned".to_owned(),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_exhaustion_stops_progress() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(1));
+
+        assert_eq!(goal.goal_id(), "goal-1");
+        assert_eq!(goal.completion_condition(), "tests pass");
+        assert_eq!(goal.budget().max_steps(), 1);
+        goal.consume_step(goal.epoch())
+            .expect("first step is within budget");
+        let error = goal
+            .consume_step(goal.epoch())
+            .expect_err("the second step must exhaust the goal budget");
+
+        assert!(matches!(error, GoalError::BudgetExhausted { .. }));
+        assert_eq!(goal.budget().steps_used(), 1);
+        assert_eq!(goal.status(), GoalStatus::Active);
+    }
+
+    #[test]
+    fn stale_epoch_is_rejected() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let stale_epoch = goal.epoch();
+
+        goal.advance_epoch(stale_epoch)
+            .expect("the current writer may advance the epoch");
+        let error = goal
+            .record_verification(stale_epoch, GoalVerification::Passed)
+            .expect_err("the stale writer must be rejected");
+
+        assert!(matches!(
+            error,
+            GoalError::StaleEpoch {
+                expected,
+                current
+            } if expected == stale_epoch && current == goal.epoch()
+        ));
+        assert_eq!(goal.verification(), None);
+    }
+
+    #[test]
+    fn skipped_verification_cannot_satisfy_goal() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        goal.record_verification(goal.epoch(), GoalVerification::Skipped)
+            .expect("verification outcome is recorded");
+
+        let error = goal
+            .mark_satisfied(goal.epoch())
+            .expect_err("skipped verification must veto completion");
+
+        assert!(matches!(
+            error,
+            GoalError::VerificationNotPassed(GoalVerification::Skipped)
+        ));
+        assert_eq!(goal.status(), GoalStatus::Active);
+    }
+
+    #[test]
+    fn failed_verification_cannot_satisfy_goal() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        goal.record_verification(goal.epoch(), GoalVerification::Failed)
+            .expect("verification outcome is recorded");
+
+        let error = goal
+            .mark_satisfied(goal.epoch())
+            .expect_err("failed verification must veto completion");
+
+        assert!(matches!(
+            error,
+            GoalError::VerificationNotPassed(GoalVerification::Failed)
+        ));
+        assert_eq!(goal.status(), GoalStatus::Active);
+    }
+
+    #[test]
+    fn passed_verification_satisfies_goal_exactly_once() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        goal.record_verification(goal.epoch(), GoalVerification::Passed)
+            .expect("verification outcome is recorded");
+        let satisfied_epoch = goal.epoch();
+
+        goal.mark_satisfied(satisfied_epoch)
+            .expect("passed verification satisfies the goal");
+        assert_eq!(goal.status(), GoalStatus::Satisfied);
+        assert!(goal.epoch() > satisfied_epoch);
+
+        let error = goal
+            .mark_satisfied(goal.epoch())
+            .expect_err("a goal can only be satisfied once");
+
+        assert!(matches!(error, GoalError::AlreadySatisfied));
+    }
+
+    #[test]
+    fn final_reply_gate_honors_goal_state() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+
+        let active_decision = GoalCompletionGate::evaluate_final_reply(&goal, goal.epoch())
+            .expect("the current epoch is accepted");
+        assert!(matches!(
+            active_decision,
+            GoalFinalReplyDecision::Veto { .. }
+        ));
+
+        goal.record_verification(goal.epoch(), GoalVerification::Passed)
+            .expect("verification outcome is recorded");
+        goal.mark_satisfied(goal.epoch())
+            .expect("passed verification satisfies the goal");
+
+        let satisfied_decision = GoalCompletionGate::evaluate_final_reply(&goal, goal.epoch())
+            .expect("the current epoch is accepted");
+        assert_eq!(satisfied_decision, GoalFinalReplyDecision::Allow);
+    }
+
+    #[test]
+    fn failed_and_abandoned_statuses_are_terminal() {
+        let mut failed = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        failed
+            .mark_failed(failed.epoch())
+            .expect("an active goal may fail");
+        assert_eq!(failed.status(), GoalStatus::Failed);
+        let error = failed
+            .mark_satisfied(failed.epoch())
+            .expect_err("a failed goal cannot become satisfied");
+        assert!(matches!(error, GoalError::NotActive(GoalStatus::Failed)));
+
+        let mut abandoned = GoalState::new("goal-2", "tests pass", GoalBudget::new(2));
+        abandoned
+            .mark_abandoned(abandoned.epoch())
+            .expect("an active goal may be abandoned");
+        assert_eq!(abandoned.status(), GoalStatus::Abandoned);
+        let decision = GoalCompletionGate::evaluate_final_reply(&abandoned, abandoned.epoch())
+            .expect("the current epoch is accepted");
+        assert!(matches!(decision, GoalFinalReplyDecision::Veto { .. }));
+    }
+
+    #[test]
+    fn accepted_mutations_advance_epoch_monotonically() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let initial_epoch = goal.epoch();
+
+        goal.consume_step(initial_epoch).expect("step is recorded");
+        let step_epoch = goal.epoch();
+        goal.record_verification(step_epoch, GoalVerification::Passed)
+            .expect("verification is recorded");
+        let verification_epoch = goal.epoch();
+        goal.mark_satisfied(verification_epoch)
+            .expect("goal is satisfied");
+
+        assert!(initial_epoch < step_epoch);
+        assert!(step_epoch < verification_epoch);
+        assert!(verification_epoch < goal.epoch());
+    }
+}

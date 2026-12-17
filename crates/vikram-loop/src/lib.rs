@@ -5,6 +5,7 @@ pub(crate) mod approval_broker;
 pub mod ask_user;
 pub mod context;
 pub mod coordinator;
+pub mod goal;
 pub mod locks;
 pub mod permissions;
 pub use permissions::PermissionPosture;
