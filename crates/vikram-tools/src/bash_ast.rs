@@ -4,6 +4,8 @@
 //! and rejects dangerous constructs, obfuscations, protected paths, workspace
 //! escapes, and exit-code masking tricks fail-closed.
 
+use crate::protected_paths::has_protected_subpath;
+pub use crate::protected_paths::{PROTECTED_SUBPATHS, is_protected_path};
 use std::path::{Component, Path, PathBuf};
 use vikram_kernel::CapabilityLease;
 
@@ -60,22 +62,6 @@ enum LexOutcome {
     Commands(Vec<SimpleCommand>),
     Deny(String),
     RequireApproval(String),
-}
-
-pub const PROTECTED_SUBPATHS: &[&str] = &[
-    ".git/hooks",
-    ".git/config",
-    ".git/config.worktree",
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".kube",
-    ".vikram",
-];
-
-/// Returns `true` if `path` contains `.env`, `.env.*`, or any protected subpath.
-pub fn is_protected_path(path: &Path) -> bool {
-    has_protected_subpath(&path.to_string_lossy())
 }
 
 const FORBIDDEN_ENV_VARS: &[&str] = &[
@@ -885,135 +871,6 @@ fn lease_allows_write(lease: &CapabilityLease, path: &Path) -> bool {
         .any(|root| resolved.starts_with(canonical_or_lexical(root)))
 }
 
-const PROTECTED_DIR_NAMES: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".vikram"];
-
-fn has_glob_meta(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('[')
-}
-
-fn shell_glob_matches(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    glob_match_from(&pat, 0, &txt, 0)
-}
-
-fn glob_match_from(pat: &[char], pi: usize, txt: &[char], ti: usize) -> bool {
-    if pi == pat.len() {
-        return ti == txt.len();
-    }
-    match pat[pi] {
-        '*' => {
-            let mut next = pi + 1;
-            while next < pat.len() && pat[next] == '*' {
-                next += 1;
-            }
-            if next == pat.len() {
-                return true;
-            }
-            (ti..=txt.len()).any(|k| glob_match_from(pat, next, txt, k))
-        }
-        '?' => ti < txt.len() && glob_match_from(pat, pi + 1, txt, ti + 1),
-        '[' => match parse_glob_class(pat, pi) {
-            Some((end, matched)) => {
-                ti < txt.len() && matched(txt[ti]) && glob_match_from(pat, end, txt, ti + 1)
-            }
-            None => ti < txt.len() && txt[ti] == '[' && glob_match_from(pat, pi + 1, txt, ti + 1),
-        },
-        c => ti < txt.len() && txt[ti] == c && glob_match_from(pat, pi + 1, txt, ti + 1),
-    }
-}
-
-type GlobClassMatcher = Box<dyn Fn(char) -> bool>;
-
-fn parse_glob_class(pat: &[char], start: usize) -> Option<(usize, GlobClassMatcher)> {
-    let mut i = start + 1;
-    let mut negate = false;
-    if i < pat.len() && (pat[i] == '!' || pat[i] == '^') {
-        negate = true;
-        i += 1;
-    }
-    let class_start = i;
-    let mut ranges: Vec<(char, char)> = Vec::new();
-    let mut literals: Vec<char> = Vec::new();
-    if i < pat.len() && pat[i] == ']' {
-        literals.push(']');
-        i += 1;
-    }
-    while i < pat.len() && pat[i] != ']' {
-        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
-            ranges.push((pat[i], pat[i + 2]));
-            i += 3;
-        } else {
-            literals.push(pat[i]);
-            i += 1;
-        }
-    }
-    if i >= pat.len() || i == class_start {
-        return None;
-    }
-    let end = i + 1;
-    Some((
-        end,
-        Box::new(move |c: char| {
-            let hit = literals.contains(&c) || ranges.iter().any(|(a, b)| c >= *a && c <= *b);
-            hit != negate
-        }),
-    ))
-}
-
-fn component_matches_pattern(pattern: &str, candidate: &str) -> bool {
-    if has_glob_meta(pattern) {
-        shell_glob_matches(pattern, candidate)
-    } else {
-        pattern == candidate
-    }
-}
-
-fn has_protected_subpath(token: &str) -> bool {
-    let normalized = token.replace('\\', "/");
-    let parts: Vec<&str> = normalized
-        .split('/')
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
-
-    for part in &parts {
-        if *part == ".env" || part.starts_with(".env.") {
-            return true;
-        }
-        // Glob components that can match protected names are treated as protected.
-        // We only apply this to dot-prefixed or dot-hiding glob forms to avoid
-        // false positives on broad wildcards like `*` / `*.rs` while still
-        // catching `.env*`, `.e?v`, `[.]env`, `.?env`, `.git/hook*`, etc.
-        if has_glob_meta(part)
-            && (part.starts_with('.')
-                || part.starts_with('[')
-                || part.starts_with('?')
-                || part.starts_with("\\."))
-            && (shell_glob_matches(part, ".env")
-                || PROTECTED_DIR_NAMES
-                    .iter()
-                    .any(|name| shell_glob_matches(part, name)))
-        {
-            return true;
-        }
-    }
-
-    for protected in PROTECTED_SUBPATHS {
-        let prot_parts: Vec<&str> = protected.split('/').collect();
-        if parts.len() >= prot_parts.len()
-            && parts.windows(prot_parts.len()).any(|w| {
-                w.iter()
-                    .zip(prot_parts.iter())
-                    .all(|(part, prot)| component_matches_pattern(part, prot))
-            })
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
 const MAX_SYMLINK_DEPTH: usize = 40;
 
 fn resolve_against_workspace(token: &str, workspace_root: &Path) -> PathBuf {
@@ -1528,4 +1385,41 @@ fn parse_word(input: &str, start: usize) -> Result<(WordToken, usize), LexOutcom
         },
         i,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_ast_protected_path_checks_match_canonical_service() {
+        for (path, expected) in crate::protected_paths::protected_path_cases() {
+            assert_eq!(
+                super::is_protected_path(Path::new(path)),
+                *expected,
+                "bash protected path case {path:?}"
+            );
+            assert_eq!(
+                crate::protected_paths::is_protected_path(Path::new(path)),
+                *expected,
+                "canonical protected path case {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_ast_token_checks_match_canonical_service() {
+        for (path, expected) in crate::protected_paths::protected_path_cases() {
+            assert_eq!(
+                super::has_protected_subpath(path),
+                *expected,
+                "bash token protected path case {path:?}"
+            );
+            assert_eq!(
+                crate::protected_paths::has_protected_subpath(path),
+                *expected,
+                "canonical token protected path case {path:?}"
+            );
+        }
+    }
 }

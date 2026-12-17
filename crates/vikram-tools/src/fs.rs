@@ -1,7 +1,7 @@
 //! Workspace-contained filesystem tools with atomic writes, sorted locking,
 //! and session `FileStamp` stale-read rejection.
 
-use crate::bash_ast::is_protected_path;
+use crate::protected_paths::is_protected_path;
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
@@ -1438,5 +1438,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(escape_err, ToolError::CapabilityDenied(_)));
+    }
+
+    #[test]
+    fn fs_protected_path_checks_match_canonical_service() {
+        for (path, expected) in crate::protected_paths::protected_path_cases() {
+            assert_eq!(
+                super::is_protected_path(Path::new(path)),
+                *expected,
+                "filesystem protected path case {path:?}"
+            );
+            assert_eq!(
+                crate::protected_paths::is_protected_path(Path::new(path)),
+                *expected,
+                "canonical protected path case {path:?}"
+            );
+        }
     }
 }

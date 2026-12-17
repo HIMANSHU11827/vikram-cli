@@ -16,6 +16,7 @@ pub mod media;
 pub mod output;
 pub mod plugins;
 pub mod process;
+pub mod protected_paths;
 pub mod search;
 pub mod session_search;
 pub mod shell;
