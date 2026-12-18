@@ -695,6 +695,9 @@ enum TicketsCommand {
 
     /// Delete a ticket (soft delete).
     Delete { id: String },
+
+    /// Export all tickets to a JSON file.
+    Export { path: String },
 }
 
 fn main() {
@@ -1366,6 +1369,7 @@ async fn async_main(cli: Cli) {
                             commands::tickets_comment(&app, &id, &text).await
                         }
                         TicketsCommand::Delete { id } => commands::tickets_delete(&app, &id).await,
+                        TicketsCommand::Export { path } => commands::tickets_export(&app, &path).await,
                     },
                     Command::Presence {
                         utterance,

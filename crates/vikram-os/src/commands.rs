@@ -2947,6 +2947,20 @@ pub async fn tickets_delete(rt: &VikramOsApp, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn tickets_export(rt: &VikramOsApp, path: &str) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let items: Vec<&serde_json::Value> = tuples.iter().map(|t| &t.payload).collect();
+    let json = serde_json::to_string_pretty(&items)
+        .map_err(|e| OsError::Config(format!("serialize: {e}")))?;
+    std::fs::write(path, json).map_err(|e| OsError::Config(format!("write {path}: {e}")))?;
+    println!("exported {} ticket(s) to {path}", items.len());
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;
