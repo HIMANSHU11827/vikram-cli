@@ -2641,12 +2641,34 @@ pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
     hive_show(rt, hive_name).await
 }
 
-pub async fn tickets_list(rt: &VikramOsApp) -> Result<()> {
+pub async fn tickets_list(
+    rt: &VikramOsApp,
+    status_filter: Option<&str>,
+    priority_filter: Option<&str>,
+) -> Result<()> {
     let mut tuples = rt
         .store
         .query_tuples("tickets", Some("ticket"), 0)
         .await
         .map_err(|e| OsError::Config(e.to_string()))?;
+    if let Some(s) = status_filter {
+        tuples.retain(|t| {
+            t.payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|v| v == s)
+                .unwrap_or(false)
+        });
+    }
+    if let Some(p) = priority_filter {
+        tuples.retain(|t| {
+            t.payload
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(|v| v == p)
+                .unwrap_or(false)
+        });
+    }
     if tuples.is_empty() {
         println!("no tickets recorded.");
         return Ok(());

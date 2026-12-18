@@ -648,7 +648,13 @@ enum HiveCommand {
 #[derive(Debug, Subcommand)]
 enum TicketsCommand {
     /// List workspace tickets.
-    List,
+    List {
+        #[arg(long)]
+        status: Option<String>,
+
+        #[arg(long)]
+        priority: Option<String>,
+    },
 
     /// Show one ticket.
     Show { id: String },
@@ -1308,7 +1314,9 @@ async fn async_main(cli: Cli) {
                         HiveCommand::Run { .. } => unreachable!(),
                     },
                     Command::Tickets { cmd } => match cmd {
-                        TicketsCommand::List => commands::tickets_list(&app).await,
+                        TicketsCommand::List { status, priority } => {
+                            commands::tickets_list(&app, status.as_deref(), priority.as_deref()).await
+                        }
                         TicketsCommand::Show { id } => commands::tickets_show(&app, &id).await,
                         TicketsCommand::New {
                             title,
