@@ -3056,7 +3056,31 @@ pub async fn tickets_delete(rt: &VikramOsApp, id: &str) -> Result<()> {
 }
 
 pub async fn bot_chat(rt: &VikramOsApp, from: &str, to: &str, message: &str) -> Result<()> {
+    if std::env::var("VIKRAM_BOT_LOUNGE_DISABLED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return Err(OsError::Config("bot lounge is disabled".to_owned()));
+    }
     let now = now_ms();
+    let recent = rt
+        .store
+        .query_tuples("bot-chat", Some("message"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let cutoff = now.saturating_sub(60_000);
+    let recent_count = recent
+        .iter()
+        .filter(|t| {
+            t.created_ms >= cutoff
+                && t.payload.get("from").and_then(|v| v.as_str()) == Some(from)
+        })
+        .count();
+    if recent_count >= 30 {
+        return Err(OsError::Config(
+            "bot lounge rate limit exceeded (30 messages/min)".to_owned(),
+        ));
+    }
     let id = format!("bc-{}", Uuid::new_v4());
     let payload = serde_json::json!({
         "from": from,
