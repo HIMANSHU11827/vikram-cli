@@ -468,7 +468,10 @@ enum SkillsCommand {
 #[derive(Debug, Subcommand)]
 enum PluginsCommand {
     /// List verified signed Wasm plugins and any verification warnings.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Scaffold and Ed25519-sign a sandboxed Wasm LoopHook plugin.
     Init {
         name: String,
@@ -1486,7 +1489,7 @@ async fn async_main(cli: Cli) {
                         ),
                     },
                     Command::Plugins { cmd } => match cmd {
-                        PluginsCommand::List => commands::plugins_list(&app),
+                        PluginsCommand::List { json } => commands::plugins_list(&app, json),
                         PluginsCommand::Init {
                             name,
                             hooks,

@@ -3900,12 +3900,34 @@ pub fn skills_create(
     Ok(())
 }
 
-pub fn plugins_list(rt: &VikramOsApp) -> Result<()> {
+pub fn plugins_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let host = WasmPluginHost::new();
     let report = load_verified_plugins(&host, &rt.workspace_root, vikram_home_dir().as_deref());
     let manifests = host.catalog().manifests();
     if manifests.is_empty() && report.warnings.is_empty() {
         println!("no Wasm plugins found under .vikram/plugins/ or ~/.vikram/plugins/");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = manifests
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "name": m.name,
+                    "version": m.version,
+                    "hooks": m.hooks,
+                    "fuel_limit": m.fuel_limit,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "plugins": items,
+                "warnings": report.warnings,
+            }))
+            .unwrap_or_default()
+        );
         return Ok(());
     }
     for m in manifests {
