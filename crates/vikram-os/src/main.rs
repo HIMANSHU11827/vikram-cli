@@ -167,6 +167,12 @@ enum Command {
         cmd: HiveCommand,
     },
 
+    /// Manage workspace tickets (create, list, show).
+    Tickets {
+        #[command(subcommand)]
+        cmd: TicketsCommand,
+    },
+
     /// Answer one utterance on the Plane 1 talker and print the Plane 0 decision + pet frame.
     Presence {
         /// What the user says.
@@ -636,6 +642,26 @@ enum HiveCommand {
         /// Skip the `cargo check` workspace gate before merging.
         #[arg(long)]
         no_verify: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TicketsCommand {
+    /// List workspace tickets.
+    List,
+
+    /// Show one ticket.
+    Show { id: String },
+
+    /// Create a new ticket.
+    New {
+        title: String,
+
+        #[arg(long, default_value = "medium")]
+        priority: String,
+
+        #[arg(long)]
+        assignee: Option<String>,
     },
 }
 
@@ -1263,6 +1289,17 @@ async fn async_main(cli: Cli) {
                         HiveCommand::Status { name } => commands::hive_show(&app, &name).await,
                         HiveCommand::Lounge { name } => commands::hive_lounge(&app, &name).await,
                         HiveCommand::Run { .. } => unreachable!(),
+                    },
+                    Command::Tickets { cmd } => match cmd {
+                        TicketsCommand::List => commands::tickets_list(&app).await,
+                        TicketsCommand::Show { id } => commands::tickets_show(&app, &id).await,
+                        TicketsCommand::New {
+                            title,
+                            priority,
+                            assignee,
+                        } => {
+                            commands::tickets_new(&app, &title, &priority, assignee.as_deref()).await
+                        }
                     },
                     Command::Presence {
                         utterance,

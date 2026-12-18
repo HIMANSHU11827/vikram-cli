@@ -2641,6 +2641,120 @@ pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
     hive_show(rt, hive_name).await
 }
 
+pub async fn tickets_list(rt: &VikramOsApp) -> Result<()> {
+    let mut tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    if tuples.is_empty() {
+        println!("no tickets recorded.");
+        return Ok(());
+    }
+    tuples.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+    for t in tuples {
+        let id = t
+            .payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&t.id);
+        let status = t
+            .payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("open");
+        let priority = t
+            .payload
+            .get("priority")
+            .and_then(|v| v.as_str())
+            .unwrap_or("medium");
+        let title = t
+            .payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(untitled)");
+        let assignee = t
+            .payload
+            .get("assignee")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match assignee {
+            Some(a) => println!("{id} [{status}] [{priority}] {title} (@{a})"),
+            None => println!("{id} [{status}] [{priority}] {title}"),
+        }
+    }
+    Ok(())
+}
+
+pub async fn tickets_show(rt: &VikramOsApp, id: &str) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let t = tuples
+        .into_iter()
+        .find(|t| {
+            t.id == id
+                || t.payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v == id)
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| OsError::Config(format!("ticket `{id}` not found")))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&t.payload).unwrap_or_else(|_| t.payload.to_string())
+    );
+    Ok(())
+}
+
+pub async fn tickets_new(
+    rt: &VikramOsApp,
+    title: &str,
+    priority: &str,
+    assignee: Option<&str>,
+) -> Result<()> {
+    let valid = ["low", "medium", "high", "urgent"];
+    if !valid.contains(&priority) {
+        return Err(OsError::Config(format!(
+            "invalid priority `{priority}`; expected one of: {}",
+            valid.join(", ")
+        )));
+    }
+    let id = format!("t-{}", Uuid::new_v4());
+    let now = now_ms();
+    let ticket = serde_json::json!({
+        "id": id,
+        "title": title,
+        "description": "",
+        "status": "open",
+        "priority": priority,
+        "assignee": assignee.unwrap_or(""),
+        "labels": [],
+        "comments": [],
+        "created_ms": now,
+        "updated_ms": now,
+    });
+    let tuple = BlackboardTuple {
+        id: id.clone(),
+        space: "tickets".to_owned(),
+        kind: "ticket".to_owned(),
+        payload: ticket,
+        owner: "main".to_owned(),
+        expires_ms: u64::MAX,
+        created_ms: now,
+    };
+    rt.store
+        .put_tuple(tuple)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("created ticket {id}");
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;
