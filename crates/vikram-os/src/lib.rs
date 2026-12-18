@@ -11,6 +11,7 @@ pub mod exit_policy;
 pub mod extensions;
 pub mod mcp_client;
 pub mod memory_tools;
+pub mod profile;
 pub mod render;
 pub mod runtime;
 pub mod settings;

@@ -192,6 +192,9 @@ hard-coded secrets (all `sk-…` hits are redaction-test fixtures).
 
 1. **Host native (default):** `cargo run -p vikram-os -- <command>` in this repo; state in
    `VIKRAM_HOME` (default `~/.vikram`). Use a temp `VIKRAM_HOME` for smoke tests.
+   `--profile <name>` isolates `VIKRAM_HOME` to `~/.vikram-<name>` (global flag; conflicts
+   with explicit `VIKRAM_HOME`, exit 3; kernel state still follows `--data-dir`). See
+   `docs/v2/30_LOCAL_PROFILES.md`.
 2. **Vikram's own sandbox** (`crates/vikram-sandbox`, used by v2 tools at runtime — it does
    not sandbox the OpenCode agent itself): profiles `Off` / `Build` (toolchain + target
    writable) / `Strict` (default; workspace writable, network unshared, `$HOME` hidden).

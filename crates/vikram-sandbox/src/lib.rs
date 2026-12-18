@@ -1712,7 +1712,8 @@ const SENSITIVE_HOME_FILES: &[&str] = &[
 ];
 
 /// Directories the Seatbelt profile denies reads on: the sensitive `$HOME` subtrees,
-/// every other user's home directory, and a `VIKRAM_HOME` that lives outside `$HOME`.
+/// every other user's home directory, and the resolved `VIKRAM_HOME` (including named
+/// profiles such as `~/.vikram-<name>`, whose `.env` carries provider keys).
 fn seatbelt_sensitive_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = home {
@@ -1724,10 +1725,9 @@ fn seatbelt_sensitive_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     for root in [Path::new("/Users"), Path::new("/home")] {
         dirs.extend(other_user_homes(root, home));
     }
-    // `VIKRAM_HOME` may be relocated outside `$HOME`; its `.env` carries provider keys.
+    // `VIKRAM_HOME` may live outside `$HOME` or be a sibling profile inside it.
     if let Some(custom) = env_path("VIKRAM_HOME")
         && custom.is_absolute()
-        && home.is_none_or(|home| !custom.starts_with(home))
     {
         dirs.push(custom);
     }
@@ -2659,6 +2659,19 @@ mod tests {
         assert!(files.contains(&PathBuf::from("/Users/alice/.cargo/credentials.toml")));
         // No home means no $HOME-relative denies, only other users' homes.
         assert!(seatbelt_sensitive_files(None).is_empty());
+    }
+
+    #[test]
+    fn seatbelt_sensitive_dirs_include_vikram_home_inside_user_home() {
+        let prev = std::env::var_os("VIKRAM_HOME");
+        let profile_home = PathBuf::from("/Users/alice/.vikram-work");
+        unsafe { std::env::set_var("VIKRAM_HOME", &profile_home) };
+        let dirs = seatbelt_sensitive_dirs(Some(Path::new("/Users/alice")));
+        match prev {
+            Some(value) => unsafe { std::env::set_var("VIKRAM_HOME", value) },
+            None => unsafe { std::env::remove_var("VIKRAM_HOME") },
+        }
+        assert!(dirs.contains(&profile_home), "{dirs:?}");
     }
 
     #[test]

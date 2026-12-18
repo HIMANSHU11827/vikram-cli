@@ -51,6 +51,13 @@ struct Cli {
     #[arg(long, global = true)]
     allow_code_mode: bool,
 
+    /// Use an isolated Vikram home at `<HOME>/.vikram-<name>`.
+    ///
+    /// Cannot be combined with `VIKRAM_HOME`. Scopes config, `.env`, skills, commands,
+    /// plugins, and MCP config; kernel state still follows `--data-dir`.
+    #[arg(long, global = true)]
+    profile: Option<String>,
+
     /// Provider backend override: openai | anthropic | nvidia.
     #[arg(long, global = true)]
     provider: Option<String>,
@@ -613,12 +620,37 @@ enum HiveCommand {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();
+    if let Some(raw) = cli.profile.as_deref() {
+        let vikram_home = std::env::var_os("VIKRAM_HOME");
+        let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let home = match vikram_os::profile::resolve_profile_home(
+            raw,
+            vikram_home.as_deref(),
+            user_home.as_deref(),
+        ) {
+            Ok(home) => home,
+            Err(err) => exit_with(vikram_os::OsError::Config(err)),
+        };
+        // SAFETY: parsed before the tokio runtime is built, so no other thread can read
+        // the environment concurrently.
+        unsafe { std::env::set_var("VIKRAM_HOME", &home) };
+    }
 
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => exit_with(vikram_os::OsError::Io(err)),
+    };
+    runtime.block_on(async_main(cli));
+}
+
+async fn async_main(cli: Cli) {
     let data_dir = cli
         .data_dir
         .clone()
@@ -1327,7 +1359,6 @@ async fn main() {
                 if let Err(err) = result {
                     exit_with(err);
                 }
-                return;
             }
         }
     }
@@ -1627,5 +1658,27 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn profile_flag_parses_globally_before_and_after_subcommand() {
+        let before = Cli::try_parse_from(["vikram-os", "--profile", "work", "doctor"])
+            .expect("profile before subcommand");
+        assert_eq!(before.profile.as_deref(), Some("work"));
+
+        let after = Cli::try_parse_from(["vikram-os", "doctor", "--profile", "work"])
+            .expect("profile after subcommand");
+        assert_eq!(after.profile.as_deref(), Some("work"));
+
+        let nested = Cli::try_parse_from([
+            "vikram-os",
+            "config",
+            "get",
+            "confinement",
+            "--profile",
+            "work",
+        ])
+        .expect("profile after nested subcommand");
+        assert_eq!(nested.profile.as_deref(), Some("work"));
     }
 }

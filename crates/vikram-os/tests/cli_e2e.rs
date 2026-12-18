@@ -1124,3 +1124,90 @@ async fn kernel_only_app_runs_crud_commands_without_credentials() {
 
     app.shutdown().await;
 }
+
+#[test]
+fn profile_flag_isolates_vikram_home_globally() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let set = Command::new(BIN)
+        .env_remove("VIKRAM_HOME")
+        .env("HOME", &home)
+        .arg("--workspace")
+        .arg(&ws)
+        .args(["--profile", "alpha", "config", "set", "confinement", "none"])
+        .output()
+        .expect("binary runs");
+    assert!(
+        set.status.success(),
+        "profile config set failed: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert!(
+        home.join(".vikram-alpha/config.json").is_file(),
+        "profile home should hold config.json"
+    );
+    assert!(
+        !home.join(".vikram/config.json").exists(),
+        "default home must stay untouched"
+    );
+
+    let get = Command::new(BIN)
+        .env_remove("VIKRAM_HOME")
+        .env("HOME", &home)
+        .arg("--workspace")
+        .arg(&ws)
+        .args(["config", "get", "confinement", "--profile", "alpha"])
+        .output()
+        .expect("binary runs");
+    assert!(
+        get.status.success(),
+        "global flag after subcommand failed: {}",
+        String::from_utf8_lossy(&get.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&get.stdout);
+    assert!(stdout.contains("confinement = none"), "{stdout}");
+}
+
+#[test]
+fn profile_flag_rejects_conflicts_and_bad_names() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let custom = dir.path().join("custom-home");
+    let conflict = Command::new(BIN)
+        .env("HOME", &home)
+        .env("VIKRAM_HOME", &custom)
+        .arg("--workspace")
+        .arg(&ws)
+        .args(["--profile", "alpha", "config", "list"])
+        .output()
+        .expect("binary runs");
+    assert_eq!(conflict.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("--profile"), "{stderr}");
+    assert!(stderr.contains("VIKRAM_HOME"), "{stderr}");
+    assert!(!custom.exists(), "conflict must not create a home");
+
+    for bad in ["../escape", "..", "a/b", ".hidden", "bad name"] {
+        let output = Command::new(BIN)
+            .env_remove("VIKRAM_HOME")
+            .env("HOME", &home)
+            .arg("--workspace")
+            .arg(&ws)
+            .args(["--profile", bad, "config", "list"])
+            .output()
+            .expect("binary runs");
+        assert_eq!(output.status.code(), Some(3), "profile {bad:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid profile name"), "{bad:?}: {stderr}");
+    }
+    assert!(!dir.path().join("escape").exists());
+    assert!(!home.join(".vikram").exists());
+}
