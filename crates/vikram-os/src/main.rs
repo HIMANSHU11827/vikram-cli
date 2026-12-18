@@ -590,6 +590,13 @@ enum BotCommand {
 
     /// Delete a bot.
     Delete { name: String },
+
+    /// Send a direct message from one bot to another (recorded, observable).
+    Chat {
+        from: String,
+        to: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1324,6 +1331,9 @@ async fn async_main(cli: Cli) {
                             tools,
                         } => commands::bot_create(&app, &name, &role, &soul, model, tools).await,
                         BotCommand::Delete { name } => commands::bot_delete(&app, &name).await,
+                        BotCommand::Chat { from, to, message } => {
+                            commands::bot_chat(&app, &from, &to, &message).await
+                        }
                         BotCommand::Run { .. } => unreachable!(),
                     },
                     Command::Hive { cmd } => match cmd {

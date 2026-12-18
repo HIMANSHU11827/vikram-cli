@@ -2960,6 +2960,32 @@ pub async fn tickets_delete(rt: &VikramOsApp, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn bot_chat(rt: &VikramOsApp, from: &str, to: &str, message: &str) -> Result<()> {
+    let now = now_ms();
+    let id = format!("bc-{}", Uuid::new_v4());
+    let payload = serde_json::json!({
+        "from": from,
+        "to": to,
+        "message": message,
+        "ts_ms": now,
+    });
+    let tuple = BlackboardTuple {
+        id: id.clone(),
+        space: "bot-chat".to_owned(),
+        kind: "message".to_owned(),
+        payload,
+        owner: "main".to_owned(),
+        expires_ms: u64::MAX,
+        created_ms: now,
+    };
+    rt.store
+        .put_tuple(tuple)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("{from} -> {to}: {message}");
+    Ok(())
+}
+
 pub async fn tickets_export(rt: &VikramOsApp, path: &str) -> Result<()> {
     let tuples = rt
         .store
