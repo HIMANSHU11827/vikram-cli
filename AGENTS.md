@@ -198,7 +198,9 @@ hard-coded secrets (all `sk-…` hits are redaction-test fixtures).
    readable via `sessions report <id>` (`docs/v2/31_SESSION_REPORTS.md`); `sessions export <id>
    --output <path>` writes a canonical secret-free JSON bundle (report/state/events/plans/
    transcript/tool receipts + duplicate diagnostics, symlink/unsafe-target refusal;
-   `docs/v2/32_SESSION_EXPORT.md`).
+   `docs/v2/32_SESSION_EXPORT.md`). TUI `/doctor` and `/inspect` are wired in `vikram-os`
+   via read-only doctor/runtime-inspector adapters (skills/hooks/MCP/cron/background
+   tasks/memory).
 2. **Vikram's own sandbox** (`crates/vikram-sandbox`, used by v2 tools at runtime — it does
    not sandbox the OpenCode agent itself): profiles `Off` / `Build` (toolchain + target
    writable) / `Strict` (default; workspace writable, network unshared, `$HOME` hidden).

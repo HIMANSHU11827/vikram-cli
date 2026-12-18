@@ -43,9 +43,11 @@ use vikram_tools::{
     sha256_hex, sign_manifest,
 };
 use vikram_tui_v2::{
-    TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomCommand, TuiEntityProvider, TuiHiveDraft,
-    TuiHiveInfo, TuiHiveMessage, TuiPermissionPosture, TuiProviderItem, TuiReasoningMode,
-    TuiRuntimeInfo, TuiTaskItem, TuiTaskProvider,
+    TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomCommand, TuiDoctorCheck, TuiDoctorProvider,
+    TuiDoctorStatus, TuiEntityProvider, TuiHiveDraft, TuiHiveInfo, TuiHiveMessage,
+    TuiPermissionPosture, TuiProviderItem, TuiReasoningMode, TuiRuntimeInfo,
+    TuiRuntimeInspectorEntry, TuiRuntimeInspectorProvider, TuiRuntimeInspectorSnapshot,
+    TuiRuntimeInspectorStatus, TuiRuntimeSurface, TuiTaskItem, TuiTaskProvider,
 };
 
 use crate::app::VikramOsApp;
@@ -661,6 +663,351 @@ impl vikram_tui_v2::TuiModelProvider for CatalogModelProvider {
     }
 }
 
+struct AppDoctorProvider {
+    workspace_root: PathBuf,
+    data_dir: PathBuf,
+    store: KernelStore,
+    sandbox_profile: SandboxProfile,
+}
+
+impl AppDoctorProvider {
+    fn new(app: &VikramOsApp) -> Self {
+        Self {
+            workspace_root: app.workspace_root.clone(),
+            data_dir: app.data_dir.clone(),
+            store: app.store.clone(),
+            sandbox_profile: app.sandbox_profile,
+        }
+    }
+}
+
+impl TuiDoctorProvider for AppDoctorProvider {
+    fn doctor_checks(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<TuiDoctorCheck>, String>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let mut checks = Vec::new();
+            let workspace = self.workspace_root.clone();
+            let is_git = which("git").is_some() && workspace.join(".git").exists();
+            checks.push(TuiDoctorCheck::new(
+                "workspace",
+                if workspace.is_dir() {
+                    TuiDoctorStatus::Ok
+                } else {
+                    TuiDoctorStatus::Fail
+                },
+                format!("{}", workspace.display()),
+            ));
+            checks.push(TuiDoctorCheck::new(
+                "git",
+                if is_git {
+                    TuiDoctorStatus::Ok
+                } else {
+                    TuiDoctorStatus::Warn
+                },
+                if is_git {
+                    "git repository detected".to_owned()
+                } else {
+                    "not a git repo (hive/worktree features unavailable)".to_owned()
+                },
+            ));
+
+            match self
+                .store
+                .append_event(
+                    "doctor",
+                    0,
+                    now_ms(),
+                    &EventMsg::BeliefUpdated { version: 1 },
+                )
+                .await
+            {
+                Ok(seq) => match self.store.list_events("doctor", 0).await {
+                    Ok(events) => checks.push(TuiDoctorCheck::new(
+                        "sqlite",
+                        TuiDoctorStatus::Ok,
+                        format!("wal ok ({} event(s), last seq {seq})", events.len()),
+                    )),
+                    Err(err) => checks.push(TuiDoctorCheck::new(
+                        "sqlite",
+                        TuiDoctorStatus::Fail,
+                        format!("list_events failed: {err}"),
+                    )),
+                },
+                Err(err) => checks.push(TuiDoctorCheck::new(
+                    "sqlite",
+                    TuiDoctorStatus::Fail,
+                    format!("append_event failed: {err}"),
+                )),
+            }
+
+            let env = ProviderEnvConfig::from_env();
+            let has_provider = env.openai_api_key.is_some()
+                || env.anthropic_api_key.is_some()
+                || env.nvidia_api_key.is_some()
+                || env.active_home_provider.is_some();
+            checks.push(TuiDoctorCheck::new(
+                "provider",
+                if has_provider {
+                    TuiDoctorStatus::Ok
+                } else {
+                    TuiDoctorStatus::Warn
+                },
+                if has_provider {
+                    "provider credentials/config detected".to_owned()
+                } else {
+                    "no provider configured".to_owned()
+                },
+            ));
+
+            let bwrap = which("bwrap").is_some();
+            checks.push(TuiDoctorCheck::new(
+                "sandbox",
+                TuiDoctorStatus::Ok,
+                format!(
+                    "profile={} bwrap={}",
+                    self.sandbox_profile.as_str(),
+                    if bwrap { "available" } else { "missing" }
+                ),
+            ));
+
+            let skills = discover_skills(&self.workspace_root, vikram_home_dir().as_deref());
+            let mcp = load_mcp_configs(&self.workspace_root, vikram_home_dir().as_deref());
+            let cron_jobs = CronRegistry::new(self.store.clone())
+                .list()
+                .await
+                .unwrap_or_default();
+            checks.push(TuiDoctorCheck::new(
+                "extensions",
+                TuiDoctorStatus::Ok,
+                format!(
+                    "{} skill(s), {} mcp config(s), {} cron job(s)",
+                    skills.len(),
+                    mcp.len(),
+                    cron_jobs.len()
+                ),
+            ));
+
+            let memory_dir = self.data_dir.join("memory");
+            match MemoryFabric::open(&memory_dir).await {
+                Ok(fabric) => {
+                    let files = fabric.memfs.list_files().await.unwrap_or_default();
+                    let _ = fabric.shutdown().await;
+                    checks.push(TuiDoctorCheck::new(
+                        "memory",
+                        TuiDoctorStatus::Ok,
+                        format!("memfs ok ({} file(s))", files.len()),
+                    ));
+                }
+                Err(err) => checks.push(TuiDoctorCheck::new(
+                    "memory",
+                    TuiDoctorStatus::Fail,
+                    format!("memfs open failed: {err}"),
+                )),
+            }
+
+            Ok(checks)
+        })
+    }
+}
+
+struct AppRuntimeInspectorProvider {
+    workspace_root: PathBuf,
+    data_dir: PathBuf,
+    store: KernelStore,
+    skills: Vec<vikram_tools::SkillSummary>,
+    plugin_host: Arc<WasmPluginHost>,
+    mcp: Arc<crate::mcp_client::McpClientManager>,
+    proc_mgr: Arc<ProcessManager>,
+}
+
+impl AppRuntimeInspectorProvider {
+    fn new(app: &VikramOsApp) -> Self {
+        Self {
+            workspace_root: app.workspace_root.clone(),
+            data_dir: app.data_dir.clone(),
+            store: app.store.clone(),
+            skills: app.skills.clone(),
+            plugin_host: Arc::clone(&app.plugin_host),
+            mcp: Arc::clone(&app.mcp),
+            proc_mgr: Arc::clone(&app.proc_mgr),
+        }
+    }
+}
+
+impl TuiRuntimeInspectorProvider for AppRuntimeInspectorProvider {
+    fn runtime_inspector_snapshot(
+        &self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = std::result::Result<TuiRuntimeInspectorSnapshot, String>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let mut entries = Vec::new();
+
+            for skill in &self.skills {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::Skills,
+                    skill.name.clone(),
+                    TuiRuntimeInspectorStatus::Idle,
+                    skill.description.clone(),
+                ));
+            }
+            if self.skills.is_empty() {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::Skills,
+                    "skills",
+                    TuiRuntimeInspectorStatus::Idle,
+                    "no skills discovered".to_owned(),
+                ));
+            }
+
+            let hooks = self.plugin_host.catalog().manifests();
+            if hooks.is_empty() {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::Hooks,
+                    "hooks",
+                    TuiRuntimeInspectorStatus::Idle,
+                    "no verified plugins loaded".to_owned(),
+                ));
+            } else {
+                for manifest in hooks {
+                    let hook_names = manifest
+                        .hooks
+                        .iter()
+                        .map(|h| h.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    entries.push(TuiRuntimeInspectorEntry::new(
+                        TuiRuntimeSurface::Hooks,
+                        manifest.name,
+                        TuiRuntimeInspectorStatus::Active,
+                        if hook_names.is_empty() {
+                            "verified plugin".to_owned()
+                        } else {
+                            format!("hooks: {hook_names}")
+                        },
+                    ));
+                }
+            }
+
+            if self.mcp.statuses.is_empty() {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::McpServers,
+                    "mcp",
+                    TuiRuntimeInspectorStatus::Idle,
+                    "no MCP servers configured".to_owned(),
+                ));
+            } else {
+                for status in &self.mcp.statuses {
+                    let (state, detail) = if let Some(err) = &status.error {
+                        (
+                            TuiRuntimeInspectorStatus::Failed,
+                            format!("{} tool(s), error: {err}", status.tool_count),
+                        )
+                    } else {
+                        (
+                            TuiRuntimeInspectorStatus::Active,
+                            format!("{} tool(s) available", status.tool_count),
+                        )
+                    };
+                    entries.push(TuiRuntimeInspectorEntry::new(
+                        TuiRuntimeSurface::McpServers,
+                        status.name.clone(),
+                        state,
+                        detail,
+                    ));
+                }
+            }
+
+            let cron_jobs = CronRegistry::new(self.store.clone())
+                .list()
+                .await
+                .unwrap_or_default();
+            if cron_jobs.is_empty() {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::CronJobs,
+                    "cron",
+                    TuiRuntimeInspectorStatus::Idle,
+                    "no cron jobs".to_owned(),
+                ));
+            } else {
+                for job in cron_jobs {
+                    entries.push(TuiRuntimeInspectorEntry::new(
+                        TuiRuntimeSurface::CronJobs,
+                        job.name,
+                        if job.enabled {
+                            TuiRuntimeInspectorStatus::Active
+                        } else {
+                            TuiRuntimeInspectorStatus::Idle
+                        },
+                        job.schedule,
+                    ));
+                }
+            }
+
+            let tasks = self.proc_mgr.list_process_summaries().await;
+            if tasks.is_empty() {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::BackgroundTasks,
+                    "tasks",
+                    TuiRuntimeInspectorStatus::Idle,
+                    "no background tasks".to_owned(),
+                ));
+            } else {
+                for (id, command, running, exit_code) in tasks {
+                    let (status, detail) = if running {
+                        (TuiRuntimeInspectorStatus::Active, command)
+                    } else if exit_code.unwrap_or(0) == 0 {
+                        (
+                            TuiRuntimeInspectorStatus::Idle,
+                            format!("exit {} — {command}", exit_code.unwrap_or(0)),
+                        )
+                    } else {
+                        (
+                            TuiRuntimeInspectorStatus::Failed,
+                            format!("exit {} — {command}", exit_code.unwrap_or(-1)),
+                        )
+                    };
+                    entries.push(TuiRuntimeInspectorEntry::new(
+                        TuiRuntimeSurface::BackgroundTasks,
+                        id,
+                        status,
+                        detail,
+                    ));
+                }
+            }
+
+            let memory_dir = self.data_dir.join("memory");
+            match MemoryFabric::open(&memory_dir).await {
+                Ok(fabric) => {
+                    let files = fabric.memfs.list_files().await.unwrap_or_default();
+                    let _ = fabric.shutdown().await;
+                    entries.push(TuiRuntimeInspectorEntry::new(
+                        TuiRuntimeSurface::Memory,
+                        "memfs",
+                        TuiRuntimeInspectorStatus::Active,
+                        format!("{} file(s)", files.len()),
+                    ));
+                }
+                Err(err) => entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::Memory,
+                    "memfs",
+                    TuiRuntimeInspectorStatus::Failed,
+                    format!("open failed: {err}"),
+                )),
+            }
+
+            let _ = &self.workspace_root; // used for constructor symmetry / future checks
+            Ok(TuiRuntimeInspectorSnapshot::new(entries))
+        })
+    }
+}
+
 /// Launches the OpenCode-ditto TUI wired to `VikramOsApp` with live `/provider`, `/model`,
 /// and `/connect` switching.
 pub async fn run_tui_swappable(
@@ -725,7 +1072,11 @@ pub async fn run_tui_swappable(
         home: vikram_home_dir(),
     });
 
-    vikram_tui_v2::run_tui_with_all_services(
+    let doctor_provider: Arc<dyn TuiDoctorProvider> = Arc::new(AppDoctorProvider::new(app));
+    let inspector_provider: Arc<dyn TuiRuntimeInspectorProvider> =
+        Arc::new(AppRuntimeInspectorProvider::new(app));
+
+    vikram_tui_v2::run_tui_with_runtime_inspector_services(
         config,
         app.sender(),
         app.bus.clone(),
@@ -735,6 +1086,8 @@ pub async fn run_tui_swappable(
         Some(reasoning_switch),
         Some(task_provider),
         Some(entity_provider),
+        Some(doctor_provider),
+        Some(inspector_provider),
         Some(connect_cb),
         Some(model_provider),
     )
@@ -4430,6 +4783,43 @@ mod tests {
         let err = build_run_prompt_with_stdin("-", &[PathBuf::from("-")], &mut &b"once"[..])
             .expect_err("stdin used twice must fail");
         assert!(err.to_string().contains("only be read once"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tui_doctor_and_inspector_adapters_report_runtime_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app = crate::app::VikramOsApp::open_kernel_only(
+            dir.path(),
+            dir.path().join(".vikram"),
+            SandboxProfile::Off,
+        )
+        .await
+        .expect("app opens");
+
+        let doctor = AppDoctorProvider::new(&app);
+        let checks = doctor.doctor_checks().await.expect("doctor checks");
+        assert!(checks.iter().any(|c| c.name == "workspace"));
+        assert!(checks.iter().any(|c| c.name == "sqlite"));
+        assert!(checks.iter().any(|c| c.name == "memory"));
+
+        let inspector = AppRuntimeInspectorProvider::new(&app);
+        let snapshot = inspector
+            .runtime_inspector_snapshot()
+            .await
+            .expect("inspector snapshot");
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|e| e.surface == TuiRuntimeSurface::Skills));
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|e| e.surface == TuiRuntimeSurface::BackgroundTasks));
+        assert!(snapshot
+            .entries
+            .iter()
+            .any(|e| e.surface == TuiRuntimeSurface::Memory));
+        app.shutdown().await;
     }
 
     #[test]
