@@ -27,7 +27,7 @@ including what is still missing.
 | | |
 |---|---|
 | **Journal-first execution** | Every message, tool call, tool result and policy decision is appended to a per-session journal before the next step depends on it; records with an outside effect carry an idempotency key (`effect`). A restart replays the journal through `project_from_journal` instead of re-running work. |
-| **Permission-based permissions** | A `Deny` outranks every `Allow`, and a mandatory security floor cannot be widened by config, plugins, or policy files. Untrusted content can never grant itself `grant.*`, `policy.*`, or `self.*` verbs. |
+| **Permission-based** | You choose one of 7 postures — `ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list` — and a safety floor blocks the dangerous cases. |
 | **Real multi-entity work** | Hives (agent teams), bots (persistent workers), and sub-agents share one Ticket engine: conversations, assignments, reports, and recovery all live in SQLite. |
 | **Beyond the terminal** | A gateway carries 28 platform modules behind per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries, delivery targets, and heartbeats. |
 | **A tool surface that admits what it costs** | 180 built-in tools registered, but a request carries **23** by default; optional families are admitted by detected facts, capped at 40 tools / 14,800 schema tokens. Anything left out stays reachable through `tools.search`. |
