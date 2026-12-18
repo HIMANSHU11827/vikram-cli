@@ -2647,6 +2647,7 @@ pub async fn tickets_list(
     priority_filter: Option<&str>,
     assignee_filter: Option<&str>,
     json: bool,
+    limit: Option<usize>,
 ) -> Result<()> {
     let mut tuples = rt
         .store
@@ -2684,6 +2685,10 @@ pub async fn tickets_list(
         println!("no tickets recorded.");
         return Ok(());
     }
+    tuples.sort_by_key(|t| std::cmp::Reverse(t.created_ms));
+    if let Some(n) = limit {
+        tuples.truncate(n);
+    }
     if json {
         let items: Vec<&serde_json::Value> = tuples.iter().map(|t| &t.payload).collect();
         println!(
@@ -2692,7 +2697,6 @@ pub async fn tickets_list(
         );
         return Ok(());
     }
-    tuples.sort_by_key(|t| std::cmp::Reverse(t.created_ms));
     for t in tuples {
         let id = t
             .payload

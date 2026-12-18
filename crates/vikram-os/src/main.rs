@@ -660,6 +660,9 @@ enum TicketsCommand {
 
         #[arg(long)]
         json: bool,
+
+        #[arg(long)]
+        limit: Option<usize>,
     },
 
     /// Show one ticket.
@@ -1340,6 +1343,7 @@ async fn async_main(cli: Cli) {
                             priority,
                             assignee,
                             json,
+                            limit,
                         } => {
                             commands::tickets_list(
                                 &app,
@@ -1347,6 +1351,7 @@ async fn async_main(cli: Cli) {
                                 priority.as_deref(),
                                 assignee.as_deref(),
                                 json,
+                                limit,
                             )
                             .await
                         }
