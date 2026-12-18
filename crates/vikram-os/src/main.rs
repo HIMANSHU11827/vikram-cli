@@ -639,7 +639,12 @@ enum HiveCommand {
 
     /// Show a hive definition and recent blackboard messages.
     #[command(alias = "show")]
-    Status { name: String },
+    Status {
+        name: String,
+
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Open (or create) a bot lounge where all bots can chat directly.
     Lounge {
@@ -1377,7 +1382,7 @@ async fn async_main(cli: Cli) {
                             description,
                             members,
                         } => commands::hive_create(&app, &name, &description, &members).await,
-                        HiveCommand::Status { name } => commands::hive_show(&app, &name).await,
+                        HiveCommand::Status { name, json } => commands::hive_show(&app, &name, json).await,
                         HiveCommand::Lounge { name } => commands::hive_lounge(&app, &name).await,
                         HiveCommand::Run { .. } => unreachable!(),
                     },

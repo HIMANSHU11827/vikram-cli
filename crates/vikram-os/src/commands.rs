@@ -2624,8 +2624,45 @@ pub async fn hive_create(
     Ok(())
 }
 
-pub async fn hive_show(rt: &VikramOsApp, name: &str) -> Result<()> {
+pub async fn hive_show(rt: &VikramOsApp, name: &str, json: bool) -> Result<()> {
     let hive = find_hive(&rt.store, name).await?;
+    let messages = HiveRegistry::new(rt.store.clone())
+        .read_messages(&hive.id, None)
+        .await?;
+    if json {
+        let members: Vec<serde_json::Value> = hive
+            .members
+            .iter()
+            .map(|m| {
+                let kind = match &m.kind {
+                    HiveMemberKind::Bot { bot_name } => format!("bot:{bot_name}"),
+                    HiveMemberKind::Subagent { spec } => format!("subagent:{}", spec.name),
+                };
+                serde_json::json!({ "id": m.id, "role": m.role, "kind": kind })
+            })
+            .collect();
+        let msgs: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "from": m.from_member,
+                    "to": m.to_member,
+                    "body": m.body
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": hive.name,
+                "description": hive.description,
+                "members": members,
+                "messages": msgs
+            }))
+            .unwrap_or_default()
+        );
+        return Ok(());
+    }
     println!("hive {} ({})", hive.name, hive.description);
     for member in &hive.members {
         let kind = match &member.kind {
@@ -2634,9 +2671,6 @@ pub async fn hive_show(rt: &VikramOsApp, name: &str) -> Result<()> {
         };
         println!("  {} [{}] {}", member.id, member.role, kind);
     }
-    let messages = HiveRegistry::new(rt.store.clone())
-        .read_messages(&hive.id, None)
-        .await?;
     if !messages.is_empty() {
         println!("recent blackboard messages:");
         for msg in messages {
@@ -2692,7 +2726,7 @@ pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
     } else {
         println!("opened bot lounge `{hive_name}`");
     }
-    hive_show(rt, hive_name).await
+    hive_show(rt, hive_name, false).await
 }
 
 pub async fn tickets_list(
