@@ -2360,7 +2360,8 @@ async fn dispatch_ops(
 mod tests {
     use super::*;
     use crate::state::{
-        DialogState, PaletteCommand, PendingDoctorOp, PendingRuntimeInspectorOp, TranscriptRow,
+        DialogState, PaletteCommand, PendingDoctorOp, PendingRuntimeInspectorOp, QueueDialogMode,
+        TranscriptRow,
     };
     use crate::theme::{dim_color, rgb_tint};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -3779,6 +3780,217 @@ mod tests {
                 .filtered_action_items()
                 .iter()
                 .any(|item| item.label == "/review")
+        );
+    }
+
+    #[test]
+    fn slash_command_aliases_dispatch_to_canonical_commands() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        let ops = submit_line(&mut state, "/models");
+        assert!(ops.is_empty());
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ModelPicker { .. })
+        ));
+        assert_eq!(state.pending_model_fetch.as_deref(), Some("anthropic"));
+        state.dialog = None;
+        state.pending_model_fetch = None;
+
+        let ops = submit_line(&mut state, "/permission plan");
+        assert!(ops.is_empty());
+        assert_eq!(
+            state.pending_permission_switch,
+            Some(TuiPermissionPosture::Plan)
+        );
+        state.pending_permission_switch = None;
+
+        let ops = submit_line(&mut state, "/reasoning off");
+        assert!(ops.is_empty());
+        assert_eq!(state.pending_reasoning_switch, Some(TuiReasoningMode::Off));
+        state.pending_reasoning_switch = None;
+
+        let ops = submit_line(&mut state, "/agents");
+        assert!(ops.is_empty());
+        assert!(matches!(state.dialog, Some(DialogState::BotManager(_))));
+        state.dialog = None;
+
+        let ops = submit_line(&mut state, "/teams");
+        assert!(ops.is_empty());
+        assert!(matches!(state.dialog, Some(DialogState::HiveManager(_))));
+        state.dialog = None;
+
+        let ops = submit_line(&mut state, "/colors");
+        assert!(ops.is_empty());
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ThemePicker { .. })
+        ));
+        state.dialog = None;
+
+        for alias in ["/queue", "/pending"] {
+            let ops = submit_line(&mut state, alias);
+            assert!(ops.is_empty(), "{alias} must not emit ops");
+            assert!(
+                matches!(
+                    state.dialog,
+                    Some(DialogState::Queue {
+                        mode: QueueDialogMode::List,
+                        ..
+                    })
+                ),
+                "{alias} must open the queue list panel"
+            );
+            state.dialog = None;
+        }
+
+        let ops = submit_line(&mut state, "/allow");
+        assert!(ops.is_empty());
+        assert_eq!(state.pending_approvals_op, Some(PendingApprovalsOp::List));
+        state.pending_approvals_op = None;
+
+        let ops = submit_line(&mut state, "/exit");
+        assert_eq!(ops, vec![Op::Shutdown]);
+        assert!(state.should_quit);
+    }
+
+    #[test]
+    fn slash_commands_lists_only_custom_commands_and_help_hides_aliases() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.custom_commands = vec![
+            TuiCustomCommand {
+                name: "review".into(),
+                description: "Review target file".into(),
+                template: "Review $ARGUMENTS".into(),
+                mode: None,
+            },
+            TuiCustomCommand {
+                name: "summarize".into(),
+                description: String::new(),
+                template: "Summarize cleanly".into(),
+                mode: None,
+            },
+        ];
+        let mut state = TuiState::new(cfg);
+
+        for alias in ["/commands", "/custom"] {
+            let ops = submit_line(&mut state, alias);
+            assert!(ops.is_empty());
+            assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+            let labels: Vec<String> = state
+                .filtered_action_items()
+                .into_iter()
+                .map(|item| item.label)
+                .collect();
+            assert_eq!(
+                labels,
+                vec!["/review".to_owned(), "/summarize".to_owned()],
+                "{alias} must list only configured custom commands"
+            );
+            state.dialog = None;
+        }
+
+        let ops = submit_line(&mut state, "/help");
+        assert!(ops.is_empty());
+        let labels: Vec<String> = state
+            .filtered_action_items()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.iter().any(|label| label == "/bot"));
+        assert!(labels.iter().any(|label| label == "/review"));
+        for alias in ["/models", "/agents", "/teams", "/?", "/allow", "/exit"] {
+            assert!(
+                !labels.iter().any(|label| label == alias),
+                "alias {alias} must not appear in /help"
+            );
+        }
+        state.dialog = None;
+
+        // Slash-command autocomplete likewise only shows canonical command names.
+        state.prompt.lines = vec![String::new()];
+        state.prompt.cursor_row = 0;
+        state.prompt.cursor_col = 0;
+        state.prompt.autocomplete = None;
+        state.handle_key(key(KeyCode::Char('/')), 120);
+        let ac_labels: Vec<String> = state
+            .prompt
+            .autocomplete
+            .as_ref()
+            .expect("autocomplete")
+            .items
+            .iter()
+            .map(|item| item.label.clone())
+            .collect();
+        assert!(ac_labels.iter().any(|label| label == "/bot"));
+        assert!(
+            !ac_labels
+                .iter()
+                .any(|label| label == "/agents" || label == "/models" || label == "/teams")
+        );
+    }
+
+    #[test]
+    fn retry_version_and_again_slash_commands_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        let ops = submit_line(&mut state, "/retry");
+        assert!(ops.is_empty());
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|toast| toast.message == "Nothing to retry yet")
+        );
+        assert!(
+            !state
+                .transcript
+                .iter()
+                .any(|row| matches!(row, TranscriptRow::UserCard { .. }))
+        );
+
+        let ops = submit_line(&mut state, "first prompt");
+        assert!(
+            matches!(ops.as_slice(), [Op::UserPrompt { text, .. }] if text == "first prompt"),
+            "unexpected submit ops: {ops:?}"
+        );
+        let count_user_cards = |state: &TuiState| {
+            state
+                .transcript
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row,
+                        TranscriptRow::UserCard { text, .. } if text == "first prompt"
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_user_cards(&state), 1);
+
+        let ops = submit_line(&mut state, "/again");
+        assert!(
+            matches!(ops.as_slice(), [Op::UserPrompt { text, .. }] if text == "first prompt"),
+            "unexpected retry ops: {ops:?}"
+        );
+        assert_eq!(count_user_cards(&state), 2);
+
+        let ops = submit_line(&mut state, "/version");
+        assert!(ops.is_empty());
+        let items = state.filtered_action_items();
+        assert!(
+            items
+                .iter()
+                .any(|item| { item.label == format!("vikram-os v{}", env!("CARGO_PKG_VERSION")) })
+        );
+        let workspace_label = format!("workspace: {}", state.workspace_root.display());
+        assert!(
+            items.iter().any(|item| item.label == workspace_label),
+            "expected workspace label {workspace_label:?} in {items:?}"
         );
     }
 
@@ -5784,6 +5996,14 @@ mod tests {
             state.handle_key(key(KeyCode::Char(ch)), 120);
         }
         state.handle_key(key(KeyCode::Enter), 120);
+    }
+
+    fn submit_line(state: &mut TuiState, line: &str) -> Vec<Op> {
+        state.prompt.autocomplete = None;
+        state.prompt.lines = vec![line.to_owned()];
+        state.prompt.cursor_row = 0;
+        state.prompt.cursor_col = line.chars().count();
+        state.handle_key(key(KeyCode::Enter), 120)
     }
 
     #[test]

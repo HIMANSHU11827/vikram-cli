@@ -321,191 +321,261 @@ pub struct AutocompletePopup {
 #[derive(Debug, Clone, Copy)]
 struct SlashCommandSpec {
     name: &'static str,
+    aliases: &'static [&'static str],
     detail: &'static str,
 }
 
 const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/help",
+        aliases: &["/?"],
         detail: "Show keybinds and slash commands",
     },
     SlashCommandSpec {
         name: "/provider",
+        aliases: &[],
         detail: "Switch or inspect active LLM provider",
     },
     SlashCommandSpec {
         name: "/connect",
+        aliases: &[],
         detail: "Connect an API-key, custom, or local provider",
     },
     SlashCommandSpec {
         name: "/model",
+        aliases: &["/models"],
         detail: "Show or switch active model (/model <id>)",
     },
     SlashCommandSpec {
         name: "/sessions",
+        aliases: &["/resume", "/switch"],
         detail: "Resume a past session from SQLite",
     },
     SlashCommandSpec {
         name: "/skills",
+        aliases: &[],
         detail: "List discovered SKILL.md skills",
     },
     SlashCommandSpec {
         name: "/plugins",
+        aliases: &[],
         detail: "List verified signed Wasm plugins",
     },
     SlashCommandSpec {
         name: "/mcp",
+        aliases: &[],
         detail: "Show configured MCP servers & tool counts",
     },
     SlashCommandSpec {
         name: "/cron",
+        aliases: &["/schedule"],
         detail: "Show scheduled cron & heartbeat jobs",
     },
     SlashCommandSpec {
         name: "/bot",
-        detail: "Open bot manager (list, create, rename, chat, delete)",
-    },
-    SlashCommandSpec {
-        name: "/bots",
+        aliases: &["/bots", "/agents", "/agent"],
         detail: "Open bot manager (list, create, rename, chat, delete)",
     },
     SlashCommandSpec {
         name: "/hive",
-        detail: "Open hive manager (list, create, rename, chat, delete)",
-    },
-    SlashCommandSpec {
-        name: "/hives",
+        aliases: &["/hives", "/team", "/teams"],
         detail: "Open hive manager (list, create, rename, chat, delete)",
     },
     SlashCommandSpec {
         name: "/compact",
+        aliases: &["/summarise", "/summarize"],
         detail: "Compact context now",
     },
     SlashCommandSpec {
         name: "/autocompact",
+        aliases: &[],
         detail: "Toggle or set auto-compaction (/autocompact [on|off|<tokens>])",
     },
     SlashCommandSpec {
+        name: "/retry",
+        aliases: &["/again"],
+        detail: "Resend the last user message",
+    },
+    SlashCommandSpec {
+        name: "/commands",
+        aliases: &["/custom"],
+        detail: "List custom commands from .vikram/commands",
+    },
+    SlashCommandSpec {
         name: "/export",
+        aliases: &["/save"],
         detail: "Export current transcript to Markdown",
     },
     SlashCommandSpec {
         name: "/diff",
+        aliases: &[],
         detail: "Inspect git diff in workspace",
     },
     SlashCommandSpec {
         name: "/live",
+        aliases: &[],
         detail: "Zoom live viewport (/live [screen|stop])",
     },
     SlashCommandSpec {
         name: "/image",
+        aliases: &["/view"],
         detail: "View an image file in high resolution (/image <path>)",
     },
     SlashCommandSpec {
         name: "/attach",
+        aliases: &[],
         detail: "Attach an image to the next prompt (/attach <path> | clear)",
     },
     SlashCommandSpec {
         name: "/video",
+        aliases: &["/play"],
         detail: "Play video or live stream in TUI (/video <path|url> [fps])",
     },
     SlashCommandSpec {
         name: "/undo",
+        aliases: &[],
         detail: "Restore a pre-mutation file checkpoint",
     },
     SlashCommandSpec {
         name: "/usage",
+        aliases: &[],
         detail: "Show token usage & cost summary",
     },
     SlashCommandSpec {
         name: "/tickets",
+        aliases: &[],
         detail: "List tickets from shared blackboard",
     },
     SlashCommandSpec {
         name: "/memory",
+        aliases: &[],
         detail: "Inspect or search persistent memory (/memory [query])",
     },
     SlashCommandSpec {
         name: "/approvals",
+        aliases: &["/allow"],
         detail: "List or revoke permanent tool approvals (/approvals [clear|revoke <tool>])",
     },
     SlashCommandSpec {
         name: "/cd",
+        aliases: &[],
         detail: "Switch active workspace directory (/cd <path>)",
     },
     SlashCommandSpec {
         name: "/copy",
+        aliases: &["/copy-last", "/copylast"],
         detail: "Copy last response or transcript (/copy [all])",
     },
     SlashCommandSpec {
         name: "/mouse",
+        aliases: &[],
         detail: "Toggle mouse capture for native terminal select",
     },
     SlashCommandSpec {
         name: "/bg",
+        aliases: &[],
         detail: "Move running task to background (/bg [task|list])",
     },
     SlashCommandSpec {
         name: "/tasks",
+        aliases: &[],
         detail: "Manage running & background processes",
     },
     SlashCommandSpec {
+        name: "/queue",
+        aliases: &["/pending"],
+        detail: "Manage queued steer/queue messages",
+    },
+    SlashCommandSpec {
         name: "/doctor",
+        aliases: &[],
         detail: "Show read-only runtime health checks",
     },
     SlashCommandSpec {
         name: "/inspect",
+        aliases: &[],
         detail: "Show the unified read-only runtime inspector",
     },
     SlashCommandSpec {
         name: "/kill",
+        aliases: &[],
         detail: "Kill a background process (/kill <proc-id>)",
     },
     SlashCommandSpec {
         name: "/theme",
+        aliases: &["/colours", "/colors"],
         detail: "Open theme picker",
     },
     SlashCommandSpec {
         name: "/permissions",
+        aliases: &["/permission"],
         detail: "Select permission posture (ask, accept edit, plan, auto, unattended, bypass, allow list)",
     },
     SlashCommandSpec {
         name: "/sidebar",
+        aliases: &[],
         detail: "Toggle right sidebar",
     },
     SlashCommandSpec {
         name: "/status",
+        aliases: &[],
         detail: "Show session & belief status",
     },
     SlashCommandSpec {
+        name: "/version",
+        aliases: &[],
+        detail: "Show VIKRAM-OS version and workspace",
+    },
+    SlashCommandSpec {
         name: "/clear",
+        aliases: &[],
         detail: "Clear current transcript view",
     },
     SlashCommandSpec {
         name: "/thinking",
+        aliases: &["/reasoning"],
         detail: "Choose thinking on/off and reasoning effort",
     },
     SlashCommandSpec {
         name: "/new",
+        aliases: &[],
         detail: "Open new session tab",
     },
     SlashCommandSpec {
         name: "/close",
+        aliases: &[],
         detail: "Close current session tab",
     },
     SlashCommandSpec {
         name: "/reopen",
+        aliases: &[],
         detail: "Reopen last closed session tab",
     },
     SlashCommandSpec {
         name: "/tabs",
+        aliases: &[],
         detail: "Cycle to next session tab",
     },
     SlashCommandSpec {
         name: "/quit",
+        aliases: &["/exit"],
         detail: "Exit Vikram TUI",
     },
 ];
+
+fn resolve_slash_command(word: &str) -> Option<&'static SlashCommandSpec> {
+    let word = word.trim();
+    if !word.starts_with('/') {
+        return None;
+    }
+    SLASH_COMMANDS.iter().find(|spec| {
+        spec.name.eq_ignore_ascii_case(word)
+            || spec
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(word))
+    })
+}
 
 /// Multiline prompt composer state with pasted-content chips and `@`/`/` autocomplete.
 #[derive(Debug, Clone)]
@@ -5134,6 +5204,9 @@ impl TuiState {
         viewport_width: u16,
         now: Instant,
     ) -> Option<Vec<Op>> {
+        let cmd = resolve_slash_command(cmd)
+            .map(|spec| spec.name)
+            .unwrap_or(cmd);
         match cmd {
             "/help" => {
                 let mut items: Vec<ActionPaletteItem> = SLASH_COMMANDS
@@ -5172,6 +5245,52 @@ impl TuiState {
                     true,
                 );
                 Some(vec![])
+            }
+            "/commands" => {
+                let items: Vec<ActionPaletteItem> = self
+                    .runtime_info
+                    .custom_commands
+                    .iter()
+                    .filter_map(|custom| {
+                        let clean = custom.name.trim_start_matches('/').trim();
+                        if clean.is_empty() {
+                            return None;
+                        }
+                        let slash_name = format!("/{clean}");
+                        let detail = if custom.description.trim().is_empty() {
+                            "custom command".to_owned()
+                        } else {
+                            custom.description.clone()
+                        };
+                        Some(ActionPaletteItem {
+                            label: slash_name.clone(),
+                            detail,
+                            action: PaletteAction::InsertPrompt(format!("{slash_name} ")),
+                        })
+                    })
+                    .collect();
+                self.open_action_palette(
+                    "Custom Commands",
+                    "enter insert command · type to filter · esc close",
+                    "No custom commands found in .vikram/commands or ~/.vikram/commands.",
+                    items,
+                    true,
+                );
+                Some(vec![])
+            }
+            "/retry" => {
+                let previous = self.transcript.iter().rev().find_map(|row| match row {
+                    TranscriptRow::UserCard { text, .. } if !text.trim().is_empty() => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                });
+                let Some(text) = previous else {
+                    self.toasts
+                        .push(ToastLevel::Warning, "Nothing to retry yet", now);
+                    return Some(vec![]);
+                };
+                Some(self.submit_user_prompt(text, Vec::new()))
             }
             "/provider" => {
                 if arg.is_empty() {
@@ -5232,7 +5351,7 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/permissions" | "/permission" => {
+            "/permissions" => {
                 if arg.trim().is_empty() {
                     let idx = TuiPermissionPosture::ALL
                         .iter()
@@ -5253,7 +5372,7 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/thinking" | "/reasoning" => {
+            "/thinking" => {
                 if arg.trim().is_empty() {
                     let idx = TuiReasoningMode::ALL
                         .iter()
@@ -5390,7 +5509,7 @@ impl TuiState {
                 );
                 Some(vec![])
             }
-            "/bots" | "/bot" | "/agents" | "/agent" => {
+            "/bot" => {
                 if !arg.trim().is_empty() {
                     if !self.open_bot_tab(arg.trim(), now) {
                         self.push_notice(format!("Bot `{}` not found.", arg.trim()), true);
@@ -5407,7 +5526,7 @@ impl TuiState {
                 }));
                 Some(vec![])
             }
-            "/hives" | "/hive" | "/team" | "/teams" => {
+            "/hive" => {
                 if !arg.trim().is_empty() {
                     if !self.open_hive_chat(arg.trim()) {
                         self.push_notice(format!("Hive `{}` not found.", arg.trim()), true);
@@ -5588,6 +5707,14 @@ impl TuiState {
                 self.pending_task_op = Some(PendingTaskOp::ListAndOpen);
                 Some(vec![])
             }
+            "/queue" => {
+                self.dialog = Some(DialogState::Queue {
+                    selected: 0,
+                    mode: QueueDialogMode::List,
+                    input: String::new(),
+                });
+                Some(vec![])
+            }
             "/doctor" => {
                 self.open_doctor_panel();
                 self.pending_doctor_op = Some(PendingDoctorOp::Load);
@@ -5637,7 +5764,7 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/image" | "/view" => {
+            "/image" => {
                 if arg.is_empty() {
                     self.toasts
                         .push(ToastLevel::Warning, "Usage: /image <path>", now);
@@ -5667,7 +5794,7 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/video" | "/play" => {
+            "/video" => {
                 if arg.trim().is_empty() {
                     self.toasts
                         .push(ToastLevel::Warning, "Usage: /video <path|url> [fps]", now);
@@ -5813,6 +5940,28 @@ impl TuiState {
                 }
                 Some(vec![])
             }
+            "/version" => {
+                let items = vec![
+                    ActionPaletteItem {
+                        label: format!("vikram-os v{}", env!("CARGO_PKG_VERSION")),
+                        detail: "current build".to_owned(),
+                        action: PaletteAction::Close,
+                    },
+                    ActionPaletteItem {
+                        label: format!("workspace: {}", self.workspace_root.display()),
+                        detail: "active workspace".to_owned(),
+                        action: PaletteAction::Close,
+                    },
+                ];
+                self.open_action_palette(
+                    "Version",
+                    "enter close · esc close",
+                    "No version information available.",
+                    items,
+                    false,
+                );
+                Some(vec![])
+            }
             "/compact" | "/theme" | "/sidebar" | "/status" | "/clear" | "/new" | "/close"
             | "/reopen" | "/tabs" | "/quit" => {
                 Some(self.execute_slash_command(cmd, viewport_width, now))
@@ -5853,7 +6002,7 @@ impl TuiState {
                 self.dialog = Some(DialogState::ThemePicker { selected: idx });
                 vec![]
             }
-            "/permissions" | "/permission" => {
+            "/permissions" => {
                 let idx = TuiPermissionPosture::ALL
                     .iter()
                     .position(|p| *p == self.permission_posture)
@@ -7418,4 +7567,67 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(byte_idx, _)| byte_idx)
         .unwrap_or(s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SLASH_COMMANDS, resolve_slash_command};
+    use std::collections::HashSet;
+
+    #[test]
+    fn slash_command_table_has_unique_names_and_aliases() {
+        let mut seen = HashSet::new();
+        for spec in SLASH_COMMANDS {
+            test_slash_token(spec.name, spec.name, &mut seen);
+            assert_eq!(
+                resolve_slash_command(spec.name).map(|s| s.name),
+                Some(spec.name),
+                "canonical command {} must resolve to itself",
+                spec.name
+            );
+            for alias in spec.aliases {
+                test_slash_token(alias, spec.name, &mut seen);
+                assert_ne!(
+                    alias.to_ascii_lowercase(),
+                    spec.name.to_ascii_lowercase(),
+                    "command {} must not list itself as an alias",
+                    spec.name
+                );
+                assert_eq!(
+                    resolve_slash_command(alias).map(|s| s.name),
+                    Some(spec.name),
+                    "alias {alias} must resolve to {}",
+                    spec.name
+                );
+                assert_eq!(
+                    resolve_slash_command(&alias.to_ascii_uppercase()).map(|s| s.name),
+                    Some(spec.name),
+                    "alias resolution must be case-insensitive: {alias}"
+                );
+            }
+        }
+        assert_eq!(
+            resolve_slash_command("/MODELS").map(|s| s.name),
+            Some("/model")
+        );
+        assert_eq!(resolve_slash_command("/?").map(|s| s.name), Some("/help"));
+        assert!(resolve_slash_command("/definitely-not-a-command").is_none());
+        assert!(resolve_slash_command("model").is_none());
+        assert!(resolve_slash_command("").is_none());
+    }
+
+    fn test_slash_token(token: &str, canonical: &str, seen: &mut HashSet<String>) {
+        assert!(
+            token.starts_with('/') && token.len() > 1,
+            "slash token must start with `/` and have a name: {token:?} (for {canonical})"
+        );
+        assert!(
+            !token.chars().any(char::is_whitespace),
+            "slash token must not contain whitespace: {token:?} (for {canonical})"
+        );
+        assert!(
+            seen.insert(token.to_ascii_lowercase()),
+            "duplicate command name or alias `{token}` (for {canonical})"
+        );
+    }
 }
