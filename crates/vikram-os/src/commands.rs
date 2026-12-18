@@ -2651,7 +2651,7 @@ pub async fn tickets_list(rt: &VikramOsApp) -> Result<()> {
         println!("no tickets recorded.");
         return Ok(());
     }
-    tuples.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+    tuples.sort_by_key(|t| std::cmp::Reverse(t.created_ms));
     for t in tuples {
         let id = t
             .payload
@@ -2752,6 +2752,35 @@ pub async fn tickets_new(
         .await
         .map_err(|e| OsError::Config(e.to_string()))?;
     println!("created ticket {id}");
+    Ok(())
+}
+
+pub async fn tickets_assign(rt: &VikramOsApp, id: &str, assignee: &str) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let mut t = tuples
+        .into_iter()
+        .find(|t| {
+            t.id == id
+                || t.payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v == id)
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| OsError::Config(format!("ticket `{id}` not found")))?;
+    if let Some(obj) = t.payload.as_object_mut() {
+        obj.insert("assignee".to_owned(), serde_json::json!(assignee));
+        obj.insert("updated_ms".to_owned(), serde_json::json!(now_ms()));
+    }
+    rt.store
+        .put_tuple(t)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("assigned ticket {id} to {assignee}");
     Ok(())
 }
 
