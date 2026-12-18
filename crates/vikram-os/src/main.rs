@@ -686,6 +686,9 @@ enum TicketsCommand {
         #[arg(long)]
         assignee: Option<String>,
     },
+
+    /// Add a comment to a ticket.
+    Comment { id: String, text: String },
 }
 
 fn main() {
@@ -1342,6 +1345,9 @@ async fn async_main(cli: Cli) {
                                 assignee.as_deref(),
                             )
                             .await
+                        }
+                        TicketsCommand::Comment { id, text } => {
+                            commands::tickets_comment(&app, &id, &text).await
                         }
                     },
                     Command::Presence {

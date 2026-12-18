@@ -2867,6 +2867,46 @@ pub async fn tickets_update(
     Ok(())
 }
 
+pub async fn tickets_comment(rt: &VikramOsApp, id: &str, text: &str) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let mut t = tuples
+        .into_iter()
+        .find(|t| {
+            t.id == id
+                || t.payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v == id)
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| OsError::Config(format!("ticket `{id}` not found")))?;
+    let now = now_ms();
+    if let Some(obj) = t.payload.as_object_mut() {
+        let mut comments = obj
+            .get("comments")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        comments.push(serde_json::json!({
+            "author": "cli",
+            "body": text,
+            "ts_ms": now,
+        }));
+        obj.insert("comments".to_owned(), serde_json::Value::Array(comments));
+        obj.insert("updated_ms".to_owned(), serde_json::json!(now));
+    }
+    rt.store
+        .put_tuple(t)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("commented on ticket {id}");
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;
