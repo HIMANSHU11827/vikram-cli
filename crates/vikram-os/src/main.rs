@@ -698,6 +698,9 @@ enum TicketsCommand {
 
     /// Export all tickets to a JSON file.
     Export { path: String },
+
+    /// Search tickets by title/text.
+    Search { query: String },
 }
 
 fn main() {
@@ -1370,6 +1373,7 @@ async fn async_main(cli: Cli) {
                         }
                         TicketsCommand::Delete { id } => commands::tickets_delete(&app, &id).await,
                         TicketsCommand::Export { path } => commands::tickets_export(&app, &path).await,
+                        TicketsCommand::Search { query } => commands::tickets_search(&app, &query).await,
                     },
                     Command::Presence {
                         utterance,

@@ -2961,6 +2961,40 @@ pub async fn tickets_export(rt: &VikramOsApp, path: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn tickets_search(rt: &VikramOsApp, query: &str) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let q = query.to_lowercase();
+    let mut found = false;
+    for t in tuples {
+        let title = t
+            .payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let desc = t
+            .payload
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if title.contains(&q) || desc.contains(&q) {
+            let id = t.payload.get("id").and_then(|v| v.as_str()).unwrap_or(&t.id);
+            let status = t.payload.get("status").and_then(|v| v.as_str()).unwrap_or("open");
+            println!("{id} [{status}] {title}");
+            found = true;
+        }
+    }
+    if !found {
+        println!("no tickets matching `{query}`.");
+    }
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;
