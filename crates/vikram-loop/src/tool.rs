@@ -253,10 +253,13 @@ impl ToolRegistry {
         registry
     }
 
-    /// Registers the built-in core tools: `tools.search`, `lcm.expand`, `goal.set`, `goal.update`.
+    /// Registers the built-in core tools: `tools.search`, `lcm.expand`, `lcm.describe`, `lcm.grep`,
+    /// `goal.set`, `goal.update`.
     pub fn register_builtins(&self) {
         self.register_core(Arc::new(ToolsSearchTool::new(Arc::downgrade(&self.state))));
         self.register_core(Arc::new(LcmExpandTool));
+        self.register_core(Arc::new(LcmDescribeTool));
+        self.register_core(Arc::new(LcmGrepTool));
         self.register_core(Arc::new(crate::goal::GoalSetTool));
         self.register_core(Arc::new(crate::goal::GoalUpdateTool));
     }
@@ -537,6 +540,161 @@ impl Tool for LcmExpandTool {
         }
 
         Ok(ToolOutput::ok(sections.join("\n")))
+    }
+}
+
+/// Built-in `lcm.describe` tool listing folded-session LCM nodes or describing one node.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LcmDescribeTool;
+
+fn format_lcm_node(node: &vikram_kernel::LcmNodeRecord) -> String {
+    let children = if node.child_ids.is_empty() {
+        "-".to_owned()
+    } else {
+        node.child_ids.join(",")
+    };
+    let summary: String = node.summary.chars().take(240).collect();
+    format!(
+        "node_id={} depth={} tokens={} children=[{}] raw={} summary={}",
+        node.node_id, node.depth, node.token_estimate, children, node.raw_artifact_uri, summary
+    )
+}
+
+#[async_trait]
+impl Tool for LcmDescribeTool {
+    fn name(&self) -> &str {
+        "lcm.describe"
+    }
+
+    fn description(&self) -> &str {
+        "Describe folded context (LCM DAG) nodes for this session: node id, depth, token estimate, children, raw artifact URI, and summary. Use when a compacted summary references a node id or you need to know what was folded; pass `node_id` to inspect one node or omit it to list all folded nodes."
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "node_id": { "type": "string", "description": "Optional LCM node identifier to describe" }
+            }
+        })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if let Some(node_id) = input.get("node_id").and_then(|v| v.as_str()) {
+            let Some(node) = ctx.store.get_lcm_node(node_id).await? else {
+                return Ok(ToolOutput::error(format!("lcm node `{node_id}` not found")));
+            };
+            return Ok(ToolOutput::ok(format_lcm_node(&node)));
+        }
+        let nodes = ctx.store.list_lcm_nodes(&ctx.session_id).await?;
+        if nodes.is_empty() {
+            return Ok(ToolOutput::ok("no folded context nodes for this session"));
+        }
+        let lines: Vec<String> = nodes.iter().map(format_lcm_node).collect();
+        Ok(ToolOutput::ok(lines.join("\n")))
+    }
+}
+
+/// Built-in `lcm.grep` tool searching folded LCM summaries and raw CAS artifacts.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LcmGrepTool;
+
+#[async_trait]
+impl Tool for LcmGrepTool {
+    fn name(&self) -> &str {
+        "lcm.grep"
+    }
+
+    fn description(&self) -> &str {
+        "Search folded context (LCM summaries and their raw CAS artifacts) for a case-insensitive substring in this session. Use to find which folded node contains earlier details before calling lcm.describe or lcm.expand."
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Case-insensitive substring to search for" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+            },
+            "required": ["pattern"]
+        })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let pattern = input
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("missing non-empty string field `pattern`".to_owned())
+            })?;
+        let limit = input
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 100) as usize)
+            .unwrap_or(20);
+        let needle = pattern.to_lowercase();
+        let nodes = ctx.store.list_lcm_nodes(&ctx.session_id).await?;
+        let mut hits: Vec<String> = Vec::new();
+        'outer: for node in nodes {
+            let mut sources: Vec<(String, String)> =
+                vec![(format!("summary:{}", node.node_id), node.summary.clone())];
+            if let Some(bytes) = ctx.store.get_artifact(&node.raw_artifact_uri).await? {
+                sources.push((
+                    format!("raw:{}", node.node_id),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
+            for (label, text) in sources {
+                for line in text.lines() {
+                    if line.to_lowercase().contains(&needle) {
+                        let snippet: String = line.trim().chars().take(240).collect();
+                        hits.push(format!("[{} depth={}] {}", label, node.depth, snippet));
+                        if hits.len() >= limit {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            Ok(ToolOutput::ok(format!(
+                "no folded context matches `{pattern}`"
+            )))
+        } else {
+            Ok(ToolOutput::ok(hits.join("\n")))
+        }
     }
 }
 
@@ -1154,5 +1312,64 @@ mod tests {
             .to_string(),
             "sandbox unavailable: bubblewrap missing"
         );
+    }
+
+    #[tokio::test]
+    async fn lcm_describe_and_grep_find_folded_content() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let raw = store
+            .put_artifact(br#"[{"role":"user","content":"deploy the gateway to staging"}]"#)
+            .await
+            .unwrap();
+        let node = vikram_kernel::LcmNodeRecord {
+            node_id: "lcm-1".into(),
+            session_id: "ses-lcm".into(),
+            depth: 1,
+            summary: "Compacted 4 messages about gateway deployment".into(),
+            child_ids: vec![],
+            raw_artifact_uri: raw,
+            token_estimate: 42,
+            created_ms: vikram_kernel::now_ms(),
+        };
+        store.put_lcm_node(node).await.unwrap();
+        let ctx = ToolContext {
+            session_id: "ses-lcm".into(),
+            step_seq: 1,
+            workspace_root: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            store: store.clone(),
+            locks: Arc::new(PathLockTable::new()),
+            stamps: Arc::new(FileStampTracker::new()),
+            lease: vikram_kernel::CapabilityLease::new_root(
+                vikram_kernel::now_ms(),
+                vikram_kernel::now_ms() + 60_000,
+                None,
+                vec![],
+                false,
+                1,
+            ),
+            pre_approved: true,
+        };
+
+        let listed = LcmDescribeTool
+            .execute(serde_json::json!({}), ctx.clone())
+            .await
+            .unwrap();
+        assert!(listed.text.contains("node_id=lcm-1"));
+        let one = LcmDescribeTool
+            .execute(serde_json::json!({"node_id": "lcm-1"}), ctx.clone())
+            .await
+            .unwrap();
+        assert!(one.text.contains("gateway deployment"));
+        let grepped = LcmGrepTool
+            .execute(serde_json::json!({"pattern": "STAGING"}), ctx.clone())
+            .await
+            .unwrap();
+        assert!(grepped.text.contains("raw:lcm-1"));
+        let miss = LcmGrepTool
+            .execute(serde_json::json!({"pattern": "nonexistent-xyz"}), ctx)
+            .await
+            .unwrap();
+        assert!(miss.text.contains("no folded context matches"));
     }
 }

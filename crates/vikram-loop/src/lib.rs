@@ -64,8 +64,8 @@ pub use provider::{
 pub use step::{StepOutcome, StepParams, run_step};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
 pub use tool::{
-    LcmExpandTool, SessionApprovals, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput,
-    ToolRegistry, ToolsSearchTool,
+    LcmDescribeTool, LcmExpandTool, LcmGrepTool, SessionApprovals, Tool, ToolContext,
+    ToolEffectClass, ToolError, ToolOutput, ToolRegistry, ToolsSearchTool,
 };
 pub use turn::{
     StepTransition, TurnContext, TurnResult, TurnState, run_turn, run_turn_with_approvals,

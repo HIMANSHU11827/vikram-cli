@@ -174,6 +174,7 @@ pub async fn run_turn_with_approvals(
     state.policy.plan_incomplete = ctx.plan_incomplete;
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
+    push_open_ticket_resume_note(&ctx.store, &mut state.policy).await?;
 
     ctx.bus
         .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
@@ -746,6 +747,54 @@ async fn sync_plan_from_store(
     Ok(())
 }
 
+async fn push_open_ticket_resume_note(
+    store: &KernelStore,
+    policy: &mut TurnPolicyState,
+) -> Result<(), LoopError> {
+    let tuples = store
+        .query_tuples("tickets", Some("ticket"), now_ms())
+        .await?;
+    let mut lines = Vec::new();
+    for tuple in tuples {
+        let status = tuple
+            .payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("open");
+        if status == "done" {
+            continue;
+        }
+        let id = tuple
+            .payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&tuple.id);
+        let title = tuple
+            .payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() {
+            continue;
+        }
+        lines.push(format!("- {id} [{status}] {title}"));
+        if lines.len() >= 5 {
+            break;
+        }
+    }
+    if !lines.is_empty() {
+        policy.push_reminder(
+            "session.resume_tickets",
+            format!(
+                "[Session Resume] Open workspace tickets from the kernel (check ticket.list for details):\n{}",
+                lines.join("\n")
+            ),
+        );
+    }
+    Ok(())
+}
+
 async fn sync_goal_from_store(
     store: &KernelStore,
     session_id: &str,
@@ -896,5 +945,55 @@ mod tests {
         assert!(!max_steps_reached(2, 3));
         assert!(max_steps_reached(3, 3));
         assert!(max_steps_reached(4, 3));
+    }
+
+    #[tokio::test]
+    async fn open_tickets_become_a_bounded_turn_start_reminder() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        store
+            .put_tuple(vikram_kernel::BlackboardTuple {
+                id: "tkt-1".into(),
+                space: "tickets".into(),
+                kind: "ticket".into(),
+                payload: serde_json::json!({
+                    "id": "tkt-1",
+                    "title": "Fix flaky test",
+                    "status": "open"
+                }),
+                owner: "ses".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        store
+            .put_tuple(vikram_kernel::BlackboardTuple {
+                id: "tkt-done".into(),
+                space: "tickets".into(),
+                kind: "ticket".into(),
+                payload: serde_json::json!({
+                    "id": "tkt-done",
+                    "title": "Already finished",
+                    "status": "done"
+                }),
+                owner: "ses".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+
+        let config = TurnPolicyConfig::default();
+        let mut policy = TurnPolicyState::from_config(&config);
+        push_open_ticket_resume_note(&store, &mut policy)
+            .await
+            .unwrap();
+        let notes = policy.to_volatile_context().extra_notes;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("tkt-1") && n.contains("Fix flaky test"))
+        );
+        assert!(!notes.iter().any(|n| n.contains("tkt-done")));
     }
 }
