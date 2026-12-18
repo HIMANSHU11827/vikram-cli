@@ -4808,11 +4808,37 @@ pub fn completions(shell: clap_complete::Shell, cmd: &mut clap::Command) {
 }
 
 /// Lists all Plane 3 MemFS files with byte sizes and line counts.
-pub async fn memory_list(data_dir: &Path) -> Result<()> {
+pub async fn memory_list(data_dir: &Path, json: bool) -> Result<()> {
     let fabric = MemoryFabric::open(data_dir.join("memory")).await?;
     let files = fabric.memfs.list_files().await?;
     if files.is_empty() {
         println!("no MemFS files found");
+        fabric.shutdown().await?;
+        return Ok(());
+    }
+    if json {
+        let mut items = Vec::new();
+        for file in files {
+            match fabric.memfs.read(&file).await {
+                Ok(content) => {
+                    items.push(serde_json::json!({
+                        "file": file,
+                        "bytes": content.len(),
+                        "lines": content.lines().count(),
+                    }));
+                }
+                Err(err) => {
+                    items.push(serde_json::json!({
+                        "file": file,
+                        "error": err.to_string(),
+                    }));
+                }
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         fabric.shutdown().await?;
         return Ok(());
     }

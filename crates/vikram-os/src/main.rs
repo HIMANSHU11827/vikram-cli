@@ -322,7 +322,10 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
     /// List MemFS files with sizes and line counts.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Search MemFS files and the knowledge graph.
     Search { query: String },
     /// Remove a MemFS file by relative path.
@@ -1239,7 +1242,7 @@ async fn async_main(cli: Cli) {
         }
         Command::Memory { cmd } => {
             let res = match cmd {
-                MemoryCommand::List => commands::memory_list(&data_dir).await,
+                MemoryCommand::List { json } => commands::memory_list(&data_dir, json).await,
                 MemoryCommand::Search { query } => commands::memory_search(&data_dir, &query).await,
                 MemoryCommand::Forget { target } => {
                     commands::memory_forget(&data_dir, &target).await
