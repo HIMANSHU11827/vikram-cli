@@ -2685,6 +2685,18 @@ pub async fn hive_show(rt: &VikramOsApp, name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+pub async fn hive_delete(rt: &VikramOsApp, name: &str) -> Result<()> {
+    let removed = HiveRegistry::new(rt.store.clone())
+        .delete_hive(name)
+        .await?;
+    if removed {
+        println!("deleted hive `{name}`");
+    } else {
+        println!("hive `{name}` not found");
+    }
+    Ok(())
+}
+
 pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {

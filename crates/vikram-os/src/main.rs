@@ -673,6 +673,9 @@ enum HiveCommand {
         json: bool,
     },
 
+    /// Delete a hive.
+    Delete { name: String },
+
     /// Open (or create) a bot lounge where all bots can chat directly.
     Lounge {
         #[arg(default_value = "")]
@@ -1410,6 +1413,7 @@ async fn async_main(cli: Cli) {
                             members,
                         } => commands::hive_create(&app, &name, &description, &members).await,
                         HiveCommand::Status { name, json } => commands::hive_show(&app, &name, json).await,
+                        HiveCommand::Delete { name } => commands::hive_delete(&app, &name).await,
                         HiveCommand::Lounge { name } => commands::hive_lounge(&app, &name).await,
                         HiveCommand::Run { .. } => unreachable!(),
                     },
