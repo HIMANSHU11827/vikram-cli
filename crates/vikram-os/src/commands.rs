@@ -1002,6 +1002,43 @@ impl TuiRuntimeInspectorProvider for AppRuntimeInspectorProvider {
                 )),
             }
 
+            let goals = vikram_loop::goal::list_session_goals(&self.store)
+                .await
+                .unwrap_or_default();
+            if goals.is_empty() {
+                entries.push(TuiRuntimeInspectorEntry::new(
+                    TuiRuntimeSurface::Goals,
+                    "goals",
+                    TuiRuntimeInspectorStatus::Idle,
+                    "no session goals",
+                ));
+            } else {
+                for (session_id, goal) in goals {
+                    let status = match goal.status() {
+                        vikram_loop::goal::GoalStatus::Active => TuiRuntimeInspectorStatus::Active,
+                        vikram_loop::goal::GoalStatus::Failed => TuiRuntimeInspectorStatus::Failed,
+                        vikram_loop::goal::GoalStatus::Satisfied
+                        | vikram_loop::goal::GoalStatus::Abandoned => {
+                            TuiRuntimeInspectorStatus::Idle
+                        }
+                    };
+                    let detail = format!(
+                        "{} — {:?}/{:?} steps {}/{} ({session_id})",
+                        goal.completion_condition(),
+                        goal.status(),
+                        goal.verification(),
+                        goal.budget().steps_used(),
+                        goal.budget().max_steps()
+                    );
+                    entries.push(TuiRuntimeInspectorEntry::new(
+                        TuiRuntimeSurface::Goals,
+                        goal.goal_id().to_owned(),
+                        status,
+                        detail,
+                    ));
+                }
+            }
+
             let _ = &self.workspace_root; // used for constructor symmetry / future checks
             Ok(TuiRuntimeInspectorSnapshot::new(entries))
         })
@@ -2883,7 +2920,7 @@ pub async fn web(
 
 /// Serves the Agent Client Protocol over stdio with live EventBus streaming.
 pub async fn acp(app: &VikramOsApp) -> Result<()> {
-    let handler = AcpHandler::new(app.sender());
+    let handler = AcpHandler::new(app.sender()).with_goal_store(app.store.clone());
     let cancel = CancellationToken::new();
     handler
         .serve_stdio_with_bus(
@@ -4802,23 +4839,43 @@ mod tests {
         assert!(checks.iter().any(|c| c.name == "sqlite"));
         assert!(checks.iter().any(|c| c.name == "memory"));
 
+        let goal = vikram_loop::goal::GoalState::new(
+            "goal-inspect",
+            "tests pass",
+            vikram_loop::goal::GoalBudget::new(4),
+        );
+        vikram_loop::goal::save_session_goal(&app.store, "ses-inspect", &goal)
+            .await
+            .expect("goal saved");
         let inspector = AppRuntimeInspectorProvider::new(&app);
         let snapshot = inspector
             .runtime_inspector_snapshot()
             .await
             .expect("inspector snapshot");
-        assert!(snapshot
-            .entries
-            .iter()
-            .any(|e| e.surface == TuiRuntimeSurface::Skills));
-        assert!(snapshot
-            .entries
-            .iter()
-            .any(|e| e.surface == TuiRuntimeSurface::BackgroundTasks));
-        assert!(snapshot
-            .entries
-            .iter()
-            .any(|e| e.surface == TuiRuntimeSurface::Memory));
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|e| e.surface == TuiRuntimeSurface::Goals && e.detail.contains("tests pass"))
+        );
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|e| e.surface == TuiRuntimeSurface::Skills)
+        );
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|e| e.surface == TuiRuntimeSurface::BackgroundTasks)
+        );
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|e| e.surface == TuiRuntimeSurface::Memory)
+        );
         app.shutdown().await;
     }
 

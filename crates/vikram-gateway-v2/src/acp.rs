@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 use vikram_kernel::{
-    ApprovalDecision, DeliveryMode, Event, EventBus, EventMsg, Op, Submission, now_ms,
+    ApprovalDecision, DeliveryMode, Event, EventBus, EventMsg, KernelStore, Op, Submission, now_ms,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,7 @@ pub struct AcpHandler {
     submit_tx: mpsc::Sender<Submission>,
     sessions: Arc<Mutex<HashMap<String, AcpSession>>>,
     event_bus: Option<EventBus>,
+    goal_store: Option<KernelStore>,
 }
 
 impl AcpHandler {
@@ -48,11 +49,18 @@ impl AcpHandler {
             submit_tx,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             event_bus: None,
+            goal_store: None,
         }
     }
 
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         self.event_bus = Some(bus);
+        self
+    }
+
+    /// Wires a kernel store so `vikram/session/goal/status` reports persisted session goals.
+    pub fn with_goal_store(mut self, store: KernelStore) -> Self {
+        self.goal_store = Some(store);
         self
     }
 
@@ -98,6 +106,7 @@ impl AcpHandler {
             | "vikram/session/goal/status"
             | "vikram/session/queue/status" => {
                 self.handle_extension_status(req.method.as_str(), &req.params)
+                    .await
             }
             other => Err((-32601, format!("method not found: {other}"))),
         };
@@ -213,13 +222,38 @@ impl AcpHandler {
         }))
     }
 
-    fn handle_extension_status(
+    async fn handle_extension_status(
         &self,
         method: &str,
         params: &Value,
     ) -> std::result::Result<Value, (i64, String)> {
-        let _session_id = extract_session_id(params)
+        let session_id = extract_session_id(params)
             .ok_or_else(|| (-32602, "missing string field `sessionId`".to_owned()))?;
+        if method == "vikram/session/goal/status"
+            && let Some(store) = &self.goal_store
+        {
+            let goal = vikram_loop::goal::load_session_goal(store, &session_id)
+                .await
+                .map_err(|err| (-32000, format!("goal store error: {err}")))?;
+            let Some(goal) = goal else {
+                return Err((
+                    -32601,
+                    format!("{method} is unavailable: no goal state is available for the session"),
+                ));
+            };
+            return Ok(json!({
+                "sessionId": session_id,
+                "goalId": goal.goal_id(),
+                "completionCondition": goal.completion_condition(),
+                "status": goal.status(),
+                "budget": {
+                    "maxSteps": goal.budget().max_steps(),
+                    "stepsUsed": goal.budget().steps_used(),
+                },
+                "epoch": goal.epoch(),
+                "verification": goal.verification(),
+            }));
+        }
         Err((
             -32601,
             format!(

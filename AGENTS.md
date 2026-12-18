@@ -125,10 +125,17 @@ These rules persist. The user must never have to repeat them.
   veto + `StopVetoed { gate: "critic_rejected" }`. `vikram-hive::LoopCritic` adapts
   `AdversarialVerifier` (reviews `git diff HEAD` only when files were edited). Wired opt-in in
   `vikram-os` via `VIKRAM_CRITIC=1` (default off so no extra provider call or scripted-test drift).
+- Goal surfacing: TUI `/inspect` gained a `Goals` runtime-inspector surface (7 surfaces total,
+  ordered before `Memory` so the last-surface scroll contract holds) listing persisted goals from
+  the `goals` space via `vikram_loop::goal::list_session_goals`; gateway ACP
+  `vikram/session/goal/status` reports the persisted session goal when `AcpHandler::with_goal_store`
+  is wired (done in `vikram-os acp`), and still returns unavailable when no goal exists.
 - Still open: session-start memory/skill retrieval beyond the static prefix (tickets + active goal
-  are already resumed), TUI surfacing of `goal.*` state, and classification-based critic gating
-  (currently the whole `VIKRAM_CRITIC` env opts in and empty `git diff HEAD` approves without a
-  model call).
+  are already resumed), and classification-based critic gating (currently the whole `VIKRAM_CRITIC`
+  env opts in and empty `git diff HEAD` approves without a model call).
+- Checks after goal-surfacing commit: `cargo test -p vikram-tui-v2 --lib` (90),
+  `cargo test -p vikram-os --lib` (89), `cargo test -p vikram-gateway-v2 --test gateway_integration acp_`
+  (6), clippy `-D warnings` on loop/tui-v2/gateway-v2/os all-targets clean, rustfmt clean.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

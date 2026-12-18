@@ -630,6 +630,54 @@ async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
 }
 
 #[tokio::test]
+async fn acp_goal_status_reports_persisted_session_goal() {
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let goal = vikram_loop::goal::GoalState::new(
+        "goal-acp-1",
+        "cargo test passes",
+        vikram_loop::goal::GoalBudget::new(5),
+    );
+    vikram_loop::goal::save_session_goal(&store, "ses-acp-goal", &goal)
+        .await
+        .unwrap();
+    let (submit_tx, _submit_rx) = mpsc::channel(16);
+    let handler = AcpHandler::new(submit_tx).with_goal_store(store.clone());
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "vikram/session/goal/status",
+        "params": { "sessionId": "ses-acp-goal" }
+    });
+    let response = handler.handle_line(&req.to_string()).await;
+    let val: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(val["error"], Value::Null, "{val}");
+    assert_eq!(val["result"]["sessionId"], "ses-acp-goal");
+    assert_eq!(val["result"]["goalId"], "goal-acp-1");
+    assert_eq!(val["result"]["completionCondition"], "cargo test passes");
+    assert_eq!(val["result"]["status"], "Active");
+    assert_eq!(val["result"]["budget"]["maxSteps"], 5);
+    assert_eq!(val["result"]["budget"]["stepsUsed"], 0);
+    assert_eq!(val["result"]["verification"], Value::Null);
+
+    let missing = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "vikram/session/goal/status",
+        "params": { "sessionId": "ses-other" }
+    });
+    let response = handler.handle_line(&missing.to_string()).await;
+    let val: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(val["error"]["code"], -32601);
+    assert!(
+        val["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unavailable")
+    );
+}
+
+#[tokio::test]
 async fn acp_namespaced_status_extensions_return_clean_unavailable_errors() {
     let (submit_tx, _submit_rx) = mpsc::channel(16);
     let handler = AcpHandler::new(submit_tx);

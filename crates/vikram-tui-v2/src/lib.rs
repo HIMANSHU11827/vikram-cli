@@ -7775,6 +7775,12 @@ And a compact summary:
                 TuiRuntimeInspectorStatus::Idle,
                 "12 entries",
             ),
+            TuiRuntimeInspectorEntry::new(
+                TuiRuntimeSurface::Goals,
+                "goal-1",
+                TuiRuntimeInspectorStatus::Active,
+                "tests pass",
+            ),
         ])
     }
 

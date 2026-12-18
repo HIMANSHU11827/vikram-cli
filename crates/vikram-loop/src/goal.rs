@@ -270,6 +270,34 @@ pub async fn load_session_goal(
         .and_then(|v| serde_json::from_value::<GoalState>(v).ok()))
 }
 
+/// Lists every persisted session goal tuple as `(session_id, goal)`.
+pub async fn list_session_goals(
+    store: &KernelStore,
+) -> Result<Vec<(String, GoalState)>, KernelError> {
+    let tuples = store
+        .query_tuples(GOALS_SPACE, Some(GOAL_KIND), now_ms())
+        .await?;
+    let mut goals = Vec::new();
+    for tuple in tuples {
+        let session_id = tuple
+            .payload
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tuple.owner.clone());
+        let Some(goal) = tuple
+            .payload
+            .get("goal")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<GoalState>(v).ok())
+        else {
+            continue;
+        };
+        goals.push((session_id, goal));
+    }
+    Ok(goals)
+}
+
 /// Persists `goal` as the current goal for `session_id`.
 pub async fn save_session_goal(
     store: &KernelStore,

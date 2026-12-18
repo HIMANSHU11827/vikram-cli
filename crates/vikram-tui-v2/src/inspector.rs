@@ -12,6 +12,7 @@ pub enum TuiRuntimeSurface {
     CronJobs,
     BackgroundTasks,
     Memory,
+    Goals,
 }
 
 impl TuiRuntimeSurface {
@@ -24,6 +25,7 @@ impl TuiRuntimeSurface {
             Self::CronJobs => "Cron jobs",
             Self::BackgroundTasks => "Background tasks",
             Self::Memory => "Memory",
+            Self::Goals => "Goals",
         }
     }
 
@@ -35,6 +37,7 @@ impl TuiRuntimeSurface {
             Self::McpServers,
             Self::CronJobs,
             Self::BackgroundTasks,
+            Self::Goals,
             Self::Memory,
         ]
     }
@@ -174,6 +177,6 @@ mod tests {
         for surface in TuiRuntimeSurface::all() {
             assert!(!surface.label().is_empty());
         }
-        assert_eq!(TuiRuntimeSurface::all().len(), 6);
+        assert_eq!(TuiRuntimeSurface::all().len(), 7);
     }
 }
