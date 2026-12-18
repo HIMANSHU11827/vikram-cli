@@ -728,6 +728,168 @@ async fn acp_namespaced_status_extensions_return_clean_unavailable_errors() {
     serve_task.await.unwrap();
 }
 
+#[tokio::test]
+async fn acp_streams_approval_and_ask_user_updates() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open(dir.path().join("kernel.db"))
+        .await
+        .unwrap();
+    let bus = EventBus::new(store.clone());
+    let (submit_tx, _submit_rx) = mpsc::channel(16);
+    let handler = AcpHandler::new(submit_tx).with_event_bus(bus.clone());
+    let cancel = CancellationToken::new();
+
+    let (client_in, server_out) = tokio::io::duplex(4096);
+    let (server_in, mut client_out) = tokio::io::duplex(4096);
+
+    let loop_handler = handler.clone();
+    let loop_cancel = cancel.clone();
+    let loop_bus = bus.clone();
+    let serve_task = tokio::spawn(async move {
+        loop_handler
+            .serve_stdio_with_bus(server_in, server_out, loop_cancel, Some(loop_bus))
+            .await
+            .unwrap();
+    });
+
+    let mut reader = BufReader::new(client_in).lines();
+    client_out
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        .await
+        .unwrap();
+    let _ = reader.next_line().await.unwrap().unwrap();
+    client_out
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
+        .await
+        .unwrap();
+    let new_line = reader.next_line().await.unwrap().unwrap();
+    let new_val: Value = serde_json::from_str(&new_line).unwrap();
+    let session_id = new_val["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    bus.publish(
+        &session_id,
+        0,
+        EventMsg::ApprovalRequested {
+            request_id: "req-1".into(),
+            tool: "fs.write".into(),
+            preview: "write hello".into(),
+        },
+    )
+    .await
+    .unwrap();
+    bus.publish(
+        &session_id,
+        0,
+        EventMsg::AskUserRequested {
+            request_id: "ask-1".into(),
+            question: "Continue?".into(),
+            choices: vec!["yes".into(), "no".into()],
+        },
+    )
+    .await
+    .unwrap();
+
+    let n1: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+    let n2: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(n1["method"], "session/update");
+    assert_eq!(
+        n1["params"]["update"]["sessionUpdate"],
+        "approval_requested"
+    );
+    assert_eq!(n1["params"]["update"]["requestId"], "req-1");
+    assert_eq!(n1["params"]["update"]["tool"], "fs.write");
+    assert_eq!(
+        n2["params"]["update"]["sessionUpdate"],
+        "ask_user_requested"
+    );
+    assert_eq!(n2["params"]["update"]["requestId"], "ask-1");
+    assert_eq!(n2["params"]["update"]["question"], "Continue?");
+    assert_eq!(n2["params"]["update"]["choices"][0], "yes");
+
+    drop(client_out);
+    cancel.cancel();
+    serve_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_answer_and_approval_methods_submit_control_ops() {
+    let (submit_tx, mut submit_rx) = mpsc::channel(16);
+    let handler = AcpHandler::new(submit_tx);
+    let cancel = CancellationToken::new();
+
+    let (client_in, server_out) = tokio::io::duplex(4096);
+    let (server_in, mut client_out) = tokio::io::duplex(4096);
+    let loop_handler = handler.clone();
+    let loop_cancel = cancel.clone();
+    let serve_task = tokio::spawn(async move {
+        loop_handler
+            .serve_stdio(server_in, server_out, loop_cancel)
+            .await
+            .unwrap();
+    });
+    let mut reader = BufReader::new(client_in).lines();
+
+    client_out.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n").await.unwrap();
+    let new_line = reader.next_line().await.unwrap().unwrap();
+    let new_val: Value = serde_json::from_str(&new_line).unwrap();
+    let session_id = new_val["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let answer_req = json!({
+        "jsonrpc":"2.0","id":2,"method":"session/answer",
+        "params":{"sessionId":session_id,"requestId":"ask-1","answer":"staging"}
+    });
+    client_out
+        .write_all(format!("{answer_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let answer_line = reader.next_line().await.unwrap().unwrap();
+    let answer_val: Value = serde_json::from_str(&answer_line).unwrap();
+    assert_eq!(answer_val["result"]["accepted"], true);
+    let sub1 = submit_rx.recv().await.unwrap();
+    assert_eq!(sub1.session_id, session_id);
+    assert_eq!(
+        sub1.op,
+        Op::AnswerAskUser {
+            request_id: "ask-1".into(),
+            answer: "staging".into()
+        }
+    );
+
+    let approve_req = json!({
+        "jsonrpc":"2.0","id":3,"method":"session/approve",
+        "params":{"sessionId":session_id,"requestId":"apr-1","decision":{"decision":"allow_once"}}
+    });
+    client_out
+        .write_all(format!("{approve_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let approve_line = reader.next_line().await.unwrap().unwrap();
+    let approve_val: Value = serde_json::from_str(&approve_line).unwrap();
+    assert_eq!(approve_val["result"]["accepted"], true);
+    let sub2 = submit_rx.recv().await.unwrap();
+    assert_eq!(
+        sub2.op,
+        Op::Approve {
+            request_id: "apr-1".into(),
+            decision: vikram_kernel::ApprovalDecision::AllowOnce
+        }
+    );
+
+    // missing sessionId => invalid params
+    let bad = json!({"jsonrpc":"2.0","id":4,"method":"session/answer","params":{"requestId":"x","answer":"y"}});
+    client_out
+        .write_all(format!("{bad}\n").as_bytes())
+        .await
+        .unwrap();
+    let bad_line = reader.next_line().await.unwrap().unwrap();
+    let bad_val: Value = serde_json::from_str(&bad_line).unwrap();
+    assert_eq!(bad_val["error"]["code"], -32602);
+
+    drop(client_out);
+    cancel.cancel();
+    serve_task.await.unwrap();
+}
+
 #[test]
 fn channel_router_attenuates_lease_and_node_pairing_verifies_ed25519() {
     let dir = TempDir::new().unwrap();

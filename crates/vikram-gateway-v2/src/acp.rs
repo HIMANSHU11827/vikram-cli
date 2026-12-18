@@ -11,7 +11,9 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
-use vikram_kernel::{DeliveryMode, Event, EventBus, EventMsg, Op, Submission, now_ms};
+use vikram_kernel::{
+    ApprovalDecision, DeliveryMode, Event, EventBus, EventMsg, Op, Submission, now_ms,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpSession {
@@ -90,6 +92,8 @@ impl AcpHandler {
             "session/new" => self.handle_session_new(&req.params).await,
             "session/prompt" => self.handle_session_prompt(&req.params).await,
             "session/cancel" => self.handle_session_cancel(&req.params).await,
+            "session/answer" => self.handle_session_answer(&req.params).await,
+            "session/approve" => self.handle_session_approve(&req.params).await,
             "vikram/session/safety/status"
             | "vikram/session/goal/status"
             | "vikram/session/queue/status" => {
@@ -222,6 +226,96 @@ impl AcpHandler {
                 "{method} is unavailable: no safety/goal/queue provider is wired for this ACP handler"
             ),
         ))
+    }
+
+    async fn handle_session_answer(
+        &self,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let session_id = extract_session_id(params)
+            .ok_or_else(|| (-32602, "missing string field `sessionId`".to_owned()))?;
+        let request_id = params
+            .get("requestId")
+            .or_else(|| params.get("request_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| (-32602, "missing string field `requestId`".to_owned()))?;
+        let answer = params
+            .get("answer")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| (-32602, "missing string field `answer`".to_owned()))?;
+
+        let epoch = {
+            let guard = self.sessions.lock().await;
+            guard
+                .get(&session_id)
+                .ok_or_else(|| (-32004, format!("unknown session: {session_id}")))?
+                .epoch
+        };
+
+        let sub = Submission {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.clone(),
+            epoch,
+            lease: None,
+            op: Op::AnswerAskUser {
+                request_id: request_id.clone(),
+                answer,
+            },
+        };
+        self.submit_tx
+            .send(sub)
+            .await
+            .map_err(|_| (-32000, "kernel submission channel closed".to_owned()))?;
+
+        Ok(json!({ "accepted": true, "sessionId": session_id, "requestId": request_id }))
+    }
+
+    async fn handle_session_approve(
+        &self,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let session_id = extract_session_id(params)
+            .ok_or_else(|| (-32602, "missing string field `sessionId`".to_owned()))?;
+        let request_id = params
+            .get("requestId")
+            .or_else(|| params.get("request_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| (-32602, "missing string field `requestId`".to_owned()))?;
+        let decision: ApprovalDecision = serde_json::from_value(
+            params
+                .get("decision")
+                .cloned()
+                .ok_or_else(|| (-32602, "missing field `decision`".to_owned()))?,
+        )
+        .map_err(|e| (-32602, format!("invalid approval decision: {e}")))?;
+
+        let epoch = {
+            let guard = self.sessions.lock().await;
+            guard
+                .get(&session_id)
+                .ok_or_else(|| (-32004, format!("unknown session: {session_id}")))?
+                .epoch
+        };
+
+        let sub = Submission {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.clone(),
+            epoch,
+            lease: None,
+            op: Op::Approve {
+                request_id: request_id.clone(),
+                decision,
+            },
+        };
+        self.submit_tx
+            .send(sub)
+            .await
+            .map_err(|_| (-32000, "kernel submission channel closed".to_owned()))?;
+
+        Ok(json!({ "accepted": true, "sessionId": session_id, "requestId": request_id }))
     }
 
     /// Runs a newline-delimited JSON-RPC 2.0 loop over any async reader/writer pair
@@ -384,6 +478,26 @@ fn event_to_acp_notification(event: &Event) -> Option<Value> {
             "activity": ev.activity,
             "task": ev.task,
             "timestampMs": ev.timestamp_ms,
+        }),
+        EventMsg::ApprovalRequested {
+            request_id,
+            tool,
+            preview,
+        } => json!({
+            "sessionUpdate": "approval_requested",
+            "requestId": request_id,
+            "tool": tool,
+            "preview": preview,
+        }),
+        EventMsg::AskUserRequested {
+            request_id,
+            question,
+            choices,
+        } => json!({
+            "sessionUpdate": "ask_user_requested",
+            "requestId": request_id,
+            "question": question,
+            "choices": choices,
         }),
         EventMsg::RegistryChanged { .. }
         | EventMsg::LiveViewportUpdated { .. }
