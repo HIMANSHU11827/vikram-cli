@@ -3,10 +3,10 @@
 use crate::plasma::PlasmaIndicator;
 use crate::spinner::ClaudeSpinner;
 use crate::state::{
-    AgentMode, AutocompleteKind, BotManagerMode, DialogState, HiveManagerMode,
-    InlinePermissionState, LiveViewportFrame, QueueDialogMode, Route, SCANNER_CELLS,
-    SessionTabState, TabUnread, TextSelection, ToolRowStatus, TranscriptRow, TuiPermissionPosture,
-    TuiReasoningMode, TuiState, WorkspaceEntity, compute_tab_bar_layout,
+    AutocompleteKind, BotManagerMode, DialogState, HiveManagerMode, InlinePermissionState,
+    LiveViewportFrame, QueueDialogMode, Route, SCANNER_CELLS, SessionTabState, TabUnread,
+    TextSelection, ToolRowStatus, TranscriptRow, TuiPermissionPosture, TuiReasoningMode, TuiState,
+    WorkspaceEntity, compute_tab_bar_layout,
 };
 use crate::theme::{ThemeName, ThemePalette, dim_color, rgb_tint};
 use crate::viewport_gfx::ViewportSlot;
@@ -127,7 +127,7 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
             match unread {
                 Some(TabUnread::Error) => theme.error,
                 Some(TabUnread::Done) => theme.accent,
-                None if is_active => state.mode.color(theme),
+                None if is_active => theme.primary,
                 None => theme.text_muted,
             }
         };
@@ -1274,10 +1274,10 @@ fn build_transcript_lines(
         match row {
             TranscriptRow::UserCard {
                 text,
-                agent_mode,
+                permission_posture,
                 chips,
             } => {
-                let mode_color = agent_mode.color(theme);
+                let mode_color = theme.primary;
                 let card_bg = theme.bg_panel;
                 let card_width = area_width as usize;
                 let text_width = card_width.saturating_sub(3).max(8);
@@ -1321,8 +1321,8 @@ fn build_transcript_lines(
                     );
                 }
 
-                // Bottom padding line with agent mode label.
-                let badge = format!("{} ", agent_mode.label());
+                // Bottom padding line with permission posture label.
+                let badge = format!("{} ", permission_posture.label());
                 let pad_left = card_width.saturating_sub(badge.width() + 1);
                 push_owned(
                     &mut lines,
@@ -3184,7 +3184,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
     let theme = &state.theme;
-    let accent = state.mode.color(theme);
+    let accent = theme.primary;
     let bg = theme.bg_panel;
 
     // Paint panel area excluding bottom lip row.
@@ -3304,11 +3304,11 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
-    // PromptMetadataRow: `<Mode> · <model> <provider>`
+    // PromptMetadataRow: `<Permissions> · <model> <provider>`
     render_composer_gutter(frame, area.x, meta_y, accent, bg);
     let mut meta_spans = vec![
         Span::styled(
-            state.mode.label(),
+            state.permission_posture.label(),
             Style::default()
                 .fg(accent)
                 .bg(bg)
@@ -3705,7 +3705,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     fill_rect(frame, area, Style::default().bg(theme.bg_base));
 
-    let mode_color = state.mode.color(theme);
+    let mode_color = theme.primary;
     let has_running_tool = state.transcript.iter().any(|r| {
         matches!(
             r,
@@ -4093,7 +4093,6 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
             }
         }
         DialogState::ThemePicker { .. } => ("Select Theme".to_owned(), false),
-        DialogState::AgentPicker { .. } => ("Select Agent Mode".to_owned(), false),
         DialogState::PermissionPicker { .. } => ("Select Permission Posture".to_owned(), false),
         DialogState::ReasoningPicker { .. } => ("Select Thinking / Effort".to_owned(), false),
         DialogState::SessionPicker { query, .. } => {
@@ -4525,24 +4524,6 @@ fn render_dialog(frame: &mut Frame, area: Rect, state: &TuiState, dialog: &Dialo
                     t.id(),
                     idx == *selected,
                     t == state.theme.name,
-                    max_w,
-                    theme,
-                ));
-            }
-        }
-        DialogState::AgentPicker { selected } => {
-            let offset = (*selected + 1).saturating_sub(list_cap);
-            for (idx, &m) in AgentMode::all()
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(list_cap)
-            {
-                lines.push(dialog_select_row(
-                    m.label(),
-                    m.description(),
-                    idx == *selected,
-                    m == state.mode,
                     max_w,
                     theme,
                 ));

@@ -8,7 +8,6 @@ use crate::theme::{ThemeName, ThemePalette};
 use crate::viewport_gfx::ViewportGraphics;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ignore::WalkBuilder;
-use ratatui::style::Color;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,58 +35,6 @@ pub enum Route {
     #[default]
     Home,
     Session,
-}
-
-/// Active Vikram agent mode, matching OpenCode v2 accent colors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AgentMode {
-    #[default]
-    Build,
-    Plan,
-    Hive,
-}
-
-impl AgentMode {
-    /// All modes in cycle order.
-    pub fn all() -> &'static [AgentMode] {
-        &[AgentMode::Build, AgentMode::Plan, AgentMode::Hive]
-    }
-
-    /// Cycle `Build -> Plan -> Hive -> Build`.
-    pub fn next(self) -> Self {
-        match self {
-            Self::Build => Self::Plan,
-            Self::Plan => Self::Hive,
-            Self::Hive => Self::Build,
-        }
-    }
-
-    /// Display label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Build => "Build",
-            Self::Plan => "Plan",
-            Self::Hive => "Hive",
-        }
-    }
-
-    /// Brief mode description shown in the agent picker.
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Build => "Full tool execution and code editing",
-            Self::Plan => "Read-only exploration and structured planning",
-            Self::Hive => "Multi-agent orchestration and hive coordination",
-        }
-    }
-
-    /// Accent color from the active theme palette.
-    pub fn color(self, theme: &ThemePalette) -> Color {
-        match self {
-            Self::Build => theme.primary,
-            Self::Plan => theme.secondary,
-            Self::Hive => theme.accent,
-        }
-    }
 }
 
 /// Permission posture mirrored from `vikram_loop::PermissionPosture`.
@@ -269,7 +216,7 @@ pub enum ToolRowStatus {
 pub enum TranscriptRow {
     UserCard {
         text: String,
-        agent_mode: AgentMode,
+        permission_posture: TuiPermissionPosture,
         chips: Vec<String>,
     },
     AssistantText {
@@ -517,10 +464,6 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/theme",
         detail: "Open theme picker",
-    },
-    SlashCommandSpec {
-        name: "/mode",
-        detail: "Select agent mode (Build, Plan, Hive)",
     },
     SlashCommandSpec {
         name: "/permissions",
@@ -1173,9 +1116,6 @@ pub enum DialogState {
     ThemePicker {
         selected: usize,
     },
-    AgentPicker {
-        selected: usize,
-    },
     PermissionPicker {
         selected: usize,
     },
@@ -1273,7 +1213,6 @@ pub enum PaletteCommand {
     CronList,
     Compact,
     ThemePicker,
-    AgentPicker,
     PermissionPicker,
     ReasoningPicker,
     SessionPicker,
@@ -1313,7 +1252,6 @@ impl PaletteCommand {
             PaletteCommand::CronList,
             PaletteCommand::Compact,
             PaletteCommand::ThemePicker,
-            PaletteCommand::AgentPicker,
             PaletteCommand::PermissionPicker,
             PaletteCommand::ReasoningPicker,
             PaletteCommand::SessionPicker,
@@ -1353,7 +1291,6 @@ impl PaletteCommand {
             Self::CronList => "Inspect cron jobs",
             Self::Compact => "Compact context",
             Self::ThemePicker => "Switch theme",
-            Self::AgentPicker => "Switch agent mode (Build / Plan / Hive)",
             Self::PermissionPicker => "Switch permission posture",
             Self::ReasoningPicker => "Choose thinking / effort",
             Self::SessionPicker => "Resume past session",
@@ -1393,7 +1330,6 @@ impl PaletteCommand {
             Self::CronList => "/cron",
             Self::Compact => "<leader>c",
             Self::ThemePicker => "<leader>t",
-            Self::AgentPicker => "/mode",
             Self::PermissionPicker => "/permissions",
             Self::ReasoningPicker => "/thinking",
             Self::SessionPicker => "<leader>s",
@@ -1497,7 +1433,6 @@ pub struct SessionTabState {
     pub session_id: String,
     pub title: String,
     pub route: Route,
-    pub mode: AgentMode,
     pub transcript: Vec<TranscriptRow>,
     pub pending_approval: Option<InlinePermissionState>,
     pub usage: TokenUsage,
@@ -1698,7 +1633,6 @@ pub struct TuiState {
     pub provider_label: String,
     pub theme: ThemePalette,
     pub route: Route,
-    pub mode: AgentMode,
     pub permission_posture: TuiPermissionPosture,
     pub reasoning_mode: TuiReasoningMode,
     pub transcript: Vec<TranscriptRow>,
@@ -1802,7 +1736,6 @@ impl TuiState {
             session_id: config.session_id.clone(),
             title: "New session".to_string(),
             route: Route::Home,
-            mode: AgentMode::Build,
             transcript: Vec::new(),
             pending_approval: None,
             usage: TokenUsage::default(),
@@ -1824,7 +1757,6 @@ impl TuiState {
             provider_label: config.provider_label,
             theme,
             route: Route::Home,
-            mode: AgentMode::Build,
             permission_posture: config.permission_posture,
             reasoning_mode: config.reasoning_mode,
             transcript: Vec::new(),
@@ -1915,7 +1847,6 @@ impl TuiState {
             tab.entity = self.active_entity.clone();
             tab.session_id = self.session_id.clone();
             tab.route = self.route;
-            tab.mode = self.mode;
             tab.transcript = self.transcript.clone();
             tab.pending_approval = self.pending_approval.clone();
             tab.usage = self.usage;
@@ -1938,7 +1869,6 @@ impl TuiState {
             self.active_entity = tab.entity.clone();
             self.session_id = tab.session_id.clone();
             self.route = tab.route;
-            self.mode = tab.mode;
             self.transcript = tab.transcript.clone();
             self.pending_approval = tab.pending_approval.clone();
             self.usage = tab.usage;
@@ -1960,7 +1890,6 @@ impl TuiState {
             session_id: id,
             title: "New session".to_string(),
             route: Route::Home,
-            mode: self.mode,
             transcript: Vec::new(),
             pending_approval: None,
             usage: TokenUsage::default(),
@@ -2021,10 +1950,6 @@ impl TuiState {
             display_name
         };
         let title = truncate_tab_title(raw_title, 24);
-        let mode = match &entity {
-            WorkspaceEntity::Hive { .. } => AgentMode::Hive,
-            _ => self.mode,
-        };
         let is_running = self
             .belief_snapshot
             .active_sessions
@@ -2035,7 +1960,6 @@ impl TuiState {
             session_id,
             title: title.clone(),
             route: Route::Session,
-            mode,
             transcript: Vec::new(),
             pending_approval: None,
             usage: TokenUsage::default(),
@@ -3103,13 +3027,6 @@ impl TuiState {
                     .unwrap_or(0);
                 self.dialog = Some(DialogState::ThemePicker { selected: idx });
             }
-            KeyAction::OpenAgentPicker => {
-                let idx = AgentMode::all()
-                    .iter()
-                    .position(|m| *m == self.mode)
-                    .unwrap_or(0);
-                self.dialog = Some(DialogState::AgentPicker { selected: idx });
-            }
             KeyAction::OpenPermissionPicker => {
                 let idx = TuiPermissionPosture::ALL
                     .iter()
@@ -3160,12 +3077,7 @@ impl TuiState {
             KeyAction::ShowModelInfo => {
                 self.toasts.push(
                     ToastLevel::Info,
-                    format!(
-                        "{} ({}) · {} mode",
-                        self.model_label,
-                        self.provider_label,
-                        self.mode.label()
-                    ),
+                    format!("{} ({})", self.model_label, self.provider_label),
                     now,
                 );
             }
@@ -4171,7 +4083,6 @@ impl TuiState {
                 session_id: session_id.to_owned(),
                 title: preview_title,
                 route: Route::Session,
-                mode: self.mode,
                 transcript: Vec::new(),
                 pending_approval: None,
                 usage: TokenUsage::default(),
@@ -4339,18 +4250,6 @@ impl TuiState {
                 self.toasts
                     .push(ToastLevel::Error, format!("Export failed: {err}"), now);
             }
-        }
-    }
-
-    fn format_prompt_for_mode(&self, text: String) -> String {
-        match self.mode {
-            AgentMode::Build => text,
-            AgentMode::Plan => format!(
-                "[Mode: Plan — read-only exploration and structured planning only; do not edit, write, patch, or mutate files]\n\n{text}"
-            ),
-            AgentMode::Hive => format!(
-                "[Mode: Hive — coordinate specialist bots, agents, and hives using bot.*, subagent.spawn, and hive.* tools where appropriate]\n\n{text}"
-            ),
         }
     }
 
@@ -4565,7 +4464,7 @@ impl TuiState {
         }
         self.transcript.push(TranscriptRow::UserCard {
             text: text.clone(),
-            agent_mode: self.mode,
+            permission_posture: self.permission_posture,
             chips,
         });
         let delivery = if self.is_running {
@@ -4573,20 +4472,16 @@ impl TuiState {
         } else {
             DeliveryMode::Queue
         };
-        let prompt_to_send = self.format_prompt_for_mode(text);
         let op = if !self.pending_images.is_empty() {
             let images: Vec<vikram_kernel::ImageAttachment> =
                 self.pending_images.drain(..).map(|(_, att)| att).collect();
             Op::UserPromptMultimodal {
-                text: prompt_to_send,
+                text,
                 images,
                 delivery,
             }
         } else {
-            Op::UserPrompt {
-                text: prompt_to_send,
-                delivery,
-            }
+            Op::UserPrompt { text, delivery }
         };
         self.save_active_tab();
         vec![op]
@@ -5337,14 +5232,6 @@ impl TuiState {
                 }
                 Some(vec![])
             }
-            "/mode" => {
-                let idx = AgentMode::all()
-                    .iter()
-                    .position(|m| *m == self.mode)
-                    .unwrap_or(0);
-                self.dialog = Some(DialogState::AgentPicker { selected: idx });
-                Some(vec![])
-            }
             "/permissions" | "/permission" => {
                 if arg.trim().is_empty() {
                     let idx = TuiPermissionPosture::ALL
@@ -5909,16 +5796,15 @@ impl TuiState {
                     bg_tab.is_running = true;
                     bg_tab.transcript.push(TranscriptRow::UserCard {
                         text: trimmed.to_owned(),
-                        agent_mode: self.mode,
+                        permission_posture: self.permission_posture,
                         chips: Vec::new(),
                     });
                     let bg_sid = bg_tab.session_id.clone();
-                    let prompt_to_send = self.format_prompt_for_mode(trimmed.to_owned());
                     self.tabs.push(bg_tab);
                     self.pending_bg_submission = Some((
                         bg_sid,
                         Op::UserPrompt {
-                            text: prompt_to_send,
+                            text: trimmed.to_owned(),
                             delivery: DeliveryMode::Queue,
                         },
                     ));
@@ -5944,14 +5830,6 @@ impl TuiState {
                     })
                     .cloned()
                 {
-                    if let Some(mode_str) = custom.mode.as_deref() {
-                        match mode_str.trim().to_ascii_lowercase().as_str() {
-                            "build" => self.mode = AgentMode::Build,
-                            "plan" => self.mode = AgentMode::Plan,
-                            "hive" => self.mode = AgentMode::Hive,
-                            _ => {}
-                        }
-                    }
                     let expanded = custom.expand(arg);
                     return Some(self.submit_user_prompt(expanded, vec![]));
                 }
@@ -6001,11 +5879,6 @@ impl TuiState {
                     ActionPaletteItem {
                         label: "Model".to_owned(),
                         detail: format!("{} ({})", self.model_label, self.provider_label),
-                        action: PaletteAction::Close,
-                    },
-                    ActionPaletteItem {
-                        label: "Agent mode".to_owned(),
-                        detail: self.mode.label().to_owned(),
                         action: PaletteAction::Close,
                     },
                     ActionPaletteItem {
@@ -6531,7 +6404,6 @@ impl TuiState {
         let len = match &self.dialog {
             Some(DialogState::CommandPalette { .. }) => self.filtered_palette_commands().len(),
             Some(DialogState::ThemePicker { .. }) => ThemeName::all().len(),
-            Some(DialogState::AgentPicker { .. }) => AgentMode::all().len(),
             Some(DialogState::PermissionPicker { .. }) => TuiPermissionPosture::ALL.len(),
             Some(DialogState::ReasoningPicker { .. }) => TuiReasoningMode::ALL.len(),
             Some(DialogState::SessionPicker { .. }) => {
@@ -6563,7 +6435,6 @@ impl TuiState {
         let selected = match self.dialog.as_mut() {
             Some(DialogState::CommandPalette { selected, .. })
             | Some(DialogState::ThemePicker { selected })
-            | Some(DialogState::AgentPicker { selected })
             | Some(DialogState::PermissionPicker { selected })
             | Some(DialogState::ReasoningPicker { selected })
             | Some(DialogState::SessionPicker { selected, .. })
@@ -6706,14 +6577,6 @@ impl TuiState {
                         self.dialog = Some(DialogState::ThemePicker { selected: idx });
                         vec![]
                     }
-                    PaletteCommand::AgentPicker => {
-                        let idx = AgentMode::all()
-                            .iter()
-                            .position(|m| *m == self.mode)
-                            .unwrap_or(0);
-                        self.dialog = Some(DialogState::AgentPicker { selected: idx });
-                        vec![]
-                    }
                     PaletteCommand::PermissionPicker => {
                         let idx = TuiPermissionPosture::ALL
                             .iter()
@@ -6847,18 +6710,6 @@ impl TuiState {
                     self.toasts.push(
                         ToastLevel::Success,
                         format!("Theme: {}", theme_name.label()),
-                        now,
-                    );
-                }
-                self.dialog = None;
-                vec![]
-            }
-            DialogState::AgentPicker { selected } => {
-                if let Some(&mode) = AgentMode::all().get(selected) {
-                    self.mode = mode;
-                    self.toasts.push(
-                        ToastLevel::Info,
-                        format!("Agent mode: {}", mode.label()),
                         now,
                     );
                 }

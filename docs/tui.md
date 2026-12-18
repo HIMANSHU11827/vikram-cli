@@ -72,7 +72,6 @@ Three outcomes:
 | Command | Aliases | What it does |
 |---|---|---|
 | `/model` | | Choose the model this session runs on |
-| `/mode` | | Choose the agent mode: Build, Plan or Hive |
 | `/permissions` | | Approval posture, policy and saved rules (`Tab` also opens it) |
 | `/allow` | | Saved allow-list rules |
 | `/provider` | | Choose the endpoint this session runs on |

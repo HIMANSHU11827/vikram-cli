@@ -23,9 +23,9 @@ pub use plasma::PlasmaIndicator;
 pub use render::SidebarHitTarget;
 pub use spinner::{CLAUDE_SPINNER_FRAMES, CLAUDE_SPINNER_INTERVAL_MS, ClaudeSpinner};
 pub use state::{
-    AgentMode, LiveViewportFrame, LiveViewportKind, PendingApprovalsOp, PendingTaskOp, Route,
-    TabSnapshot, TextSelection, TuiCheckpointItem, TuiPermissionPosture, TuiReasoningMode,
-    TuiState, TuiTaskItem, WorkspaceEntity,
+    LiveViewportFrame, LiveViewportKind, PendingApprovalsOp, PendingTaskOp, Route, TabSnapshot,
+    TextSelection, TuiCheckpointItem, TuiPermissionPosture, TuiReasoningMode, TuiState,
+    TuiTaskItem, WorkspaceEntity,
 };
 pub use theme::{ThemeName, ThemePalette};
 pub use viewport_gfx::{ViewportGraphics, ViewportSlot};
@@ -2616,7 +2616,7 @@ mod tests {
             "expected half-block logo characters in:\n{txt}"
         );
         // Centered prompt metadata and half-cell bottom lip ╹▀▀▀
-        assert!(txt.contains("Build · claude-sonnet-4 anthropic"));
+        assert!(txt.contains("Accept edit · claude-sonnet-4 anthropic"));
         assert!(txt.contains('╹'));
         assert!(txt.contains("Ask anything..."));
         assert!(txt.contains("vikram v"));
@@ -2996,24 +2996,21 @@ mod tests {
         let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
 
         // Tab opens the permission posture picker; Shift+Tab cycles permission
-        // postures. Neither touches agent mode.
-        assert_eq!(state.mode, AgentMode::Build);
+        // postures.
+        assert_eq!(state.permission_posture, TuiPermissionPosture::AcceptEdits);
         state.handle_key(key(KeyCode::Tab), 100);
         assert!(matches!(
             state.dialog,
             Some(DialogState::PermissionPicker { .. })
         ));
         state.dialog = None;
-        assert_eq!(state.mode, AgentMode::Build);
 
         // Shift+Tab cycles permission postures: accept edit -> plan -> auto -> ... -> ask.
-        assert_eq!(state.permission_posture, TuiPermissionPosture::AcceptEdits);
         state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 100);
         assert_eq!(
             state.pending_permission_switch,
             Some(TuiPermissionPosture::Plan)
         );
-        assert_eq!(state.mode, AgentMode::Build);
         let mut seen = vec![TuiPermissionPosture::Plan];
         for _ in 0..6 {
             state.pending_permission_switch = None;
@@ -3028,18 +3025,6 @@ mod tests {
         // Restore default posture for the rest of the test.
         state.permission_posture = TuiPermissionPosture::AcceptEdits;
         state.pending_permission_switch = None;
-        assert_eq!(state.mode, AgentMode::Build);
-
-        // Agent mode (Build / Plan / Hive) is chosen through `/mode`.
-        for ch in "/mode".chars() {
-            state.handle_key(key(KeyCode::Char(ch)), 100);
-        }
-        state.handle_key(key(KeyCode::Enter), 100);
-        assert!(matches!(
-            state.dialog,
-            Some(DialogState::AgentPicker { .. })
-        ));
-        state.dialog = None;
 
         // `!` at col 0 enters shell mode; multi-line paste creates `[Pasted ~3 lines]` chip.
         state.handle_key(key(KeyCode::Char('!')), 100);
@@ -3219,29 +3204,28 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_is_borderless_and_modes_attach_runtime_directives() {
+    fn sidebar_is_borderless_and_prompts_do_not_inject_mode_directives() {
         let dir = TempDir::new().expect("tempdir");
         let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
 
-        // Plan mode (via `/mode`) prepends read-only directive while UserCard keeps clean prompt text.
-        for ch in "/mode".chars() {
-            state.handle_key(key(KeyCode::Char(ch)), 140);
-        }
-        state.handle_key(key(KeyCode::Enter), 140);
-        state.handle_key(key(KeyCode::Down), 140);
-        state.handle_key(key(KeyCode::Enter), 140);
-        assert_eq!(state.mode, AgentMode::Plan);
+        // Prompts are sent verbatim; permission posture is enforced by the runtime,
+        // not by prefixing the prompt with a directive.
+        state.permission_posture = TuiPermissionPosture::Plan;
         for ch in "audit auth".chars() {
             state.handle_key(key(KeyCode::Char(ch)), 140);
         }
         let ops = state.handle_key(key(KeyCode::Enter), 140);
         assert!(matches!(
             &ops[0],
-            Op::UserPrompt { text, .. } if text.contains("[Mode: Plan") && text.ends_with("audit auth")
+            Op::UserPrompt { text, .. } if text == "audit auth"
         ));
         assert!(matches!(
             state.transcript.first(),
-            Some(TranscriptRow::UserCard { text, agent_mode: AgentMode::Plan, .. }) if text == "audit auth"
+            Some(TranscriptRow::UserCard {
+                text,
+                permission_posture: TuiPermissionPosture::Plan,
+                ..
+            }) if text == "audit auth"
         ));
 
         // Wide sidebar starts at width - 42 and has NO harsh vertical `│` border cell.
@@ -3722,7 +3706,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_command_expand_autocomplete_mode_switch_and_help() {
+    fn custom_command_expand_autocomplete_and_help() {
         let dir = TempDir::new().expect("tempdir");
         let cmd_positional = TuiCustomCommand {
             name: "review".into(),
@@ -3763,15 +3747,14 @@ mod tests {
         );
         state.handle_key(key(KeyCode::Esc), 100);
 
-        // Execute `/review src/lib.rs perf` -> switches to Plan mode & submits expanded prompt.
+        // Execute `/review src/lib.rs perf` -> submits the expanded prompt verbatim.
         state.prompt.lines = vec!["/review src/lib.rs perf".into()];
         state.prompt.cursor_col = state.prompt.lines[0].len();
         let ops = state.handle_key(key(KeyCode::Enter), 100);
-        assert_eq!(state.mode, AgentMode::Plan);
         assert!(matches!(
             &ops[0],
             Op::UserPrompt { text, .. }
-                if text.contains("[Mode: Plan")
+                if !text.contains("[Mode:")
                     && text.contains("Review src/lib.rs focus=perf all=(src/lib.rs perf)")
         ));
 
@@ -5153,7 +5136,7 @@ mod tests {
             0,
             TranscriptRow::UserCard {
                 text: "Initial question".into(),
-                agent_mode: AgentMode::Build,
+                permission_posture: TuiPermissionPosture::AcceptEdits,
                 chips: Vec::new(),
             },
         );

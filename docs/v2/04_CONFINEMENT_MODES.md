@@ -183,8 +183,9 @@ The interactive TUI now exposes the posture axis directly: `/permissions` (alias
 `Tab` / `Shift+Tab` keys) opens a picker over the seven postures in `PermissionPosture::ALL` order,
 showing each posture's label and what it allows. Confirming a posture immediately updates the
 running coordinator via `SessionCoordinator::set_permissions`, so the next turn uses it without a
-restart, and persists the choice to `config.json` (`settings::persist_permissions`). `/status` shows
-the current posture beside the agent mode. Saved permanent approvals remain under `/approvals`;
+restart, and persists the choice to `config.json` (`settings::persist_permissions`). `/status` and the composer
+metadata row show the current posture; the old Build / Plan / Hive agent mode has been removed.
+Saved permanent approvals remain under `/approvals`;
 the `allow list` posture uses those saved rules.
 
 OpenCode comparison (fetched 2026-12-18 from <https://opencode.ai/docs/permissions?format=md> and
