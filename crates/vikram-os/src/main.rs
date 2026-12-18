@@ -605,6 +605,9 @@ enum BotCommand {
 
         #[arg(long)]
         to: Option<String>,
+
+        #[arg(long)]
+        clear: bool,
     },
 }
 
@@ -1343,8 +1346,12 @@ async fn async_main(cli: Cli) {
                         BotCommand::Chat { from, to, message } => {
                             commands::bot_chat(&app, &from, &to, &message).await
                         }
-                        BotCommand::Chats { from, to } => {
-                            commands::bot_chats(&app, from.as_deref(), to.as_deref()).await
+                        BotCommand::Chats { from, to, clear } => {
+                            if clear {
+                                commands::bot_chats_clear(&app).await
+                            } else {
+                                commands::bot_chats(&app, from.as_deref(), to.as_deref()).await
+                            }
                         }
                         BotCommand::Run { .. } => unreachable!(),
                     },

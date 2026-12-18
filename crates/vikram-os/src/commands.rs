@@ -3028,6 +3028,27 @@ pub async fn bot_chats(
     Ok(())
 }
 
+pub async fn bot_chats_clear(rt: &VikramOsApp) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("bot-chat", Some("message"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let count = tuples.len();
+    for mut t in tuples {
+        t.expires_ms = 0;
+        if let Some(obj) = t.payload.as_object_mut() {
+            obj.insert("status".to_owned(), serde_json::json!("deleted"));
+        }
+        rt.store
+            .put_tuple(t)
+            .await
+            .map_err(|e| OsError::Config(e.to_string()))?;
+    }
+    println!("cleared {count} bot chat(s)");
+    Ok(())
+}
+
 pub async fn tickets_export(rt: &VikramOsApp, path: &str) -> Result<()> {
     let tuples = rt
         .store
