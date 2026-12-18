@@ -2597,6 +2597,50 @@ pub async fn hive_show(rt: &VikramOsApp, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
+    let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
+    if bots.is_empty() {
+        return Err(OsError::Config(
+            "no bots defined. create one with: vikram-os bot create <name> ...".to_owned(),
+        ));
+    }
+    let hive_name = if name.is_empty() { "bot-lounge" } else { name };
+    let registry = HiveRegistry::new(rt.store.clone());
+    let existing = registry.list_hives().await.unwrap_or_default();
+    if !existing.iter().any(|h| h.name == hive_name) {
+        let members: Vec<String> = bots
+            .iter()
+            .map(|b| format!("bot:{}:member", b.name))
+            .collect();
+        let parsed: Vec<HiveMember> = members
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                let parts: Vec<&str> = raw.splitn(3, ':').collect();
+                HiveMember {
+                    id: format!("m{}-{}", idx, parts[1].replace(['/', ' '], "-")),
+                    role: parts[2].to_owned(),
+                    kind: HiveMemberKind::Bot {
+                        bot_name: parts[1].to_owned(),
+                    },
+                }
+            })
+            .collect();
+        let hive = HiveDefinition {
+            id: format!("hive:{hive_name}"),
+            name: hive_name.to_owned(),
+            description: "bot lounge: direct bot-to-bot chat".to_owned(),
+            members: parsed,
+            created_ms: now_ms(),
+        };
+        registry.save_hive(&hive).await?;
+        println!("created bot lounge `{hive_name}` with {} bot(s)", bots.len());
+    } else {
+        println!("opened bot lounge `{hive_name}`");
+    }
+    hive_show(rt, hive_name).await
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;

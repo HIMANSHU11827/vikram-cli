@@ -607,6 +607,12 @@ enum HiveCommand {
     #[command(alias = "show")]
     Status { name: String },
 
+    /// Open (or create) a bot lounge where all bots can chat directly.
+    Lounge {
+        #[arg(default_value = "")]
+        name: String,
+    },
+
     /// Execute a hive mission.
     Run {
         name: String,
@@ -1255,6 +1261,7 @@ async fn async_main(cli: Cli) {
                             members,
                         } => commands::hive_create(&app, &name, &description, &members).await,
                         HiveCommand::Status { name } => commands::hive_show(&app, &name).await,
+                        HiveCommand::Lounge { name } => commands::hive_lounge(&app, &name).await,
                         HiveCommand::Run { .. } => unreachable!(),
                     },
                     Command::Presence {
