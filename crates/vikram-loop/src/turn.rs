@@ -410,9 +410,9 @@ pub async fn run_turn_with_approvals(
             StepTransition::VetoAndContinue(_reason) => continue,
             StepTransition::ContinueTruncated => {
                 state.truncation_continues += 1;
-                state.policy.extra_notes.push(
-                    "Your previous response reached max_output_tokens. Continue directly from where you left off."
-                        .to_owned(),
+                state.policy.push_reminder(
+                    "turn.truncation_continue",
+                    "Your previous response reached max_output_tokens. Continue directly from where you left off.",
                 );
                 continue;
             }
@@ -658,7 +658,9 @@ async fn compact_with_hooks(
         }
         for hook in hooks {
             if let HookDecision::ModifyText(note) = hook.on_post_compact(session_id, node).await? {
-                state.policy.extra_notes.push(note);
+                state
+                    .policy
+                    .push_reminder("hook.post_compact.modify_text", note);
             }
         }
     }

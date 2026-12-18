@@ -635,9 +635,9 @@ impl StopChain {
                         format!("verification was skipped (no checker ran): {}", res.summary);
                     if !state.verification_config_refused {
                         state.verification_config_refused = true;
-                        state.extra_notes.push(
-                            "Verification is skipped under the current configuration, so edited files cannot be verified as a passing check. Rerun with `--sandbox build` (or configure a workspace `.vikram/verify.json` checker) before treating this work as complete."
-                                .to_owned(),
+                        state.push_reminder(
+                            "policy.verify.skipped_config",
+                            "Verification is skipped under the current configuration, so edited files cannot be verified as a passing check. Rerun with `--sandbox build` (or configure a workspace `.vikram/verify.json` checker) before treating this work as complete.",
                         );
                     }
                     state.veto_reasons.push(reason.clone());
@@ -714,6 +714,24 @@ impl StopChain {
     }
 }
 
+/// Bounded admission policy for volatile reminder notes (A24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderPolicy {
+    pub max_per_step: usize,
+    pub max_chars: usize,
+    pub deny_ids: BTreeSet<String>,
+}
+
+impl Default for ReminderPolicy {
+    fn default() -> Self {
+        Self {
+            max_per_step: 8,
+            max_chars: 512,
+            deny_ids: BTreeSet::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TurnPolicyConfig {
     pub max_steps: u32,
@@ -737,6 +755,7 @@ pub struct TurnPolicyConfig {
     /// Thinking / reasoning effort sent to the provider for each request.
     pub reasoning: crate::provider::ReasoningMode,
     pub hooks: Vec<Arc<dyn LoopHook>>,
+    pub reminder_policy: ReminderPolicy,
 }
 
 impl std::fmt::Debug for TurnPolicyConfig {
@@ -760,6 +779,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("permissions", &self.permissions)
             .field("reasoning", &self.reasoning)
             .field("hooks_len", &self.hooks.len())
+            .field("reminder_policy", &self.reminder_policy)
             .finish()
     }
 }
@@ -785,6 +805,7 @@ impl Default for TurnPolicyConfig {
             permissions: PermissionPosture::default(),
             reasoning: crate::provider::ReasoningMode::default(),
             hooks: Vec::new(),
+            reminder_policy: ReminderPolicy::default(),
         }
     }
 }
@@ -802,6 +823,7 @@ pub struct TurnPolicyState {
     pub veto_reasons: Vec<String>,
     pub stuck_guidance: Vec<String>,
     pub extra_notes: Vec<String>,
+    pub reminder_policy: ReminderPolicy,
     pub stuck_detector: StuckDetector,
     pub verification_provenance: Option<VerificationProvenance>,
 }
@@ -820,6 +842,7 @@ impl TurnPolicyState {
             veto_reasons: Vec::new(),
             stuck_guidance: Vec::new(),
             extra_notes: Vec::new(),
+            reminder_policy: config.reminder_policy.clone(),
             stuck_detector: StuckDetector::new(
                 config.repeat_threshold,
                 config.error_threshold,
@@ -827,6 +850,26 @@ impl TurnPolicyState {
             ),
             verification_provenance: None,
         }
+    }
+
+    /// Admits a volatile reminder note through the bounded A24 registry policy.
+    pub fn push_reminder(&mut self, id: &str, text: impl Into<String>) -> bool {
+        if self.reminder_policy.deny_ids.contains(id) {
+            return false;
+        }
+        if self.extra_notes.len() >= self.reminder_policy.max_per_step {
+            return false;
+        }
+        let mut text = text.into();
+        if text.chars().count() > self.reminder_policy.max_chars {
+            text = text.chars().take(self.reminder_policy.max_chars).collect();
+        }
+        if self.extra_notes.iter().any(|n| n == &text) {
+            return false;
+        }
+        let _ = id;
+        self.extra_notes.push(text);
+        true
     }
 
     pub fn observe_tool_results(
@@ -915,6 +958,24 @@ fn looks_announced_not_done(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reminder_policy_bounds_and_dedupes_extra_notes() {
+        let mut state = TurnPolicyState::from_config(&TurnPolicyConfig {
+            reminder_policy: ReminderPolicy {
+                max_per_step: 2,
+                max_chars: 10,
+                deny_ids: BTreeSet::from(["blocked.reminder".to_owned()]),
+            },
+            ..Default::default()
+        });
+        assert!(!state.push_reminder("blocked.reminder", "hello"));
+        assert!(state.push_reminder("ok.one", "0123456789abcdef"));
+        assert_eq!(state.extra_notes, vec!["0123456789".to_owned()]);
+        assert!(!state.push_reminder("ok.one", "0123456789")); // dedupe
+        assert!(state.push_reminder("ok.two", "second"));
+        assert!(!state.push_reminder("ok.three", "third")); // max_per_step
+    }
 
     #[test]
     fn model_context_window_is_optional_and_defaults_to_none() {

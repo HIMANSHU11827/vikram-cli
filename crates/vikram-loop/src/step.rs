@@ -80,7 +80,13 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         {
             HookDecision::Continue | HookDecision::ForceContinue(_) => {}
             HookDecision::ModifyText(note) => {
-                req.volatile_suffix.push(ChatMessage::user(note));
+                let mut note = note;
+                if note.chars().count() > 512 {
+                    note = note.chars().take(512).collect();
+                }
+                if !note.trim().is_empty() {
+                    req.volatile_suffix.push(ChatMessage::user(note));
+                }
             }
             HookDecision::Deny(reason) => {
                 return Err(LoopError::InvalidState(format!(
