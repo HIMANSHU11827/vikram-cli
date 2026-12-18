@@ -1458,7 +1458,7 @@ async fn kernel_only_app_runs_crud_commands_without_credentials() {
     vikram_os::commands::cron_add(&app, "nightly", "0 3 * * *", "summary", None)
         .await
         .expect("cron add");
-    vikram_os::commands::cron_list(&app)
+    vikram_os::commands::cron_list(&app, false)
         .await
         .expect("cron list");
     let jobs = vikram_os::cron::CronRegistry::new(app.store.clone())

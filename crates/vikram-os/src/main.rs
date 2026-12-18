@@ -431,7 +431,10 @@ enum CronCommand {
         bot: Option<String>,
     },
     /// List scheduled jobs.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a scheduled job by id or name.
     Remove { id: String },
     /// Enable a scheduled job.
@@ -1463,7 +1466,7 @@ async fn async_main(cli: Cli) {
                             prompt,
                             bot,
                         } => commands::cron_add(&app, &name, &schedule, &prompt, bot).await,
-                        CronCommand::List => commands::cron_list(&app).await,
+                        CronCommand::List { json } => commands::cron_list(&app, json).await,
                         CronCommand::Remove { id } => commands::cron_remove(&app, &id).await,
                         CronCommand::Enable { id } => {
                             commands::cron_set_enabled(&app, &id, true).await

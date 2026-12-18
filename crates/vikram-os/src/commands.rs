@@ -3687,11 +3687,32 @@ pub async fn cron_add(
     Ok(())
 }
 
-pub async fn cron_list(rt: &VikramOsApp) -> Result<()> {
+pub async fn cron_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let reg = CronRegistry::new(rt.store.clone());
     let jobs = reg.list().await?;
     if jobs.is_empty() {
         println!("no scheduled cron jobs");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = jobs
+            .iter()
+            .map(|job| {
+                serde_json::json!({
+                    "id": job.id,
+                    "name": job.name,
+                    "schedule": job.schedule,
+                    "enabled": job.enabled,
+                    "one_shot": job.one_shot,
+                    "run_count": job.run_count,
+                    "bot": job.bot_name,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         return Ok(());
     }
     for job in jobs {
