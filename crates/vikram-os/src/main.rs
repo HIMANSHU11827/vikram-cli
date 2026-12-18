@@ -257,6 +257,9 @@ enum Command {
     Usage {
         #[arg(long, default_value_t = 50)]
         limit: usize,
+
+        #[arg(long)]
+        json: bool,
     },
 
     /// List or restore pre-mutation workspace file checkpoints.
@@ -1572,7 +1575,7 @@ async fn async_main(cli: Cli) {
                             from_step,
                         } => commands::sessions_branch(&app, &id, &new_id, from_step).await,
                     },
-                    Command::Usage { limit } => commands::usage(&app, limit).await,
+                    Command::Usage { limit, json } => commands::usage(&app, limit, json).await,
                     Command::Undo { id, list, limit } => {
                         commands::undo(&app, id.as_deref(), list, limit).await
                     }

@@ -4773,8 +4773,15 @@ pub async fn provider_models(id: Option<&str>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Prints aggregated token usage and turn counts across persisted sessions.
-pub async fn usage(runtime: &VikramOsApp, limit: usize) -> Result<()> {
+pub async fn usage(runtime: &VikramOsApp, limit: usize, json: bool) -> Result<()> {
     let report = crate::custom_commands::compute_usage_report(&runtime.store, limit).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+        return Ok(());
+    }
     println!("{}", crate::custom_commands::format_usage_report(&report));
     Ok(())
 }

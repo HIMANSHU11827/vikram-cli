@@ -206,7 +206,7 @@ pub fn expand_custom_command_template(template: &str, args: &str) -> String {
 }
 
 /// Aggregated token usage for a single persisted session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SessionUsageRow {
     pub session_id: String,
     pub turns: u64,
@@ -218,7 +218,7 @@ pub struct SessionUsageRow {
 }
 
 /// Aggregated token usage report across recent persisted sessions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct UsageReport {
     pub total_sessions: usize,
     pub total_turns: u64,
