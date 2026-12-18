@@ -654,6 +654,9 @@ enum TicketsCommand {
 
         #[arg(long)]
         priority: Option<String>,
+
+        #[arg(long)]
+        assignee: Option<String>,
     },
 
     /// Show one ticket.
@@ -1320,8 +1323,18 @@ async fn async_main(cli: Cli) {
                         HiveCommand::Run { .. } => unreachable!(),
                     },
                     Command::Tickets { cmd } => match cmd {
-                        TicketsCommand::List { status, priority } => {
-                            commands::tickets_list(&app, status.as_deref(), priority.as_deref()).await
+                        TicketsCommand::List {
+                            status,
+                            priority,
+                            assignee,
+                        } => {
+                            commands::tickets_list(
+                                &app,
+                                status.as_deref(),
+                                priority.as_deref(),
+                                assignee.as_deref(),
+                            )
+                            .await
                         }
                         TicketsCommand::Show { id } => commands::tickets_show(&app, &id).await,
                         TicketsCommand::New {

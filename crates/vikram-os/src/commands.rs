@@ -2645,6 +2645,7 @@ pub async fn tickets_list(
     rt: &VikramOsApp,
     status_filter: Option<&str>,
     priority_filter: Option<&str>,
+    assignee_filter: Option<&str>,
 ) -> Result<()> {
     let mut tuples = rt
         .store
@@ -2666,6 +2667,15 @@ pub async fn tickets_list(
                 .get("priority")
                 .and_then(|v| v.as_str())
                 .map(|v| v == p)
+                .unwrap_or(false)
+        });
+    }
+    if let Some(a) = assignee_filter {
+        tuples.retain(|t| {
+            t.payload
+                .get("assignee")
+                .and_then(|v| v.as_str())
+                .map(|v| v == a)
                 .unwrap_or(false)
         });
     }
