@@ -487,7 +487,10 @@ enum PluginsCommand {
 #[derive(Debug, Subcommand)]
 enum McpCommand {
     /// List configured MCP servers and discovered deferred tool counts.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Add or update a stdio or HTTP MCP server entry in mcp.json.
     Add {
         name: String,
@@ -1498,7 +1501,7 @@ async fn async_main(cli: Cli) {
                         PluginsCommand::Verify { name } => commands::plugins_verify(&app, &name),
                     },
                     Command::Mcp { cmd } => match cmd {
-                        McpCommand::List => commands::mcp_list(&app).await,
+                        McpCommand::List { json } => commands::mcp_list(&app, json).await,
                         McpCommand::Add {
                             name,
                             command,

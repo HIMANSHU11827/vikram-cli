@@ -4235,7 +4235,7 @@ pub async fn mcp_call(rt: &VikramOsApp, server: &str, tool: &str, input: &str) -
     Ok(())
 }
 
-pub async fn mcp_list(rt: &VikramOsApp) -> Result<()> {
+pub async fn mcp_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let configs = load_mcp_configs(&rt.workspace_root, vikram_home_dir().as_deref());
     if configs.is_empty() {
         println!("no external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json");
@@ -4248,13 +4248,32 @@ pub async fn mcp_list(rt: &VikramOsApp) -> Result<()> {
         &rt.workspace_root,
     )
     .await;
-    for st in &mgr.statuses {
-        match &st.error {
-            Some(err) => println!("{}\t{}\ttools=0\terror={}", st.name, st.transport_kind, err),
-            None => println!(
-                "{}\t{}\ttools={}",
-                st.name, st.transport_kind, st.tool_count
-            ),
+    if json {
+        let items: Vec<serde_json::Value> = mgr
+            .statuses
+            .iter()
+            .map(|st| {
+                serde_json::json!({
+                    "name": st.name,
+                    "transport": st.transport_kind,
+                    "tools": st.tool_count,
+                    "error": st.error,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
+    } else {
+        for st in &mgr.statuses {
+            match &st.error {
+                Some(err) => println!("{}\t{}\ttools=0\terror={}", st.name, st.transport_kind, err),
+                None => println!(
+                    "{}\t{}\ttools={}",
+                    st.name, st.transport_kind, st.tool_count
+                ),
+            }
         }
     }
     mgr.shutdown().await;
