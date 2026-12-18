@@ -196,6 +196,16 @@ These rules persist. The user must never have to repeat them.
   edited paths change. Tests: `cargo test -p vikram-loop` (105 lib + 35 integration),
   `cargo test -p vikram-os --lib` (92), clippy `-D warnings` loop/os all-targets clean.
   Docs 19 updated.
+- Permission access-only model (2026-12-18): `ActionClass::Meta` + `action_class_for_tool`
+  (`plan.*`/`goal.*`/`cron.*`/`ticket.*`/`memory.*` → Meta; `subagent.spawn`/`bot.run`/
+  `hive.message` → Delegate); `PermissionPosture::judge` allows Meta and Delegate in every
+  posture and judges only Read/Write/Shell (hardline still denies all). `StreamingToolExecutor`
+  narrows a delegate call's lease to the parent posture's non-asking access set
+  (`Plan`/`Unattended`/`Ask`/`AllowList`: read+meta+delegate tools, empty writable roots;
+  `AcceptEdits`: read+write+meta+delegate; `Auto`/`Bypass`: all) so subagents/bots inherit
+  the access boundary instead of silently getting Bypass access. Checks: `cargo test -p
+  vikram-loop` (107 lib + 36 integration), `cargo test -p vikram-os --lib` (92), clippy
+  `-D warnings` loop/os/hive all-targets clean. Docs 04 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

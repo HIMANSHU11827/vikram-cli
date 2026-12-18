@@ -46,6 +46,9 @@ pub enum ActionClass {
     Shell,
     /// Work handed to another agent.
     Delegate,
+    /// Agent-control tools that do not touch the workspace (plan, goal, cron, ticket,
+    /// memory). Allowed in every posture; access is governed only for real workspace actions.
+    Meta,
 }
 
 impl ActionClass {
@@ -66,8 +69,31 @@ impl ActionClass {
             Self::Write => "write",
             Self::Shell => "shell",
             Self::Delegate => "delegate",
+            Self::Meta => "meta",
         }
     }
+}
+
+/// Tool-name based action class: agent-control tools and delegation are not machine access.
+pub fn action_class_for_tool(
+    tool_name: &str,
+    is_shell: bool,
+    effect_class: ToolEffectClass,
+) -> ActionClass {
+    if matches!(tool_name, "subagent.spawn" | "bot.run" | "hive.message") {
+        return ActionClass::Delegate;
+    }
+    if is_agent_control_tool(tool_name) {
+        return ActionClass::Meta;
+    }
+    ActionClass::of(is_shell, effect_class)
+}
+
+/// Whether `tool_name` is an agent-control tool (plan/goal/cron/ticket/memory) rather than
+/// workspace access.
+pub fn is_agent_control_tool(tool_name: &str) -> bool {
+    let prefix = tool_name.split('.').next().unwrap_or_default();
+    matches!(prefix, "plan" | "goal" | "cron" | "ticket" | "memory")
 }
 
 /// How much damage an action can do if it is wrong.
@@ -313,14 +339,20 @@ impl PermissionPosture {
                  checkout or this runtime) and no posture or saved rule can approve it.",
             );
         }
+        // Posture governs access to the machine/workspace only. Agent-control tools (plan,
+        // goal, cron, ticket, memory) and delegation are not machine access; a delegated
+        // child inherits this posture's access boundary through its narrowed lease.
+        if matches!(request.class, ActionClass::Meta | ActionClass::Delegate) {
+            return Verdict::Allow;
+        }
         // `plan` and `unattended` refuse instead of asking, so a saved rule has nothing to approve
         // and cannot widen them. They are decided before the destructive floor because a refusal is
         // stricter than a prompt.
         match self {
             Self::Plan => {
                 return match request.class {
-                    ActionClass::Read => Verdict::Allow,
-                    _ => Verdict::Deny(
+                    ActionClass::Read | ActionClass::Meta | ActionClass::Delegate => Verdict::Allow,
+                    ActionClass::Write | ActionClass::Shell => Verdict::Deny(
                         "plan mode is read-only: this would change something, and plan mode refuses \
                          rather than defers. Leave plan mode to run it.",
                     ),
@@ -328,8 +360,8 @@ impl PermissionPosture {
             }
             Self::Unattended => {
                 return match request.class {
-                    ActionClass::Read => Verdict::Allow,
-                    _ => Verdict::Deny(
+                    ActionClass::Read | ActionClass::Meta | ActionClass::Delegate => Verdict::Allow,
+                    ActionClass::Write | ActionClass::Shell => Verdict::Deny(
                         "unattended refuses anything that would need a human, and nothing is \
                          listening. Do not retry; report what you would have done instead.",
                     ),
@@ -349,17 +381,23 @@ impl PermissionPosture {
         }
         let decision = match self {
             Self::Ask => match request.class {
-                ActionClass::Read => Verdict::Allow,
-                _ => Verdict::Ask,
+                ActionClass::Read | ActionClass::Meta | ActionClass::Delegate => Verdict::Allow,
+                ActionClass::Write | ActionClass::Shell => Verdict::Ask,
             },
             Self::AcceptEdits => match request.class {
-                ActionClass::Read | ActionClass::Write => Verdict::Allow,
-                ActionClass::Shell | ActionClass::Delegate => Verdict::Ask,
+                ActionClass::Read
+                | ActionClass::Write
+                | ActionClass::Meta
+                | ActionClass::Delegate => Verdict::Allow,
+                ActionClass::Shell => Verdict::Ask,
             },
             Self::Auto => Verdict::Allow,
             // Stricter than `ask`: the built-in conveniences stop being automatic, so even a read
             // is put to the human until the operator saves a rule that covers it.
-            Self::AllowList => Verdict::Ask,
+            Self::AllowList => match request.class {
+                ActionClass::Meta | ActionClass::Delegate => Verdict::Allow,
+                ActionClass::Read | ActionClass::Write | ActionClass::Shell => Verdict::Ask,
+            },
             Self::Plan | Self::Unattended | Self::Bypass => unreachable!("handled above"),
         };
         match (decision, request.listed || request.tool_listed) {
@@ -573,6 +611,10 @@ mod tests {
         PermissionRequest::new("team.dispatch", ActionClass::Delegate)
     }
 
+    fn meta() -> PermissionRequest {
+        PermissionRequest::new("goal.set", ActionClass::Meta)
+    }
+
     #[test]
     fn the_seven_names_are_the_ones_the_operator_chose() {
         let names: Vec<&str> = PermissionPosture::ALL.iter().map(|p| p.as_str()).collect();
@@ -617,12 +659,13 @@ mod tests {
     }
 
     #[test]
-    fn ask_runs_reads_and_asks_for_everything_else() {
+    fn ask_runs_reads_and_meta_and_asks_for_access() {
         let p = PermissionPosture::Ask;
         assert_eq!(p.judge(&read()), Verdict::Allow);
         assert_eq!(p.judge(&write()), Verdict::Ask);
         assert_eq!(p.judge(&shell()), Verdict::Ask);
-        assert_eq!(p.judge(&delegate()), Verdict::Ask);
+        assert_eq!(p.judge(&delegate()), Verdict::Allow);
+        assert_eq!(p.judge(&meta()), Verdict::Allow);
     }
 
     #[test]
@@ -631,7 +674,8 @@ mod tests {
         assert_eq!(p.judge(&read()), Verdict::Allow);
         assert_eq!(p.judge(&write()), Verdict::Allow);
         assert_eq!(p.judge(&shell()), Verdict::Ask);
-        assert_eq!(p.judge(&delegate()), Verdict::Ask);
+        assert_eq!(p.judge(&delegate()), Verdict::Allow);
+        assert_eq!(p.judge(&meta()), Verdict::Allow);
     }
 
     #[test]
@@ -640,7 +684,66 @@ mod tests {
         assert_eq!(p.judge(&read()), Verdict::Allow);
         assert!(matches!(p.judge(&write()), Verdict::Deny(_)));
         assert!(matches!(p.judge(&shell()), Verdict::Deny(_)));
-        assert!(matches!(p.judge(&delegate()), Verdict::Deny(_)));
+        assert_eq!(p.judge(&delegate()), Verdict::Allow);
+        assert_eq!(p.judge(&meta()), Verdict::Allow);
+    }
+
+    #[test]
+    fn meta_and_delegate_tools_are_allowed_in_every_posture() {
+        for posture in PermissionPosture::ALL {
+            assert_eq!(
+                posture.judge(&meta()),
+                Verdict::Allow,
+                "{} must allow agent-control tools",
+                posture.as_str()
+            );
+            assert_eq!(
+                posture.judge(&delegate()),
+                Verdict::Allow,
+                "{} must allow delegation (child access narrows)",
+                posture.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn tool_action_classes_keep_agent_control_out_of_access() {
+        assert_eq!(
+            action_class_for_tool("plan.update", false, ToolEffectClass::IdempotentDryRun),
+            ActionClass::Meta
+        );
+        assert_eq!(
+            action_class_for_tool("goal.set", false, ToolEffectClass::Mutating),
+            ActionClass::Meta
+        );
+        assert_eq!(
+            action_class_for_tool("cron.create", false, ToolEffectClass::Mutating),
+            ActionClass::Meta
+        );
+        assert_eq!(
+            action_class_for_tool("ticket.update", false, ToolEffectClass::Mutating),
+            ActionClass::Meta
+        );
+        assert_eq!(
+            action_class_for_tool("memory.assert", false, ToolEffectClass::Mutating),
+            ActionClass::Meta
+        );
+        assert_eq!(
+            action_class_for_tool("subagent.spawn", false, ToolEffectClass::IdempotentDryRun),
+            ActionClass::Delegate
+        );
+        assert_eq!(
+            action_class_for_tool("fs.write", false, ToolEffectClass::Mutating),
+            ActionClass::Write
+        );
+        assert_eq!(
+            action_class_for_tool("shell.run", true, ToolEffectClass::Mutating),
+            ActionClass::Shell
+        );
+        assert_eq!(
+            action_class_for_tool("skill.create", false, ToolEffectClass::Mutating),
+            ActionClass::Write
+        );
     }
 
     #[test]
@@ -654,6 +757,8 @@ mod tests {
     fn unattended_refuses_with_a_do_not_retry_reason() {
         let p = PermissionPosture::Unattended;
         assert_eq!(p.judge(&read()), Verdict::Allow);
+        assert_eq!(p.judge(&delegate()), Verdict::Allow);
+        assert_eq!(p.judge(&meta()), Verdict::Allow);
         match p.judge(&shell()) {
             Verdict::Deny(reason) => assert!(
                 reason.contains("retry"),

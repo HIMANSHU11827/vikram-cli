@@ -176,6 +176,7 @@ Skipped verification is never a pass: `VerifyRunner` returning `passed && skippe
 | D6 | Approval axis naming | ~~`auto \| ask \| deny`~~ superseded by D8: seven v1 postures |
 | D7 | Verification under `strict` | Refuse before the spawn and name `--sandbox build`; never escalate the profile silently |
 | D8 | Permission axis (2026-12-15) | Seven postures `ask, accept edit, plan, auto, unattended, bypass, allow list` (default `accept edit`); `auto safe` dropped into the shared two-tier floor; axes fully independent; `vikram-os setup` + first-run ask both axes; headless worker turns run `bypass` internally (spawn already judged) |
+| D9 | Posture scope (2026-12-18) | A posture governs **machine/workspace access only** (`Read` / `Write` / `Shell`). Agent-control tools (`Meta`: `plan.*`, `goal.*`, `cron.*`, `ticket.*`, `memory.*`) and delegation (`Delegate`: `subagent.spawn`, `bot.run`, `hive.message`) are allowed in **every** posture; only access classes are judged. Delegated calls receive a child lease narrowed to the parent posture's non-asking access set (`Plan`/`Unattended`/`Ask`/`AllowList` → read+meta tools, empty writable roots; `AcceptEdits` → read+write+meta, parent roots; `Auto`/`Bypass` → all), so a subagent in Plan mode can plan/read but cannot edit files. The model still has no tool to change its posture. |
 
 ### 3.6 TUI `/permissions` picker and OpenCode comparison (2026-12-18)
 

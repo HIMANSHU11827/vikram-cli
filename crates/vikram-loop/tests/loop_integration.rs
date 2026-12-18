@@ -3881,6 +3881,151 @@ async fn live_coordinator_uses_configured_model_context_window_for_compaction() 
     store.shutdown().await.unwrap();
 }
 
+struct ClassMarkerTool {
+    name: &'static str,
+    effect: ToolEffectClass,
+    shell: bool,
+}
+
+#[async_trait]
+impl Tool for ClassMarkerTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "permission class marker tool"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        self.effect
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    fn is_shell(&self) -> bool {
+        self.shell
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok("ok"))
+    }
+}
+
+struct DelegateLeaseProbe {
+    captured: Arc<std::sync::Mutex<Option<CapabilityLease>>>,
+}
+
+#[async_trait]
+impl Tool for DelegateLeaseProbe {
+    fn name(&self) -> &str {
+        "subagent.spawn"
+    }
+
+    fn description(&self) -> &str {
+        "test delegate probe"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::IdempotentDryRun
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        *self.captured.lock().unwrap() = Some(ctx.lease.clone());
+        Ok(ToolOutput::ok("delegated"))
+    }
+}
+
+#[tokio::test]
+async fn plan_posture_delegation_narrows_child_lease_to_read_and_meta() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ClassMarkerTool {
+        name: "fs.read",
+        effect: ToolEffectClass::PureRead,
+        shell: false,
+    }));
+    registry.register_core(Arc::new(ClassMarkerTool {
+        name: "fs.write",
+        effect: ToolEffectClass::Mutating,
+        shell: false,
+    }));
+    registry.register_core(Arc::new(ClassMarkerTool {
+        name: "shell.run",
+        effect: ToolEffectClass::Mutating,
+        shell: true,
+    }));
+    registry.register_core(Arc::new(ClassMarkerTool {
+        name: "goal.set",
+        effect: ToolEffectClass::Mutating,
+        shell: false,
+    }));
+    registry.register_core(Arc::new(DelegateLeaseProbe {
+        captured: captured.clone(),
+    }));
+    let lease = permissive_lease(dir.path().to_path_buf());
+    let mut executor = StreamingToolExecutor::new(
+        "ses-plan-delegate",
+        0,
+        1,
+        dir.path().to_path_buf(),
+        registry,
+        store.clone(),
+        bus.clone(),
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        lease,
+        CancellationToken::new(),
+        1,
+    )
+    .with_permissions(vikram_loop::PermissionPosture::Plan);
+
+    executor
+        .enqueue(ToolCall {
+            id: "d1".into(),
+            name: "subagent.spawn".into(),
+            arguments: serde_json::json!({}),
+        })
+        .await;
+    let results = executor.finish_all().await;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].output.is_error, "{}", results[0].output.text);
+
+    let child_lease = captured.lock().unwrap().clone().expect("delegate executed");
+    let allowed = child_lease.allowed_tools.expect("child lease constrained");
+    assert!(allowed.contains("fs.read"));
+    assert!(allowed.contains("goal.set"));
+    assert!(allowed.contains("subagent.spawn"));
+    assert!(!allowed.contains("fs.write"));
+    assert!(!allowed.contains("shell.run"));
+    assert!(child_lease.writable_roots.is_empty());
+}
+
 struct PassingGoalCheckRunner {
     observed: Arc<std::sync::Mutex<Vec<String>>>,
 }

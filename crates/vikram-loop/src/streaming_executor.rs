@@ -5,7 +5,7 @@ use crate::approval_broker::PendingState;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::{
     ActionClass, ApprovalFingerprint, Danger, PermissionPosture, PermissionRequest, Verdict,
-    action_key, classify_command,
+    action_class_for_tool, action_key, classify_command,
 };
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::ToolCall;
@@ -268,7 +268,12 @@ impl StreamingToolExecutor {
         let bus = self.bus.clone();
         let locks = self.locks.clone();
         let stamps = self.stamps.clone();
-        let lease = self.lease.clone();
+        let lease =
+            if action_class_for_tool(&call.name, is_shell, effect_class) == ActionClass::Delegate {
+                delegate_child_lease(&self.registry, self.permissions, &self.lease)
+            } else {
+                self.lease.clone()
+            };
         let approvals = self.approvals.clone();
         let permissions = self.permissions;
         let belief = self.belief.clone();
@@ -1058,10 +1063,7 @@ fn permission_request_for(
     listed: bool,
     tool_listed: bool,
 ) -> PermissionRequest {
-    let class = match call.name.as_str() {
-        "subagent.spawn" | "bot.run" | "hive.message" => ActionClass::Delegate,
-        _ => ActionClass::of(is_shell, effect_class),
-    };
+    let class = action_class_for_tool(&call.name, is_shell, effect_class);
     let danger = if is_shell {
         classify_command(
             call.arguments
@@ -1076,6 +1078,56 @@ fn permission_request_for(
         .danger(danger)
         .listed(listed)
         .tool_listed(tool_listed)
+}
+
+fn delegate_child_lease(
+    registry: &ToolRegistry,
+    posture: PermissionPosture,
+    parent: &CapabilityLease,
+) -> CapabilityLease {
+    let mut allowed = std::collections::HashSet::new();
+    for (name, tool) in registry.named_tools() {
+        let class = action_class_for_tool(
+            &name,
+            tool.is_shell(),
+            tool.effect_class(&serde_json::json!({})),
+        );
+        let permitted = match posture {
+            PermissionPosture::Plan
+            | PermissionPosture::Unattended
+            | PermissionPosture::Ask
+            | PermissionPosture::AllowList => matches!(
+                class,
+                ActionClass::Read | ActionClass::Meta | ActionClass::Delegate
+            ),
+            PermissionPosture::AcceptEdits => matches!(
+                class,
+                ActionClass::Read | ActionClass::Write | ActionClass::Meta | ActionClass::Delegate
+            ),
+            PermissionPosture::Auto | PermissionPosture::Bypass => true,
+        };
+        if permitted {
+            allowed.insert(name);
+        }
+    }
+    let writable_roots = match posture {
+        PermissionPosture::Plan
+        | PermissionPosture::Unattended
+        | PermissionPosture::Ask
+        | PermissionPosture::AllowList => Vec::new(),
+        PermissionPosture::AcceptEdits | PermissionPosture::Auto | PermissionPosture::Bypass => {
+            parent.writable_roots.clone()
+        }
+    };
+    let restriction = CapabilityLease::new_root(
+        parent.issued_at_ms,
+        parent.expires_at_ms,
+        Some(allowed),
+        writable_roots,
+        parent.allow_network,
+        parent.max_delegation_depth,
+    );
+    parent.intersect(&restriction)
 }
 
 fn posture_preview_for(call: &ToolCall) -> String {

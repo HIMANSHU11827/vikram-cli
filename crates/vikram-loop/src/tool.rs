@@ -303,6 +303,18 @@ impl ToolRegistry {
             .or_else(|| guard.deferred.get(name).cloned())
     }
 
+    /// Returns every registered core and deferred tool with its registered name.
+    pub fn named_tools(&self) -> Vec<(String, Arc<dyn Tool>)> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut tools = Vec::new();
+        for name in guard.core_order.iter().chain(guard.deferred_order.iter()) {
+            if let Some(tool) = guard.core.get(name).or_else(|| guard.deferred.get(name)) {
+                tools.push((name.clone(), tool.clone()));
+            }
+        }
+        tools
+    }
+
     /// Returns only the core tool specifications in deterministic registration order.
     pub fn core_tool_specs(&self) -> Vec<ToolSpec> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
