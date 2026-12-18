@@ -726,6 +726,9 @@ enum TicketsCommand {
 
         #[arg(long)]
         limit: Option<usize>,
+
+        #[arg(long)]
+        sort: Option<String>,
     },
 
     /// Show one ticket.
@@ -1424,6 +1427,7 @@ async fn async_main(cli: Cli) {
                             assignee,
                             json,
                             limit,
+                            sort,
                         } => {
                             commands::tickets_list(
                                 &app,
@@ -1432,6 +1436,7 @@ async fn async_main(cli: Cli) {
                                 assignee.as_deref(),
                                 json,
                                 limit,
+                                sort.as_deref(),
                             )
                             .await
                         }

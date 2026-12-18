@@ -2748,6 +2748,7 @@ pub async fn tickets_list(
     assignee_filter: Option<&str>,
     json: bool,
     limit: Option<usize>,
+    sort: Option<&str>,
 ) -> Result<()> {
     let mut tuples = rt
         .store
@@ -2785,7 +2786,28 @@ pub async fn tickets_list(
         println!("no tickets recorded.");
         return Ok(());
     }
-    tuples.sort_by_key(|t| std::cmp::Reverse(t.created_ms));
+    match sort.unwrap_or("created") {
+        "priority" => {
+            let rank = |p: Option<&str>| match p {
+                Some("urgent") => 0,
+                Some("high") => 1,
+                Some("medium") => 2,
+                Some("low") => 3,
+                _ => 4,
+            };
+            tuples.sort_by_key(|t| rank(t.payload.get("priority").and_then(|v| v.as_str())));
+        }
+        "status" => {
+            tuples.sort_by_key(|t| {
+                t.payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            });
+        }
+        _ => tuples.sort_by_key(|t| std::cmp::Reverse(t.created_ms)),
+    }
     if let Some(n) = limit {
         tuples.truncate(n);
     }
