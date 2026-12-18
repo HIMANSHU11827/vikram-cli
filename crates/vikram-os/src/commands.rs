@@ -2784,6 +2784,67 @@ pub async fn tickets_assign(rt: &VikramOsApp, id: &str, assignee: &str) -> Resul
     Ok(())
 }
 
+pub async fn tickets_update(
+    rt: &VikramOsApp,
+    id: &str,
+    status: Option<&str>,
+    priority: Option<&str>,
+    assignee: Option<&str>,
+) -> Result<()> {
+    if let Some(s) = status {
+        let valid = ["open", "in_progress", "blocked", "done"];
+        if !valid.contains(&s) {
+            return Err(OsError::Config(format!(
+                "invalid status `{s}`; expected one of: {}",
+                valid.join(", ")
+            )));
+        }
+    }
+    if let Some(p) = priority {
+        let valid = ["low", "medium", "high", "urgent"];
+        if !valid.contains(&p) {
+            return Err(OsError::Config(format!(
+                "invalid priority `{p}`; expected one of: {}",
+                valid.join(", ")
+            )));
+        }
+    }
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let mut t = tuples
+        .into_iter()
+        .find(|t| {
+            t.id == id
+                || t.payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v == id)
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| OsError::Config(format!("ticket `{id}` not found")))?;
+    if let Some(obj) = t.payload.as_object_mut() {
+        if let Some(s) = status {
+            obj.insert("status".to_owned(), serde_json::json!(s));
+        }
+        if let Some(p) = priority {
+            obj.insert("priority".to_owned(), serde_json::json!(p));
+        }
+        if let Some(a) = assignee {
+            obj.insert("assignee".to_owned(), serde_json::json!(a));
+        }
+        obj.insert("updated_ms".to_owned(), serde_json::json!(now_ms()));
+    }
+    rt.store
+        .put_tuple(t)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("updated ticket {id}");
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;

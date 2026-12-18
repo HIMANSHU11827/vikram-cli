@@ -666,6 +666,20 @@ enum TicketsCommand {
 
     /// Assign a ticket to a bot/agent.
     Assign { id: String, assignee: String },
+
+    /// Update ticket status/priority/assignee.
+    Update {
+        id: String,
+
+        #[arg(long)]
+        status: Option<String>,
+
+        #[arg(long)]
+        priority: Option<String>,
+
+        #[arg(long)]
+        assignee: Option<String>,
+    },
 }
 
 fn main() {
@@ -1305,6 +1319,21 @@ async fn async_main(cli: Cli) {
                         }
                         TicketsCommand::Assign { id, assignee } => {
                             commands::tickets_assign(&app, &id, &assignee).await
+                        }
+                        TicketsCommand::Update {
+                            id,
+                            status,
+                            priority,
+                            assignee,
+                        } => {
+                            commands::tickets_update(
+                                &app,
+                                &id,
+                                status.as_deref(),
+                                priority.as_deref(),
+                                assignee.as_deref(),
+                            )
+                            .await
                         }
                     },
                     Command::Presence {
