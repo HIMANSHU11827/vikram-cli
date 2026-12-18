@@ -11,7 +11,7 @@ Bots, Hives, and a durable work board.
 ## Crates
 
 - `vikram-contracts`: stable typed contracts (IDs, messages, policy, journal, trust, versioning, tickets).
-- `vikram-policy`: deny-first permission evaluation with a non-widenable mandatory floor.
+- `vikram-policy`: permission-based permission evaluation with a non-widenable mandatory floor.
 - `vikram-store`: SQLite durable state (sessions, bots, hive rosters, journal, users, profiles, entities, active identity, hive sessions/participants/messages, projects, session workspaces, artifacts, file changes, tickets and their participants/messages/assignments/events, relations, workers, kanban cards, usage, compaction markers).
 - `vikram-runtime`: central process state, sessions, sub-agents, bots, hive rosters, providers, tools, memory, skills, MCP, plugins, hook registry (`hooks.rs`, 18 hook points), context loader, hive manager, ticket manager, sandbox integration, orchestrator/worker store, verification and cross-check.
 - `vikram-gateway`: 28 platform modules + access control + ingress + delivery ledger.
@@ -78,7 +78,7 @@ concurrent multi-table writes; append-only journal per session.
 
 ## Permissions
 
-Deny-first policy + mandatory floor + posture modes, all runtime-enforced. In the default `accept edit`
+Permission-based policy + mandatory floor + posture modes, all runtime-enforced. In the default `accept edit`
 posture reads run, in-workspace writes run, ordinary in-workspace commands run (a denylist always
 stops for a prompt: privilege escalation, disk formatting, out-of-workspace recursive deletes and
 redirects, download-piped-to-shell, `git push`), and read-only network fetches run while network

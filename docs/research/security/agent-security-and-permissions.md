@@ -24,7 +24,7 @@ Seven modes, and rules on a separate axis:
 | 6 | `bypassPermissions` | `bypass` | every prompt auto-approved |
 | 7 | *(Cursor's `Allowlist`; ours is the same idea plus the prompt)* | `allow list` | **only** what a human wrote down runs quietly; everything else prompts, and each prompt proposes the line that would stop it |
 
-Rules (`allow` / `ask` / `deny`) are evaluated inside every mode, deny-first, and a `deny` beats an
+Rules (`allow` / `ask` / `deny`) are evaluated inside every mode, permission-based, and a `deny` beats an
 `allow` regardless of specificity. Mode is posture toward *prompts*; it is not a permission list.
 That is why `acceptEdits` is a mode while an allow-list is usually not — and why #7 is the exception
 that proves the rule: `allow list` is still not a permission list, it is a refusal to use the rules
@@ -108,7 +108,7 @@ in `codex-rs/core/src/exec_policy.rs` computes the decision as a pure function o
 | Gemini: in non-interactive mode a tool that would prompt is taken away — "In non-interactive mode, exclude tools that require a prompt" (`packages/cli/src/config/config.ts`) | `unattended` converts every prompt into a refusal that tells the model not to retry | same conclusion, reached by posture instead of by tool-list pruning; ours keeps the tool visible so the transcript says what was withheld |
 | Gemini: sandbox is **added** under the permissive flag — "Sandbox is enabled when using `--yolo` … by default", while Codex's `--yolo` removes it | no sandbox layer yet | the two-axis split matters: ours must be explicit, never inherited from a mode |
 | Gemini: `yolo` cannot be set in settings, only by flag, and `admin.secureModeEnabled` "disallows YOLO mode and 'Always allow' options from being used" | `security.disable_bypass` (alias `disable_yolo`) / `disable_auto_approve` / `disable_always_allow` in `ModeAvailability`, checked at activation and at boot (§7); `--mode` is refused with the layer and rule named | matches on the floor. Ours is settable in config like every other mode, but a layer above config always wins |
-| OpenCode: most permissions **default to `allow`**; only `doom_loop` and `external_directory` default to `ask`, and `read` allows everything except `*.env` / `*.env.*` | **no match ⇒ `deny`** (deny-first) | opposite defaults — see §5.6; their `*.env` carve-out inside a permissive default is worth stealing |
+| OpenCode: most permissions **default to `allow`**; only `doom_loop` and `external_directory` default to `ask`, and `read` allows everything except `*.env` / `*.env.*` | **no match ⇒ `deny`** (permission-based) | opposite defaults — see §5.6; their `*.env` carve-out inside a permissive default is worth stealing |
 | OpenCode: non-interactive clients "must decide how to handle approval requests"; an unresolved `ask` has no documented auto-reject, and in practice surfaces as a stall | `unattended` denies on the client's behalf, and `vikram chat` refuses a prompt nobody is reading | evidence that mode #5 must be a named posture, not left to each client. Note: an earlier draft of this file cited an OpenCode "`Unattended` ruleset"; **refuted** — the official permissions page documents only `allow`/`ask`/`deny` plus `--auto` (§6) |
 | OpenCode Auto mode: "Explicit `deny` rules are still enforced. Auto mode only changes requests that would otherwise ask" | floor + deny rules survive `bypass` (§2) | the same invariant reached independently, in the product closest to our rules shape |
 | goose `smart_approve`: read-vs-write classification "is interpreted by your LLM provider" | `auto` is deterministic (§3) | do not copy the judge — it puts a model on the authority path, which the spec forbids |
@@ -175,7 +175,7 @@ What this table is evidence for:
 5. ~~`auto`'s `Execute` tier~~ — **settled:** the pair `Execute` × `LocalMutation` auto-allows, no
    session grant, no verb-prefix memory (§3). Prompt-every-time was rejected as useless friction;
    grant-widening was rejected because it would make a posture an authority path.
-6. **No-match default.** We deny, OpenCode asks. Deny-first stays: it is what makes `bypass` merely
+6. **No-match default.** We deny, OpenCode asks. Permission-based stays: it is what makes `bypass` merely
    "stop prompting" instead of "grant everything". The user-visible half of this is still open —
    the TUI must say plainly *why* a tool was refused; today the reason string reaches the transcript
    but not a dedicated surface.

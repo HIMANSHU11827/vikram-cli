@@ -4,7 +4,7 @@
 > Verified against `101895d` on 2026-11-27.
 
 Scope: how Vikram maintains a persistent, always-available presence without violating session
-isolation, memory scoping, or the deny-first permission model. Companion to `docs/voice-plan.md`
+isolation, memory scoping, or the permission-based permission model. Companion to `docs/voice-plan.md`
 (voice is one input to this session, not the session itself) and `docs/companion-class.md`.
 
 ## 0. What "always-on" must mean here
@@ -48,7 +48,7 @@ Not "the TUI runs forever." An always-on session is:
   rather than stopping the host.
 - **Memory:** `user:` / `project:` / `session:` / `hive:` scopes; relation model (`relations`,
   `relation_facts`); consolidated recall into `retrieved_memory`.
-- **Permissions:** deny-first tool permissions; `computer.*` helpers degrade honestly when host
+- **Permissions:** permission-based tool permissions; `computer.*` helpers degrade honestly when host
   binaries are missing.
 - **Multi-entity execution:** `RuntimeHandle::spawn_agent`, hive sessions, tickets.
 

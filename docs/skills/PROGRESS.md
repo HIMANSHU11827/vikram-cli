@@ -31,7 +31,7 @@ without a second agent loop.
 | 16 modules, 9 121 lines | DONE | `wc -l crates/vikram-skills/src/*.rs` |
 | Frontmatter parser + validation | DONE | `metadata.rs`, `frontmatter.rs` tests |
 | Discovery, precedence, diagnostics | DONE | `discovery.rs` tests |
-| Trust mapping (deny first, compat-aware) | DONE | `trust.rs` tests |
+| Trust mapping (permission based, compat-aware) | DONE | `trust.rs` tests |
 | Loader with five budgets | DONE | `loader.rs` tests |
 | Manager mutations (atomic, trash) | DONE | `manager.rs` tests |
 | Bundles | DONE | `bundle.rs` tests |

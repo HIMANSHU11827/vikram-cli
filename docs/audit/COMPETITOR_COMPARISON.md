@@ -24,7 +24,7 @@ openhands2, inspect_ai, gitui).
 | Providers | OpenAI-compatible | OpenAI Responses | 53 declarative | OpenAI-compat | 6+ | 4-layer | Multiple | Multiple |
 | Scheduling | None | SleepHandler + wait_agent | None | Schedule tool | cron (60s) | cron/interval/on-exit/stream | None | None |
 | Multi-agent | Agents/Bots/Hives | Subagents (depth-limited) | MCP | None | Hosted-room discussions | Subagents + continuation | Subagents + A2A | None |
-| Security | Deny-first + floor + posture | OS sandbox + execpolicy DSL | Approval floors | Permission triple + Unattended | Approval floors + guardian LLM | Tool policy ≠ sandbox ≠ elevated | Tool policy | None |
+| Security | Permission-based + floor + posture | OS sandbox + execpolicy DSL | Approval floors | Permission triple + Unattended | Approval floors + guardian LLM | Tool policy ≠ sandbox ≠ elevated | Tool policy | None |
 | Extensibility | Skills + plugins + MCP | MCP + hooks + plugins | Extensions | MCP | Skills + hooks + MCP | Skills + hooks + MCP | MCP | None |
 | Code indexing | None (agentic grep) | None (agentic grep) | None | grep/glob/read | None | None | None | Tree-sitter repo-map (dormant) |
 | ACP | None | None | None | None | Both directions | None | Client+server | None |
@@ -34,7 +34,7 @@ openhands2, inspect_ai, gitui).
 
 - **Rust-native** with clean crate boundaries and replaceable seams (provider, policy,
   journal, tools) behind typed contracts.
-- **Deny-first permission model** with a non-widenable mandatory floor and 7 postures.
+- **Permission-based permission model** with a non-widenable mandatory floor and 7 postures.
 - **Entity model** with identity/title/role/specialization separation; titles are
   metadata, never permissions.
 - **Journal-based durable state** with idempotent effect replay.

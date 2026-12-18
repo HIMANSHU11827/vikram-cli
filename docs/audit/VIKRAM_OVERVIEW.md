@@ -29,7 +29,7 @@ vikram-skills, vikram-tui, vikram-cli, vikram-mcp, vikram-evolution.
 - **Kernel** (`vikram-kernel`): ordered operations over a shared RunContext, effects
   journalled before applied, idempotency via effect ids, grants, cancellation, token
   meter. The only thing that may act on effects.
-- **Policy** (`vikram-policy`): deny-first evaluator + non-widenable MandatoryFloor +
+- **Policy** (`vikram-policy`): permission-based evaluator + non-widenable MandatoryFloor +
   posture resolution + amendment parsing.
 - **Store** (`vikram-store`): SQLite (WAL, FKs) durable state; ~20 tables.
 - **Runtime** (`vikram-runtime`): host integration (sessions, agents, tasks, teams, hives,
@@ -65,7 +65,7 @@ events, dequeue) → Shutdown.
 
 ## Permission model
 
-Deny-first + mandatory floor (workspace root, extra write roots, forbidden-from-untrusted
+Permission-based + mandatory floor (workspace root, extra write roots, forbidden-from-untrusted
 verbs, max delegation depth 3) + 7 postures + durable allow-list. Enforced in kernel
 against originating trust.
 
@@ -94,7 +94,7 @@ installation (git), history/rollback.
 ## MCP
 
 Client: discovery, connections, tools. Server: expose approved tools over STDIO (serve
-is a real deny-first JSON-RPC server as of 2026-11-22; this line said "stub", which is
+is a real permission-based JSON-RPC server as of 2026-11-22; this line said "stub", which is
 no longer true — `main.rs:2595`, `crates/vikram-mcp/src/server.rs`).
 
 ## Plugins

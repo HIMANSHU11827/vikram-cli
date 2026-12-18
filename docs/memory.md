@@ -34,7 +34,7 @@ fuses four signals (`crates/vikram-runtime/src/memory.rs`, weights in `RecallWei
 `recall_terms(terms, scopes, limit)` is the older term-hit ranking, used where MMR reranking is not
 wanted.
 
-Per-turn recall is deny-first: `retrieved_memory` calls `hybrid_recall` confined to the
+Per-turn recall is permission-based: `retrieved_memory` calls `hybrid_recall` confined to the
 host-controlled scopes (`global` plus the current session id) and returns nothing when none are
 granted. See [MEMORY_INTEGRATION.md](MEMORY_INTEGRATION.md) for the budget and isolation detail.
 

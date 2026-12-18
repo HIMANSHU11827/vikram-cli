@@ -223,7 +223,7 @@ cross-surface element table (terminal/desktop/vscode/mobile from one source). **
    (`native_tool_parsing.rs`, `tool_emulation.rs`, `prompt_template.rs`, llama.cpp metal/cuda/vulkan + MLX).
 3. **OpenCode's durable semantics**: inbox rows with `input` vs `steer` delivery classes, compaction
    as a queueable control item rather than a loop side effect, boot-time `settleStaleCompactions` /
-   `settleStaleToolCalls`, `{action, resource, effect}` permission rules with deny-first evaluation, the
+   `settleStaleToolCalls`, `{action, resource, effect}` permission rules with permission-based evaluation, the
    **`Unattended` ruleset** for headless work, and the `schedule` tool (cron/interval/at + `if`/`until`
    shell-or-code gates + pause/resume). Together these are the reference for "durable background tasks".
 4. **Codex's security kernel**: `(deny default)` seatbelt `.sbpl` + bwrap `--unshare-net` + Landlock +

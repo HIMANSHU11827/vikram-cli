@@ -71,7 +71,7 @@ descriptive metadata, never permissions.
 
 ## Permission / Posture
 
-Deny-first policy with a non-widenable mandatory floor. Postures (ask, accept edit, plan, auto,
+Permission-based policy with a non-widenable mandatory floor. Postures (ask, accept edit, plan, auto,
 unattended, bypass, allow list) decide what to do with a prompt; the floor is never overridden. In the
 default `accept edit` posture, reads, in-workspace writes, and ordinary in-workspace commands run without a
 prompt; the command denylist and network writes still ask (and are denied in `unattended`).

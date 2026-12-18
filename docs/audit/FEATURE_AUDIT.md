@@ -37,7 +37,7 @@ Needs improvement · Not applicable.
 |---|---|---|
 | Turn loop | Implemented | run_turn/spawn_turn, streaming, tool calls, approvals |
 | Operation/effect kernel | ~~Implemented~~ moot (2026-11-22) | Kernel crate deleted in `fd929d9`; journal-first execution, idempotent journal replay and per-origin trust now live in the runtime turn loop (`turn.rs`) |
-| Permission gating | Implemented | Deny-first, floor, postures, grants |
+| Permission gating | Implemented | Permission-based, floor, postures, grants |
 | Token meter | Implemented | len/4 heuristic (needs real counting) |
 | Event bus | Implemented | tokio broadcast, cap 4096 |
 | Cancellation | Implemented | finalize synthesizes pending results |
@@ -121,7 +121,7 @@ Needs improvement · Not applicable.
 | Feature | Status | Notes |
 |---|---|---|
 | Client discovery/connections/tools | Partially implemented | ~~connect_all always Ok~~ fixed 2026-11-22: returns `Err` naming failed servers (`mcp.rs:20`; regression test `client.rs:767`) |
-| Server (serve) | ~~Broken (stub)~~ Implemented | REFUTED 2026-11-22: real JSON-RPC stdio serve behind a deny-first approved-tools gate (`main.rs:2595`, `server.rs:285-639`) |
+| Server (serve) | ~~Broken (stub)~~ Implemented | REFUTED 2026-11-22: real JSON-RPC stdio serve behind a permission-based approved-tools gate (`main.rs:2595`, `server.rs:285-639`) |
 | Runtime stdio | ~~Broken~~ Implemented | REFUTED 2026-11-22: stdin/stdout piped and used (`client.rs:483-485`); stderr inherited so server logs stay visible |
 | Visibility persistence | Partially implemented | set_exposed_tools not persisted |
 
@@ -147,7 +147,7 @@ Needs improvement · Not applicable.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Deny-first + floor | Implemented | |
+| Permission-based + floor | Implemented | |
 | Floor vetoes | Needs improvement | only Write; docs say "human" |
 | Trust propagation | ~~Needs improvement~~ Implemented | REFUTED 2026-11-22: requests are stamped per-origin — `Origin::trust` (`turn.rs:57`) and the `originating_trust` re-stamp (`turn.rs:2061`); the kernel crate that hardcoded `Trust::Model` was deleted (`fd929d9`) |
 | Grants self-enforcement | Needs improvement | convention only |

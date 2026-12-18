@@ -36,7 +36,7 @@ The runtime `MemoryStore` is a single shared table; every conversation writes in
 by a `scope` column. **`scope` is free-form text chosen by the model** (it defaults to `global`), so
 it is not itself a trusted identity binding.
 
-Because of that, recall is deny-first: `retrieved_memory` passes only the scopes the *host* controls
+Because of that, recall is permission-based: `retrieved_memory` passes only the scopes the *host* controls
 — `global` plus the current session's own id — and `hybrid_recall` confines results to exactly the
 scopes named, returning nothing when none are given. The model can influence which *terms* are
 matched; it cannot widen the *scopes* recalled. This closes the cross-conversation leak where an

@@ -117,7 +117,7 @@ Detailed, prioritized roadmap. For the contributor-focused cross-platform roadma
 ## Quick wins (low complexity, high value)
 
 - Fix kernel trust propagation. *(Done: per-origin stamping; kernel crate deleted.)*
-- Fix MCP serve stub + stdio. *(Done: real deny-first server; stdio piped.)*
+- Fix MCP serve stub + stdio. *(Done: real permission-based server; stdio piped.)*
 - Fix silent error swallowing (memory, store, config, context, learning).
 - Enrich ToolContext.
 - Track skills loaded.

@@ -9,7 +9,7 @@ defaults in place; complete subsystem replacement is optional.
 
 ## What already exists (verified in tree)
 
-- **Plugins**: manifest + permissions (deny-first) + integrity (sha256) +
+- **Plugins**: manifest + permissions (permission-based) + integrity (sha256) +
   version constraints + install/audit/exec/update/rollback
   (`crates/vikram-runtime/src/plugins/`). Workspace plugins are listed but
   never executable (`installed` provenance flag, `plugins/tests.rs`);

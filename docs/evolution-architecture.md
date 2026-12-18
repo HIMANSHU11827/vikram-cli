@@ -192,7 +192,7 @@ panic-isolated. Hooks load only from installed plugins
 Plugin manifests may declare `transforms` — file ops applied explicitly via
 `vikram transforms apply`, tracked in `~/.vikram/transforms.json`, reverted via
 `vikram transforms rollback` (`transforms.rs:1-11`, `manifest.rs:44-47`). v1
-writes only under `skills/`; ownership is deny-first (a transform may create
+writes only under `skills/`; ownership is permission-based (a transform may create
 or replace only paths it already owns). This is Vikram's file-level
 patch/rollback mechanism — distinct from skill versioning.
 
@@ -291,7 +291,7 @@ user request
    │
    ▼
 turn loop (turn.rs) ── TurnGrowth { tools, errors, verification }
-   │                        │ tool_call / tool_result hooks (deny-first)
+   │                        │ tool_call / tool_result hooks (permission-based)
    │                        ▼
    │                  stages: UserInput→ContextBuild→MemoryRecall→
    │                          ProviderRequest→ToolDispatch→ResultCommit→

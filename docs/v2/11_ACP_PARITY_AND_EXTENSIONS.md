@@ -46,7 +46,7 @@ enables terminal support.
 ## Permission and cancellation semantics
 
 `session/request_permission` remains a standard ACP method. Vikram keeps its
-existing selected/cancelled result contract and its deny-first host mapping.
+existing selected/cancelled result contract and its permission-based host mapping.
 The increment does not rename the method, alter its parameters, or reinterpret
 its result.
 

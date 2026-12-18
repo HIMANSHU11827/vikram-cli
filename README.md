@@ -1,8 +1,8 @@
 # VIKRAM
 
 <p align="center">
-  <b>A personal AI runtime.</b> One Rust binary — interactive TUI, headless chat, multi-platform gateway,
-  scheduled jobs, and a desktop companion — over one deny-first permission model and one durable SQLite store.
+  <b>A personal AI assistant.</b> One Rust binary — interactive TUI, headless chat, multi-platform gateway,
+  scheduled jobs, and a desktop companion — over one permission-based permission model and one durable SQLite store.
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@ including what is still missing.
 | | |
 |---|---|
 | **Journal-first execution** | Every message, tool call, tool result and policy decision is appended to a per-session journal before the next step depends on it; records with an outside effect carry an idempotency key (`effect`). A restart replays the journal through `project_from_journal` instead of re-running work. |
-| **Deny-first permissions** | A `Deny` outranks every `Allow`, and a mandatory security floor cannot be widened by config, plugins, or policy files. Untrusted content can never grant itself `grant.*`, `policy.*`, or `self.*` verbs. |
+| **Permission-based permissions** | A `Deny` outranks every `Allow`, and a mandatory security floor cannot be widened by config, plugins, or policy files. Untrusted content can never grant itself `grant.*`, `policy.*`, or `self.*` verbs. |
 | **Real multi-entity work** | Hives (agent teams), bots (persistent workers), and sub-agents share one Ticket engine: conversations, assignments, reports, and recovery all live in SQLite. |
 | **Beyond the terminal** | A gateway carries 28 platform modules behind per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries, delivery targets, and heartbeats. |
 | **A tool surface that admits what it costs** | 180 built-in tools registered, but a request carries **23** by default; optional families are admitted by detected facts, capped at 40 tools / 14,800 schema tokens. Anything left out stays reachable through `tools.search`. |
@@ -132,7 +132,7 @@ User (TUI / headless chat / gateway platforms / daemon jobs)
 
 ```
 vikram-contracts   IDs, messages, policy types, journal, trust, tickets
-vikram-policy      deny-first evaluation + non-widenable mandatory floor
+vikram-policy      permission-based evaluation + non-widenable mandatory floor
 vikram-store       SQLite durable state (WAL)
 vikram-runtime     host: sessions, agents, providers, tools, MCP, plugins, skills, memory,
                    context engine, learning, workspace, sandbox, tickets
@@ -152,7 +152,7 @@ supporting         vikram-skills · vikram-mcp · vikram-sandbox · vikram-termi
 
 ## Security model
 
-- **Deny-first policy** with posture modes: `ask`, `accept edit` (default), `plan` (read-only),
+- **Permission-based policy** with posture modes: `ask`, `accept edit` (default), `plan` (read-only),
   `auto`, `auto safe`, `unattended`, `bypass`, `allow list`.
 - **Mandatory floor** — mutations outside the workspace root are always denied; delegation depth
   capped at 3; shell commands that smuggle redirection/substitution past an allow rule are caught

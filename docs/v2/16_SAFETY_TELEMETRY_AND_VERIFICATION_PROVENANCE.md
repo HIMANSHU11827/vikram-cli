@@ -155,12 +155,12 @@ Invariant coverage includes:
 - a stuck shape still fires only once;
 - skipped verification remains a veto, does not clear unverified edits, does not set `has_verified_pass`, and does not burn `veto_count`;
 - the hard `max_steps` predicate remains a wall at the configured limit;
-- existing deny-first permission and approval integration tests remain green.
+- existing permission-based permission and approval integration tests remain green.
 
 ## Deliberately not changed
 
 - Stuck detection order, thresholds, shape matching, guidance, and one-shot steering behavior.
-- The deny-first permission floor and approval path.
+- The permission-based permission floor and approval path.
 - The hard `max_steps` outcome/reason semantics.
 - The skip-is-a-veto rule and its non-veto-budget behavior.
 - `crates/vikram-loop/src/tool.rs`, `permissions.rs`, `coordinator.rs`, `ask_user.rs`, `streaming_executor.rs`, and `lib.rs`.

@@ -74,7 +74,7 @@ Documentation: [TOKEN_MANAGEMENT](file:///home/himanshu/Desktop/VIKRAM-CLI/docs/
   while keeping the recent tail and never splitting a tool call from its result. Rebuilt on restart
   via `project_from_journal`.
 - **Memory & retrieval.** The last user message ranks stored notes; results are capped by
-  `memory_budget_tokens` and confined to host-controlled scopes (`global` + this session), deny-first.
+  `memory_budget_tokens` and confined to host-controlled scopes (`global` + this session), permission-based.
 - **Agents & Hive.** Delegation passes a bounded brief down and a bounded answer back, refuses past
   the max depth, and gives Hive participants only the recent exchange that fits `hive_budget_tokens`.
 

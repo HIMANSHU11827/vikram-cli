@@ -31,7 +31,7 @@ This document describes the complete autonomous self-evolution architecture for 
 ## Architectural Principles
 
 1. **No Duplicate Systems**: Integrate with existing Vikram subsystems (runtime, store, kernel, policy, tools, MCP, skills)
-2. **Safety First**: Deny-first permissions, mandatory floor, controlled modification lifecycle
+2. **Safety First**: Permission-based permissions, mandatory floor, controlled modification lifecycle
 3. **Verifiable Self-Model**: Never claim capabilities without verifying against actual runtime
 4. **Autonomy Levels**: Action risk determines approval requirements
 5. **MAPE-K Loop**: Monitor-Analyze-Plan-Execute over shared Knowledge

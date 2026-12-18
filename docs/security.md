@@ -10,7 +10,7 @@ network access, browser security, database access, untrusted model outputs, supp
 
 ## Mitigations
 
-- Deny-first policy + non-widenable mandatory floor (`crates/vikram-policy/src/lib.rs`).
+- Permission-based policy + non-widenable mandatory floor (`crates/vikram-policy/src/lib.rs`).
 - Posture modes (incl. `unattended` and `allow list`), with the floor applied underneath all of
   them.
 - Workspace root confinement + host-declared `extra_write_roots` (VIKRAM's own session workspaces).

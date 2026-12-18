@@ -4,7 +4,7 @@
 
 This increment adds a durable, serializable goal contract to `vikram-loop`. It is a
 self-contained state machine with no dependency on the session store or the turn runner.
-The loop's existing hard `max_steps` wall and deny-first permission floor remain
+The loop's existing hard `max_steps` wall and permission-based permission floor remain
 authoritative and unchanged.
 
 ## Contract shape
@@ -76,7 +76,7 @@ Vikram's existing safety behavior remains intact:
 - `crates/vikram-loop/src/turn.rs:184-188` retains the hard `max_steps` wall.
 - `crates/vikram-loop/src/policy.rs:570-598` retains the skip-is-a-veto and failed-check
   stop-chain behavior.
-- `crates/vikram-loop/src/permissions.rs` was not changed, so the deny-first floor is
+- `crates/vikram-loop/src/permissions.rs` was not changed, so the permission-based floor is
   unaffected.
 
 ## Files changed

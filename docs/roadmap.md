@@ -178,7 +178,7 @@ Guiding rules:
 
 - Rust 2024, `rust-version = 1.89`.
 - No comments unless necessary.
-- Deny-first permissions; never widen the floor.
+- Permission-based permissions; never widen the floor.
 - Backend enforces security, not UI.
 - One Ticket System (no separate engines).
 

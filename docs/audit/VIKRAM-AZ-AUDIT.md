@@ -26,7 +26,7 @@
 
 ## 0. Executive Summary
 
-VIKRAM is a terminal AI runtime in Rust (9 crates, ~15k LOC source) with a multi-user/multi-entity architecture, deny-first permissions, SQLite state, and an OpenAI-compatible provider. It is pre-release (0.1.0) with coherent turn-loop and permission-gating design, but has significant gaps in integration (evolution crate dormant), error handling (silent swallowing), MCP runtime (non-functional serve), and lacks several capabilities that competitors have proven valuable (code indexing, ACP, durable mid-turn resume, sandboxing).
+VIKRAM is a terminal AI runtime in Rust (9 crates, ~15k LOC source) with a multi-user/multi-entity architecture, permission-based permissions, SQLite state, and an OpenAI-compatible provider. It is pre-release (0.1.0) with coherent turn-loop and permission-gating design, but has significant gaps in integration (evolution crate dormant), error handling (silent swallowing), MCP runtime (non-functional serve), and lacks several capabilities that competitors have proven valuable (code indexing, ACP, durable mid-turn resume, sandboxing).
 
 **Key metrics:**
 - Crates: 9 (contracts, kernel, policy, store, runtime, skills, tui, cli, mcp) + 1 (evolution, new)
@@ -58,7 +58,7 @@ findings below as current. Re-verified against `5a12d42`:
   `Origin::trust()` at `crates/vikram-runtime/src/turn.rs:57-65` and the
   `originating_trust` re-stamp at `turn.rs:2061`.
 - **W-002 REFUTED** — `vikram mcp serve` is a real JSON-RPC stdio server behind a
-  deny-first approved-tools gate (`main.rs:2595`, `crates/vikram-mcp/src/server.rs`).
+  permission-based approved-tools gate (`main.rs:2595`, `crates/vikram-mcp/src/server.rs`).
 - **W-003 REFUTED** — MCP child stdio is piped and used
   (`crates/vikram-mcp/src/client.rs:483-485`).
 - **W-004 / W-005 FIXED** — memory-store methods return `Result` and propagate
@@ -91,7 +91,7 @@ findings below as current. Re-verified against `5a12d42`:
 |---|---|---|---|
 | vikram-contracts | Stable typed contracts (IDs, messages, policy, journal, trust, versioning) | ~400 | 30 |
 | vikram-kernel | Single execution architecture (operation loop, effect gate, grants, cancellation, token meter) | ~600 | 28 |
-| vikram-policy | Deny-first permission evaluation with non-widenable mandatory floor | ~550 | 18 |
+| vikram-policy | Permission-based permission evaluation with non-widenable mandatory floor | ~550 | 18 |
 | vikram-store | SQLite durable state (sessions, agents, teams, journal, users, profiles, entities, hives, workspaces, artifacts) | ~2000 | 11 |
 | vikram-runtime | Host integration (sessions, agents, tasks, teams, providers, tools, MCP, plugins, skills, memory, context, learning, hive, workspace) | ~5000 | 394 |
 | vikram-skills | Skill discovery, loading, activation, installation, bundles, history, trust | ~1800 | 144 |
@@ -424,7 +424,7 @@ Working Memory (in-turn context)
 | Providers | OpenAI-compatible only | 6+ (Nous, OpenRouter, OpenAI, Ollama, custom) | OpenAI Responses (hardwired) | 4-layer (provider/model/runtime/channel) |
 | Scheduling | None | Built-in cron (60s ticker, monitor mode) | SleepHandler + wait_agent | cron/interval/on-exit/stream triggers |
 | Multi-agent | Agents/Bots/Hives | Hosted-room discussions | Subagents (depth-limited) | Subagents + continuation sessions |
-| Security | Deny-first + floor + posture | Approval floors + guardian LLM | OS sandbox + execpolicy DSL | Tool policy ≠ sandbox ≠ elevated |
+| Security | Permission-based + floor + posture | Approval floors + guardian LLM | OS sandbox + execpolicy DSL | Tool policy ≠ sandbox ≠ elevated |
 | Extensibility | Skills + plugins + MCP | Skills + hooks + MCP | MCP + hooks + plugins | Skills + hooks + MCP |
 | Code indexing | None | None | None (agentic grep) | None |
 | ACP | None | Both directions | None | None |
@@ -439,7 +439,7 @@ Working Memory (in-turn context)
 | ID | Category | Description | Evidence | File/Module |
 |---|---|---|---|---|
 | W-001 | Architecture | ~~Trust hardcoded to Model in kernel~~ **REFUTED (2026-11-22): kernel crate deleted (`fd929d9`); requests are stamped per-origin — `turn.rs:57-65`, `turn.rs:2061`** | historical: `machine.rs:219` `effect.permission_request(Trust::Model)` | vikram-kernel/src/machine.rs (crate deleted) |
-| W-002 | Security | ~~MCP serve command is a stub~~ **REFUTED (2026-11-22): real JSON-RPC stdio server with deny-first approved-tools gate — `main.rs:2595`, `server.rs:285-639`** | historical: `main.rs` ~805-810 | vikram-cli/src/main.rs |
+| W-002 | Security | ~~MCP serve command is a stub~~ **REFUTED (2026-11-22): real JSON-RPC stdio server with permission-based approved-tools gate — `main.rs:2595`, `server.rs:285-639`** | historical: `main.rs` ~805-810 | vikram-cli/src/main.rs |
 | W-003 | Security | ~~MCP runtime sets stdio to null~~ **REFUTED (2026-11-22): stdin/stdout piped and used — `client.rs:483-485`** | historical: `runtime.rs:50-83` `Stdio::null()` | vikram-mcp/src/client.rs |
 | W-004 | Reliability | ~~Silent error swallowing in memory store~~ **FIXED (verified 2026-11-22): MemoryStore methods return `Result` and propagate store errors — `memory.rs:262,279`** | historical: `memory.rs:119-131, 143-161, 169-183` | vikram-runtime/src/memory.rs |
 | W-005 | Reliability | ~~connect_all always returns Ok~~ **FIXED (verified 2026-11-22): returns `Err` naming failed servers — `mcp.rs:20`, regression test `client.rs:767`** | historical: `mcp.rs:242` | vikram-runtime/src/mcp.rs |
@@ -723,7 +723,7 @@ Working Memory (in-turn context)
 | Unsafe shell commands | High | High | Policy rules + approval | ~~No OS sandbox~~ (since `vikram-sandbox`), compound command splitting |
 | Secret leakage | Medium | High | Redaction in evolution | No secret scanning in runtime |
 | Credential storage | Medium | High | SQLite (no encryption) | No at-rest encryption |
-| Permission escalation | Low | High | Deny-first + floor | Floor bypassable via Trust::Model hardcoding |
+| Permission escalation | Low | High | Permission-based + floor | Floor bypassable via Trust::Model hardcoding |
 | Cross-agent access | Medium | Medium | Entity isolation in store | Hive uses Trust::User for all |
 | Workspace isolation | Medium | Medium | resolve_within | Canonicalize fallback weakens boundary |
 | Network access | Medium | Medium | Policy rules | No network sandbox |
@@ -744,7 +744,7 @@ Working Memory (in-turn context)
 5. **No at-rest encryption** — SQLite stores data in plaintext.
 6. **No dependency vulnerability scanning** — no cargo audit in CI.
 7. **MCP serve stub** — non-functional, security surface unclear. *(Refuted 2026-11-22 —
-   `vikram mcp serve` is a real deny-first server; see correction at top.)*
+   `vikram mcp serve` is a real permission-based server; see correction at top.)*
 8. **MCP null stdio** — can't communicate, but also can't be exploited (broken). *(Refuted
    2026-11-22 — stdio is piped and used; see correction at top.)*
 9. **Compound command splitting** — policy splits shell commands but floor doesn't check all segments.
@@ -977,7 +977,7 @@ Working Memory (in-turn context)
 2. **Two incompatible learning systems** — JSON (runtime) + SQLite (evolution) with parallel types.
 3. **Dead hive.rs module** — entire team abstraction unused.
 4. **MCP serve is a stub** — prints success without starting server. *(Refuted
-   2026-11-22: real deny-first JSON-RPC stdio server — `main.rs:2595`,
+   2026-11-22: real permission-based JSON-RPC stdio server — `main.rs:2595`,
    `crates/vikram-mcp/src/server.rs`.)*
 5. **MCP runtime uses null stdio** — cannot communicate with child processes.
    *(Refuted 2026-11-22: the child's stdin/stdout are piped and used —
@@ -1282,7 +1282,7 @@ Working Memory (in-turn context)
 1. **Journal-first**: Append-only event log as single source of truth.
 2. **Wasm components**: Runtime-swappable subsystems via wasmtime + WIT.
 3. **VRP protocol**: Versioned runtime protocol for Level-4 replacement.
-4. **Deny-first security**: Non-widenable floor, taint tracking, OS sandbox.
+4. **Permission-based security**: Non-widenable floor, taint tracking, OS sandbox.
 5. **Deterministic token metering**: Actual counts at provider boundary.
 6. **Durable mid-turn resume**: Checkpoint at tool-loop boundaries.
 
@@ -1291,7 +1291,7 @@ Working Memory (in-turn context)
 ```
 vikram-contracts (stable interfaces)
 vikram-kernel (operation machine, effects, grants)
-vikram-policy (deny-first, floor, rules)
+vikram-policy (permission-based, floor, rules)
 vikram-store (SQLite journal + metadata)
 vikram-runtime (host, providers, tools, MCP, plugins)
 vikram-skills (discovery, loading, activation)
@@ -1386,7 +1386,7 @@ VIKRAM is a **well-architected but incomplete** AI agent harness. Its core desig
 ### 22.2 Strengths
 
 1. **Clean crate boundaries**: Well-separated concerns with clear dependency graph.
-2. **Deny-first security model**: Good foundation, just needs enforcement fixes.
+2. **Permission-based security model**: Good foundation, just needs enforcement fixes.
 3. **Kernel machine design**: Goose-inspired operation pipeline is excellent.
 4. **Entity model**: Rich identity/title/role/specialization separation.
 5. **Permission posture**: Multiple modes (allow-list/ask/unattended) is good design.

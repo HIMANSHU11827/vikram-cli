@@ -22,7 +22,7 @@
 VIKRAM is a **terminal AI runtime in Rust** (21 crates, ~302k Rust LOC, 4,248 test
 functions in the working tree at 2026-11-24; the `5a12d42` figures were 17 crates,
 ~247k LOC and 3,387 passing tests) with a coherent multi-user/multi-entity architecture,
-deny-first permissions, SQLite durable state, and OpenAI-compatible + native Anthropic
+permission-based permissions, SQLite durable state, and OpenAI-compatible + native Anthropic
 providers. It is **pre-release (0.1.0)**.
 
 It is **well-architected at the core** (turn loop, permission gating, entity model,
@@ -32,7 +32,7 @@ enforcement and capabilities**.
 ## Strongest capabilities
 
 1. Clean crate boundaries with a clear dependency graph (no cycles).
-2. Deny-first security model with a non-widenable mandatory floor and 7 posture modes.
+2. Permission-based security model with a non-widenable mandatory floor and 7 posture modes.
 3. Journal-first execution — every effect recorded before it is applied (the
    Goose-inspired kernel machine crate itself was later deleted, `fd929d9`; the
    journal + per-origin trust stamping remain).
@@ -60,7 +60,7 @@ enforcement and capabilities**.
   team→hive-roster rename (`docs/RENAME-TEAM-HIVE-AGENT-BOT.md`); the two learning
   systems (JSON `learning.rs` + SQLite `vikram-evolution`) remain separate.
 - ~~MCP serve is a stub; MCP runtime uses null stdio~~ — **refuted 2026-11-22:**
-  serve is a real deny-first server, stdio is piped (`client.rs:483-485`).
+  serve is a real permission-based server, stdio is piped (`client.rs:483-485`).
 - Code indexing (`vikram-codeindex`), ACP (`vikram-acp`), scheduling/triggers
   (`vikram-daemon`), the verification loop (`verification.rs`) and an A2A gateway
   module all exist now; still missing: local models, and mid-turn
@@ -111,7 +111,7 @@ The 2026-11-03 P0 list has since landed or been refuted (2026-11-22):
 
 1. ~~Fix kernel trust propagation~~ — landed as per-origin trust stamping
    (`turn.rs:57-65, 2061`); the kernel crate itself was later deleted (`fd929d9`).
-2. ~~Implement MCP serve (real server, fix null stdio)~~ — done: real deny-first
+2. ~~Implement MCP serve (real server, fix null stdio)~~ — done: real permission-based
    serve, piped stdio.
 3. ~~Fix silent error swallowing (memory, store, config, context, learning)~~ —
    memory store and `connect_all` fixed (see
@@ -149,7 +149,7 @@ No competitor excels at: **code intelligence** (nobody indexes), **durable mid-t
 resume** (nobody does it), and a **unified verification loop** (nobody has it). These
 are Vikram's differentiation opportunities. *(2026-11-22: VIKRAM has since built the
 code-index and verification pieces — `vikram-codeindex`, `verification.rs`; mid-turn
-execution-resume is still the open differentiator.)* Plus: a Rust-native, deny-first, journal-first
+execution-resume is still the open differentiator.)* Plus: a Rust-native, permission-based, journal-first
 runtime with replaceable seams and a unified Ticket System spanning Hive/bots/sub-agents.
 
 ## Long-term vision

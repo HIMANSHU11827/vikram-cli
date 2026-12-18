@@ -280,7 +280,7 @@ separate `packages/schema` package (`schema/src/tool.ts`, `permission.ts`,
 Schema decode" (I read the schema surface, not every decode).
 
 **Permissions.** `Rule = {action, resource, effect}` (`packages/schema/src/permission.ts:60-66`),
-`Ruleset = Rule[]`, wildcard matching, **deny-first** evaluation, and `merge`/`evaluate` as pure
+`Ruleset = Rule[]`, wildcard matching, **permission-based** evaluation, and `merge`/`evaluate` as pure
 functions (`core/src/permission.ts:86-101`); an agent with no rules gets `{action:"*",resource:"*",
 effect:"deny"}` (`:19`); `Unattended` context reference supplies rules that settle requests
 "for work nobody is present to answer, such as a schedule's check" (`:52-56`) — headless permission

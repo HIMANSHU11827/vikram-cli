@@ -233,7 +233,7 @@ A memory that only grows becomes a liability, so retirement is deterministic and
 
 ### L8 — Governance
 Non-negotiable, and the reason the rest is safe to enable:
-- deny-first permissions unchanged; nothing here widens the floor
+- permission-based permissions unchanged; nothing here widens the floor
 - provenance on every stored line (episode → lesson → fact → injected prompt)
 - poisoning defence: lessons sourced only from operator or tool-verified evidence, never from model self-praise
 - secrets never enter lessons; the redaction pass runs before insert, not after

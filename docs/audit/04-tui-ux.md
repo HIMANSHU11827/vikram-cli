@@ -281,7 +281,7 @@ Ranked by (how often a user hits it) × (how much it costs them).
    is undocumented. *S*
 2. **`Enter` approves by default and the panel auto-opens** (K1: `app.rs:1854-1862`,
    `panels.rs:1379-1384`, `input.rs:1431-1440`). The fastest path through a permission prompt is
-   "yes". For a product whose first security rule is deny-first, this is inverted. *S*
+   "yes". For a product whose first security rule is permission-based, this is inverted. *S*
 3. **A tool payload is capped at 12 lines forever** (`conversation.rs:34,1956-1968`) with no pager,
    no copy, no full view. You cannot read the diff you just approved. *M*
 4. **Scrolling back during a live turn is impossible** — every delta resets `follow`

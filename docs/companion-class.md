@@ -19,7 +19,7 @@ no evidence; treated as unknown, never as fact.
 | Memory | `crates/vikram-store` — SQLite, per user/profile/entity isolation, hybrid recall; scopes `user:` / `project:` / `session:` / `hive:` in `crates/vikram-runtime/src/memory.rs` | **built** |
 | Personality continuity | `SOUL.md` / `INSTRUCTIONS.md` context files (`crates/vikram-runtime/src/context.rs`, `config.rs`); consistency measured by `vikram bench personality` (`crates/vikram-bench/src/personality.rs`, wired at `crates/vikram-cli/src/bench.rs:22`) | **built** |
 | Hands | `crates/vikram-skills`, `crates/vikram-mcp`, runtime tool exec, browser + computer use (`crates/vikram-runtime/src/tools/`, `computer.rs`) | **built** |
-| Safety | `crates/vikram-policy` — deny-first, non-widenable floor; `crates/vikram-sandbox` | **built** |
+| Safety | `crates/vikram-policy` — permission-based, non-widenable floor; `crates/vikram-sandbox` | **built** |
 | Liveness states | `crates/vikram-daemon/src/presence.rs` — `Liveness::{Awake, Dozing, Asleep}` stored in `daemon_state`, audited on every change; `vikram daemon presence\|sleep\|doze\|wake`; TUI `/presence`, `/sleep`, `/doze`, `/wake` | **built** |
 | Presence session ("talk to Vikram" resolves everywhere) | none — no config key, no resolver | **missing** |
 | Reach across platforms | `crates/vikram-gateway/src/platforms/` — **28** platform modules, not 27 | **built (28 adapters)** |

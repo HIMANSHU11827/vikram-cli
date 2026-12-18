@@ -11,7 +11,7 @@
 > integration behind it.
 
 ## Existing architecture assessment
-Vikram is a Rust-native, deny-first, journal-first agent runtime with SQLite state, unified Ticket System (Hive/bots/sub-agents), context compaction, memory KV, skills, MCP, plugins, browser/PTY/computer/LSP, self-evolution, daemon/cron. Gaps identified in `COMPETITOR_COMPARISON.md` / `WEAKNESSES_AND_GAPS.md`: OS sandbox (policy-only), no FTS session search, no code indexing, no ACP, no remote terminal backends, MCP serve stub, evolution dormant, silent errors.
+Vikram is a Rust-native, permission-based, journal-first agent runtime with SQLite state, unified Ticket System (Hive/bots/sub-agents), context compaction, memory KV, skills, MCP, plugins, browser/PTY/computer/LSP, self-evolution, daemon/cron. Gaps identified in `COMPETITOR_COMPARISON.md` / `WEAKNESSES_AND_GAPS.md`: OS sandbox (policy-only), no FTS session search, no code indexing, no ACP, no remote terminal backends, MCP serve stub, evolution dormant, silent errors.
 
 ## Competitor research comparison
 - Sandbox: Codex (OS-level seatbelt/bwrap/Landlock) is the benchmark; Vikram now has a dedicated crate with bwrap/seatbelt/landlock/pass-through + modes (NoSandbox/Selective/Full) + verify().

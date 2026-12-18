@@ -50,7 +50,7 @@ Gateway plugs into: `vikram_runtime::{Runtime, RuntimeHandle, EventBus}`
 Existing building blocks to reuse (do not duplicate):
 
 - `vikram-contracts` — ids (UserId/SessionId/…), permission model, journal, Message/Block/ToolCall
-- `vikram-policy` — deny-first permission floor
+- `vikram-policy` — permission-based permission floor
 - `vikram-store` — SQLite persistence (sessions)
 - `vikram-daemon` — cron/notify/postbox pattern, closest sibling, analogue of gateway "proactive delivery"
 - `reqwest` (workspace dep, rustls + json + stream + http2), `tokio`, `rusqlite` bundled

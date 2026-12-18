@@ -146,7 +146,7 @@ So on this machine any command producing ≳64 KiB on stdout+stderr — `cargo b
 
 `vikram-policy/src/lib.rs` is a real permission engine, not a stub:
 
-- deny-first; no rule means no permission (`lib.rs:1-9`)
+- permission-based; no rule means no permission (`lib.rs:1-9`)
 - a `MandatoryFloor` evaluated *before* rules, which no later rule or substituted evaluator can widen (`lib.rs:576-585`)
 - `evaluate_at_depth` so a delegated session cannot escape `max_delegation_depth` (`lib.rs:576`; caller `turn.rs:2096`)
 - resource patterns are tiny by design: exact, `prefix/**`, `cmd *`, `*` (`lib.rs:23-58`)
@@ -211,7 +211,7 @@ Today's only working delegation is bot-based: `hive.delegate` (`tools/hive_roste
 
 ## 2. Why It Feels Basic
 
-The harness is not thin. 67,974 lines in the runtime alone, ten stage points, lane-parallel tool dispatch, deny-first policy with a mandatory floor, hybrid BM25+MMR memory, a journal that is a projection and destroys nothing. A reader of the crate list would expect a mature agent. The daily user feels otherwise. Seven causes, ranked by how much of the felt experience each explains.
+The harness is not thin. 67,974 lines in the runtime alone, ten stage points, lane-parallel tool dispatch, permission-based policy with a mandatory floor, hybrid BM25+MMR memory, a journal that is a projection and destroys nothing. A reader of the crate list would expect a mature agent. The daily user feels otherwise. Seven causes, ranked by how much of the felt experience each explains.
 
 ### 2.1 It is blind exactly when a build fails — and it fails *silently*
 
@@ -316,7 +316,7 @@ Severity is judged by one question: does this change what the single daily user 
 | G21 | Bench cannot answer "is the harness better at work" | `vikram-bench/src/personality.rs:1-14` | task-level pass/fail evals (§5.2) | L |
 | G22 | Landlock / Windows sandbox are honest stubs | `vikram-sandbox/src/lib.rs:237-247` | fine for Linux bwrap user; document | skip |
 
-**Not gaps** — documented weak spots that are already handled, verified, do not re-litigate: Trust::Model defaults (§1.6, refuted), interrupted-session repair (§1.8, landed), deny-first policy with a floor (§1.6), parallel lane dispatch (§1.1), hybrid memory recall (§1.7), progressive skill loading (§1.11), trigger dedupe/quiet hours (§1.11).
+**Not gaps** — documented weak spots that are already handled, verified, do not re-litigate: Trust::Model defaults (§1.6, refuted), interrupted-session repair (§1.8, landed), permission-based policy with a floor (§1.6), parallel lane dispatch (§1.1), hybrid memory recall (§1.7), progressive skill loading (§1.11), trigger dedupe/quiet hours (§1.11).
 
 ---
 
@@ -600,7 +600,7 @@ Other agents own this work right now. `git status` at the time of writing shows 
   2. "execution-resume missing" — half true; crash *repair* landed (`vikram-store/src/lib.rs:1329`) but turn *resumption* did not (§1.8). Phrase it that way from now on.
 
 ### Already good — do not "fix"
-Deny-first policy with a mandatory floor (`vikram-policy/src/lib.rs:576-585`), seven postures (`contracts/policy.rs:101-118`), lane-parallel tool dispatch (`turn.rs:2717`), hybrid BM25+MMR memory (`memory.rs:385`), journal-projection transcripts (`compaction.rs:733`), progressive skill loading (`turn.rs:2547`), provider retry with `Retry-After` (`openai.rs:117-138`), bwrap/seatbelt sandbox with honest degradation notices (`vikram-sandbox/src/lib.rs:222-295`), trigger dedupe and quiet hours (`daemon/triggers.rs`).
+Permission-based policy with a mandatory floor (`vikram-policy/src/lib.rs:576-585`), seven postures (`contracts/policy.rs:101-118`), lane-parallel tool dispatch (`turn.rs:2717`), hybrid BM25+MMR memory (`memory.rs:385`), journal-projection transcripts (`compaction.rs:733`), progressive skill loading (`turn.rs:2547`), provider retry with `Retry-After` (`openai.rs:117-138`), bwrap/seatbelt sandbox with honest degradation notices (`vikram-sandbox/src/lib.rs:222-295`), trigger dedupe and quiet hours (`daemon/triggers.rs`).
 
 ### Dormant, not broken — decide, don't build
 - `vikram-acp` (2,068 lines): a real ACP client+server, `EXPERIMENTAL — no crate in the workspace depends on this yet` (`vikram-acp/src/lib.rs:1-14`). Keep it; do not invest until there is a host (Zed-like editor) to connect.

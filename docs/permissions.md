@@ -2,7 +2,7 @@
 
 > Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
 
-VIKRAM uses a deny-first permission model with a non-widenable mandatory floor. All
+VIKRAM uses a permission-based access model: you choose a posture, and a non-widenable safety floor blocks the dangerous cases no matter the posture. All
 permission decisions are runtime-enforced, never UI-enforced.
 
 ## Vocabulary
@@ -104,5 +104,5 @@ with content; untrusted content cannot grant authority.
 
 ## Tests
 
-- `vikram-policy`: deny-first, floor, posture resolution and amendment parsing unit tests.
+- `vikram-policy`: permission-based, floor, posture resolution and amendment parsing unit tests.
 - `vikram-runtime`: posture/allow-list tests.

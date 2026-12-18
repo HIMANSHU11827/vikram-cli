@@ -2,7 +2,7 @@
 
 ## Scope
 
-This increment closes gap rows A16 (trusted loop signals) and A21 (wider stuck detection) inside the existing `StuckDetector`. It adds four signal shapes without changing the deny-first permission floor, the hard `max_steps` wall, or the detector's per-shape one-shot steering behavior.
+This increment closes gap rows A16 (trusted loop signals) and A21 (wider stuck detection) inside the existing `StuckDetector`. It adds four signal shapes without changing the permission-based permission floor, the hard `max_steps` wall, or the detector's per-shape one-shot steering behavior.
 
 MiniMax Code's trusted signal contract defines six signal kinds: `exact_action_repeat`, `exact_result_repeat`, `same_error_family`, `abab_action_cycle`, `polling_repeat`, and `unchanged_progress_repeat` (`packages/agent-modules/runaway-guard/src/contracts.ts:3-15`). Its detector observes action streaks, polling streaks, result streaks, error-family streaks, verified progress, and ABAB cycles (`packages/agent-modules/runaway-guard/src/signals.ts:15-63`). Its progress observation resets a streak when verified progress advances and separately retains continuous polling continuity (`packages/agent-modules/runaway-guard/src/signals.ts:68-143`). MiniMax also exposes signal summaries and reminder/controller state for turn-level reporting (`packages/agent-modules/runaway-guard/src/contracts.ts:154-218`).
 
@@ -114,7 +114,7 @@ All commands used `CARGO_TARGET_DIR=/home/himanshu/Work/vikram-v2-stuck-target`.
 
 ## Deliberately not changed
 
-- The deny-first permission floor was not touched.
+- The permission-based permission floor was not touched.
 - The hard `max_steps` wall was not touched.
 - The four original detector shapes and their detection paths remain present.
 - Each signal shape still fires at most once per turn through the existing `fired` set.

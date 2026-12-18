@@ -16,7 +16,7 @@ second session manager, no second database, and no JSONL conversation files.
 - `vikram-runtime::workspace` — `WorkspaceManager`: the filesystem side (lazy session workspaces,
   boundary enforcement, artifact indexing, checkpoints/restore).
 - `vikram-policy` — `MandatoryFloor::extra_write_roots` so session workspaces are writable without
-  weakening the deny-first floor.
+  weakening the permission-based floor.
 - `vikram-cli` — `sessions`, `project`, `workspace`, `files` operator commands over the same store.
 
 ## Storage layout
@@ -82,7 +82,7 @@ directory would break every existing workflow that edits the current project. Re
   text-only conversation creates nothing.
 - The floor gained `extra_write_roots` (host-declared, fixed at boot to the sessions root), so the
   agent *can* write into its session workspace while writes anywhere else outside the session
-  root remain vetoed. The floor stays deny-first; this widens nothing the operator does not
+  root remain vetoed. The floor stays permission-based; this widens nothing the operator does not
   already own.
 - The runtime resolves a session's root on demand (`RuntimeInner::session_root`): selected project
   first, then the durable `sessions.cwd`, then the boot root. `tool_context_for`, the policy floor

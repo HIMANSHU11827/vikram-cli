@@ -59,7 +59,7 @@ Two hard requirements no plan can dodge:
    network — each stage reports "unavailable: <reason>" and Vikram stays a
    text runtime. This is the `missing_tool_message` pattern, not an exception.
 2. **Nothing runs that the operator didn't permit.** Mic capture, speaker
-   output and wake-word listening are all permission-gated actions, deny-first,
+   output and wake-word listening are all permission-gated actions, permission-based,
    like `computer.clipboard_write` today.
 
 ## 2. Stage-by-stage choices (Linux first; macOS/Windows later)
@@ -280,7 +280,7 @@ is a normal outcome, not an error.
 
 Permissions: the voice session refuses to open the mic or the speaker unless voice I/O is
 enabled, and the CLI keeps it opt-in behind `--enable` / `/voice`. It is not yet part of
-the deny-first tool-policy system: `crates/vikram-contracts/src/policy.rs` has no voice
+the permission-based tool-policy system: `crates/vikram-contracts/src/policy.rs` has no voice
 `ActionKind`, so a policy cannot veto the mic the way it can veto a shell command.
 
 ### 3.6 Optional cloud voice (ElevenLabs) — opt-in, never the default

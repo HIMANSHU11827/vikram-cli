@@ -30,7 +30,7 @@ audit itself.
 | Audit P0 claim | Verdict | Evidence |
 |---|---|---|
 | W-001 kernel hardcodes `Trust::Model` | **REFUTED** | The kernel crate was later deleted wholesale by its own follow-up commit (`fd929d9`). Today every tool request is stamped with per-origin trust before evaluation — `Origin::trust()` at [turn.rs:57-65](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/turn.rs#L57) and the `originating_trust` re-stamp at [turn.rs:2061](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/turn.rs#L2061) |
-| W-002 `mcp serve` is a stub | **REFUTED** | Real JSON-RPC stdio loop in [server.rs:285-639](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-mcp/src/server.rs#L285); wired via `async fn mcp_serve` at [main.rs:2595](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-cli/src/main.rs#L2595) behind a deny-first approved-tools gate (refuses to expose anything with no approved tools configured) |
+| W-002 `mcp serve` is a stub | **REFUTED** | Real JSON-RPC stdio loop in [server.rs:285-639](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-mcp/src/server.rs#L285); wired via `async fn mcp_serve` at [main.rs:2595](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-cli/src/main.rs#L2595) behind a permission-based approved-tools gate (refuses to expose anything with no approved tools configured) |
 | W-003 MCP runtime has null stdio | **REFUTED** | stdin/stdout piped and used at [client.rs:483-485](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-mcp/src/client.rs#L483) (`Stdio::piped()` + `kill_on_drop`); only stderr is inherited so server logs stay visible |
 | W-125 no OS sandbox | **PARTIALLY IMPLEMENTED** | Dedicated `vikram-sandbox` crate — `SandboxMechanism` enum: Bubblewrap, Seatbelt, Landlock, JobObjects (Windows stub, honestly documented), PassThrough ([lib.rs:21-28](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-sandbox/src/lib.rs#L21)); Windows/Termux have no isolation |
 | W-129 no verification loop | **REFUTED** | `verify()` with repair callback + attempt budget + workspace isolation in [verification.rs](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/verification.rs) (1,203 LOC) + the `verify` tool at [tools/verify.rs](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/tools/verify.rs) (446 LOC) |
@@ -163,4 +163,4 @@ in-tree confirmation.
 
 Kernel trust propagation · MCP server + stdio transport · verification loop with repair budget ·
 git/test/build/code-review/LSP tools · sandbox detection (Linux/macOS) · context loader ·
-unified Ticket System · skills system · deny-first floor with posture modes · journal replay.
+unified Ticket System · skills system · permission-based floor with posture modes · journal replay.

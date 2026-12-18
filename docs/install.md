@@ -265,7 +265,7 @@ What the code does on Windows (`crates/vikram-runtime/src/config.rs`, `tools/she
 - **Executable lookup** (`which()`) honours `%PATHEXT%` (`.EXE;.CMD;.BAT;.COM` by default), so
   `tesseract` resolves to `tesseract.exe`.
 - **No OS sandbox**: the Job Objects backend is a stub and degrades to pass-through — commands
-  run with your user privileges. The deny-first policy engine still gates every tool call; the
+  run with your user privileges. The permission-based policy engine still gates every tool call; the
   missing piece is kernel isolation, not authorization.
 - `install.sh` refuses Windows; build with `cargo` as above. The companion overlay is
   Linux-only, and `computer.*` desktop automation is unsupported — `vikram doctor` reports both

@@ -502,7 +502,7 @@ records what the code actually does, so the two cannot be read as contradictory.
 | - | - |
 | R1 `raw` is the inner block | true; `with()` makes it the canonical re-emit |
 | R2 extra items promoted to contract | true for `as_i64`, `is_null`, `is_content_error`, `user_skill_dirs`; `Diagnostic::new` stayed `pub(crate)` |
-| R3 deny first, then Builtin, compat never changes the level | **not as written**. Deny is first, but compat does change the level: non-native → `Community` for Persona/User/Project |
+| R3 permission based, then Builtin, compat never changes the level | **not as written**. Deny is first, but compat does change the level: non-native → `Community` for Persona/User/Project |
 | R3 deny entries: source id, canonical path, name | **not as written**. No source-id form; matching is name / exact path / `<path>/<entry>` suffix / raw string prefix |
 | R4 mismatch warns, install prevents it | true |
 | R5 `<home>/skills/imported` root, `provenance.json` written by import | **not implemented**. No such root; no provenance writer; `import` targets the user root |

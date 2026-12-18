@@ -24,7 +24,7 @@
 
 - W-001 ~~Kernel trust hardcoded to Model~~ — **REFUTED (2026-11-22):** kernel crate
   deleted (`fd929d9`); requests are stamped per-origin (`turn.rs:57-65, 2061`).
-- W-002 ~~MCP serve is a stub~~ — **REFUTED:** real deny-first serve
+- W-002 ~~MCP serve is a stub~~ — **REFUTED:** real permission-based serve
   (`main.rs:2595`, `crates/vikram-mcp/src/server.rs`).
 - W-003 ~~MCP runtime uses null stdio~~ — **REFUTED:** piped and used
   (`crates/vikram-mcp/src/client.rs:483-485`).
@@ -93,7 +93,7 @@
 - No secret scanning.
 - No at-rest encryption.
 - No dependency vulnerability scanning.
-- ~~MCP serve stub; MCP null stdio~~ **REFUTED (2026-11-22):** real deny-first
+- ~~MCP serve stub; MCP null stdio~~ **REFUTED (2026-11-22):** real permission-based
   serve (`main.rs:2595`, `server.rs:285-639`); stdio piped (`client.rs:483-485`).
 - Compound command splitting: floor doesn't check all segments.
 - No output validation before context entry.

@@ -24,7 +24,7 @@
 
 Vikram V2 is already stronger than MiniMax Code in three places that must not be traded away:
 
-- **Deny-first, non-widenable permission floor.** Vikram: `crates/vikram-loop/src/permissions.rs:1-33`,
+- **Permission-based, non-widenable permission floor.** Vikram: `crates/vikram-loop/src/permissions.rs:1-33`,
   `crates/vikram-policy/src/lib.rs:1396-1599`. MiniMax: `allow|deny|ask` primitives with a
   cloud-classifier `auto` posture (`packages/agent-modules/permission/src/types.ts:7-14`,
   `packages/local-runtime/src/permissions/facade.ts:860-979`).

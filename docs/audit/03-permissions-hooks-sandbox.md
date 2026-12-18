@@ -26,7 +26,7 @@ in this sequence and the first that answers wins:
 | 9 | Built-in defaults | `lib.rs:1210-1212` | — |
 | 10 | Implicit deny: `no rule permits …` | `lib.rs:1210-1212` | — |
 
-Deny-first is real, and it is enforced twice: the two-tier scan returns on the first `Deny`
+Permission-based is real, and it is enforced twice: the two-tier scan returns on the first `Deny`
 (`lib.rs:1226-1230`), then the caller re-scans both tiers for any deny before anything else
 (`lib.rs:1159-1163`). That second pass exists because step 7 would otherwise let an operator `allow`
 outvote a default `deny`.

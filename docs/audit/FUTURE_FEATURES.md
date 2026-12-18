@@ -121,5 +121,5 @@ New capabilities worth exploring, beyond fixing existing gaps.
 1. Code intelligence (nobody indexes).
 2. Durable mid-turn resume (nobody does it).
 3. Unified verification loop (nobody has it).
-4. Rust-native, deny-first, journal-first runtime with replaceable seams.
+4. Rust-native, permission-based, journal-first runtime with replaceable seams.
 5. Unified Ticket System spanning Hive/bots/sub-agents.
