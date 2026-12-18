@@ -1,5 +1,9 @@
+use crate::tool::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use thiserror::Error;
+use vikram_kernel::{BlackboardTuple, KernelError, KernelStore, now_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GoalStatus {
@@ -237,9 +241,322 @@ impl GoalCompletionGate {
     }
 }
 
+/// Blackboard space holding per-session durable goal tuples.
+pub const GOALS_SPACE: &str = "goals";
+/// Blackboard tuple kind for session goals.
+pub const GOAL_KIND: &str = "goal";
+/// Default step budget for a newly declared goal.
+pub const DEFAULT_GOAL_MAX_STEPS: u32 = 20;
+
+fn goal_tuple_id(session_id: &str) -> String {
+    format!("goal-{session_id}")
+}
+
+/// Loads the latest persisted goal for `session_id` from the kernel blackboard.
+pub async fn load_session_goal(
+    store: &KernelStore,
+    session_id: &str,
+) -> Result<Option<GoalState>, KernelError> {
+    let tuples = store
+        .query_tuples(GOALS_SPACE, Some(GOAL_KIND), now_ms())
+        .await?;
+    let expected_id = goal_tuple_id(session_id);
+    let latest = tuples
+        .into_iter()
+        .filter(|t| t.owner == session_id || t.id == expected_id)
+        .max_by_key(|t| t.created_ms);
+    Ok(latest
+        .and_then(|t| t.payload.get("goal").cloned())
+        .and_then(|v| serde_json::from_value::<GoalState>(v).ok()))
+}
+
+/// Persists `goal` as the current goal for `session_id`.
+pub async fn save_session_goal(
+    store: &KernelStore,
+    session_id: &str,
+    goal: &GoalState,
+) -> Result<(), KernelError> {
+    let payload = json!({
+        "session_id": session_id,
+        "goal": goal,
+    });
+    store
+        .put_tuple(BlackboardTuple {
+            id: goal_tuple_id(session_id),
+            space: GOALS_SPACE.to_owned(),
+            kind: GOAL_KIND.to_owned(),
+            payload,
+            owner: session_id.to_owned(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now_ms(),
+        })
+        .await
+}
+
+/// Formats a compact volatile-context view of the active goal.
+pub fn format_goal_summary(goal: &GoalState) -> String {
+    format!(
+        "id={} status={:?} verification={:?} steps={}/{} condition={}",
+        goal.goal_id(),
+        goal.status(),
+        goal.verification(),
+        goal.budget().steps_used(),
+        goal.budget().max_steps(),
+        goal.completion_condition()
+    )
+}
+
+/// Agent tool declaring a durable session goal (`goal.set`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GoalSetTool;
+
+#[async_trait]
+impl Tool for GoalSetTool {
+    fn name(&self) -> &str {
+        "goal.set"
+    }
+
+    fn description(&self) -> &str {
+        "Declare a durable goal for this session: a verifiable completion condition plus a step budget that gates the final reply. Use when the task needs a durable, verifiable finish condition (e.g. 'tests pass', 'PR merged') or spans many steps/restarts; skip for one-off questions or small tasks already covered by plan.update. The turn cannot end until the goal is satisfied with verbatim passed verification via goal.update."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "condition": {
+                    "type": "string",
+                    "description": "Verifiable completion condition, e.g. 'cargo test --workspace passes'"
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": DEFAULT_GOAL_MAX_STEPS,
+                    "description": "Step budget before the goal fails"
+                }
+            },
+            "required": ["condition"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::IdempotentDryRun
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("goal".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let condition = input
+            .get("condition")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("missing non-empty string field `condition`".to_owned())
+            })?;
+        let max_steps = input
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(1, 200) as u32)
+            .unwrap_or(DEFAULT_GOAL_MAX_STEPS);
+        let goal = GoalState::new(
+            format!("goal-{}-{}", ctx.session_id, now_ms()),
+            condition,
+            GoalBudget::new(max_steps),
+        );
+        save_session_goal(&ctx.store, &ctx.session_id, &goal).await?;
+        Ok(ToolOutput::ok(format!(
+            "goal {} set: {} (max_steps={})",
+            goal.goal_id(),
+            goal.completion_condition(),
+            goal.budget().max_steps()
+        )))
+    }
+}
+
+/// Agent tool recording verification and transitioning the active goal (`goal.update`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GoalUpdateTool;
+
+#[async_trait]
+impl Tool for GoalUpdateTool {
+    fn name(&self) -> &str {
+        "goal.update"
+    }
+
+    fn description(&self) -> &str {
+        "Record verification (`passed`/`failed`/`skipped`) and/or transition the session goal (`satisfied`/`failed`/`abandoned`). Use after running the goal's completion check: record verification passed first, then mark satisfied; a goal cannot be satisfied without passed verification. Mark abandoned only when the goal is no longer wanted."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "verification": {
+                    "type": "string",
+                    "enum": ["passed", "failed", "skipped"]
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["satisfied", "failed", "abandoned"]
+                }
+            }
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::IdempotentDryRun
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("goal".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let verification = match input.get("verification").and_then(Value::as_str) {
+            Some("passed") => Some(GoalVerification::Passed),
+            Some("failed") => Some(GoalVerification::Failed),
+            Some("skipped") => Some(GoalVerification::Skipped),
+            Some(other) => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "invalid verification `{other}`; expected passed, failed, or skipped"
+                )));
+            }
+            None => None,
+        };
+        let status = match input.get("status").and_then(Value::as_str) {
+            Some("satisfied") => Some(GoalStatus::Satisfied),
+            Some("failed") => Some(GoalStatus::Failed),
+            Some("abandoned") => Some(GoalStatus::Abandoned),
+            Some(other) => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "invalid status `{other}`; expected satisfied, failed, or abandoned"
+                )));
+            }
+            None => None,
+        };
+        if verification.is_none() && status.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "provide `verification` and/or `status`".to_owned(),
+            ));
+        }
+
+        let Some(mut goal) = load_session_goal(&ctx.store, &ctx.session_id).await? else {
+            return Err(ToolError::InvalidArguments(
+                "no goal is set for this session; call goal.set first".to_owned(),
+            ));
+        };
+        if let Some(v) = verification {
+            let epoch = goal.epoch();
+            goal.record_verification(epoch, v)
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+        }
+        if let Some(s) = status {
+            let epoch = goal.epoch();
+            let res = match s {
+                GoalStatus::Satisfied => goal.mark_satisfied(epoch),
+                GoalStatus::Failed => goal.mark_failed(epoch),
+                GoalStatus::Abandoned => goal.mark_abandoned(epoch),
+                GoalStatus::Active => Ok(()),
+            };
+            res.map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+        }
+        save_session_goal(&ctx.store, &ctx.session_id, &goal).await?;
+        Ok(ToolOutput::ok(format_goal_summary(&goal)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ctx(store: KernelStore, session_id: &str) -> ToolContext {
+        ToolContext {
+            session_id: session_id.to_owned(),
+            step_seq: 1,
+            workspace_root: std::env::temp_dir(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            store,
+            locks: std::sync::Arc::new(crate::locks::PathLockTable::new()),
+            stamps: std::sync::Arc::new(crate::locks::FileStampTracker::new()),
+            lease: vikram_kernel::CapabilityLease::new_root(
+                now_ms(),
+                now_ms() + 60_000,
+                None,
+                vec![],
+                false,
+                1,
+            ),
+            pre_approved: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_tools_set_verify_and_satisfy_through_the_store() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let ctx = test_ctx(store.clone(), "ses-goal");
+
+        let created = GoalSetTool
+            .execute(
+                json!({"condition": "cargo test passes", "max_steps": 3}),
+                ctx.clone(),
+            )
+            .await
+            .expect("goal.set succeeds");
+        assert!(created.text.contains("max_steps=3"));
+
+        let stored = load_session_goal(&store, "ses-goal")
+            .await
+            .unwrap()
+            .expect("goal persisted");
+        assert_eq!(stored.completion_condition(), "cargo test passes");
+        assert_eq!(stored.status(), GoalStatus::Active);
+
+        let skipped = GoalUpdateTool
+            .execute(
+                json!({"verification": "skipped", "status": "satisfied"}),
+                ctx.clone(),
+            )
+            .await;
+        assert!(
+            skipped.is_err(),
+            "skipped verification must not satisfy the goal"
+        );
+
+        GoalUpdateTool
+            .execute(
+                json!({"verification": "passed", "status": "satisfied"}),
+                ctx.clone(),
+            )
+            .await
+            .expect("passed verification satisfies the goal");
+        let stored = load_session_goal(&store, "ses-goal")
+            .await
+            .unwrap()
+            .expect("goal persisted");
+        assert_eq!(stored.status(), GoalStatus::Satisfied);
+        assert_eq!(stored.verification(), Some(GoalVerification::Passed));
+    }
+
+    #[tokio::test]
+    async fn goal_update_without_a_goal_is_an_invalid_argument() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let ctx = test_ctx(store, "ses-none");
+        let err = GoalUpdateTool
+            .execute(json!({"status": "abandoned"}), ctx)
+            .await
+            .expect_err("no goal exists");
+        assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
 
     #[test]
     fn budget_exhaustion_stops_progress() {

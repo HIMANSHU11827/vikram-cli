@@ -3872,3 +3872,117 @@ async fn live_coordinator_uses_configured_model_context_window_for_compaction() 
     coordinator.shutdown().await;
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn goal_contract_gates_final_reply_until_verified_satisfied() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::with_builtins());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "g-set".into(),
+                name: "goal.set".into(),
+                arguments: serde_json::json!({"condition": "tests pass", "max_steps": 5}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done early".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "g-done".into(),
+                name: "goal.update".into(),
+                arguments: serde_json::json!({"verification": "passed", "status": "satisfied"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("all work complete".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let config = TurnPolicyConfig {
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("finish the task")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-goal".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 4, "goal veto must force one extra step");
+    let suffix: String = reqs[1]
+        .volatile_suffix
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(suffix.contains("[Active Goal]"));
+    assert!(suffix.contains("Active"));
+
+    let events = store.list_events("ses-goal", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::StopVetoed { gate, .. } if gate == "goal_incomplete"
+    )));
+
+    let goal = vikram_loop::goal::load_session_goal(&store, "ses-goal")
+        .await
+        .unwrap()
+        .expect("goal persisted");
+    assert_eq!(goal.status(), vikram_loop::goal::GoalStatus::Satisfied);
+    assert_eq!(
+        goal.verification(),
+        Some(vikram_loop::goal::GoalVerification::Passed)
+    );
+    assert_eq!(goal.budget().steps_used(), 2);
+}

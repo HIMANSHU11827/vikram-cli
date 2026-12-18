@@ -333,6 +333,12 @@ pub async fn run_turn_with_approvals(
         );
 
         sync_plan_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+        sync_goal_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+        if let Some(reason) =
+            consume_goal_step(&ctx.store, &ctx.session_id, &mut state.policy).await?
+        {
+            break TurnOutcome::BudgetExhausted { reason };
+        }
 
         let volatile = state.policy.to_volatile_context();
         let step_res = run_step(StepParams {
@@ -399,6 +405,7 @@ pub async fn run_turn_with_approvals(
                 }
 
                 sync_plan_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+                sync_goal_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
 
                 evaluate_step_transition(&step_out, &mut state, &ctx, &stop_chain, transcript)
                     .await?
@@ -737,6 +744,42 @@ async fn sync_plan_from_store(
     policy.active_plan = Some(lines.join("\n"));
     policy.plan_incomplete = incomplete;
     Ok(())
+}
+
+async fn sync_goal_from_store(
+    store: &KernelStore,
+    session_id: &str,
+    policy: &mut TurnPolicyState,
+) -> Result<(), LoopError> {
+    policy.active_goal = crate::goal::load_session_goal(store, session_id).await?;
+    Ok(())
+}
+
+async fn consume_goal_step(
+    store: &KernelStore,
+    session_id: &str,
+    policy: &mut TurnPolicyState,
+) -> Result<Option<String>, LoopError> {
+    let Some(goal) = policy.active_goal.as_mut() else {
+        return Ok(None);
+    };
+    if !matches!(goal.status(), crate::goal::GoalStatus::Active) {
+        return Ok(None);
+    }
+    let epoch = goal.epoch();
+    match goal.consume_step(epoch) {
+        Ok(()) => {
+            crate::goal::save_session_goal(store, session_id, goal).await?;
+            Ok(None)
+        }
+        Err(crate::goal::GoalError::BudgetExhausted { limit, used }) => {
+            let epoch = goal.epoch();
+            let _ = goal.mark_failed(epoch);
+            crate::goal::save_session_goal(store, session_id, goal).await?;
+            Ok(Some(format!("goal step budget exhausted ({used}/{limit})")))
+        }
+        Err(err) => Ok(Some(format!("goal step could not be consumed: {err}"))),
+    }
 }
 
 async fn drain_steers_into_transcript(

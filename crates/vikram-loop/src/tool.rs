@@ -246,17 +246,19 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Creates a registry pre-populated with `tools.search` and `lcm.expand` as core tools.
+    /// Creates a registry pre-populated with built-in core tools.
     pub fn with_builtins() -> Self {
         let registry = Self::new();
         registry.register_builtins();
         registry
     }
 
-    /// Registers the built-in `tools.search` and `lcm.expand` core tools.
+    /// Registers the built-in core tools: `tools.search`, `lcm.expand`, `goal.set`, `goal.update`.
     pub fn register_builtins(&self) {
         self.register_core(Arc::new(ToolsSearchTool::new(Arc::downgrade(&self.state))));
         self.register_core(Arc::new(LcmExpandTool));
+        self.register_core(Arc::new(crate::goal::GoalSetTool));
+        self.register_core(Arc::new(crate::goal::GoalUpdateTool));
     }
 
     pub fn register_core(&self, tool: Arc<dyn Tool>) {

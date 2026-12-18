@@ -124,6 +124,7 @@ pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
              - Use `ask.user` for interactive user clarification when requirements or choices are ambiguous.\n\
              Planning and memory:\n\
              - For non-trivial tasks (3+ steps, multiple files, ambiguous requirements, or multiple valid approaches), call `plan.update` with checklist steps before editing and update step status as you go; skip planning for single-step or fully-specified tasks. The turn cannot end while plan items are unchecked.\n\
+             - For work with a durable, verifiable finish condition (e.g. 'tests pass'), declare it with `goal.set` before working; record `goal.update` verification passed and then status satisfied once the check actually passed. The turn cannot end while an active goal is unsatisfied, and abandoned/failed goals end the obligation.\n\
              - Use `memory.search` at task start when prior context may matter, and `memory.assert` only for facts true in every session (user preferences, stable environment facts, standing conventions). Procedures belong in `skill.create`, never in memory.\n\
              - Before `skill.create`, check `skills.list` and patch an existing skill instead of duplicating; create a skill only for a workflow worth repeating.\n\
              - Durable work that outlives the session or needs human visibility belongs in `ticket.create`/`ticket.update`; recurring or delayed work belongs in `cron.create` (check `cron.list` first).\n\

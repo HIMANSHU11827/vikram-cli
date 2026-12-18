@@ -564,6 +564,7 @@ pub enum StopGate {
     UnverifiedEdits,
     UnverifiedClaim,
     IncompletePlan,
+    GoalIncomplete,
 }
 
 impl StopGate {
@@ -573,6 +574,7 @@ impl StopGate {
             Self::UnverifiedEdits => "unverified_edits",
             Self::UnverifiedClaim => "unverified_claim",
             Self::IncompletePlan => "incomplete_plan",
+            Self::GoalIncomplete => "goal_incomplete",
         }
     }
 }
@@ -700,6 +702,25 @@ impl StopChain {
             });
         }
 
+        if let Some(goal) = &state.active_goal {
+            use crate::goal::{
+                GoalCompletionGate, GoalFinalReplyDecision, GoalStatus, GoalVerification,
+            };
+            let gates_reply = matches!(goal.status(), GoalStatus::Active)
+                || (matches!(goal.status(), GoalStatus::Satisfied)
+                    && goal.verification() != Some(GoalVerification::Passed));
+            if gates_reply
+                && let Ok(GoalFinalReplyDecision::Veto { reason }) =
+                    GoalCompletionGate::evaluate_final_reply(goal, goal.epoch())
+            {
+                state.record_veto(reason.clone());
+                return Ok(StopDecision::Veto {
+                    gate: StopGate::GoalIncomplete,
+                    reason,
+                });
+            }
+        }
+
         if self.strict_completion && looks_announced_not_done(assistant_text) {
             let reason =
                 "response announces an upcoming action instead of completing the work".to_owned();
@@ -817,6 +838,7 @@ pub struct TurnPolicyState {
     pub has_verified_pass: bool,
     pub active_plan: Option<String>,
     pub plan_incomplete: bool,
+    pub active_goal: Option<crate::goal::GoalState>,
     pub veto_count: u32,
     pub verification_config_refused: bool,
     pub veto_nudges: Vec<String>,
@@ -836,6 +858,7 @@ impl TurnPolicyState {
             has_verified_pass: false,
             active_plan: None,
             plan_incomplete: false,
+            active_goal: None,
             veto_count: 0,
             verification_config_refused: false,
             veto_nudges: Vec::new(),
@@ -912,6 +935,10 @@ impl TurnPolicyState {
             unverified_edits: self.unverified_edits.iter().cloned().collect(),
             recently_edited_files: self.recently_edited_files.clone(),
             active_plan: self.active_plan.clone(),
+            active_goal: self
+                .active_goal
+                .as_ref()
+                .map(crate::goal::format_goal_summary),
             veto_nudges: self.veto_nudges.clone(),
             stuck_guidance: self.stuck_guidance.clone(),
             extra_notes: self.extra_notes.clone(),
@@ -1329,5 +1356,64 @@ mod tests {
         assert_eq!(provenance.checker, "test-checker");
         assert_eq!(provenance.scope, vec!["/tmp/README.md"]);
         assert!(provenance.checked_at_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn active_goal_vetoes_final_reply_until_verified_satisfied() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+        let mut goal = crate::goal::GoalState::new(
+            "goal-1",
+            "cargo test passes",
+            crate::goal::GoalBudget::new(4),
+        );
+        state.active_goal = Some(goal.clone());
+
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            StopDecision::Veto {
+                gate: StopGate::GoalIncomplete,
+                ..
+            }
+        ));
+
+        let epoch = goal.epoch();
+        goal.record_verification(epoch, crate::goal::GoalVerification::Passed)
+            .unwrap();
+        let epoch = goal.epoch();
+        goal.mark_satisfied(epoch).unwrap();
+        state.active_goal = Some(goal);
+
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert_eq!(decision, StopDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn abandoned_goal_does_not_block_final_reply() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+        let mut goal = crate::goal::GoalState::new(
+            "goal-1",
+            "cargo test passes",
+            crate::goal::GoalBudget::new(4),
+        );
+        let epoch = goal.epoch();
+        goal.mark_abandoned(epoch).unwrap();
+        state.active_goal = Some(goal);
+
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert_eq!(decision, StopDecision::Allow);
     }
 }

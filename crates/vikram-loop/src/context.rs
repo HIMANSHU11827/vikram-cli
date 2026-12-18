@@ -323,6 +323,7 @@ pub struct VolatileContext {
     pub unverified_edits: Vec<PathBuf>,
     pub recently_edited_files: Vec<PathBuf>,
     pub active_plan: Option<String>,
+    pub active_goal: Option<String>,
     pub veto_nudges: Vec<String>,
     pub stuck_guidance: Vec<String>,
     pub extra_notes: Vec<String>,
@@ -471,6 +472,10 @@ impl ContextAssembler {
 
         if let Some(plan) = &volatile.active_plan {
             volatile_suffix.push(ChatMessage::user(format!("[Active Plan]\n{plan}")));
+        }
+
+        if let Some(goal) = &volatile.active_goal {
+            volatile_suffix.push(ChatMessage::user(format!("[Active Goal]\n{goal}")));
         }
 
         for nudge in &volatile.veto_nudges {
