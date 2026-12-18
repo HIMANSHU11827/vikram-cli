@@ -51,6 +51,7 @@ Status legend:
 | [32](32_SESSION_EXPORT.md) | Session export bundle | **Increment record** | As-built. |
 | [33](33_INTENT_LAYER_AND_CRITIC.md) | Task-intent layer & completion critic | **As-built** | New 2026-12-18. |
 | [34](34_SESSION_RESUME_RETRIEVAL.md) | Session-resume retrieval hook | **As-built** | New 2026-12-18. |
+| [35](35_AUTO_TRIGGER_LIFECYCLE_REDESIGN.md) | Auto-trigger capability lifecycle redesign | **Design proposal** | New 2026-12-18; not implemented yet. |
 
 ## Related A-to-Z documents outside `docs/v2/`
 
