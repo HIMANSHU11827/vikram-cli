@@ -163,6 +163,7 @@ mod tests {
             created_ms: 1,
             updated_ms: 1,
             closed_ms: None,
+            priority: 0,
         };
         store.create_ticket(&ticket(&parent, None)).unwrap();
         store.create_ticket(&ticket(&child, Some(&parent))).unwrap();

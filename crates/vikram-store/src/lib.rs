@@ -519,6 +519,7 @@ pub struct TicketRow {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub closed_ms: Option<u64>,
+    pub priority: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3906,8 +3907,8 @@ impl Store {
 
     pub fn create_ticket(&self, row: &TicketRow) -> Result<TicketRow> {
         self.lock().execute(
-            "INSERT INTO tickets (id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO tickets (id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 row.id.as_str(),
                 row.owner_key,
@@ -3926,6 +3927,7 @@ impl Store {
                 row.created_ms as i64,
                 row.updated_ms as i64,
                 row.closed_ms.map(|c| c as i64),
+                row.priority,
             ],
         )?;
         Ok(row.clone())
@@ -3934,7 +3936,7 @@ impl Store {
     pub fn get_ticket(&self, id: &TicketId) -> Result<Option<TicketRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id.as_str()])?;
@@ -3954,7 +3956,7 @@ impl Store {
     pub fn list_tickets_page(&self, limit: Option<usize>, offset: usize) -> Result<Vec<TicketRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets ORDER BY created_ms ASC LIMIT ?1 OFFSET ?2",
         )?;
         let rows = stmt
@@ -3983,7 +3985,7 @@ impl Store {
     ) -> Result<Vec<TicketRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets WHERE owner_key = ?1 ORDER BY created_ms ASC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
@@ -4013,7 +4015,7 @@ impl Store {
     ) -> Result<Vec<TicketRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets WHERE kind = ?1 ORDER BY created_ms ASC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
@@ -4043,7 +4045,7 @@ impl Store {
     ) -> Result<Vec<TicketRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets WHERE status = ?1 ORDER BY created_ms ASC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
@@ -4073,7 +4075,7 @@ impl Store {
     ) -> Result<Vec<TicketRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets WHERE parent_ticket = ?1 ORDER BY created_ms ASC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
@@ -4101,7 +4103,7 @@ impl Store {
                 .replace('_', "\\_")
         );
         let mut stmt = conn.prepare(
-            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
+            "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms, priority
              FROM tickets WHERE title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\' OR request LIKE ?1 ESCAPE '\\' ORDER BY updated_ms DESC",
         )?;
         let rows = stmt
@@ -4112,7 +4114,7 @@ impl Store {
 
     pub fn update_ticket(&self, row: &TicketRow) -> Result<()> {
         let changed = self.lock().execute(
-            "UPDATE tickets SET owner_key = ?2, owner_kind = ?3, title = ?4, description = ?5, request = ?6, kind = ?7, status = ?8, parent_ticket = ?9, hive_id = ?10, session_id = ?11, strategy = ?12, result = ?13, failure_reason = ?14, updated_ms = ?15, closed_ms = ?16 WHERE id = ?1",
+            "UPDATE tickets SET owner_key = ?2, owner_kind = ?3, title = ?4, description = ?5, request = ?6, kind = ?7, status = ?8, parent_ticket = ?9, hive_id = ?10, session_id = ?11, strategy = ?12, result = ?13, failure_reason = ?14, updated_ms = ?15, closed_ms = ?16, priority = ?17 WHERE id = ?1",
             params![
                 row.id.as_str(),
                 row.owner_key,
@@ -4130,6 +4132,7 @@ impl Store {
                 row.failure_reason,
                 row.updated_ms as i64,
                 row.closed_ms.map(|c| c as i64),
+                row.priority,
             ],
         )?;
         if changed == 0 {
@@ -5369,6 +5372,7 @@ fn parse_ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TicketRow> {
         created_ms: row.get::<_, i64>(14)? as u64,
         updated_ms: row.get::<_, i64>(15)? as u64,
         closed_ms: row.get::<_, Option<i64>>(16)?.map(|c| c as u64),
+        priority: row.get::<_, i64>(17).unwrap_or(0),
     })
 }
 
@@ -5760,7 +5764,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             failure_reason  TEXT,
             created_ms      INTEGER NOT NULL,
             updated_ms      INTEGER NOT NULL,
-            closed_ms       INTEGER
+            closed_ms       INTEGER,
+            priority        INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS tickets_owner ON tickets(owner_key);
         CREATE INDEX IF NOT EXISTS tickets_kind ON tickets(kind);
@@ -5924,6 +5929,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         "depends_on",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    // Tickets gain a priority so urgent work can be pinned/ordered. Default 0 = normal.
+    ensure_column(conn, "tickets", "priority", "INTEGER NOT NULL DEFAULT 0")?;
     // Cache accounting: rows written before these columns existed read as zero cache use.
     ensure_column(
         conn,
@@ -7463,6 +7470,7 @@ mod tests {
                     created_ms: 100 + i,
                     updated_ms: 100 + i,
                     closed_ms: None,
+            priority: 0,
                 })
                 .unwrap();
         }

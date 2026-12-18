@@ -399,6 +399,7 @@ mod tests {
             created_ms,
             updated_ms: created_ms,
             closed_ms: None,
+            priority: 0,
         }
     }
 

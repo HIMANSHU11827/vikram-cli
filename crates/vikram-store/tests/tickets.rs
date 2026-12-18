@@ -30,6 +30,7 @@ fn ticket_create_get_list() {
         created_ms: n,
         updated_ms: n,
         closed_ms: None,
+            priority: 0,
     };
     let saved = store.create_ticket(&row).unwrap();
     assert_eq!(saved.id, row.id);
@@ -64,6 +65,7 @@ fn ticket_status_lifecycle() {
             created_ms: n,
             updated_ms: n,
             closed_ms: None,
+            priority: 0,
         })
         .unwrap();
     store.set_ticket_status(&id, "in_progress", n + 1).unwrap();
@@ -104,6 +106,7 @@ fn participants_and_messages() {
             created_ms: n,
             updated_ms: n,
             closed_ms: None,
+            priority: 0,
         })
         .unwrap();
 
@@ -187,6 +190,7 @@ fn assignments_and_events() {
             created_ms: n,
             updated_ms: n,
             closed_ms: None,
+            priority: 0,
         })
         .unwrap();
 
@@ -264,6 +268,7 @@ fn delete_ticket_cascades() {
             created_ms: n,
             updated_ms: n,
             closed_ms: None,
+            priority: 0,
         })
         .unwrap();
     store
@@ -323,6 +328,7 @@ fn child_tickets() {
             created_ms: n,
             updated_ms: n,
             closed_ms: None,
+            priority: 0,
         })
         .unwrap();
     let child = TicketId::generate();
@@ -345,6 +351,7 @@ fn child_tickets() {
             created_ms: n,
             updated_ms: n,
             closed_ms: None,
+            priority: 0,
         })
         .unwrap();
     let children = store.list_child_tickets(&parent).unwrap();

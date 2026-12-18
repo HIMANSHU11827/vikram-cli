@@ -65,6 +65,7 @@ impl TicketManager {
             created_ms: now_ms,
             updated_ms: now_ms,
             closed_ms: None,
+            priority: 0,
         };
         self.store.create_ticket(&row).map_err(|e| e.to_string())
     }
