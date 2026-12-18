@@ -4305,7 +4305,7 @@ pub async fn mcp_list(rt: &VikramOsApp, json: bool) -> Result<()> {
 // provider management
 // ---------------------------------------------------------------------------
 
-pub fn provider_list() -> Result<()> {
+pub fn provider_list(json: bool) -> Result<()> {
     let home = vikram_home_dir();
     let entries = effective_providers(home.as_deref()).map_err(OsError::Config)?;
     let env = ProviderEnvConfig::from_env_with_home(home.as_deref());
@@ -4323,6 +4323,44 @@ pub fn provider_list() -> Result<()> {
                 }
             })
         });
+
+    if json {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| {
+                let is_active = active_id
+                    .as_deref()
+                    .is_some_and(|aid| aid.eq_ignore_ascii_case(&entry.id));
+                let key_state = if !entry.requires_key() {
+                    "local"
+                } else if resolve_secret_for_env(home.as_deref(), &entry.api_key_env).is_some() {
+                    "key:set"
+                } else {
+                    "key:missing"
+                };
+                let model_disp = if entry.model.is_empty() {
+                    "-"
+                } else {
+                    entry.model.as_str()
+                };
+                let origin = if entry.custom { "custom" } else { "builtin" };
+                serde_json::json!({
+                    "id": entry.id,
+                    "kind": entry.kind,
+                    "key_state": key_state,
+                    "origin": origin,
+                    "model": model_disp,
+                    "base_url": entry.base_url,
+                    "active": is_active,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
+        return Ok(());
+    }
 
     for entry in entries {
         let is_active = active_id

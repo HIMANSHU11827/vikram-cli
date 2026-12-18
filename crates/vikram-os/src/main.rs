@@ -530,7 +530,10 @@ enum McpCommand {
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
     /// List built-in presets and custom/local providers with key & active status.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Add or update a custom/local OpenAI-compatible or Anthropic provider.
     Add {
         id: String,
@@ -1145,7 +1148,7 @@ async fn async_main(cli: Cli) {
         }
         Command::Provider { cmd } => {
             let res = match cmd {
-                ProviderCommand::List => commands::provider_list(),
+                ProviderCommand::List { json } => commands::provider_list(json),
                 ProviderCommand::Add {
                     id,
                     base_url,
