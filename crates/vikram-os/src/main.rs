@@ -783,7 +783,7 @@ enum TicketsCommand {
     /// Add a comment to a ticket.
     Comment { id: String, text: String },
 
-    /// Delete a ticket (soft delete).
+    /// Delete a ticket.
     Delete { id: String },
 
     /// Export all tickets to a JSON file.
