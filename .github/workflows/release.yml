@@ -1,8 +1,8 @@
 # VIKRAM release
 #
 # The only path that publishes shipped artifacts: a `v*` tag push (or a manual
-# dispatch) builds the single `vikram` binary from crates/vikram-cli for every
-# platform docs/install.md promises, packages it, and publishes a multi-arch
+# dispatch) builds the v2 `vikram` binary from crates/vikram-os for every
+# platform docs/install.md promises (shipped name stays `vikram`), packages it, and publishes a multi-arch
 # container image to GHCR. ci.yml stays the PR gate and deliberately defers the
 # cross builds (its header, lines 8-12); they live here because a broken cross
 # build must block a release, not every pull request.
@@ -231,23 +231,22 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # --locked: Cargo.lock is committed, and a release must build exactly it.
-      # -p vikram-cli: the workspace has 16 crates; only this one produces a
-      # binary.
+      # -p vikram-os: build the v2 crate; the shipped binary name remains `vikram`.
       - name: Build (native)
         if: matrix.zig != true && matrix.android != true
         env:
           # Both arches of the SDK are present; this only moves the floor off
           # rustc's default 10.12 for x86_64.
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release --locked -p vikram-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p vikram-os --target ${{ matrix.target }}
 
       - name: Build (zigbuild)
         if: matrix.zig
-        run: cargo zigbuild --release --locked -p vikram-cli --target ${{ matrix.zig_target || matrix.target }}
+        run: cargo zigbuild --release --locked -p vikram-os --target ${{ matrix.zig_target || matrix.target }}
 
       - name: Build (android)
         if: matrix.android
-        run: cargo build --release --locked -p vikram-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p vikram-os --target ${{ matrix.target }}
 
       - name: Inspect binary
         if: runner.os != 'Windows'
@@ -255,7 +254,8 @@ jobs:
         # binary, a glibc binary, or the right Mach-O slice.
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/vikram"
+          bin="target/${{ matrix.target }}/release/vikram-os"
+          [ -f "$bin" ] || bin="target/${{ matrix.target }}/release/vikram"
           ls -l "$bin"
           file "$bin"
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ] || [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
@@ -273,14 +273,14 @@ jobs:
       # would need Rosetta — those are compile-verified only.
       - name: Smoke test
         if: matrix.smoke && runner.os != 'Windows'
-        run: "target/${{ matrix.target }}/release/vikram --version"
+        run: "target/${{ matrix.target }}/release/vikram-os --version"
 
       - name: Smoke test (windows)
         if: matrix.smoke && runner.os == 'Windows'
         shell: pwsh
         run: |
-          & "target/${{ matrix.target }}/release/vikram.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw "vikram --version exited $LASTEXITCODE" }
+          & "target/${{ matrix.target }}/release/vikram-os.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "vikram-os --version exited $LASTEXITCODE" }
 
       - name: Package (tar.gz)
         if: runner.os != 'Windows'
@@ -292,13 +292,16 @@ jobs:
           # zigbuild strips the `.2.28` glibc suffix before calling cargo, so the
           # artifact lands under the plain triple; the find is a guard against
           # that ever changing.
-          bin="target/$TARGET/release/vikram"
+          bin="target/$TARGET/release/vikram-os"
+          [ -f "$bin" ] || bin="target/$TARGET/release/vikram"
+          [ -f "$bin" ] || bin="$(find target -type f -path '*/release/vikram-os' | head -n1)"
           [ -f "$bin" ] || bin="$(find target -type f -path '*/release/vikram' | head -n1)"
-          [ -n "$bin" ] && [ -f "$bin" ] || { echo "::error::no vikram binary for $TARGET"; exit 1; }
+          [ -n "$bin" ] && [ -f "$bin" ] || { echo "::error::no vikram-os binary for $TARGET"; exit 1; }
 
           name="vikram-${TAG}-${TARGET}"
           mkdir -p "dist/$name"
-          cp "$bin" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp "$bin" "dist/$name/vikram"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           tar -C dist -czf "dist/${name}.tar.gz" "$name"
           rm -rf "dist/$name"
           ls -l "dist/${name}.tar.gz"
@@ -310,12 +313,14 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
-          $bin = "target/$env:TARGET/release/vikram.exe"
+          $bin = "target/$env:TARGET/release/vikram-os.exe"
+          if (-not (Test-Path $bin)) { $bin = "target/$env:TARGET/release/vikram.exe" }
           if (-not (Test-Path $bin)) { throw "missing $bin" }
           $name = "vikram-$env:TAG-$env:TARGET"
           $stage = Join-Path "dist" $name
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $bin, "README.md", "LICENSE-MIT", "LICENSE-APACHE" -Destination $stage
+          Copy-Item $bin -Destination (Join-Path $stage "vikram.exe")
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" -Destination $stage
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse -Force $stage
           Get-ChildItem "dist" | Format-Table Name, Length

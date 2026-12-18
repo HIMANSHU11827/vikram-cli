@@ -3,7 +3,7 @@
 #
 # What it does, in order:
 #   1. detects OS and architecture, refusing anything that is not Linux or macOS
-#   2. finds a binary: --bin PATH, --from/--from-url TARBALL_URL, ./target/release/vikram, ./vikram
+#   2. finds a binary: --bin PATH, --from/--from-url TARBALL_URL, ./target/release/vikram-os, ./vikram
 #   3. installs it to <prefix>/bin/vikram
 #   4. on Linux, as root: creates the `vikram` service user, installs the systemd units and
 #      the tmpfiles entry, then reloads systemd (it does NOT enable or start anything)
@@ -443,7 +443,7 @@ resolve_tag() {
         die "could not query $api
 
 Install a specific tag with --version vX.Y.Z, a local binary with --bin PATH,
-or build from source: cargo build --release -p vikram-cli && sh ./install.sh"
+or build from source: cargo build --release -p vikram-os && sh ./install.sh --bin target/release/vikram-os"
     }
     TAG=$(printf '%s' "$body" |
         sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
@@ -457,7 +457,7 @@ fetch_release() {
 Build from source instead:
     git clone https://github.com/$REPO.git
     cd vikram-cli
-    cargo build --release --locked -p vikram-cli
+    cargo build --release --locked -p vikram-os
     sh ./install.sh --no-service"
     resolve_tag
     asset="vikram-$TAG-$TARGET.tar.gz"
@@ -484,8 +484,8 @@ No release asset is available for $TAG/$TARGET yet. Either publish a release fro
 .github/workflows/release.yml, or build from source:
     git clone https://github.com/$REPO.git
     cd vikram-cli
-    cargo build --release --locked -p vikram-cli
-    sh ./install.sh --bin target/release/vikram --no-service"
+    cargo build --release --locked -p vikram-os
+    sh ./install.sh --bin target/release/vikram-os --no-service"
     # A published release must carry a checksum for its archive. Refuse to install
     # anything we cannot verify; legacy releases have the explicit --skip-checksum escape hatch.
     checksum_url="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS"
@@ -496,8 +496,8 @@ No release asset is available for $TAG/$TARGET yet. Either publish a release fro
 Install a newer published release, or build from source:
     git clone https://github.com/$REPO.git
     cd vikram-cli
-    cargo build --release --locked -p vikram-cli
-    sh ./install.sh --bin target/release/vikram --no-service"
+    cargo build --release --locked -p vikram-os
+    sh ./install.sh --bin target/release/vikram-os --no-service"
         fi
         expected=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$TMP/SHA256SUMS" | head -n1)
         [ -n "$expected" ] || die "SHA256SUMS for $TAG has no entry for $asset; refusing to install an unverified release
@@ -505,8 +505,8 @@ Install a newer published release, or build from source:
 Install a newer published release, or build from source:
     git clone https://github.com/$REPO.git
     cd vikram-cli
-    cargo build --release --locked -p vikram-cli
-    sh ./install.sh --bin target/release/vikram --no-service"
+    cargo build --release --locked -p vikram-os
+    sh ./install.sh --bin target/release/vikram-os --no-service"
         actual=$(compute_sha256 "$TMP/vikram.tar.gz")
         [ "$actual" = "$expected" ] ||
             die "checksum mismatch for $asset (expected $expected, got $actual)"

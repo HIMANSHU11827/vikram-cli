@@ -10,9 +10,9 @@ COPY crates ./crates
 # `vendor/wavo` is a path dependency of vikram-voice and lives outside `crates/`;
 # without it the build fails before compiling a single line.
 COPY vendor ./vendor
-# Build the release binary (vikram-cli produces the `vikram` binary).
-RUN cargo build --release --locked -p vikram-cli \
-    && strip target/release/vikram
+# Build the v2 release binary (package vikram-os; keep shipped binary name `vikram`).
+RUN cargo build --release --locked -p vikram-os \
+    && strip target/release/vikram-os
 
 # ---------- runtime ----------
 FROM debian:bookworm-slim AS runtime
@@ -26,7 +26,7 @@ RUN apt-get update \
 ENV VIKRAM_HOME=/data/vikram
 RUN mkdir -p /data/vikram && chown -R vikram:vikram /data
 
-COPY --from=builder /src/target/release/vikram /usr/local/bin/vikram
+COPY --from=builder /src/target/release/vikram-os /usr/local/bin/vikram
 USER vikram
 WORKDIR /workspace
 
