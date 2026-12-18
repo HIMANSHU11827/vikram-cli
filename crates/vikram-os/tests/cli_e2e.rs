@@ -1478,7 +1478,7 @@ async fn kernel_only_app_runs_crud_commands_without_credentials() {
     );
 
     // Session/usage info commands work on an empty store.
-    vikram_os::commands::sessions_list(&app, 10)
+    vikram_os::commands::sessions_list(&app, 10, false)
         .await
         .expect("sessions list");
     vikram_os::commands::usage(&app, 10).await.expect("usage");

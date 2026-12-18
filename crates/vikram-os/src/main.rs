@@ -373,6 +373,9 @@ enum SessionsCommand {
         /// Maximum number of sessions to show.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+
+        #[arg(long)]
+        json: bool,
     },
     /// Show a session summary, state, and recent events.
     Show {
@@ -1514,8 +1517,8 @@ async fn async_main(cli: Cli) {
                         } => commands::mcp_call(&app, &server, &tool, &input).await,
                     },
                     Command::Sessions { cmd } => match cmd {
-                        SessionsCommand::List { limit } => {
-                            commands::sessions_list(&app, limit).await
+                        SessionsCommand::List { limit, json } => {
+                            commands::sessions_list(&app, limit, json).await
                         }
                         SessionsCommand::Show { id } => commands::sessions_show(&app, &id).await,
                         SessionsCommand::Report { id } => {
@@ -1758,8 +1761,11 @@ mod tests {
         let list = Cli::try_parse_from(["vikram-os", "sessions", "list"]).expect("list parse");
         match list.command {
             Some(Command::Sessions {
-                cmd: SessionsCommand::List { limit },
-            }) => assert_eq!(limit, 20),
+                cmd: SessionsCommand::List { limit, json },
+            }) => {
+                assert_eq!(limit, 20);
+                assert!(!json);
+            }
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -1767,8 +1773,11 @@ mod tests {
             .expect("list --limit parse");
         match list_limit.command {
             Some(Command::Sessions {
-                cmd: SessionsCommand::List { limit },
-            }) => assert_eq!(limit, 5),
+                cmd: SessionsCommand::List { limit, json },
+            }) => {
+                assert_eq!(limit, 5);
+                assert!(!json);
+            }
             other => panic!("unexpected command: {other:?}"),
         }
 

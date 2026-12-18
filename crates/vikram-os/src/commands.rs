@@ -4936,10 +4936,28 @@ pub async fn approvals_clear(data_dir: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Lists recent persisted sessions.
-pub async fn sessions_list(runtime: &VikramOsApp, limit: usize) -> Result<()> {
+pub async fn sessions_list(runtime: &VikramOsApp, limit: usize, json: bool) -> Result<()> {
     let sessions = runtime.store.list_sessions(limit.max(1)).await?;
     if sessions.is_empty() {
         println!("no sessions found");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = sessions
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "session_id": s.session_id,
+                    "last_ts_ms": s.last_ts_ms,
+                    "event_count": s.event_count,
+                    "preview": s.preview,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         return Ok(());
     }
     for s in sessions {
