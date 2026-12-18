@@ -2986,12 +2986,34 @@ pub async fn bot_chat(rt: &VikramOsApp, from: &str, to: &str, message: &str) -> 
     Ok(())
 }
 
-pub async fn bot_chats(rt: &VikramOsApp) -> Result<()> {
+pub async fn bot_chats(
+    rt: &VikramOsApp,
+    from_filter: Option<&str>,
+    to_filter: Option<&str>,
+) -> Result<()> {
     let mut tuples = rt
         .store
         .query_tuples("bot-chat", Some("message"), 0)
         .await
         .map_err(|e| OsError::Config(e.to_string()))?;
+    if let Some(f) = from_filter {
+        tuples.retain(|t| {
+            t.payload
+                .get("from")
+                .and_then(|v| v.as_str())
+                .map(|v| v == f)
+                .unwrap_or(false)
+        });
+    }
+    if let Some(t) = to_filter {
+        tuples.retain(|tup| {
+            tup.payload
+                .get("to")
+                .and_then(|v| v.as_str())
+                .map(|v| v == t)
+                .unwrap_or(false)
+        });
+    }
     if tuples.is_empty() {
         println!("no bot chats recorded.");
         return Ok(());
