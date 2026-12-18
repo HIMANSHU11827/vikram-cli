@@ -597,6 +597,9 @@ enum BotCommand {
         to: String,
         message: String,
     },
+
+    /// List recorded direct bot-to-bot messages.
+    Chats,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1334,6 +1337,7 @@ async fn async_main(cli: Cli) {
                         BotCommand::Chat { from, to, message } => {
                             commands::bot_chat(&app, &from, &to, &message).await
                         }
+                        BotCommand::Chats => commands::bot_chats(&app).await,
                         BotCommand::Run { .. } => unreachable!(),
                     },
                     Command::Hive { cmd } => match cmd {

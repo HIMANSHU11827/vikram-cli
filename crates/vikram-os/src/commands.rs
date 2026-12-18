@@ -2986,6 +2986,26 @@ pub async fn bot_chat(rt: &VikramOsApp, from: &str, to: &str, message: &str) -> 
     Ok(())
 }
 
+pub async fn bot_chats(rt: &VikramOsApp) -> Result<()> {
+    let mut tuples = rt
+        .store
+        .query_tuples("bot-chat", Some("message"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    if tuples.is_empty() {
+        println!("no bot chats recorded.");
+        return Ok(());
+    }
+    tuples.sort_by_key(|t| t.created_ms);
+    for t in tuples {
+        let from = t.payload.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+        let to = t.payload.get("to").and_then(|v| v.as_str()).unwrap_or("?");
+        let message = t.payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        println!("{from} -> {to}: {message}");
+    }
+    Ok(())
+}
+
 pub async fn tickets_export(rt: &VikramOsApp, path: &str) -> Result<()> {
     let tuples = rt
         .store
