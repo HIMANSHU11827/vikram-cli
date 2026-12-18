@@ -95,9 +95,9 @@ These are not "missing". They exist in Vikram but must change shape to be crash-
    cuts (`packages/agent-modules/context-manager/src/provider-budget.ts:6-48`); V2 uses a static
    threshold and a default excerpt summary (`crates/vikram-loop/src/turn.rs:192-204`,
    `context.rs:105-120`). Keep LCM, add window-aware budgeting.
-6. **Split-brain runtime wiring.** `VikramOsApp` vs the lean `AppRuntime`
-   (`crates/vikram-os/src/app.rs:98-104`, `crates/vikram-os/src/commands.rs:52`) is still the open
-   Phase-2 item: one app, one provider path, one session store.
+6. **Split-brain runtime wiring (resolved 2026-12-18).** `AppRuntime`/`RuntimeOptions` are
+   retired; every `vikram-os` command runs on `VikramOsApp`, with CRUD/doctor opening
+   kernel-only without provider credentials.
 
 ---
 

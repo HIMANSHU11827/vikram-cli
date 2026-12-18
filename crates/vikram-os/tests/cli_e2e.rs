@@ -5,58 +5,16 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use vikram_kernel::{
-    CapabilityLease, Event, EventBus, EventMsg, KernelStore, SharedBeliefStore, TokenUsage,
-    TurnOutcome, now_ms,
-};
+use vikram_kernel::{Event, EventMsg, KernelStore, TokenUsage, TurnOutcome, now_ms};
 use vikram_loop::{
     ChatMessage, ProviderEvent, ScriptedProvider, ScriptedResponse, StopReason, ToolCall,
     ToolRegistry,
 };
 use vikram_os::render::EventRenderer;
-use vikram_os::runtime::{AppRuntime, RuntimeOptions, stable_prefix_for};
+use vikram_os::runtime::stable_prefix_for;
 use vikram_sandbox::SandboxProfile;
-use vikram_tools::register_core_tools;
 
 const BIN: &str = env!("CARGO_BIN_EXE_vikram-os");
-
-async fn build_runtime(
-    workspace: PathBuf,
-    provider: Option<Arc<dyn vikram_loop::Provider>>,
-) -> AppRuntime {
-    let store = KernelStore::open_in_memory()
-        .await
-        .expect("in-memory store");
-    let bus = EventBus::new(store.clone());
-    let belief = SharedBeliefStore::new();
-    let registry = Arc::new(ToolRegistry::with_builtins());
-    register_core_tools(&registry, false, SandboxProfile::Off);
-
-    let issued = now_ms();
-    let lease = CapabilityLease::new_root(
-        issued,
-        issued + 600_000,
-        None,
-        vec![workspace.clone()],
-        false,
-        4,
-    );
-
-    AppRuntime {
-        workspace_root: workspace,
-        data_dir: PathBuf::from("/tmp"),
-        store,
-        bus,
-        belief,
-        registry,
-        provider,
-        lease,
-        sandbox: SandboxProfile::Off,
-        allow_code_mode: false,
-        permissions: Default::default(),
-        reasoning: Default::default(),
-    }
-}
 
 #[test]
 fn renderer_signals_turn_finished_so_run_loop_can_exit() {
@@ -88,18 +46,18 @@ fn renderer_signals_turn_finished_so_run_loop_can_exit() {
 #[tokio::test]
 async fn runtime_exposes_core_tools_and_scoped_lease() {
     let dir = tempfile::TempDir::new().unwrap();
-    let empty_home = dir.path().join("empty-vikram-home");
-    std::fs::create_dir_all(&empty_home).unwrap();
-    let mut opts = RuntimeOptions::new(dir.path(), dir.path().join(".vikram"));
-    opts.vikram_home = Some(empty_home);
-    let rt = AppRuntime::open(opts)
-        .await
-        .expect("runtime opens without provider credentials");
+    let app = vikram_os::VikramOsApp::open_kernel_only(
+        dir.path(),
+        dir.path().join(".vikram"),
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens without provider credentials");
 
-    assert!(rt.provider.is_none());
-    assert!(rt.require_provider().is_err());
+    assert!(app.provider.is_none());
+    assert!(app.require_provider().is_err());
 
-    let tools: Vec<String> = rt
+    let tools: Vec<String> = app
         .registry
         .core_tool_specs()
         .into_iter()
@@ -121,16 +79,20 @@ async fn runtime_exposes_core_tools_and_scoped_lease() {
         );
     }
 
-    assert!(rt.lease.allows_write(&rt.workspace_root.join("src/lib.rs")));
-    assert!(!rt.lease.allows_write(&PathBuf::from("/etc/passwd")));
+    assert!(
+        app.root_lease
+            .allows_write(&app.workspace_root.join("src/lib.rs"))
+    );
+    assert!(!app.root_lease.allows_write(&PathBuf::from("/etc/passwd")));
 
-    // The L0 prefix must be stable across constructions.
-    let first = stable_prefix_for(&rt.workspace_root);
-    let second = rt.stable_prefix();
+    // The L0 prefix must be stable across calls.
+    let first = stable_prefix_for(&app.workspace_root);
+    let second = stable_prefix_for(&app.workspace_root);
     assert_eq!(
         serde_json::to_string(&first).unwrap(),
         serde_json::to_string(&second).unwrap()
     );
+    app.shutdown().await;
 }
 
 #[tokio::test]
@@ -170,16 +132,25 @@ async fn run_prompt_executes_streamed_tool_then_completes() {
         ]),
     ]);
 
-    let rt = build_runtime(dir.path().to_path_buf(), Some(Arc::new(provider))).await;
+    let provider: Arc<dyn vikram_loop::Provider> = Arc::new(provider);
+    let app = vikram_os::VikramOsApp::open(
+        dir.path(),
+        dir.path().join(".vikram"),
+        provider,
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens");
 
     // Guards the hang: without a working TurnFinished signal this would block for 30 minutes.
     tokio::time::timeout(
         Duration::from_secs(20),
-        vikram_os::commands::run_prompt(&rt, "what is in main.rs?", 8, false),
+        vikram_os::commands::run_app_prompt(&app, "what is in main.rs?", 8, false),
     )
     .await
-    .expect("run_prompt must return once the turn finishes")
-    .expect("run_prompt succeeds");
+    .expect("run_app_prompt must return once the turn finishes")
+    .expect("run_app_prompt succeeds");
+    app.shutdown().await;
 }
 
 #[tokio::test]
@@ -192,13 +163,21 @@ async fn run_stream_json_emits_ordered_jsonl_with_terminal_event() {
             usage: TokenUsage::default(),
         },
     ])]);
-    let rt = build_runtime(dir.path().to_path_buf(), Some(Arc::new(provider))).await;
+    let provider: Arc<dyn vikram_loop::Provider> = Arc::new(provider);
+    let app = vikram_os::VikramOsApp::open(
+        dir.path(),
+        dir.path().join(".vikram"),
+        provider,
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens");
     let mut output = Vec::new();
 
     tokio::time::timeout(
         Duration::from_secs(20),
-        vikram_os::commands::run_prompt_with_format(
-            &rt,
+        vikram_os::commands::run_app_prompt_with_format(
+            &app,
             "say hello",
             8,
             false,
@@ -209,6 +188,7 @@ async fn run_stream_json_emits_ordered_jsonl_with_terminal_event() {
     .await
     .expect("stream-json run must finish")
     .expect("stream-json run succeeds");
+    app.shutdown().await;
 
     let stdout = String::from_utf8(output).expect("stream-json output is utf-8");
     let lines: Vec<serde_json::Value> = stdout
@@ -1040,11 +1020,15 @@ async fn doctor_registers_75_core_tools_including_computer_focus_and_browser_str
     std::fs::create_dir_all(&empty_home).unwrap();
 
     // Runtime check: code_mode = false registers 75 core tools including the new ones.
-    let mut opts = RuntimeOptions::new(dir.path(), dir.path().join(".vikram-rt"));
-    opts.vikram_home = Some(empty_home.clone());
-    let rt = AppRuntime::open(opts).await.expect("open runtime");
-    assert!(!rt.allow_code_mode);
-    let tool_names: Vec<String> = rt
+    let app = vikram_os::VikramOsApp::open_kernel_only(
+        dir.path(),
+        dir.path().join(".vikram-rt"),
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("open app");
+    assert!(!app.allow_code_mode);
+    let tool_names: Vec<String> = app
         .registry
         .core_tool_specs()
         .into_iter()
@@ -1053,6 +1037,7 @@ async fn doctor_registers_75_core_tools_including_computer_focus_and_browser_str
     assert_eq!(tool_names.len(), 75, "tools: {tool_names:?}");
     assert!(tool_names.iter().any(|n| n == "computer.focus"));
     assert!(tool_names.iter().any(|n| n == "browser.stream"));
+    app.shutdown().await;
 
     // CLI `doctor` check with dummy provider credentials.
     let output = Command::new(BIN)
@@ -1074,4 +1059,68 @@ async fn doctor_registers_75_core_tools_including_computer_focus_and_browser_str
     assert!(stdout.contains("core tools    : 75 ["), "{stdout}");
     assert!(stdout.contains("computer.focus"), "{stdout}");
     assert!(stdout.contains("browser.stream"), "{stdout}");
+}
+
+#[tokio::test]
+async fn kernel_only_app_runs_crud_commands_without_credentials() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = vikram_os::VikramOsApp::open_kernel_only(
+        dir.path(),
+        dir.path().join(".vikram"),
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("kernel-only app opens without provider credentials");
+    assert!(app.provider.is_none());
+    assert!(app.require_provider().is_err());
+
+    // Doctor must succeed without any provider secret.
+    vikram_os::commands::doctor(&app).await.expect("doctor");
+
+    // Bot CRUD.
+    vikram_os::commands::bot_create(
+        &app,
+        "triage",
+        "reviewer",
+        "You review pull requests.",
+        None,
+        None,
+    )
+    .await
+    .expect("bot create");
+    vikram_os::commands::bot_list(&app).await.expect("bot list");
+    vikram_os::commands::bot_delete(&app, "triage")
+        .await
+        .expect("bot delete");
+
+    // Cron CRUD: create a harmless daily 03:00 schedule, then remove it by id.
+    vikram_os::commands::cron_add(&app, "nightly", "0 3 * * *", "summary", None)
+        .await
+        .expect("cron add");
+    vikram_os::commands::cron_list(&app)
+        .await
+        .expect("cron list");
+    let jobs = vikram_os::cron::CronRegistry::new(app.store.clone())
+        .list()
+        .await
+        .expect("list cron jobs");
+    assert_eq!(jobs.len(), 1);
+    vikram_os::commands::cron_remove(&app, &jobs[0].id)
+        .await
+        .expect("cron remove");
+    assert!(
+        vikram_os::cron::CronRegistry::new(app.store.clone())
+            .list()
+            .await
+            .expect("list cron jobs")
+            .is_empty()
+    );
+
+    // Session/usage info commands work on an empty store.
+    vikram_os::commands::sessions_list(&app, 10)
+        .await
+        .expect("sessions list");
+    vikram_os::commands::usage(&app, 10).await.expect("usage");
+
+    app.shutdown().await;
 }

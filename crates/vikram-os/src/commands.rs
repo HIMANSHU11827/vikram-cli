@@ -53,7 +53,7 @@ use crate::cron::{CronRegistry, dispatch_job};
 use crate::extensions::{discover_skills, load_verified_plugins};
 use crate::mcp_client::load_mcp_configs;
 use crate::render::{EventPump, EventRenderer};
-use crate::runtime::{AppRuntime, OsError, Result};
+use crate::runtime::{OsError, Result};
 use crate::settings;
 use crate::stream_json::{StreamJsonEmitter, TerminalStatus};
 use crate::verify::CargoCheckRunner;
@@ -116,22 +116,22 @@ pub fn apply_doctor_fixes(data_dir: &Path, home_dir: Option<&Path>) -> Result<Ve
 }
 
 /// Prints a health report for the workspace, SQLite WAL, provider config, sandbox, and tools.
-pub async fn doctor(rt: &AppRuntime) -> Result<()> {
-    doctor_with_fixes(rt, &[]).await
+pub async fn doctor(app: &VikramOsApp) -> Result<()> {
+    doctor_with_fixes(app, &[]).await
 }
 
 /// Runs `doctor` and optionally applies `--fix` repairs first.
-pub async fn doctor_with_options(rt: &AppRuntime, fix: bool) -> Result<()> {
+pub async fn doctor_with_options(app: &VikramOsApp, fix: bool) -> Result<()> {
     let fixes = if fix {
-        apply_doctor_fixes(&rt.data_dir, vikram_home_dir().as_deref())?
+        apply_doctor_fixes(&app.data_dir, vikram_home_dir().as_deref())?
     } else {
         Vec::new()
     };
-    doctor_with_fixes(rt, &fixes).await
+    doctor_with_fixes(app, &fixes).await
 }
 
 /// Prints the `doctor` report including any pre-applied fix actions.
-pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<()> {
+pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Result<()> {
     println!("vikram-os doctor");
     println!("────────────────────────────────────────────────────────────");
 
@@ -140,8 +140,8 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
     }
 
     // Workspace
-    let is_git = which("git").is_some() && rt.workspace_root.join(".git").exists();
-    println!("workspace     : {}", rt.workspace_root.display());
+    let is_git = which("git").is_some() && app.workspace_root.join(".git").exists();
+    println!("workspace     : {}", app.workspace_root.display());
     println!(
         "git repo      : {}",
         if is_git {
@@ -150,10 +150,10 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
             "no (hive/worktree features unavailable)"
         }
     );
-    println!("data dir      : {}", rt.data_dir.display());
+    println!("data dir      : {}", app.data_dir.display());
 
     // SQLite WAL round-trip
-    let seq = rt
+    let seq = app
         .store
         .append_event(
             "doctor",
@@ -162,7 +162,7 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
             &EventMsg::BeliefUpdated { version: 1 },
         )
         .await?;
-    let events = rt.store.list_events("doctor", 0).await?;
+    let events = app.store.list_events("doctor", 0).await?;
     println!(
         "sqlite wal    : ok ({} event(s) readable, last seq {seq})",
         events.len()
@@ -194,23 +194,24 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
     }
 
     // Sandbox
-    let paths = SandboxPaths::from_env(&rt.workspace_root);
-    let rules = SandboxRules::for_profile(rt.sandbox, &paths);
-    let allow_net = rt.sandbox.wants_network() || matches!(rt.sandbox, SandboxProfile::Off);
-    let detected = Sandbox::detect_with_profile(rt.sandbox, allow_net, Vec::new());
+    let paths = SandboxPaths::from_env(&app.workspace_root);
+    let rules = SandboxRules::for_profile(app.sandbox_profile, &paths);
+    let allow_net =
+        app.sandbox_profile.wants_network() || matches!(app.sandbox_profile, SandboxProfile::Off);
+    let detected = Sandbox::detect_with_profile(app.sandbox_profile, allow_net, Vec::new());
     let bwrap = which("bwrap").is_some();
     println!(
         "sandbox       : profile={} mechanism={:?} enforced={} noop={} bwrap={} code_mode={}",
-        rt.sandbox.as_str(),
+        app.sandbox_profile.as_str(),
         detected.mechanism(),
         detected.is_enforced(),
         rules.is_noop(),
         if bwrap { "available" } else { "missing" },
-        rt.allow_code_mode
+        app.allow_code_mode
     );
 
     // Tools
-    let tools: Vec<String> = rt
+    let tools: Vec<String> = app
         .registry
         .core_tool_specs()
         .into_iter()
@@ -220,12 +221,12 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
 
     // Skills, Wasm plugins, Cron, External MCP
     let home_dir = vikram_home_dir();
-    let skills = discover_skills(&rt.workspace_root, home_dir.as_deref());
+    let skills = discover_skills(&app.workspace_root, home_dir.as_deref());
     let plugin_host = WasmPluginHost::new();
     let plugin_report =
-        load_verified_plugins(&plugin_host, &rt.workspace_root, home_dir.as_deref());
-    let cron_jobs = CronRegistry::new(rt.store.clone()).list().await?;
-    let mcp_configs = load_mcp_configs(&rt.workspace_root, home_dir.as_deref());
+        load_verified_plugins(&plugin_host, &app.workspace_root, home_dir.as_deref());
+    let cron_jobs = CronRegistry::new(app.store.clone()).list().await?;
+    let mcp_configs = load_mcp_configs(&app.workspace_root, home_dir.as_deref());
     println!(
         "extensions    : {} skill(s), {} verified plugin(s) ({} warning(s)), {} cron job(s), {} mcp server(s)",
         skills.len(),
@@ -236,7 +237,7 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
     );
 
     // Memory / MemFS
-    let fabric = MemoryFabric::open(rt.memory_dir()).await?;
+    let fabric = MemoryFabric::open(app.memory_dir()).await?;
     let memfs_files = fabric.memfs.list_files().await?;
     let memfs_head = fabric
         .memfs
@@ -250,7 +251,7 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
         "memfs         : ok ({} file(s), head {}, dir {})",
         memfs_files.len(),
         short(&memfs_head),
-        rt.memory_dir().display()
+        app.memory_dir().display()
     );
     fabric.shutdown().await?;
 
@@ -1252,6 +1253,15 @@ pub async fn run_app_prompt_with_options(
     app: &VikramOsApp,
     opts: RunOptions<'_>,
 ) -> Result<RunResult> {
+    let mut stdout = std::io::stdout();
+    run_app_prompt_into(app, opts, &mut stdout).await
+}
+
+async fn run_app_prompt_into(
+    app: &VikramOsApp,
+    opts: RunOptions<'_>,
+    writer: &mut dyn std::io::Write,
+) -> Result<RunResult> {
     let mut policy = TurnPolicyConfig {
         max_steps: opts.max_steps,
         permissions: app.permission_posture(),
@@ -1270,7 +1280,7 @@ pub async fn run_app_prompt_with_options(
         ..RunReport::default()
     };
     let mut emitter = match opts.output_format {
-        RunOutputFormat::StreamJson => Some(StreamJsonEmitter::new(std::io::stdout())),
+        RunOutputFormat::StreamJson => Some(StreamJsonEmitter::new(writer)),
         RunOutputFormat::Text | RunOutputFormat::Json => None,
     };
     let mut timed_out = false;
@@ -1349,134 +1359,35 @@ pub async fn run_app_prompt_with_options(
     Ok(RunResult { report, timed_out })
 }
 
-/// Executes one autonomous turn and streams its events until the turn terminates.
-pub async fn run_prompt(
-    rt: &AppRuntime,
-    prompt: &str,
-    max_steps: u32,
-    with_verify: bool,
-) -> Result<()> {
-    let mut sink = std::io::sink();
-    run_prompt_with_format(
-        rt,
-        prompt,
-        max_steps,
-        with_verify,
-        RunOutputFormat::Text,
-        &mut sink,
-    )
-    .await
-    .map(|_| ())
-}
-
 /// Executes one autonomous turn in the requested output format.
 ///
 /// `stream-json` writes one typed JSONL line per kernel event to `writer` and
 /// terminates the stream with a `run.completed` event; `text` keeps the
 /// historical stdout rendering and `json` only collects the assistant text
 /// into the report.
-pub async fn run_prompt_with_format(
-    rt: &AppRuntime,
+pub async fn run_app_prompt_with_format(
+    app: &VikramOsApp,
     prompt: &str,
     max_steps: u32,
     with_verify: bool,
     output_format: RunOutputFormat,
     writer: &mut dyn std::io::Write,
 ) -> Result<RunResult> {
-    let mut policy = TurnPolicyConfig {
-        max_steps,
-        permissions: rt.permissions,
-        reasoning: rt.reasoning,
-        ..TurnPolicyConfig::default()
-    };
-    let telemetry = RunTelemetryCollector::new(&policy);
-    policy.hooks.push(Arc::new(telemetry.clone()));
-    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
-        std::sync::Arc::new(CargoCheckRunner::new(rt.sandbox)) as std::sync::Arc<dyn VerifyRunner>
-    });
-    let coord = rt.coordinator(policy, verify)?;
-
-    let session_id = new_session_id("run");
-    let mut rx = rt.bus.subscribe();
-    let renderer = EventRenderer::new(false);
-    let mut report = RunReport {
-        session_id: session_id.clone(),
-        ..RunReport::default()
-    };
-    let mut emitter = match output_format {
-        RunOutputFormat::StreamJson => Some(StreamJsonEmitter::new(writer)),
-        RunOutputFormat::Text | RunOutputFormat::Json => None,
-    };
-    let mut timed_out = false;
-
-    coord
-        .submit(submission(
-            &session_id,
-            0,
-            Op::UserPrompt {
-                text: prompt.to_owned(),
-                delivery: DeliveryMode::Queue,
-            },
-        ))
-        .await?;
-
-    let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
-    loop {
-        let received = tokio::time::timeout_at(deadline, rx.recv()).await;
-        match received {
-            Err(_) => {
-                eprintln!("error: run timed out after {}s", RUN_TIMEOUT.as_secs());
-                timed_out = true;
-                coord
-                    .submit(submission(&session_id, 0, Op::Interrupt))
-                    .await?;
-                break;
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(missed))) => {
-                eprintln!("warning: event stream lagged, dropped {missed} event(s)");
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-            Ok(Ok(event)) => {
-                if event.session_id != session_id {
-                    continue;
-                }
-                if let Some(emitter) = emitter.as_mut() {
-                    emitter.emit_event(&event)?;
-                }
-                match &event.msg {
-                    EventMsg::TextDelta { text } => {
-                        report.text.push_str(text);
-                        if output_format == RunOutputFormat::Text {
-                            renderer.render(&event);
-                        }
-                    }
-                    EventMsg::TurnFinished { outcome, usage } => {
-                        report.outcome = Some(outcome.clone());
-                        report.usage = *usage;
-                        if output_format == RunOutputFormat::Text {
-                            renderer.render(&event);
-                        }
-                        break;
-                    }
-                    EventMsg::StopVetoed { reason, .. } => telemetry.record_veto(reason),
-                    _ => {
-                        renderer.render(&event);
-                    }
-                }
-            }
-        }
-    }
-
-    coord.await_idle(&session_id).await;
-    coord.shutdown().await;
-    report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
-
-    if let Some(mut emitter) = emitter {
-        let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
-        emitter.emit_terminal(&report, status, now_ms())?;
-    }
-
-    Ok(RunResult { report, timed_out })
+    let verify: Option<Arc<dyn VerifyRunner>> = with_verify
+        .then(|| Arc::new(CargoCheckRunner::new(app.sandbox_profile)) as Arc<dyn VerifyRunner>);
+    run_app_prompt_into(
+        app,
+        RunOptions {
+            prompt,
+            images: &[],
+            max_steps,
+            session_id: new_session_id("run"),
+            output_format,
+            verify_runner: verify,
+        },
+        writer,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2050,7 +1961,7 @@ fn print_subagent_result(result: &vikram_hive::SubagentResult) {
 // bots
 // ---------------------------------------------------------------------------
 
-pub async fn bot_list(rt: &AppRuntime) -> Result<()> {
+pub async fn bot_list(rt: &VikramOsApp) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {
         println!("no bots defined. create one with: vikram-os bot create <name> ...");
@@ -2072,7 +1983,7 @@ pub async fn bot_list(rt: &AppRuntime) -> Result<()> {
 }
 
 pub async fn bot_create(
-    rt: &AppRuntime,
+    rt: &VikramOsApp,
     name: &str,
     role: &str,
     soul: &str,
@@ -2108,7 +2019,7 @@ pub async fn bot_create(
     Ok(())
 }
 
-pub async fn bot_delete(rt: &AppRuntime, name: &str) -> Result<()> {
+pub async fn bot_delete(rt: &VikramOsApp, name: &str) -> Result<()> {
     let removed = BotRegistry::new(rt.store.clone()).delete_bot(name).await?;
     println!(
         "{}",
@@ -2156,7 +2067,7 @@ pub async fn bot_run(
 // hives
 // ---------------------------------------------------------------------------
 
-pub async fn hive_list(rt: &AppRuntime) -> Result<()> {
+pub async fn hive_list(rt: &VikramOsApp) -> Result<()> {
     let hives = HiveRegistry::new(rt.store.clone()).list_hives().await?;
     if hives.is_empty() {
         println!("no hives defined. create one with: vikram-os hive create <name> --member ...");
@@ -2180,7 +2091,7 @@ pub async fn hive_list(rt: &AppRuntime) -> Result<()> {
 
 /// `member` strings use `bot:<bot_name>:<role>` or `subagent:<name>:<role>`.
 pub async fn hive_create(
-    rt: &AppRuntime,
+    rt: &VikramOsApp,
     name: &str,
     description: &str,
     members: &[String],
@@ -2241,7 +2152,7 @@ pub async fn hive_create(
     Ok(())
 }
 
-pub async fn hive_show(rt: &AppRuntime, name: &str) -> Result<()> {
+pub async fn hive_show(rt: &VikramOsApp, name: &str) -> Result<()> {
     let hive = find_hive(&rt.store, name).await?;
     println!("hive {} ({})", hive.name, hive.description);
     for member in &hive.members {
@@ -2719,7 +2630,7 @@ pub async fn presence(
 // ---------------------------------------------------------------------------
 
 pub async fn cron_add(
-    rt: &AppRuntime,
+    rt: &VikramOsApp,
     name: &str,
     schedule: &str,
     prompt: &str,
@@ -2734,7 +2645,7 @@ pub async fn cron_add(
     Ok(())
 }
 
-pub async fn cron_list(rt: &AppRuntime) -> Result<()> {
+pub async fn cron_list(rt: &VikramOsApp) -> Result<()> {
     let reg = CronRegistry::new(rt.store.clone());
     let jobs = reg.list().await?;
     if jobs.is_empty() {
@@ -2757,7 +2668,7 @@ pub async fn cron_list(rt: &AppRuntime) -> Result<()> {
     Ok(())
 }
 
-pub async fn cron_remove(rt: &AppRuntime, id: &str) -> Result<()> {
+pub async fn cron_remove(rt: &VikramOsApp, id: &str) -> Result<()> {
     let reg = CronRegistry::new(rt.store.clone());
     if reg.delete(id).await? {
         println!("removed cron job `{id}`");
@@ -2767,7 +2678,7 @@ pub async fn cron_remove(rt: &AppRuntime, id: &str) -> Result<()> {
     }
 }
 
-pub async fn cron_set_enabled(rt: &AppRuntime, id: &str, enabled: bool) -> Result<()> {
+pub async fn cron_set_enabled(rt: &VikramOsApp, id: &str, enabled: bool) -> Result<()> {
     let reg = CronRegistry::new(rt.store.clone());
     match reg.set_enabled(id, enabled).await? {
         Some(job) => {
@@ -2878,7 +2789,7 @@ pub async fn skills_show(app: &VikramOsApp, name: &str) -> Result<()> {
 }
 
 pub fn skills_create(
-    rt: &AppRuntime,
+    rt: &VikramOsApp,
     name: &str,
     description: &str,
     globs: Option<&str>,
@@ -2929,7 +2840,7 @@ pub fn skills_create(
     Ok(())
 }
 
-pub fn plugins_list(rt: &AppRuntime) -> Result<()> {
+pub fn plugins_list(rt: &VikramOsApp) -> Result<()> {
     let host = WasmPluginHost::new();
     let report = load_verified_plugins(&host, &rt.workspace_root, vikram_home_dir().as_deref());
     let manifests = host.catalog().manifests();
@@ -2976,7 +2887,7 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn plugins_init(rt: &AppRuntime, name: &str, hooks: &str, global: bool) -> Result<()> {
+pub fn plugins_init(rt: &VikramOsApp, name: &str, hooks: &str, global: bool) -> Result<()> {
     let safe_name = validate_safe_extension_name(name, "plugin")?;
     let mut parsed_hooks = Vec::new();
     for part in hooks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -3056,7 +2967,7 @@ pub fn plugins_init(rt: &AppRuntime, name: &str, hooks: &str, global: bool) -> R
     Ok(())
 }
 
-pub fn plugins_verify(rt: &AppRuntime, name: &str) -> Result<()> {
+pub fn plugins_verify(rt: &VikramOsApp, name: &str) -> Result<()> {
     let target = name.trim();
     let host = WasmPluginHost::new();
     let report = load_verified_plugins(&host, &rt.workspace_root, vikram_home_dir().as_deref());
@@ -3097,7 +3008,7 @@ pub fn plugins_verify(rt: &AppRuntime, name: &str) -> Result<()> {
     )))
 }
 
-fn resolve_mcp_json_path(rt: &AppRuntime, global: bool) -> Result<PathBuf> {
+fn resolve_mcp_json_path(rt: &VikramOsApp, global: bool) -> Result<PathBuf> {
     if global {
         let home = vikram_home_dir()
             .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
@@ -3128,7 +3039,7 @@ fn read_mcp_json_root(path: &Path) -> Result<serde_json::Value> {
 }
 
 pub fn mcp_add(
-    rt: &AppRuntime,
+    rt: &VikramOsApp,
     name: &str,
     command: Option<&str>,
     args: &[String],
@@ -3169,7 +3080,7 @@ pub fn mcp_add(
     Ok(())
 }
 
-pub fn mcp_remove(rt: &AppRuntime, name: &str, global: bool) -> Result<()> {
+pub fn mcp_remove(rt: &VikramOsApp, name: &str, global: bool) -> Result<()> {
     let path = resolve_mcp_json_path(rt, global)?;
     if !path.is_file() {
         return Err(OsError::Config(format!(
@@ -3197,7 +3108,7 @@ pub fn mcp_remove(rt: &AppRuntime, name: &str, global: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) -> Result<()> {
+pub async fn mcp_call(rt: &VikramOsApp, server: &str, tool: &str, input: &str) -> Result<()> {
     let args: serde_json::Value = serde_json::from_str(input)
         .map_err(|err| OsError::Config(format!("invalid JSON `--input`: {err}")))?;
     let configs = load_mcp_configs(&rt.workspace_root, vikram_home_dir().as_deref());
@@ -3213,7 +3124,7 @@ pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) ->
     let mgr = crate::mcp_client::McpClientManager::connect_configs(
         target_configs,
         &rt.registry,
-        rt.sandbox,
+        rt.sandbox_profile,
         &rt.workspace_root,
     )
     .await;
@@ -3226,7 +3137,12 @@ pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) ->
         )));
     }
     let res = mgr
-        .call_tool(server.trim(), tool.trim(), args, rt.lease.allow_network)
+        .call_tool(
+            server.trim(),
+            tool.trim(),
+            args,
+            rt.root_lease.allow_network,
+        )
         .await;
     mgr.shutdown().await;
     let output = res.map_err(OsError::Config)?;
@@ -3237,7 +3153,7 @@ pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) ->
     Ok(())
 }
 
-pub async fn mcp_list(rt: &AppRuntime) -> Result<()> {
+pub async fn mcp_list(rt: &VikramOsApp) -> Result<()> {
     let configs = load_mcp_configs(&rt.workspace_root, vikram_home_dir().as_deref());
     if configs.is_empty() {
         println!("no external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json");
@@ -3246,7 +3162,7 @@ pub async fn mcp_list(rt: &AppRuntime) -> Result<()> {
     let mgr = crate::mcp_client::McpClientManager::connect_configs(
         configs,
         &rt.registry,
-        rt.sandbox,
+        rt.sandbox_profile,
         &rt.workspace_root,
     )
     .await;
@@ -3635,14 +3551,14 @@ pub async fn provider_models(id: Option<&str>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Prints aggregated token usage and turn counts across persisted sessions.
-pub async fn usage(runtime: &AppRuntime, limit: usize) -> Result<()> {
+pub async fn usage(runtime: &VikramOsApp, limit: usize) -> Result<()> {
     let report = crate::custom_commands::compute_usage_report(&runtime.store, limit).await?;
     println!("{}", crate::custom_commands::format_usage_report(&report));
     Ok(())
 }
 
 /// Lists or restores pre-mutation workspace file checkpoints.
-pub async fn undo(runtime: &AppRuntime, id: Option<&str>, list: bool, limit: usize) -> Result<()> {
+pub async fn undo(runtime: &VikramOsApp, id: Option<&str>, list: bool, limit: usize) -> Result<()> {
     if list {
         let checkpoints = vikram_tools::list_checkpoints(&runtime.store, None, limit)
             .await
@@ -3682,7 +3598,7 @@ pub async fn undo(runtime: &AppRuntime, id: Option<&str>, list: bool, limit: usi
     let msg = vikram_tools::restore_checkpoint(
         &runtime.store,
         &runtime.workspace_root,
-        &runtime.lease,
+        &runtime.root_lease,
         &target_id,
     )
     .await
@@ -3978,7 +3894,7 @@ pub async fn approvals_clear(data_dir: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Lists recent persisted sessions.
-pub async fn sessions_list(runtime: &AppRuntime, limit: usize) -> Result<()> {
+pub async fn sessions_list(runtime: &VikramOsApp, limit: usize) -> Result<()> {
     let sessions = runtime.store.list_sessions(limit.max(1)).await?;
     if sessions.is_empty() {
         println!("no sessions found");
@@ -3999,7 +3915,7 @@ pub async fn sessions_list(runtime: &AppRuntime, limit: usize) -> Result<()> {
 }
 
 /// Shows one session's summary, persisted state, and recent events.
-pub async fn sessions_show(runtime: &AppRuntime, id: &str) -> Result<()> {
+pub async fn sessions_show(runtime: &VikramOsApp, id: &str) -> Result<()> {
     let sessions = runtime.store.list_sessions(1000).await?;
     let summary = sessions.into_iter().find(|s| s.session_id == id);
 
@@ -4053,7 +3969,7 @@ pub async fn sessions_show(runtime: &AppRuntime, id: &str) -> Result<()> {
 }
 
 /// Deletes a persisted session and its related rows.
-pub async fn sessions_delete(runtime: &AppRuntime, id: &str) -> Result<()> {
+pub async fn sessions_delete(runtime: &VikramOsApp, id: &str) -> Result<()> {
     runtime.store.delete_session(id).await?;
     println!("deleted session {id}");
     Ok(())
@@ -4063,7 +3979,7 @@ pub async fn sessions_delete(runtime: &AppRuntime, id: &str) -> Result<()> {
 ///
 /// When `target_step` is `None`, the kernel resolves to the latest checkpoint.
 pub async fn sessions_rewind(
-    runtime: &AppRuntime,
+    runtime: &VikramOsApp,
     id: &str,
     target_step: Option<u64>,
 ) -> Result<()> {
@@ -4074,7 +3990,7 @@ pub async fn sessions_rewind(
 
 /// Branches a persisted session into a new session id.
 pub async fn sessions_branch(
-    runtime: &AppRuntime,
+    runtime: &VikramOsApp,
     source_id: &str,
     new_session_id: &str,
     from_step: Option<u64>,

@@ -1,14 +1,11 @@
-//! Shared runtime wiring for the `vikram-os` binary: durable store, event bus, belief state,
-//! tool registry, provider, capability lease, and session coordinator construction.
+//! Shared runtime support for `vikram-os`: kernel base state, provider construction, sandbox
+//! parsing, and the immutable L0 system prefix used by [`crate::app::VikramOsApp`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
-use vikram_loop::{
-    ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
-    Provider, ReasoningMode, SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner,
-};
+use vikram_loop::{ChatMessage, Provider};
 use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
 use vikram_providers::{
     AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_MODEL, DEFAULT_NVIDIA_MODEL,
@@ -16,7 +13,6 @@ use vikram_providers::{
     vikram_home_dir,
 };
 use vikram_sandbox::{ConfinementMode, SandboxProfile};
-use vikram_tools::register_core_tools_with_bus;
 
 /// Lifetime of the root capability lease issued for a CLI invocation (12 hours).
 pub const LEASE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
@@ -59,38 +55,7 @@ pub const NO_PROVIDER_HINT: &str = "no LLM provider configured. Set OPENAI_API_K
      ANTHROPIC_API_KEY, or NVIDIA_API_KEY (or configure $VIKRAM_HOME/config.json + \
      $VIKRAM_HOME/.env, defaulting to ~/.vikram/), then retry.";
 
-/// Options controlling how [`AppRuntime::open`] wires the runtime.
-#[derive(Debug, Clone)]
-pub struct RuntimeOptions {
-    pub workspace_root: PathBuf,
-    pub data_dir: PathBuf,
-    pub model: Option<String>,
-    pub sandbox: SandboxProfile,
-    pub allow_code_mode: bool,
-    /// Permission posture for turns built on this runtime. Independent of confinement.
-    pub permissions: PermissionPosture,
-    /// Thinking / reasoning effort for turns built on this runtime.
-    pub reasoning: ReasoningMode,
-    /// Optional explicit `$VIKRAM_HOME` override (`None` = resolve from env / `~/.vikram`).
-    pub vikram_home: Option<PathBuf>,
-}
-
-impl RuntimeOptions {
-    pub fn new(workspace_root: impl Into<PathBuf>, data_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-            data_dir: data_dir.into(),
-            model: None,
-            sandbox: SandboxProfile::default(),
-            allow_code_mode: false,
-            permissions: PermissionPosture::default(),
-            reasoning: ReasoningMode::default(),
-            vikram_home: None,
-        }
-    }
-}
-
-/// Kernel storage/event/belief/lease base shared by both runtime containers.
+/// Kernel storage/event/belief/lease base shared by the `VikramOsApp` container.
 #[derive(Clone)]
 pub struct KernelBase {
     pub workspace_root: PathBuf,
@@ -134,110 +99,6 @@ impl KernelBase {
             belief,
             lease,
         })
-    }
-}
-
-/// Fully wired Plane 2 runtime shared by every subcommand.
-///
-/// `provider` is optional so that `doctor` and `presence` still work on a machine without LLM
-/// credentials; LLM-backed commands call [`AppRuntime::require_provider`].
-#[derive(Clone)]
-pub struct AppRuntime {
-    pub workspace_root: PathBuf,
-    pub data_dir: PathBuf,
-    pub store: KernelStore,
-    pub bus: EventBus,
-    pub belief: SharedBeliefStore,
-    pub registry: Arc<ToolRegistry>,
-    pub provider: Option<Arc<dyn Provider>>,
-    pub lease: CapabilityLease,
-    pub sandbox: SandboxProfile,
-    pub allow_code_mode: bool,
-    pub permissions: PermissionPosture,
-    pub reasoning: ReasoningMode,
-}
-
-impl AppRuntime {
-    /// Opens the durable kernel store under `opts.data_dir` and wires the whole engine.
-    pub async fn open(opts: RuntimeOptions) -> Result<Self> {
-        let base = KernelBase::open(&opts.workspace_root, &opts.data_dir, opts.sandbox).await?;
-
-        let registry = Arc::new(ToolRegistry::with_builtins());
-        register_core_tools_with_bus(
-            &registry,
-            opts.allow_code_mode,
-            opts.sandbox,
-            Some(base.bus.clone()),
-        );
-
-        let provider = match &opts.vikram_home {
-            Some(home) => build_provider_with_env(
-                opts.model.as_deref(),
-                &ProviderEnvConfig::from_env_with_home(Some(home.as_path())),
-            )?,
-            None => build_provider(opts.model.as_deref())?,
-        };
-
-        Ok(Self {
-            workspace_root: base.workspace_root,
-            data_dir: base.data_dir,
-            store: base.store,
-            bus: base.bus,
-            belief: base.belief,
-            registry,
-            provider,
-            lease: base.lease,
-            sandbox: opts.sandbox,
-            allow_code_mode: opts.allow_code_mode,
-            permissions: opts.permissions,
-            reasoning: opts.reasoning,
-        })
-    }
-
-    /// Returns the provider or a clear configuration error.
-    pub fn require_provider(&self) -> Result<Arc<dyn Provider>> {
-        self.provider
-            .clone()
-            .ok_or_else(|| OsError::Config(NO_PROVIDER_HINT.to_owned()))
-    }
-
-    /// Immutable `L0` system prefix for a session. Never mutated after the first turn.
-    pub fn stable_prefix(&self) -> Vec<ChatMessage> {
-        stable_prefix_for(&self.workspace_root)
-    }
-
-    /// Builds a per-session coordinator actor with the given turn policy and optional verifier.
-    pub fn coordinator(
-        &self,
-        policy: TurnPolicyConfig,
-        verify_runner: Option<Arc<dyn VerifyRunner>>,
-    ) -> Result<SessionCoordinator> {
-        let provider = self.require_provider()?;
-        let config = CoordinatorConfig {
-            workspace_root: self.workspace_root.clone(),
-            stable_prefix: self.stable_prefix(),
-            policy,
-            channel_capacity: 64,
-        };
-
-        Ok(SessionCoordinator::new(
-            self.store.clone(),
-            self.bus.clone(),
-            self.belief.clone(),
-            provider,
-            self.registry.clone(),
-            Arc::new(PathLockTable::new()),
-            Arc::new(FileStampTracker::new()),
-            LcmManager::default(),
-            self.lease.clone(),
-            verify_runner,
-            config,
-        ))
-    }
-
-    /// Directory holding Plane 3 cognitive memory (knowledge graph + Git MemFS).
-    pub fn memory_dir(&self) -> PathBuf {
-        self.data_dir.join("memory")
     }
 }
 

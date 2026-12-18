@@ -19,4 +19,4 @@ pub mod verify;
 
 pub use app::VikramOsApp;
 pub use memory_tools::{MemoryAssertTool, MemorySearchTool};
-pub use runtime::{AppRuntime, OsError, Result, RuntimeOptions};
+pub use runtime::{OsError, Result};

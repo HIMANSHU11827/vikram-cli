@@ -163,6 +163,7 @@ pub struct VikramOsApp {
     pub gateway_state: GatewayState,
     pub provider: Option<Arc<dyn Provider>>,
     pub sandbox_profile: SandboxProfile,
+    pub allow_code_mode: bool,
     pub permissions: Arc<std::sync::Mutex<PermissionPosture>>,
     pub reasoning: Arc<std::sync::Mutex<ReasoningMode>>,
     submit_tx: mpsc::Sender<Submission>,
@@ -194,25 +195,9 @@ impl VikramOsApp {
         .await
     }
 
-    /// Builds a lightweight [`AppRuntime`] view over this app's shared kernel state.
-    ///
-    /// Enables CRUD/info command handlers that take `&AppRuntime` to reuse an already-open
-    /// full app without opening a second store.
-    pub fn to_runtime(&self) -> crate::runtime::AppRuntime {
-        crate::runtime::AppRuntime {
-            workspace_root: self.workspace_root.clone(),
-            data_dir: self.data_dir.clone(),
-            store: self.store.clone(),
-            bus: self.bus.clone(),
-            belief: self.belief.clone(),
-            registry: Arc::clone(&self.registry),
-            provider: self.provider.clone(),
-            lease: self.root_lease.clone(),
-            sandbox: self.sandbox_profile,
-            allow_code_mode: false,
-            permissions: self.permission_posture(),
-            reasoning: self.reasoning_mode(),
-        }
+    /// Directory holding Plane 3 cognitive memory (knowledge graph + Git MemFS).
+    pub fn memory_dir(&self) -> PathBuf {
+        self.data_dir.join("memory")
     }
 
     /// Returns the configured provider or a clear configuration error.
@@ -556,6 +541,7 @@ impl VikramOsApp {
             gateway_state,
             provider,
             sandbox_profile,
+            allow_code_mode,
             permissions: Arc::new(std::sync::Mutex::new(initial_permissions)),
             reasoning: Arc::new(std::sync::Mutex::new(initial_reasoning)),
             submit_tx,

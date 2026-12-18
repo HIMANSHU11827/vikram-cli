@@ -1093,8 +1093,8 @@ async fn main() {
 
             // Run commands execute on the NEW loop's full wiring (VikramOsApp:
             // full tool registry incl. bot/hive/memory/cron/MCP tools, coordinator,
-            // hooks, verify runner) — not the lean AppRuntime registry. CRUD/info
-            // commands below use the kernel-only app and keep working without credentials.
+            // hooks, verify runner). CRUD/info commands below use the same
+            // VikramOsApp type opened kernel-only and keep working without credentials.
             let full_run_cmd = matches!(
                 &other_cmd,
                 Command::Subagent { .. }
@@ -1187,34 +1187,29 @@ async fn main() {
                     Ok(app) => app,
                     Err(err) => exit_with(err),
                 };
-                let runtime = app.to_runtime();
                 let result = match other_cmd {
-                    Command::Doctor { .. } => {
-                        commands::doctor_with_fixes(&runtime, &pre_fixes).await
-                    }
+                    Command::Doctor { .. } => commands::doctor_with_fixes(&app, &pre_fixes).await,
                     Command::Setup => Ok(()),
                     Command::Bot { cmd } => match cmd {
-                        BotCommand::List => commands::bot_list(&runtime).await,
+                        BotCommand::List => commands::bot_list(&app).await,
                         BotCommand::Create {
                             name,
                             role,
                             soul,
                             model,
                             tools,
-                        } => {
-                            commands::bot_create(&runtime, &name, &role, &soul, model, tools).await
-                        }
-                        BotCommand::Delete { name } => commands::bot_delete(&runtime, &name).await,
+                        } => commands::bot_create(&app, &name, &role, &soul, model, tools).await,
+                        BotCommand::Delete { name } => commands::bot_delete(&app, &name).await,
                         BotCommand::Run { .. } => unreachable!(),
                     },
                     Command::Hive { cmd } => match cmd {
-                        HiveCommand::List => commands::hive_list(&runtime).await,
+                        HiveCommand::List => commands::hive_list(&app).await,
                         HiveCommand::Create {
                             name,
                             description,
                             members,
-                        } => commands::hive_create(&runtime, &name, &description, &members).await,
-                        HiveCommand::Status { name } => commands::hive_show(&runtime, &name).await,
+                        } => commands::hive_create(&app, &name, &description, &members).await,
+                        HiveCommand::Status { name } => commands::hive_show(&app, &name).await,
                         HiveCommand::Run { .. } => unreachable!(),
                     },
                     Command::Presence {
@@ -1229,14 +1224,14 @@ async fn main() {
                             schedule,
                             prompt,
                             bot,
-                        } => commands::cron_add(&runtime, &name, &schedule, &prompt, bot).await,
-                        CronCommand::List => commands::cron_list(&runtime).await,
-                        CronCommand::Remove { id } => commands::cron_remove(&runtime, &id).await,
+                        } => commands::cron_add(&app, &name, &schedule, &prompt, bot).await,
+                        CronCommand::List => commands::cron_list(&app).await,
+                        CronCommand::Remove { id } => commands::cron_remove(&app, &id).await,
                         CronCommand::Enable { id } => {
-                            commands::cron_set_enabled(&runtime, &id, true).await
+                            commands::cron_set_enabled(&app, &id, true).await
                         }
                         CronCommand::Disable { id } => {
-                            commands::cron_set_enabled(&runtime, &id, false).await
+                            commands::cron_set_enabled(&app, &id, false).await
                         }
                         CronCommand::Run { .. } => unreachable!(),
                     },
@@ -1250,7 +1245,7 @@ async fn main() {
                             body,
                             global,
                         } => commands::skills_create(
-                            &runtime,
+                            &app,
                             &name,
                             &description,
                             globs.as_deref(),
@@ -1259,18 +1254,16 @@ async fn main() {
                         ),
                     },
                     Command::Plugins { cmd } => match cmd {
-                        PluginsCommand::List => commands::plugins_list(&runtime),
+                        PluginsCommand::List => commands::plugins_list(&app),
                         PluginsCommand::Init {
                             name,
                             hooks,
                             global,
-                        } => commands::plugins_init(&runtime, &name, &hooks, global),
-                        PluginsCommand::Verify { name } => {
-                            commands::plugins_verify(&runtime, &name)
-                        }
+                        } => commands::plugins_init(&app, &name, &hooks, global),
+                        PluginsCommand::Verify { name } => commands::plugins_verify(&app, &name),
                     },
                     Command::Mcp { cmd } => match cmd {
-                        McpCommand::List => commands::mcp_list(&runtime).await,
+                        McpCommand::List => commands::mcp_list(&app).await,
                         McpCommand::Add {
                             name,
                             command,
@@ -1278,7 +1271,7 @@ async fn main() {
                             url,
                             global,
                         } => commands::mcp_add(
-                            &runtime,
+                            &app,
                             &name,
                             command.as_deref(),
                             &args,
@@ -1286,36 +1279,34 @@ async fn main() {
                             global,
                         ),
                         McpCommand::Remove { name, global } => {
-                            commands::mcp_remove(&runtime, &name, global)
+                            commands::mcp_remove(&app, &name, global)
                         }
                         McpCommand::Call {
                             server,
                             tool,
                             input,
-                        } => commands::mcp_call(&runtime, &server, &tool, &input).await,
+                        } => commands::mcp_call(&app, &server, &tool, &input).await,
                     },
                     Command::Sessions { cmd } => match cmd {
                         SessionsCommand::List { limit } => {
-                            commands::sessions_list(&runtime, limit).await
+                            commands::sessions_list(&app, limit).await
                         }
-                        SessionsCommand::Show { id } => {
-                            commands::sessions_show(&runtime, &id).await
-                        }
+                        SessionsCommand::Show { id } => commands::sessions_show(&app, &id).await,
                         SessionsCommand::Delete { id } => {
-                            commands::sessions_delete(&runtime, &id).await
+                            commands::sessions_delete(&app, &id).await
                         }
                         SessionsCommand::Rewind { id, step } => {
-                            commands::sessions_rewind(&runtime, &id, step).await
+                            commands::sessions_rewind(&app, &id, step).await
                         }
                         SessionsCommand::Branch {
                             id,
                             new_id,
                             from_step,
-                        } => commands::sessions_branch(&runtime, &id, &new_id, from_step).await,
+                        } => commands::sessions_branch(&app, &id, &new_id, from_step).await,
                     },
-                    Command::Usage { limit } => commands::usage(&runtime, limit).await,
+                    Command::Usage { limit } => commands::usage(&app, limit).await,
                     Command::Undo { id, list, limit } => {
-                        commands::undo(&runtime, id.as_deref(), list, limit).await
+                        commands::undo(&app, id.as_deref(), list, limit).await
                     }
                     Command::Subagent { .. }
                     | Command::Provider { .. }

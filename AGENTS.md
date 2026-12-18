@@ -97,8 +97,7 @@ These rules persist. The user must never have to repeat them.
   `cargo clippy` (10 v2 crates, `--all-targets`): no warnings.
 - `cargo fmt --check`: FAILS only in `vikram-tools/src/browser.rs` (6 hunks) and
   `vikram-tui-v2/src/{lib,render,viewport_gfx}.rs` (4 hunks). Fix scoped, not `--all`.
-- Known gaps (planner audit, `docs/v2/`): split-brain wiring in `vikram-os`
-  (`VikramOsApp` vs lean `AppRuntime` — unify in Phase 2); dead `reflex`/`gum`/`pet`
+- Known gaps (planner audit, `docs/v2/`): dead `reflex`/`gum`/`pet`
   fields on `VikramOsApp` (constructed, never read); `vikram-policy` mandatory floor has
   no verified v2 equivalent yet — **do not delete `vikram-policy` until a floor-equivalence
   test exists**; **never delete `vikram-sandbox` or `vikram-codeindex`** (v2 depends on them).
@@ -107,8 +106,9 @@ These rules persist. The user must never have to repeat them.
 
 1. **Polish:** fix roadmap/spec drift, scoped `cargo fmt`, clippy `-D warnings` per crate,
    dead-field cleanup, mandatory-floor audit test.
-2. **Unify wiring:** migrate every `vikram-os` command onto `VikramOsApp` (optional-provider
-   path first so `doctor` still works without credentials), retire `AppRuntime`.
+2. **Unify wiring (done 2026-12-18):** every `vikram-os` command runs on `VikramOsApp`;
+   `AppRuntime`/`RuntimeOptions`/`to_runtime()` are retired and kernel-only CRUD/doctor open
+   `VikramOsApp::open_kernel_only` without provider credentials.
 3. **Delete old trash in waves** (one commit, green build per wave; update `Dockerfile`,
    `install.sh`, release workflow in the wave that removes `vikram-cli`).
 4. **Merge-readiness gate:** fmt check, clippy `-D warnings`, workspace tests
@@ -341,9 +341,10 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
   `cargo`/`rustc`/registry and Go's cache are unreachable — empirically `bwrap: execvp cargo:
   No such file or directory`, while `python3`/`npx` still run. The verifier refuses before
   spawning and names `--sandbox build`; it never widens the profile silently. **Use
-  `--sandbox build` for coding sessions, `strict` for untrusted commands.** Consequence to fix
-  next: under default `strict` + verification the stop chain burns its 4 vetoes on a refusal
-  that the agent cannot fix; decide whether a configuration refusal should stop vetoing.
+  `--sandbox build` for coding sessions, `strict` for untrusted commands.** A strict
+  verification configuration refusal no longer burns stop-chain vetoes (`815901f`):
+  `verification_config_refused` records the refusal as a policy miss rather than a failed
+  verification; skipped verification still remains a veto.
 - **TUI `/permissions` picker (2026-12-18):** `/permissions` (alias `/permission`) opens the
   seven postures (ask, accept edit, plan, auto, unattended, bypass, allow list) in the TUI, and
   `Tab` / `Shift+Tab` cycle them directly from the composer; confirming calls
@@ -398,6 +399,6 @@ needs a failing-test-first reproduction, all `vikram-loop` integration tests gre
 a small single-purpose commit. When in doubt, leave the loop alone and report the concern.
 **User decision:** use the NEW redesign loop (`vikram-loop`) in hive and bots — not the old
 runtime loop. Bot/hive/subagent tools already execute via `execute_agent_turn` → `run_turn`;
-the CLI `subagent` / `bot run` / `hive run` paths now use full `VikramOsApp` wiring (full
-registry incl. bot/hive/memory/cron/MCP/ask-user tools, coordinator, hooks, verify runner)
-instead of the lean `AppRuntime` registry. Loop *shape* changes still need the caution above.
+all `vikram-os` commands now use `VikramOsApp` (runner paths use full wiring incl.
+bot/hive/memory/cron/MCP/ask-user tools, coordinator, hooks, verify runner; CRUD/doctor
+open kernel-only without credentials). Loop *shape* changes still need the caution above.
