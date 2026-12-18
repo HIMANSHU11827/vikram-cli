@@ -547,7 +547,7 @@ impl Tool for ProcessSpawnTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a background shell process in the workspace after fail-closed AST verification and sandboxing."
+        "Spawn a background shell process in the workspace after fail-closed AST verification and sandboxing. Use for long-running commands (builds, servers, watchers) or parallel jobs; read results with process.read before ending the turn. Skip for quick commands whose output you need immediately."
     }
 
     fn input_schema(&self) -> Value {
@@ -731,7 +731,7 @@ impl Tool for ProcessReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read buffered stdout/stderr output and execution status from a managed process."
+        "Read buffered stdout/stderr output and execution status from a managed process. Use to poll a background job started with process.spawn or shell.run; check process.list if you do not know the id."
     }
 
     fn input_schema(&self) -> Value {
@@ -839,7 +839,7 @@ impl Tool for ProcessWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Write input bytes to a running managed process's stdin pipe and optionally close stdin."
+        "Write input bytes to a running managed process's stdin pipe and optionally close stdin. Use for interactive background processes started with process.spawn that wait for input."
     }
 
     fn input_schema(&self) -> Value {
@@ -940,7 +940,7 @@ impl Tool for ProcessListTool {
     }
 
     fn description(&self) -> &str {
-        "List managed background processes with status, command, start time, and buffered byte counts."
+        "List managed background processes with status, command, start time, and buffered byte counts. Use to find running or finished background jobs before reading or killing them, especially before ending a turn."
     }
 
     fn input_schema(&self) -> Value {
@@ -1010,7 +1010,7 @@ impl Tool for ProcessKillTool {
     }
 
     fn description(&self) -> &str {
-        "Terminate a running managed background process."
+        "Terminate a running managed background process. Use to stop a job you no longer need or one that is stuck; read its output first if you will need the result."
     }
 
     fn input_schema(&self) -> Value {

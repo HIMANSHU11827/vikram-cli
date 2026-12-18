@@ -122,6 +122,12 @@ pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
              - Use `fs.*`, `search.*`, and `git.*` for codebase exploration, edits, and version control.\n\
              - Batch independent read-only or disjoint-file tool calls and `subagent.spawn`/`bot.run` calls in parallel in a single turn; use `shell.run` with `run_in_background` or `process.*` for long-running commands (long foreground commands also auto-background via `process.*`).\n\
              - Use `ask.user` for interactive user clarification when requirements or choices are ambiguous.\n\
+             Planning and memory:\n\
+             - For non-trivial tasks (3+ steps, multiple files, ambiguous requirements, or multiple valid approaches), call `plan.update` with checklist steps before editing and update step status as you go; skip planning for single-step or fully-specified tasks. The turn cannot end while plan items are unchecked.\n\
+             - Use `memory.search` at task start when prior context may matter, and `memory.assert` only for facts true in every session (user preferences, stable environment facts, standing conventions). Procedures belong in `skill.create`, never in memory.\n\
+             - Before `skill.create`, check `skills.list` and patch an existing skill instead of duplicating; create a skill only for a workflow worth repeating.\n\
+             - Durable work that outlives the session or needs human visibility belongs in `ticket.create`/`ticket.update`; recurring or delayed work belongs in `cron.create` (check `cron.list` first).\n\
+             - Delegate to `subagent.spawn` when exploration would flood context or subtasks are independent; do small reads and sequential work inline.\n\
              - Use `browser.*` (`navigate`, `click`, `type`, `screenshot`, `eval`, `close`, `scroll`, `text`, `links`, `dom`, `tabs`, `console`, `browser.stream` for live viewport streaming) for browser inspection and automation.\n\
              - Use `computer.*` (`screenshot`, `windows`, `computer.focus` for focusing windows or switching workspaces, `click`, `type`, `key`, `scroll`) for desktop GUI control.\n\
              - Use `cron.*` for recurring or one-shot schedules, `skills.*` and `skill.create` for reading or authoring reusable `SKILL.md` skills, and `tools.search` to load deferred or external MCP tools.",

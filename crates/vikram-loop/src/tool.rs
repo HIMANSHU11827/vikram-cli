@@ -384,7 +384,7 @@ impl Tool for ToolsSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search deferred workspace tools by keyword and activate matching tool schemas."
+        "Search deferred workspace tools by keyword and activate matching tool schemas. Use when you need a capability not present in the active tool list (external MCP tools, deferred workspace tools); skip when an already active tool covers the job."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -449,7 +449,7 @@ impl Tool for LcmExpandTool {
     }
 
     fn description(&self) -> &str {
-        "Expand an LCM summary node by node_id to recover the exact folded messages from CAS storage."
+        "Expand an LCM summary node by node_id to recover the exact folded messages from CAS storage. Use when compacted history was folded and you need the original messages, not the summary."
     }
 
     fn input_schema(&self) -> serde_json::Value {

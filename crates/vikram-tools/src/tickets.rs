@@ -182,7 +182,7 @@ impl Tool for TicketCreateTool {
     }
 
     fn description(&self) -> &str {
-        "Create a persistent workspace ticket in KernelStore under the `tickets` blackboard space."
+        "Create a persistent workspace ticket in KernelStore under the `tickets` blackboard space. Use for work that outlives this session or needs human visibility (bugs found, features requested, multi-session tasks); check ticket.list first to avoid duplicates. Skip for work you can finish in this turn."
     }
 
     fn input_schema(&self) -> Value {
@@ -262,7 +262,7 @@ impl Tool for TicketListTool {
     }
 
     fn description(&self) -> &str {
-        "List workspace tickets from KernelStore, optionally filtered by status and/or assignee."
+        "List workspace tickets from KernelStore, optionally filtered by status and/or assignee. Use at session start to pick up assigned or pending work and before creating a ticket to avoid duplicates."
     }
 
     fn input_schema(&self) -> Value {
@@ -339,7 +339,7 @@ impl Tool for TicketUpdateTool {
     }
 
     fn description(&self) -> &str {
-        "Update status, priority, assignee, title, description, or labels of an existing workspace ticket."
+        "Update status, priority, assignee, title, description, or labels of an existing workspace ticket. Use as ticket state changes (open -> in_progress -> done); keep it accurate rather than creating new tickets."
     }
 
     fn input_schema(&self) -> Value {
@@ -443,7 +443,7 @@ impl Tool for TicketCommentTool {
     }
 
     fn description(&self) -> &str {
-        "Append a comment to an existing workspace ticket in KernelStore."
+        "Append a comment to an existing workspace ticket in KernelStore. Use to record findings, decisions, or handoff notes on a ticket that should survive the session."
     }
 
     fn input_schema(&self) -> Value {

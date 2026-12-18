@@ -88,7 +88,7 @@ impl Tool for VerifyRunTool {
     }
 
     fn description(&self) -> &str {
-        "Auto-detect project stack (Rust, Node, Python, Go) or run an AST-verified command inside the sandbox, checking optional expected_changes paths and literal expect substrings."
+        "Auto-detect project stack (Rust, Node, Python, Go) or run an AST-verified command inside the sandbox, checking optional expected_changes paths and literal expect substrings. Run before claiming code changes are done or passing; done means this command ran, exited 0, and you read its output. Skip only for read-only or non-code tasks."
     }
 
     fn input_schema(&self) -> Value {

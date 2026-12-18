@@ -280,7 +280,7 @@ impl Tool for SkillsListTool {
     }
 
     fn description(&self) -> &str {
-        "List discovered SKILL.md skill summaries (name, description, trigger globs)."
+        "List discovered SKILL.md skill summaries (name, description, trigger globs). Use at task start or before skill.create to see whether an existing skill covers the workflow."
     }
 
     fn input_schema(&self) -> Value {
@@ -345,7 +345,7 @@ impl Tool for SkillsReadTool {
     }
 
     fn description(&self) -> &str {
-        "Load the full instructions for a discovered skill by `name`."
+        "Load the full instructions for a discovered skill by `name`. Use when a skill's description matches the current task; check skills.list first for its exact name."
     }
 
     fn input_schema(&self) -> Value {

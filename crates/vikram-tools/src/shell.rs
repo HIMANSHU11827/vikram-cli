@@ -97,7 +97,7 @@ impl Tool for ShellRunTool {
     }
 
     fn description(&self) -> &str {
-        "Run a shell command in the workspace after fail-closed AST verification and sandboxing."
+        "Run a shell command in the workspace after fail-closed AST verification and sandboxing. Use for quick commands whose result you need now; use process.spawn for long builds, servers, watchers, or anything that should outlive one step, and verify.run for project checks before claiming done."
     }
 
     fn input_schema(&self) -> Value {

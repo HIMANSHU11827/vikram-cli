@@ -385,7 +385,7 @@ impl Tool for BotRunTool {
     }
 
     fn description(&self) -> &str {
-        "Invoke a permanent specialist bot by name with a delegated objective."
+        "Invoke a permanent specialist bot by name with a delegated objective. Use when a persisted specialist role already fits the task (check bot.list first); prefer subagent.spawn for one-off work that has no existing bot."
     }
 
     fn input_schema(&self) -> serde_json::Value {

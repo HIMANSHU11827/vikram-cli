@@ -794,7 +794,7 @@ impl Tool for SubagentSpawnTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn an ephemeral one-shot subagent with narrowed capability lease and optional isolated git worktree."
+        "Spawn an ephemeral one-shot subagent with narrowed capability lease and optional isolated git worktree. Use when exploration or intermediate output would flood context (4+ files to understand), for independent parallel subtasks, or for fresh-eyes review whose intermediate steps do not matter; do 1-3 file reads or sequential dependent work inline instead. Never reused: each spawn starts with fresh context."
     }
 
     fn input_schema(&self) -> serde_json::Value {

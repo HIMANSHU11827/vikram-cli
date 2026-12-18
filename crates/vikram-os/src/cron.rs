@@ -586,7 +586,7 @@ impl Tool for CronCreateTool {
     }
 
     fn description(&self) -> &str {
-        "Schedule a recurring cron/interval/heartbeat or one-shot (`in 5m`) autonomous job persisted in SQLite."
+        "Schedule a recurring cron/interval/heartbeat or one-shot (`in 5m`) autonomous job persisted in SQLite. Use for work that should happen again later (deploy polling, PR babysitting, daily reports, reminders) or a single delayed action; check cron.list first to avoid duplicates. Skip for work you can finish in this turn."
     }
 
     fn input_schema(&self) -> Value {
@@ -659,7 +659,7 @@ impl Tool for CronListTool {
     }
 
     fn description(&self) -> &str {
-        "List all persisted cron, heartbeat, and one-shot scheduled jobs."
+        "List all persisted cron, heartbeat, and one-shot scheduled jobs. Use before creating a schedule to check for duplicates or an existing job to toggle, run, or delete."
     }
 
     fn input_schema(&self) -> Value {
@@ -706,7 +706,7 @@ impl Tool for CronDeleteTool {
     }
 
     fn description(&self) -> &str {
-        "Delete a scheduled cron job by id or name."
+        "Delete a scheduled cron job by id or name. Use when the recurring need has ended or the job is a stale duplicate; prefer cron.toggle to pause temporarily."
     }
 
     fn input_schema(&self) -> Value {
@@ -765,7 +765,7 @@ impl Tool for CronToggleTool {
     }
 
     fn description(&self) -> &str {
-        "Enable or disable a scheduled cron job by id or name."
+        "Enable or disable a scheduled cron job by id or name. Use to pause a job without deleting it, or resume a previously paused job."
     }
 
     fn input_schema(&self) -> Value {
@@ -832,7 +832,7 @@ impl Tool for CronRunNowTool {
     }
 
     fn description(&self) -> &str {
-        "Immediately dispatch a scheduled cron job on an autonomous session."
+        "Immediately dispatch a scheduled cron job on an autonomous session. Use to test a job or trigger it early; for a one-off task do it inline instead of creating a schedule."
     }
 
     fn input_schema(&self) -> Value {

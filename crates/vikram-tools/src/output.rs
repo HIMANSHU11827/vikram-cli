@@ -131,7 +131,7 @@ impl Tool for PlanUpdateTool {
     }
 
     fn description(&self) -> &str {
-        "Validate and persist structured plan steps into KernelStore under the `plans` space."
+        "Record or update the session task plan as a structured checklist (pending/in_progress/done). Use when the task needs 3+ steps, touches multiple files, has ambiguous requirements, or has multiple valid approaches; update step statuses as work starts and finishes. Skip for single-step or fully-specified tasks. The turn cannot end while any step is still pending or in_progress, so keep the checklist truthful."
     }
 
     fn input_schema(&self) -> serde_json::Value {

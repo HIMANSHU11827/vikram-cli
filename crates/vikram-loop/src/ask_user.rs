@@ -78,7 +78,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user an interactive question with optional suggested choices and await their reply."
+        "Ask the user an interactive question with optional suggested choices and await their reply. Use when requirements are ambiguous or a choice has real user-owned trade-offs; inspect the workspace yourself instead of asking about things you can discover from the code."
     }
 
     fn input_schema(&self) -> serde_json::Value {

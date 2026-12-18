@@ -26,7 +26,7 @@ impl Tool for MemorySearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the bi-temporal knowledge graph for facts valid at a given timestamp."
+        "Search the bi-temporal knowledge graph for facts valid at a given timestamp. Use at the start of a task or when earlier context might matter (user preferences, stable project facts, conventions); pass as_of_valid_ms only to ask what was true at an earlier time."
     }
 
     fn input_schema(&self) -> Value {
@@ -123,7 +123,7 @@ impl Tool for MemoryAssertTool {
     }
 
     fn description(&self) -> &str {
-        "Assert a fact into the bi-temporal knowledge graph, invalidating prior active edges for (subject, predicate)."
+        "Assert a fact into the bi-temporal knowledge graph, invalidating prior active edges for (subject, predicate). Use only for facts true in every session: user preferences, stable environment facts, standing conventions. Search memory.search first; re-asserting the same (subject, predicate) corrects/updates the fact in place. Do not store procedures (use skill.create), task progress, or anything derivable from the code."
     }
 
     fn input_schema(&self) -> Value {
