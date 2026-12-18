@@ -117,25 +117,34 @@ Cargo also printed the workspace's pre-existing warning that a profile under
 `vendor/wavo/Cargo.toml` is ignored because it is not a root package. It did not affect
 the format, clippy, or test result.
 
-## Remaining loop wiring
+## As-built wiring (landed after this increment, `4ce4993` + `7306775`)
 
-The contract is registered and unit-testable, but it is not yet the authority inside a
-live turn. The remaining integration requires edits to files owned by other workers:
+All four items above are now implemented:
 
-1. Persist and reload `GoalState` in the session/goal store, including its epoch.
-2. Admit a goal into `turn.rs`, consume its step budget before each admitted step, and
-   keep the existing `ctx.config.max_steps` check as an independent wall.
-3. Map the existing `VerifyResult` to `GoalVerification`: a real pass becomes
-   `Passed`, a failed check becomes `Failed`, and a skipped check becomes `Skipped`.
-   The existing skip-is-a-veto behavior must remain unchanged.
-4. Route the turn's final-reply completion decision through
-   `GoalCompletionGate::evaluate_final_reply`, and persist `Satisfied`, `Failed`, or
-   `Abandoned` only through the guarded goal methods.
+1. **Persistence:** goals live in the kernel blackboard space `goals` (kind `goal`, id
+   `goal-{session_id}`), loaded/saved by `load_session_goal` / `save_session_goal` and
+   listed by `list_session_goals` in `vikram-loop/src/goal.rs`.
+2. **Tools + loop:** `goal.set` and `goal.update` are registered in
+   `ToolRegistry::with_builtins` as `IdempotentDryRun` (so they work in `plan` and
+   `unattended` postures without approval). At turn start `turn.rs` syncs the persisted
+   goal into `TurnPolicyState.active_goal` and consumes one goal step per admitted step;
+   `ctx.config.max_steps` remains an independent hard wall.
+3. **Stop gate:** `StopGate::GoalIncomplete` vetoes completion while an active goal is not
+   `Satisfied` with `GoalVerification::Passed`; `Failed`/`Abandoned` release the turn.
+   Verification results sync into `GoalVerification` without weakening skip-is-a-veto.
+4. **Volatile + surfacing:** `VolatileContext.active_goal` renders `[Active Goal]` via
+   `format_goal_summary`; the TUI `/inspect` panel has a `Goals` surface
+   (`docs/v2/29_TUI_RUNTIME_INSPECTOR.md`); gateway ACP `vikram/session/goal/status`
+   reports the persisted goal when `AcpHandler::with_goal_store` is wired (`vikram-os acp`).
+
+Integration test: `goal_contract_gates_final_reply_until_verified_satisfied` in
+`crates/vikram-loop/tests/loop_integration.rs`.
 
 ## Limitations
 
-- The first contract uses a step budget. Token budgeting can be added as another budget
-  dimension later; it is not part of this increment.
-- Serde support makes the state persistable, but this increment does not add a database
-  table, store adapter, or restart integration.
-- The final-reply gate is implemented and tested but is not yet called by `turn.rs`.
+- The contract uses a step budget only; token budgeting can be added as another budget
+  dimension later.
+- `goal.set`/`goal.update` are model-invoked tools; the runtime does not auto-create a
+  goal for durable-looking prompts yet (the intent layer only frames them — see doc 33).
+- One goal per session tuple id (`goal-{session_id}`); replacing a goal overwrites the
+  previous tuple.

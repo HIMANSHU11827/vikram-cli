@@ -1,8 +1,35 @@
 # VIKRAM-OS v2: Tools, MCP, Skills, Gateway & Plugins Redesign Specification
 
-> **Status:** Authoritative v2 Clean-Slate Redesign Specification (`v2/agent-loop-redesign`)  
-> **Scope:** Deep audit and clean-slate A-to-Z architecture for five bloated v1 subsystems (**Tools**, **MCP**, **Skills**, **Gateway**, and **Plugins/Hooks**), aligned strictly to the 4-plane cognitive runtime and 8-crate acyclic DAG in `00_ARCHITECTURE_A_TO_Z.md` and `01_AGENT_LOOP_SPEC.md`.  
+> **Status:** **Historical target specification** (written before implementation, currently
+> a mix of implemented, partially implemented, and unbuilt ideas). The authoritative
+> as-built architecture is [`00_ARCHITECTURE_A_TO_Z.md`](00_ARCHITECTURE_A_TO_Z.md); see
+> [`README.md`](README.md) for the doc map.  
+> **Scope:** Deep audit and clean-slate A-to-Z target design for five bloated v1 subsystems (**Tools**, **MCP**, **Skills**, **Gateway**, and **Plugins/Hooks**).  
 > **Target Toolchain:** Rust Edition `2024`, `rust-version = "1.89"`, Tokio + Axum + `rmcp` + `wasmtime` (WASI Component Model / WIT) + `monty` / `rquickjs` + `tree-sitter-bash`.
+
+---
+
+## 0. As-built status (2026-12-18)
+
+**Implemented in this tree:**
+
+* Async `Tool` trait with `ToolEffectClass` (`PureRead` / `IdempotentDryRun` / `Mutating`) and streaming execution (`vikram-loop/src/tool.rs`, `streaming_executor.rs`).
+* `ToolRegistry` with **79 core tools** in `vikram-os` (fs, search, shell/process, git, web, browser, computer, lsp, db, tickets, media, doc, checkpoints, session search, codeindex, `tools.search`, `lcm.expand/describe/grep`, `goal.set/update`, `plan.update`, `ask.user`, `skill.create`, `verify.run`, ...); `code.execute` batch pipeline DSL in `vikram-tools/src/codemode.rs` behind `--allow-code-mode`.
+* Typed tool error taxonomy (`ToolError::kind`/`is_retryable`), CAS output spillover with `output.read`, foreground shell deadline + keep-newest 128 KiB output cap.
+* Fail-closed bash validation via `vikram-tools/src/bash_ast.rs` + canonical protected paths + sandbox gate over all v2 spawners (`vikram-sandbox`, bubblewrap/Seatbelt/JobObjects/PassThrough).
+* Atomic effect journal (`pending`/`settled`/`unknown`), approval fingerprint broker, post-approval write-target revalidation.
+* MCP: host-side stdio JSON-RPC client (`vikram-os/src/mcp_client.rs`, sandbox-gated, home-only config by default), `/mcp` JSON-RPC endpoint in `vikram-gateway-v2`, `mcp call` CLI.
+* Skills: `SKILL.md` discovery with trust/quarantine filtering, summary catalogue in stable prefix, `skills.list`/`skills.read`, eval-gated `SkillCompiler` in `vikram-memory`.
+* Gateway: async HTTP/SSE (`vikram-gateway-v2`), bearer auth + Host/Origin/Sec-Fetch-Site checks, `/v2/submit`, `/v2/approvals/resolve`, session-filtered SSE, `/mcp`, ACP (approvals, ask-user, namespaced status incl. goal), webhook channel adapters, web UI.
+* Plugins: Ed25519-pinned `.wasm`/`.wat` plugins (`vikram-tools/src/plugins.rs`, `vikram-os/src/extensions.rs`) loading home plugins or workspace plugins with pinned keys.
+
+**Not implemented in this tree (target-only):**
+
+* Official `rmcp` SDK, Streamable HTTP transport, OAuth 2.1/PKCE, MCP Tasks/Roots/Sampling/Elicitation/MCP Apps, MCP tool-definition pinning/rug-pull quarantine.
+* `monty` / `rquickjs` Code Mode VM (the shipped `code.execute` is a JSON batch DSL, not an embedded interpreter).
+* WASI Component Model plugin host on `wasmtime` (only the 6 target hook points do not map to a WIT ABI here; v2 ships the `LoopHook` trait with 7 async hooks: pre-request, pre/post-tool, pre/post-compact, on-stop, plus plugin host as a `LoopHook`).
+* A2A gateway, MCP OAuth/secret vault, per-server attenuated MCP leases, remote MCP health supervision, background cache-warm compaction.
+* The 13-tool `EagerL0` vs `Deferred` catalog policy: the shipped registry exposes all 79 core tools to the model (`tools.search` is a discovery aid, not a schema-hiding gate).
 
 ---
 

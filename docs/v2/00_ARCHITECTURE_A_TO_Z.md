@@ -1,237 +1,251 @@
-# VIKRAM-OS v2: Architecture A-to-Z
+# VIKRAM-OS v2: Architecture A-to-Z (as built)
 
-> **Status:** Authoritative v2 Architecture Specification (`v2/agent-loop-redesign`)  
-> **Scope:** Cross-system synthesis, v1 root-cause diagnosis, 4-plane cognitive runtime, 8-crate acyclic DAG, and external protocol boundaries.
-
----
-
-## 1. Ground-Truth 3-Way Architectural Comparison
-
-The v2 architecture is grounded in direct source-level inspection of three production agent harnesses: **`vikram-cli` v1** (current Rust workspace), **`claude-code`** (TypeScript reference snapshot), and **`opencode-anomaly` v2.5.1** (Effect v4 monorepo).
-
-| Dimension | `vikram-cli` v1 (Current Baseline) | `claude-code` (Reference Snapshot) | `opencode-anomaly` v2.5.1 |
-|---|---|---|---|
-| **Codebase Scale & Shape** | **456,357 LOC** across **24 crates** (`crates/vikram-*`); monolithic `turn/mod.rs` (**8,518 LOC**, `run_turn` **1,418 LOC** at L2197–L3614), `runtime.rs` (**8,230 LOC**), `vikram-store/src/lib.rs` (**9,485 LOC**) | **519,426 LOC** in `src/` (`.ts`/`.tsx`); core loop in `src/query.ts` (**1,730 LOC** async generator) with injectable `deps.ts` | TypeScript + **Effect `4.1.0`** monorepo (`packages/core`, `packages/schema`, `packages/codemode`, `packages/client`, `packages/tui`, `packages/cli-rs`) |
-| **Execution & Loop Model** | Imperative `run_turn` async function mutating shared `SessionRuntime` and `Arc<RuntimeInner>` | `AsyncGenerator<StreamEvent \| Message>` in `query.ts` with typed `Terminal`/`Continue` transitions & recovery branches | 4-part Effect pipeline: `SessionRunCoordinator` -> `SessionInbox` -> `SessionRunnerLLM` -> `SessionStep` (typed `Data.TaggedEnum` `Outcome`) |
-| **State & Persistence** | `Store` wraps `Arc<Mutex<rusqlite::Connection>>` (`vikram-store/src/lib.rs:714`), blocking caller threads; `journal` + entity tables | JSONL transcript append log (`sessionStorage.ts`) + in-memory `ToolUseContext` + reactive attachments | Event-sourced SQLite `Bus` (`packages/core/src/bus.ts`) with reserved sequence IDs + deterministic `SessionProjector` (`projector.ts`) |
-| **Concurrency & Cancellation** | Sequential tool batches post-stream; 50ms `tokio::time::sleep` cancel polls (`turn/mod.rs:6333, 6841`); `std::thread::Builder` per WebSocket (`vikram-gateway/src/socket.rs:51`) | `StreamingToolExecutor` (`src/services/tools/StreamingToolExecutor.ts`) launches concurrency-safe tools *during* SSE streaming; child `siblingAbortController` kills sibling Bash on error | Fiber-per-session `Coordinator` (`run-coordinator.ts`) with doorbell `pendingWake` + structured `Effect` fiber interruption |
-| **Prompt Caching & Context** | Stable prefix broken by mid-prefix `UNVERIFIED_TREE_LINE` (`turn/mod.rs:223, 7417`); micro-compact + fold + model summary | Explicit `SYSTEM_PROMPT_DYNAMIC_BOUNDARY` (`src/constants/prompts.ts:114`) + `cache_control: { type: 'ephemeral' }` (`src/utils/api.ts:72`) + post-compact file pinning | Background cache-warm compaction (`compaction.ts` + `compaction-background.ts`) runs within cache TTL and holds summary until threshold |
-| **Tooling & Sandboxing** | **167** built-ins in `tools/core.rs::with_builtins_and` (**179** w/ conditional/plugin tools); `tools.search` + sticky promotion (budget rot); `vikram-sandbox` + regex/shell checks | ~40 core tools + deferred `ToolSearchTool`; **fail-closed Tree-Sitter Bash AST** (`src/utils/bash/treeSitterAnalysis.ts`, `ast.ts`, `parser.ts`) | Typed Effect tool schemas + **Code Mode (`psychoscript`)** (`packages/codemode/`) pure VM sandbox exposing only host-bound extensions |
-| **Usage & Metering** | Racy `provider.last_usage()` shared mutable slot (`turn/mod.rs:4503`) filtered by output-token heuristic | Direct per-stream API `usage` frames on message events + `queryProfiler` | `SessionUsage` calculated directly from stream result payloads and projected atomically |
-| **Multi-Agent & Presence** | 3 disjoint systems (`orchestrator.rs`, `hive_chat.rs` + `hive_roster.rs`, `bots.rs` + `delegation_graph.rs`); `vikram-voice` & `vikram-companion` coupled to runtime | Swarm/forked subagent utilities (`utils/swarm/spawnUtils.ts`) + background Sleep/Voice mode flags | Subagent depth/job tracking (`subagent-depth.ts`, `subagent-job.ts`) + `CodeModeAgents` |
-
-### Key Takeaways Adopted into VIKRAM-OS v2
-
-1. **From `claude-code`**: `StreamingToolExecutor` (executing read/concurrency-safe tools before `message_stop`, sibling Bash abort on error), strict immutable prompt prefix with dynamic boundary (`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` discipline), and fail-closed Tree-Sitter Bash AST security validation.
-2. **From `opencode-anomaly`**: Event-sourced SQLite `Bus` + `SessionProjector` separation, `SessionCoordinator` doorbell (`wake` during active drain), typed `StepOutcome` tagged transitions, background cache-warm compaction, and zero-ambient-authority Code Mode execution.
-3. **Unique to `vikram-cli` (Retained & Hardened)**: Rust performance and single-binary deployment, evidence-gated completion (`VerifyRunner` / `StopChain`), monotonic capability narrowing (`CapabilityScope`), and native local voice/companion/desktop presence decoupled into its own non-blocking cognitive plane.
+> **Status:** Authoritative as-built architecture of the v2 implementation on
+> `v2/agent-loop-redesign` (verified against the tree on 2026-12-18).
+> **Scope:** The ten v2 crates, the reused `vikram-sandbox` crate, the 4-plane runtime as
+> actually implemented, protocol boundaries, and the gap between this tree and the earlier
+> target design.
+> **Index of every v2 design record:** [`README.md`](README.md).
 
 ---
 
-## 2. The 6 Root Architectural Defects of Vikram v1
+## 1. What this branch is
 
-Inspection of `vikram-cli` v1 reveals six structural failure modes that cannot be patched incrementally inside `vikram-runtime`:
+VIKRAM-OS v2 is the clean-slate agent runtime built beside the legacy v1 workspace. It ships
+one binary, `vikram-os`, wired entirely through `VikramOsApp`. Legacy `vikram-cli` /
+`vikram-runtime` / `vikram-store` / `vikram-gateway` crates still compile in the workspace
+until the Phase 3 deletion waves retire them (see [`02_EXECUTION_ROADMAP.md`](02_EXECUTION_ROADMAP.md)).
 
-### Defect 1: Imperative Monolith Loop (`run_turn` & `RuntimeInner`)
-* **Evidence:** `crates/vikram-runtime/src/turn/mod.rs` is **8,518 LOC** with a single **1,418-LOC** `run_turn` function (L2197–L3614), tightly coupled to **8,230-LOC** `runtime.rs` and **9,485-LOC** `vikram-store/src/lib.rs`.
-* **Failure Mode:** Ingestion, prompt assembly, provider streaming, permission prompts, tool dispatch, compaction, verification nudges, and persistence are interleaved via mutable `ts` (`TurnState`) fields and ad-hoc `TurnGuard` drop hooks. Unit-testing a single step transition without spinning up a full `RuntimeInner` + `Store` + `Provider` is impractical.
+Toolchain: Rust edition 2024, `rust-version = 1.89`.
 
-### Defect 2: Broken Async Execution (Blocking SQLite, 50ms Polling, Thread-per-WS)
-* **Evidence:**
-  * `vikram-store/src/lib.rs:714`: `pub struct Store { conn: Arc<Mutex<Connection>> }` executes synchronous `rusqlite` queries directly inside `async` functions on Tokio worker threads (also duplicated in `vikram-gateway/src/delivery.rs:305`).
-  * `crates/vikram-runtime/src/turn/mod.rs:6333, 6841`: Cancellation is polled in a `loop { if session_cancel.is_cancelled() ... tokio::time::sleep(Duration::from_millis(50)).await }` pattern inside `call_watcher` and `tokio::select!`.
-  * `crates/vikram-gateway/src/socket.rs:51`: `WsSocket::connect` spawns an OS thread (`std::thread::Builder::new().name("vikram-ws")`) using blocking `tungstenite` I/O per connection, alongside 18+ `std::thread::spawn` calls across `vikram-runtime` and `vikram-gateway`.
-* **Failure Mode:** SQLite lock contention stalls the Tokio executor (blocking voice, presence, and SSE streams); 50ms polling adds wakeups and tail latency to barge-in/abort; OS thread-per-socket scales poorly under concurrent gateway channels.
-
-### Defect 3: No Streaming Tool Execution
-* **Evidence:** `run_turn` buffers the entire provider stream until `Finished` before evaluating permissions or spawning tools via `tokio::task::spawn_blocking`.
-* **Failure Mode:** When a model emits `fs.read` / `search.text` tool calls early in a multi-tool response followed by reasoning or a final write, Vikram v1 sits idle for the remainder of the LLM generation window (hundreds of ms to seconds per round) and cannot preemptively abort sibling Bash processes when an earlier command fails.
-
-### Defect 4: 8+ `OnceLock<Mutex<HashMap<...>>>` Process Globals
-* **Evidence:** Process-wide static registries bypass session isolation and dependency injection:
-  1. `turn/mod.rs:1223` — `CHECKS: OnceLock<Mutex<HashMap<SessionId, SessionEvidence>>>`
-  2. `turn/mod.rs:5649` — `SCOPES: OnceLock<Mutex<HashMap<(SessionId, TurnId), Instant>>>`
-  3. `turn/attachments.rs:131` — `SHOTS: OnceLock<Mutex<HashMap<SessionId, PendingScreenshot>>>`
-  4. `turn/attachments.rs:219` — `PENDING: OnceLock<Mutex<HashMap<SessionId, PendingInstructions>>>`
-  5. `tools/process_exec.rs:27` — `STARTED: OnceLock<Mutex<HashMap<u32, StartedSpec>>>`
-  6. `tools/core.rs:401` — `EXTENSIONS: OnceLock<Mutex<Vec<Extension>>>`
-  7. `tools/core.rs:465` — `LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<PathLockState>>>>`
-  8. `tools/process.rs:424` — `PLANS: OnceLock<Mutex<HashMap<String, Plan>>>`
-  *(Plus `browser/cdp.rs:233` `REGISTRY`, `pty.rs:85` `REGISTRY`, `daemon/time.rs:199` `CACHE`, `tools/media.rs:66` `PLAYING`, `vikram-cli/src/settings.rs:1018` `SLOT`.)*
-* **Failure Mode:** Cross-test state leakage, memory leaks on session deletion, hidden lock ordering deadlocks, and inability to run isolated multi-tenant or in-memory simulations.
-
-### Defect 5: Prompt-Cache Micro-Invalidation & Racy `provider.last_usage()`
-* **Evidence:**
-  * `turn/mod.rs:223, 7417`: `UNVERIFIED_TREE_LINE` is conditionally spliced into `prefix` (`if tree_is_unverified(session) { prefix.push(...) }`). The moment an edit occurs, the prefix changes, invalidating the KV prompt cache for the entire subsequent transcript on every provider.
-  * `turn/mod.rs:4503`: Usage accounting calls `provider.last_usage().filter(|u| out.is_none() || u.output_tokens == out)`, reading a shared mutable field on `Arc<dyn Provider>` across concurrent sessions/subagents.
-* **Failure Mode:** Severe KV-cache miss storms (paying full uncached input token cost after every file edit) and corrupted/misattributed token billing under parallel worker execution.
-
-### Defect 6: Fragmented 3-Way Multi-Agent & 169-Tool Sprawl
-* **Evidence:**
-  * Three separate orchestration mechanisms share overlapping concepts without a unified tuple/actor substrate: `orchestrator.rs` (workers & artifacts), `hive_chat.rs` + `hive_roster.rs` (group chat hives), and `bots.rs` + `delegation_graph.rs` + `tools/worker_board.rs` (bots, tickets, assignments).
-  * `tools/core.rs::with_builtins_and` registers **167** built-in tools (expanding to **179** with conditional/plugin tools across 38 modules in `tools/`). Even with `families.rs` admission capped at 40 tools / 14,800 schema tokens, sticky promotion causes monotonic schema bloat ("budget-rot") and forces a central `catalogue.rs` prose-rewriting layer.
-* **Failure Mode:** High schema token tax, high tool selection confusion, duplicated permission/lifecycle logic across workers/hives/bots, and no deterministic merge integrator for parallel edits.
+The v1 architecture diagnosis, the 3-way comparison against `claude-code` and
+`opencode-anomaly`, and the original four-plane target design that seeded this tree are kept
+in the git history of this document (pre-2026-12-18 revisions) and summarised in
+[`01_AGENT_LOOP_SPEC.md`](01_AGENT_LOOP_SPEC.md) and
+[`03_TOOLS_MCP_SKILLS_GATEWAY_SPEC.md`](03_TOOLS_MCP_SKILLS_GATEWAY_SPEC.md), both of which
+are now marked **historical target spec**. Where they differ from this document, this
+document is what the code does.
 
 ---
 
-## 3. VIKRAM-OS v2: The 4-Plane Durable Cognitive Runtime
+## 2. Crate map (as built)
 
-VIKRAM-OS v2 separates fast sensory/voice interaction from durable reasoning, OS-level containment, and asynchronous memory consolidation across **four strictly decoupled planes**:
-
-```
-+=============================================================================+
-| PLANE 0: DETERMINISTIC REFLEX & AMBIENT EVENT BUS (0-5ms, 0 LLM tokens)     |
-|  * Semantic VAD + ~125ms barge-in flush                                     |
-|  * Event-driven OS A11y / Screenpipe-style probes                           |
-|  * General User Model (GUM) + 4-State Proactive Interruption Gate:          |
-|    SILENCE | AMBIENT_SURFACE | BATCH_DIGEST | INTERRUPT_NOW                 |
-+=============================================================================+
-        | (wake / barge-in / reflex signal)            ^ (belief / surface)
-        v                                              |
-+=============================================================================+
-| PLANE 1: SYSTEM 1 "TALKER" (<200ms Full-Duplex Voice / Pet / Companion)     |
-|  * Lock-free MVCC ArcSwap<BeliefSnapshot> + monotonic epoch: u64            |
-|  * Non-blocking async dispatch (zero SQLite, zero heavy tools on hot path)  |
-|  * Turn-epoch cooperative cancel on barge-in                                |
-+=============================================================================+
-        | (Submission: Enqueue/Steer/Interrupt)        ^ (BeliefSnapshot + Bus)
-        v                                              |
-+=============================================================================+
-| PLANE 2: SYSTEM 2 "REASONER" (Durable Virtual Objects on SQLite WAL)        |
-|  * 6-stage TurnLoop + StreamingToolExecutor + PASTE speculation             |
-|  * <1ms Rust Code Mode (monty/rquickjs) + Tree-Sitter Bash AST              |
-|  * IntentCap cryptographic CapabilityLease + Landlock/bwrap/Seatbelt/WASM   |
-|  * Teams: Blackboard + DAG + Actor Teams, git worktree Best-of-N/MCTS,      |
-|    Serial Merge Integrator + LSP sweep, Fresh-Context Adversarial Evaluator |
-+=============================================================================+
-        | (turn settle / idle trigger / journal)       ^ (L1/L2 memory recall)
-        v                                              |
-+=============================================================================+
-| PLANE 3: SLEEP-TIME "DREAMER" (4-Tier Memory & Skill Compiler)              |
-|  * L0 Immutable Cache Prefix | L1 LCM Summary DAG (lcm_expand)              |
-|  * L2 Bi-Temporal Graphiti KG + Git MemFS | L3 Cold Replay Journal          |
-|  * 4-Phase REM Cycle + Eval-Gated Procedural Skill Compiler                 |
-+=============================================================================+
-```
-
-### 3.1 Plane 0: Deterministic Reflex & Ambient Event Bus (`0–5ms`, 0 LLM Tokens)
-* **Responsibility:** High-frequency sensory ingestion, acoustic turn-taking, desktop perception, and proactive interruption gating without touching an LLM or blocking on disk.
-* **Semantic VAD + ~125ms Barge-In Flush:** Local audio framing runs energy + semantic end-of-utterance detection. A confirmed user speech onset while TTS is playing triggers an immediate `~125ms` audio ring-buffer flush, bumps the session `epoch: u64`, and fires the `CancellationToken` for the active Talker/Reasoner turn.
-* **Event-Driven OS A11y & Screenpipe-Style Probes:** Subscribes to Wayland/X11/macOS accessibility trees, window focus, terminal exit codes, and OCR/screen-change deltas only on state transitions (no blind frame polling).
-* **General User Model (GUM) & 4-State Proactive Interruption Gate:** Every ambient signal is scored against user cognitive load (typing cadence, active meeting/mic state, focus mode, urgency) by deterministic policy rules into one of four output states:
-  1. `SILENCE` — suppress and log to ambient buffer.
-  2. `AMBIENT_SURFACE` — update pet/companion expression or status badge silently.
-  3. `BATCH_DIGEST` — queue into next natural turn boundary or summary digest.
-  4. `INTERRUPT_NOW` — immediately surface alert / speak via Plane 1.
-
-### 3.2 Plane 1: System 1 "Talker" (`<200ms` Full-Duplex Voice / Pet / Companion)
-* **Responsibility:** Sub-200ms conversational backchanneling, voice synthesis streaming, pet mood/animation updates, and instant acknowledgement while System 2 works in the background.
-* **Lock-Free MVCC State (`ArcSwap<BeliefSnapshot>`):** Plane 1 *never* acquires a SQLite connection or waits on a System 2 tool mutex. It reads a point-in-time `Arc<BeliefSnapshot>` via `SharedBeliefStore::load()` (`arc_swap::ArcSwap`), giving wait-free `O(1)` reads of active goals, running workers, pending approvals, and recent turn summaries.
-* **Monotonic `epoch: u64` & Cooperative Cancel:** Every `BeliefSnapshot` and audio/UI frame carries a monotonic `epoch: u64`. On user barge-in or `Op::Interrupt`, the coordinator increments `epoch` atomically and cancels the active `TurnEpochGuard`. In-flight Talker streams drop any packet whose `epoch < current_epoch`, preventing stale audio from playing after interruption.
-* **Non-Blocking Async Dispatch:** Talker submits `Submission { op: Op::UserInput | Op::Steer | Op::Interrupt, mode: DeliveryMode }` into the bounded durable `inbox_items` channel and returns immediately to rendering/audio I/O.
-
-### 3.3 Plane 2: System 2 "Reasoner" (Durable Virtual Objects on SQLite WAL)
-* **Responsibility:** Deterministic, crash-recoverable, multi-step engineering execution.
-* **Durable Virtual Objects (SQLite WAL Actor):** Each `SessionId` executes inside a single-writer actor pattern (`SessionCoordinator` keyed by `SessionId` with doorbell `wake`). All writes go through a single dedicated SQLite WAL writer thread over a bounded `tokio::sync::mpsc` channel across **7 core tables** (`journal_events`, `effect_log`, `inbox_items`, `awakeables`, `lcm_nodes`, `artifacts`, `blackboard_tuples`). Tokio worker threads never perform blocking SQLite I/O.
-* **6-Stage `TurnLoop`:**
-  1. **Ingest & Claim:** Drain `inbox_items` (`Enqueue` / `Steer` / `FollowUp` / `Interrupt`), acquire session coordinator doorbell, hydrate `BeliefSnapshot`.
-  2. **Assemble Context:** `ContextAssembler` guarantees byte-identical `L0` immutable prefix, appends `L1` LCM active nodes + transcript, injects volatile cues (`UNVERIFIED_TREE_LINE`, timestamps, GUM cues) strictly in the post-transcript suffix via `PromptCacheGuard`.
-  3. **Stream + `StreamingToolExecutor` + PASTE Speculation:** Stream provider IR deltas while `StreamingToolExecutor` validates capabilities and launches concurrency-safe read tools on the parallel lane *before* `message_stop`. On Bash failure, `sibling_abort` immediately kills sibling subprocesses. PASTE speculation pre-warms likely file reads / AST parses while the model finishes emitting arguments.
-  4. **Sandboxed Tool / `<1ms` Code Mode Execution:** Multi-step data transforms, batch searches, and tool pipelines execute inside `<1ms` Rust Code Mode (`monty` / `rquickjs`) with zero ambient authority. Shell commands pass fail-closed **Tree-Sitter Bash AST** inspection and execute inside OS containment (**Landlock** + `bwrap` on Linux, **Seatbelt** on macOS, **WASM** for plugins). Every call requires an attenuated **IntentCap `CapabilityLease`** (`narrow()`) and produces a **SHA-256 `ToolReceipt`**.
-  5. **Verify & Policy Gate (`StopChain`):** `StuckDetector` catches tool repeat loops; `VerifyRunner` enforces evidence-gated completion (unverified edits trigger `StepTransition::ContinueWithNudge`, never silently claiming success).
-  6. **Commit & Project:** Atomically journal `TurnFinished` (with exact `TokenUsage` attached to the `Finished` event — never `last_usage()`), publish `BeliefSnapshot` to `ArcSwap`, and emit durable `EventBus` notifications.
-* **Multi-Agent Teams (`vikram-teams`):** Replaces the fragmented v1 `orchestrator` + `hive` + `worker_board` trio with one unified substrate:
-  * **Blackboard + DAG + Actor Teams:** Agents coordinate via typed `blackboard_tuples` + dependency DAGs (`awakeables`) + isolated actor mailboxes.
-  * **Parallel `git worktree` Best-of-N / MCTS:** Competing or sharded branches execute in isolated `git worktree` sandboxes.
-  * **Serial Merge Integrator + LSP Sweep:** A single serialized integrator merges verified worktree patches, resolves conflicts, and runs a workspace-wide LSP diagnostic + test sweep.
-  * **Fresh-Context Adversarial Evaluator:** An evaluator agent with zero shared scratchpad/history reviews the final diff + `ToolReceipt` chain against the original spec before marking the ticket complete.
-
-### 3.4 Plane 3: Sleep-Time "Dreamer" (4-Tier Memory & Skill Compiler)
-* **Responsibility:** Zero-blocking background memory consolidation, hierarchical compression, and verified skill extraction during idle/sleep windows.
-* **4-Tier Memory Hierarchy:**
-  * **`L0` — Immutable Cache Prefix:** Static system prompt, core tool contracts, and workspace `AGENTS.md` invariants. Byte-identical across turns to maximize provider KV-cache hits (90%+ target).
-  * **`L1` — Lossless Context Management (LCM) Summary DAG:** Transcript spans are folded into immutable `lcm_nodes` (`SummaryNode` / `LeafSpan`) with parent-child links stored in SQLite. Nothing is truly destroyed: `lcm_expand` deterministically rehydrates exact underlying spans on demand when referenced. Background warm compaction prepares summaries within provider cache TTL and swaps only at budget threshold.
-  * **`L2` — Bi-Temporal Graphiti KG + Git MemFS:** Structured entities and facts carry both `valid_at` (world truth interval) and `tx_at` (ingestion interval) in a Graphiti-style knowledge graph backed by a versioned Git `gix` MemFS repository for human-inspectable, diffable long-term memory.
-  * **`L3` — Cold Replay Journal:** Append-only `journal_events`, `effect_log`, and content-addressed `artifacts` enabling full deterministic replay and audit.
-* **4-Phase REM Cycle:**
-  1. **Capture & Prune:** Ingest completed turn journals, deduplicate redundant tool outputs, tombstone expired transient observations.
-  2. **Consolidate (`L1` -> `L2`):** Extract bi-temporal entities/relations into Graphiti KG + commit structured markdown snapshots to Git MemFS.
-  3. **Reflect & Cross-Link:** Resolve contradictions (superseding old `valid_at` edges without deleting history) and update GUM preference weights.
-  4. **Eval-Gated Procedural Skill Compiler:** Candidate reusable workflows observed across >=2 successful trajectories are synthesized into typed `SKILL.md` / Code Mode macros and **only promoted** after passing sandboxed deterministic replay + eval assertions.
-
----
-
-## 4. Target Acyclic 8-Crate Workspace DAG
-
-VIKRAM-OS v2 collapses the sprawling 24-crate v1 graph into **8 clean core crates** plus **4 thin client crates**, enforcing strict acyclic layering.
-
-```
-                      +-------------------+
-                      |   vikram-kernel   |  (Zero IO except SQLite writer actor;
-                      +-------------------+   protocol, belief, capability, store, bus)
-                       /    |       |    \
-                      /     |       |     \
-                     v      v       v      v
-        +------------+ +--------+ +------+ +--------------+
-        |vikram-     | |vikram- | |vikram| |vikram-       |
-        |sandbox     | |provider| |-loop | |memory        |
-        +------------+ |s       | +------+ +--------------+
-              \        +--------+   |  |      /
-               \           |       /    \    /
-                +----------+------+      \  /
-                           |              \/
-                           v              v
-                  +--------------+   +---------------+
-                  | vikram-teams |   |vikram-presence|  <-- NEVER import each other!
-                  +--------------+   +---------------+
-                           \             /
-                            \           /
-                             v         v
-                          +---------------+
-                          |vikram-gateway |  (MCP rmcp, ACP, A2A, HTTP/SSE/WS)
-                          +---------------+
-                         /    |       |    \
-                        v     v       v     v
-                     [cli]  [tui]   [pet] [desktop]   (Thin presentation clients)
-```
-
-### Strict Dependency Matrix & Isolation Rules
-
-| Crate | Allowed Dependencies (Workspace) | Primary Responsibility |
+| Crate | Workspace deps | Responsibility as implemented |
 |---|---|---|
-| `vikram-kernel` | *(Leaf — none)* | `Submission`/`Op`/`Event` protocol, `ArcSwap<BeliefSnapshot>`, `CapabilityLease` & `ToolReceipt`, SQLite WAL writer actor (7 tables), durable `EventBus` |
-| `vikram-sandbox` | `vikram-kernel` | Tree-Sitter Bash AST fail-closed validator, Landlock + `bwrap` (Linux), Seatbelt (macOS), WASM plugin host, `<1ms` Code Mode (`monty`/`rquickjs`) |
-| `vikram-providers` | `vikram-kernel` | Canonical IR streaming adapters (Anthropic, OpenAI, Gemini, local Cactus/llama.cpp), prompt-cache markers, exact usage attached to `Finished` |
-| `vikram-memory` | `vikram-kernel` | `L1` LCM DAG expansion/indexing, `L2` Bi-Temporal Graphiti KG + `gix` Git MemFS, Plane 3 4-phase Dreamer & Eval-Gated Skill Compiler |
-| `vikram-loop` | `vikram-kernel`, `vikram-sandbox`, `vikram-providers`, `vikram-memory` | `SessionCoordinator`, 6-stage `TurnLoop`, `StreamingToolExecutor`, path/resource conflict `locks`, `ContextAssembler`, `PromptCacheGuard`, `StopChain`, `VerifyRunner` |
-| `vikram-teams` | `vikram-kernel`, `vikram-loop`, `vikram-sandbox`, `vikram-memory` | Blackboard tuple space, DAG `awakeables`, actor mailboxes, `git worktree` Best-of-N/MCTS runner, Serial Merge Integrator + LSP sweep, Fresh-Context Adversarial Evaluator |
-| `vikram-presence` | `vikram-kernel`, `vikram-memory` *(optionally `vikram-providers` for local/cloud STT/TTS)* | Plane 0 Reflex bus (Semantic VAD, ~125ms barge-in, OS A11y/Screenpipe probes, GUM 4-state gate) + Plane 1 `<200ms` Talker (duplex voice + companion sphere/pet) |
-| `vikram-gateway` | `vikram-kernel`, `vikram-loop`, `vikram-teams`, `vikram-presence` | Unified async HTTP/SSE/WS server + native **MCP (`rmcp`)**, **ACP**, and **A2A** protocol servers/bridges |
-| Thin Clients (`vikram-cli`, `vikram-tui`, `vikram-pet`, `vikram-desktop`) | `vikram-kernel`, `vikram-gateway` (or in-process `vikram-loop` / `vikram-presence` handle) | Pure rendering & input forwarding; zero business logic or SQLite access |
+| `vikram-kernel` | `vikram-contracts` | Durable substrate: `Submission`/`Op`/`Event` protocol, `ArcSwap<BeliefSnapshot>`, `CapabilityLease` + `ToolReceipt`, single-writer SQLite WAL `KernelStore` (7 core tables plus append-only transcript tables and `session_state` snapshots), durable `EventBus`, secret redaction. |
+| `vikram-sandbox` | *(none)* | OS containment and policy backends: bubblewrap, Seatbelt, Landlock, Windows Job Objects stub, PassThrough; `SandboxProfile` (`off` / `build` / `strict`), fail-closed `require_enforced`/`wrap_command_enforced`, env scrubbing, sleep/runtime boundary helpers. Not imported by other v2 crates except `vikram-tools`, `vikram-hive`, `vikram-os`. |
+| `vikram-loop` | `vikram-kernel` | The agent engine: `CompletionRequest`/`Provider` IR, `Tool` trait + builtins + `ToolRegistry`, `StreamingToolExecutor` with sibling abort, `SessionCoordinator` actor, 6-stage `run_turn` state machine, `policy.rs` (`StuckDetector`, `StopChain`, `VerifyRunner`, `CompletionCritic`, reminders, safety telemetry), `permissions.rs` (7 postures + two-tier floor), `goal.rs` (durable goal contract + tools), `intent.rs` (task-intent classifier), `locks.rs`, `context.rs` (L0 prefix guard, LCM, volatile suffix), `ask_user.rs`, `approval_broker.rs`. |
+| `vikram-providers` | `vikram-kernel`, `vikram-loop` | HTTP streaming adapters: OpenAI-compatible (`openai.rs`, incl. NVIDIA/DeepSeek/Kimi/GLM thinking mappings) and Anthropic (`anthropic.rs`, cache markers + thinking budgets), SSE decoder, retry classifier, router/catalog, tool-name normalization. |
+| `vikram-tools` | `vikram-kernel`, `vikram-loop`, `vikram-sandbox`, `vikram-codeindex` | Concrete tool implementations: fs, search, shell/process, git, output spillover, checkpoints, session search, codeindex tools, web, browser, computer, lsp, db, tickets, doc, media, plugins, skill create, verify, `bash_ast`, `protected_paths`, `approved_targets` (TOCTOU binding), `codemode` (`code.execute` batch DSL). |
+| `vikram-memory` | `vikram-kernel` | Bi-temporal knowledge graph (`graph.rs`), git-backed MemFS (`memfs.rs`), sleep-time `Dreamer`, eval-gated `SkillCompiler`, secret scrubbing. |
+| `vikram-hive` | `vikram-kernel`, `vikram-loop`, `vikram-tools`, `vikram-sandbox` | Multi-agent runtime: hives, DAG task graphs, git-worktree runners, serial merge integrator, bot registry/runner, subagent spawning, lease attenuation, `AdversarialVerifier` and the loop `CompletionCritic` adapter `LoopCritic`. |
+| `vikram-presence` | `vikram-kernel`, `vikram-memory` | Plane 0/1: reflex router, GUM, interruption gate, talker engine, pet state machine, presence pump. |
+| `vikram-gateway-v2` | `vikram-kernel`, `vikram-loop` | Async HTTP/SSE server, `/mcp` JSON-RPC endpoint with lease checks, ACP handler (`acp.rs`, stdio JSON-RPC with approvals/ask-user/answer/approve and namespaced status extensions incl. goal status), channel adapters and webhook verification, web UI shell. |
+| `vikram-tui-v2` | `vikram-kernel` | Ratatui TUI state, keymap, render, panels: queue panel, `/doctor` panel, `/permissions` picker, `/thinking` picker, `/inspect` runtime inspector (7 surfaces: Skills, Hooks, MCP servers, Cron jobs, Background tasks, Goals, Memory), bounded 50ms streaming redraw budget, viewport graphics, media stream, clipboard, spinner, theme. |
+| `vikram-os` | all ten v2 crates + `vikram-sandbox` | The `vikram-os` binary: clap CLI, `VikramOsApp` wiring all planes, `commands.rs` runners for every subcommand, settings/config resolution (`--confinement`, `--permissions`, `--sandbox`, `--profile`, `--data-dir`), custom commands, MCP stdio client, skills discovery + verification, session reports and export, stream-JSON output and exit policy, `SessionResumeHook`, opt-in critic wiring. |
 
-> **Architectural Hard Rule:** `vikram-presence` and `vikram-teams` **MUST NEVER** import each other. All cross-plane coordination between Plane 1 (Talker/Presence) and Plane 2 (Reasoner/Teams) flows exclusively through `vikram-kernel` (`Submission`/`Op` inbox, `ArcSwap<BeliefSnapshot>`, and `EventBus`). This guarantees that heavy multi-agent worktree merges or compiler sweeps can never introduce lock contention or compile-time coupling into the `<200ms` real-time presence plane.
+Dependency shape (verified from each crate's `Cargo.toml`):
+
+```
+vikram-kernel ──► (leaf; only vikram-contracts)
+  ├── vikram-loop ──► vikram-providers
+  │                ──► vikram-tools (also sandbox, codeindex)
+  │                ──► vikram-hive (also tools, sandbox)
+  │                ──► vikram-gateway-v2
+  ├── vikram-memory ──► vikram-presence
+  ├── vikram-tui-v2
+  └── vikram-os ──► everything above + vikram-sandbox
+```
+
+`vikram-presence` and `vikram-hive` still never import each other; cross-plane signals go
+through kernel `Submission`/`Event` and `SharedBeliefStore`.
 
 ---
 
-## 5. External Protocol Boundaries
+## 3. The four planes as implemented
 
-VIKRAM-OS v2 exposes and consumes three standardized machine boundaries inside `vikram-gateway` (with contract types anchored in `vikram-kernel`):
+The product still follows the four-plane separation, with each plane mapped to real crates:
 
-### 5.1 MCP (`rmcp`) — Tool & Resource Substrate
-* **Role:** Standardized bidirectional connection to external tool servers, databases, and IDE/environment resources using the official Rust `rmcp` SDK.
-* **Boundary Rules:**
-  * External MCP tool definitions are wrapped into `vikram-loop`'s `Tool` trait and gated by `IntentCap` `CapabilityLease` before invocation.
-  * Instead of dumping 50+ MCP JSON schemas into `L0` and blowing the prompt cache, MCP tool catalogs are exposed via deferred search and **Code Mode (`psychoscript`/JS/Python) namespace bindings**, allowing the model to invoke chained MCP calls in `<1ms` inside the sandbox.
-  * Every MCP response enters the transcript tagged `Trust::External` and writes a SHA-256 `ToolReceipt`.
+| Plane | Target role | As-built implementation |
+|---|---|---|
+| **0 — Reflex / ambient** | Deterministic signals, interruption gate, no LLM | `vikram-presence` (`reflex.rs`, `gum.rs`, `gate.rs`) + bus events; no full-duplex audio or OS A11y probes in this tree yet. |
+| **1 — Talker / presence** | Sub-200ms voice/companion reads `BeliefSnapshot`, never blocks on SQLite | `vikram-presence` (`talker.rs`, `pet.rs`, `lib.rs` pump) reading `SharedBeliefStore`; drives TUI pet/overlay state; local STT/TTS lives in legacy `vikram-voice` and is not wired into `vikram-os`. |
+| **2 — Reasoner** | 6-stage `TurnLoop`, streaming tool execution, leases, sandbox, teams | `vikram-kernel` + `vikram-loop` + `vikram-tools` + `vikram-hive` + `vikram-providers` + `vikram-sandbox`, wired by `vikram-os`. |
+| **3 — Dreamer / memory** | LCM DAG, bi-temporal KG, git MemFS, sleep-time dreamer, skill compiler | `vikram-memory` (`graph.rs`, `memfs.rs`, `dreamer.rs`, `skill_compiler.rs`) + LCM in `vikram-loop/src/context.rs`; the scheduler in `vikram-os/src/app.rs` triggers consolidation on idle. |
 
-### 5.2 ACP (`agent-client-protocol`) — Editor & Host IDE Integration
-* **Role:** Connects VIKRAM-OS v2 to Zed, Neovim, VS Code, and terminal/desktop host shells as a first-class coding agent over stdio/WebSocket JSON-RPC.
-* **Boundary Rules:**
-  * Maps ACP `session/prompt`, `session/cancel`, and permission prompts 1:1 onto `vikram-kernel`'s `Submission` (`Op::UserInput`, `Op::Interrupt`, `Op::Approval`) and `Event` (`EventMsg`) stream.
-  * Eliminates custom IDE-specific shims in `vikram-runtime`; the existing `crates/vikram-acp` surface is absorbed cleanly into `vikram-gateway::acp`.
+---
 
-### 5.3 A2A (Agent2Agent) — Cross-Runtime & Federated Agent Interop
-* **Role:** Enables VIKRAM-OS v2 to publish an Agent Card, accept delegated tasks from remote/heterogeneous agents, and delegate external tasks across organizational or machine boundaries.
-* **Boundary Rules:**
-  * Incoming A2A tasks enter via `vikram-gateway::a2a`, are assigned an explicit attenuated `CapabilityLease` (never inheriting local host ambient privileges), and run inside `vikram-teams` / `vikram-loop` as isolated durable sessions.
-  * Task progress, artifacts, and final `TurnOutcome` map deterministically to A2A task states (`submitted`, `working`, `input-required`, `completed`, `failed`, `canceled`) driven directly from `vikram-kernel::EventBus`.
+## 4. The turn loop (`vikram-loop`)
+
+### 4.1 Coordinator
+
+One `SessionCoordinator` per app, one actor task per active session. `wake` persists the
+submission through the kernel and rings a `Notify` doorbell when the session is already
+running; `interrupt` bumps the belief epoch and cancels the turn token (no polling). The
+coordinator owns per-session history, `LcmManager`, `ContextAssembler` (with
+`TurnPolicyConfig::model_context_window` applied when set), path locks and file stamps.
+
+### 4.2 `run_turn_with_approvals` state machine (`turn.rs`)
+
+Per turn, in order:
+
+1. Create `TurnState`; set `active_plan`/`plan_incomplete`; classify the last user message
+   with `intent::classify_task` into `TurnPolicyState.task_class`; push the open-ticket
+   resume note; publish `TurnStarted` and entity activity; sync the persisted goal from the
+   kernel `goals` blackboard space.
+2. Loop while under `max_steps` and the turn deadline:
+   * Run pre-request hooks (`LoopHook::on_pre_request`); `ModifyText` becomes a volatile
+     user note capped at 512 chars.
+   * Assemble `CompletionRequest`: immutable `L0` prefix, transcript, volatile suffix
+     (`[Task Class]`, `[recently_edited_files]`, `[Active Plan]`, `[Active Goal]`,
+     completion-veto nudges, loop guidance, bounded extra notes).
+   * `run_step` streams the provider, executes tool calls mid-stream via
+     `StreamingToolExecutor`, applies hooks and permissions, journals tool receipts, and
+     drains the provider stream through one owned `ProviderStreamHandle`.
+   * Tool mutations mark unverified edits; goal step budget is consumed per admitted step.
+3. On a tool-call-free `EndTurn` reply, `evaluate_step_transition` runs the `StopChain`
+   (verification gates, plan/goal incomplete gates, horizon/announcement gates), the
+   `on_stop` hooks, and — when applicable — the `CompletionCritic`. A veto publishes
+   `StopVetoed` and continues with a nudge; approval ends the turn with `Completed`.
+
+### 4.3 Completion critic and intent gating
+
+`TurnPolicyConfig.critic: Option<Arc<dyn CompletionCritic>>` is an optional seam.
+`vikram-os` attaches `vikram_hive::LoopCritic` only when `VIKRAM_CRITIC=1|true|on|yes`; the
+critic runs `AdversarialVerifier` over `git diff HEAD` and approves empty-diff turns without
+a model call. Since the intent layer landed, a `question`-class turn skips the critic unless
+files were edited. See [`33_INTENT_LAYER_AND_CRITIC.md`](33_INTENT_LAYER_AND_CRITIC.md).
+
+### 4.4 Session resume context
+
+On step 1 of each user prompt, `vikram-os`'s `SessionResumeHook` queries the knowledge graph
+and skill list for prompt keywords and appends one compact `[Session Resume]` volatile note.
+See [`34_SESSION_RESUME_RETRIEVAL.md`](34_SESSION_RESUME_RETRIEVAL.md).
+
+---
+
+## 5. Tools and permissions
+
+* **Builtins (`ToolRegistry::with_builtins`, 79 core specs):** `tools.search`, `lcm.expand`,
+  `lcm.describe`, `lcm.grep`, `goal.set`, `goal.update`; fs (`fs.read/write/edit/patch/list/
+  delete/move/copy/stat`), search (`search.glob/grep`), `shell.run`, `output.read`,
+  `plan.update`, six git tools, `time.now`, `web.fetch/web.search`, checkpoints, session
+  search, codeindex tools, system info, process manager tools, browser/computer tools, lsp,
+  db (SQLite authorizer guarded), tickets, doc read, media, `skill.create`, `verify.run`.
+  `code.execute` (batch DSL in `vikram-tools/src/codemode.rs`) is registered only when
+  `--allow-code-mode` is on.
+* **Effect classes:** `PureRead`, `IdempotentDryRun`, `Mutating` drive streaming
+  concurrency, approval behavior, checkpoints, and verification stakes.
+* **Permissions (`vikram-loop/src/permissions.rs`):** seven postures (`ask`, `accept edit`,
+  `plan`, `auto`, `unattended`, `bypass`, `allow list`) with a two-tier floor (`Hardline`
+  always refused; `Destructive` requires an exact-action approval keyed by
+  `sha256(tool, canonical args)`). Approval requests are fingerprinted and deduplicated by
+  the in-memory approval broker.
+* **Sandbox gate:** every spawner in the v2 crates routes through `vikram-sandbox`
+  (`require_enforced` + `wrap_command_enforced` + env scrub), enforced by the syn-parsed
+  function-level coverage test `crates/vikram-os/tests/spawn_gate_coverage.rs` (the only
+  remaining `PENDING_GATE` entry is the v1-only `vikram-mcp/src/client.rs::establish`).
+* **Tool outputs:** bounded output with CAS spillover (`output.read`), typed errors
+  (`ToolError::kind()`, `is_retryable()`), foreground shell deadline + keep-newest output cap.
+
+---
+
+## 6. Confinement and approval axes
+
+`vikram-os` exposes two independent axes (full design in
+[`04_CONFINEMENT_MODES.md`](04_CONFINEMENT_MODES.md)):
+
+* **Execution:** `--confinement none|sandbox|docker` (default `sandbox`), with
+  `--sandbox strict|build|off` as the profile inside `sandbox` mode. `none` forces `off`
+  with a warning and still enforces the permission floor; `sandbox` fails closed when the
+  OS mechanism is missing; **`docker` is designed but not implemented in this build and fails
+  closed with an explicit message**.
+* **Approval:** the seven postures above, resolved from CLI flag → `VIKRAM_PERMISSIONS` →
+  `config.json` → first-run prompt → default `accept edit`.
+
+---
+
+## 7. Memory and skills
+
+* **Knowledge graph:** bi-temporal facts (`valid_from/valid_to`, `tx_from/tx_to`) with
+  FTS5 + LIKE hybrid retrieval (`query_at`), shared by `memory.search/assert` tools, the
+  resume hook, and the dreamer.
+* **MemFS:** git-backed markdown memory (`MEMORY.md`, notes) loaded into the stable prefix
+  (bounded) and used by the `memory` CLI group.
+* **Dreamer / skill compiler:** sleep-time consolidation and eval-gated skill promotion,
+  scheduled by `VikramOsApp`.
+* **Skills:** `SKILL.md` discovery with trust/quarantine filtering, summary catalogue in the
+  stable prefix, `skills.list`/`skills.read`, and keyword/name matching in the resume hook.
+
+---
+
+## 8. Multi-agent (`vikram-hive`)
+
+Hives, bot registry, subagents, DAG task graph, git-worktree isolation, serial merge
+integrator with verification gate, lease attenuation (`leases.rs`), and the fresh-context
+`AdversarialVerifier` (also used by `LoopCritic`). Hive/bot/subagent turns run on the new
+`vikram-loop` engine. Headless worker turns run the `bypass` posture internally because the
+spawn was already judged by the caller; the hardline floor and confinement still apply.
+
+---
+
+## 9. Gateway, TUI and CLI
+
+* **`vikram-gateway-v2`:** HTTP/SSE server with Host/Origin/Sec-Fetch-Site and bearer-token
+  auth, `/mcp` JSON-RPC with optional network/lease gate, webhook channel adapters,
+  `/v2/submit` + `/v2/approvals/resolve` + session-filtered SSE, and ACP over stdio
+  (`session/prompt`, `session/cancel`, approvals, ask-user, plus namespaced status methods;
+  `vikram/session/goal/status` reports the persisted session goal when the handler is wired
+  with a kernel store).
+* **`vikram-tui-v2`:** queue panel, runtime inspector (7 surfaces incl. Goals),
+  `/doctor`, `/permissions`, `/thinking`, approvals, session tabs, bounded redraws.
+* **`vikram-os` CLI (`vikram-os <command>`):** `tui`, `doctor`, `run`, `chat`, `subagent`,
+  `bot`, `hive`, `presence`, `dream`, `serve`, `web`, `acp`, `cron`, `init`, `completions`,
+  `setup`, `config`, `provider`, `memory`, `approvals`, `skills`, `plugins`, `mcp`, `usage`,
+  `undo`, `sessions` (`list`, `report`, `export`); global `--workspace`, `--data-dir`,
+  `--profile`, `--sandbox`, `--confinement`, `--permissions`, `--thinking`,
+  `--allow-code-mode`. Every command runs on `VikramOsApp`; CRUD/doctor open kernel-only
+  without provider credentials.
+
+---
+
+## 10. External protocol boundaries (as built vs target)
+
+| Boundary | As built | Target design (not built yet) |
+|---|---|---|
+| **MCP** | Host-side stdio JSON-RPC client (`vikram-os/src/mcp_client.rs`, sandbox-gated, home-only config by default), `/mcp` JSON-RPC endpoint in `vikram-gateway-v2`, `mcp call` CLI. | Official `rmcp` SDK, Streamable HTTP, OAuth 2.1, Tasks, Elicitation, MCP Apps, deferred Code-Mode-only catalog collapse. |
+| **ACP** | `vikram-acp` crate + `vikram-gateway-v2/src/acp.rs` (approvals, ask-user, namespaced safety/goal/queue status; goal status wired to `KernelStore` in `vikram-os acp`). | Full editor permission correlation and `_meta` extension advertisement. |
+| **A2A** | Not implemented. | Agent Card, delegated tasks with attenuated leases. |
+
+---
+
+## 11. Aspirational target features not present in this tree
+
+Kept explicit so docs are not mistaken for code:
+
+* `vikram-teams` as a separate crate (the implemented analogue is `vikram-hive`).
+* `monty`/`rquickjs` Code Mode VM (the implemented `code.execute` is a bounded JSON batch
+  DSL over registered tools, not an embedded Python/JS interpreter).
+* `tree-sitter-bash` AST and Landlock application inside `vikram-sandbox` (the implemented
+  bash check is `vikram-tools/src/bash_ast.rs`; sandbox mechanisms are bubblewrap/Seatbelt/
+  JobObjects/PassThrough; Landlock is a detected enum variant).
+* WASI Component Model plugin host on `wasmtime` (implemented plugins are Ed25519-pinned
+  `.wasm`/`.wat` modules hosted by `vikram-tools/src/plugins.rs`).
+* Docker confinement backend (`--confinement docker` parses and fails closed).
+* Voice, desktop/companion overlays and outbound gateway platforms inside `vikram-os`
+  (legacy crates exist in the workspace, unwired).
+* Full append-only transcript wiring (kernel tables and APIs exist; the loop/CLI still use
+  the `session_state` snapshot).
+* Multi-tier LCM compaction with model-summarised background folds (implemented LCM is
+  deterministic excerpt folding with expand/describe/grep).
+
+---
+
+## 12. Ground rules for loop changes
+
+The loop was redesigned deliberately (6-stage turn state machine, actor coordinator,
+sibling-abort streaming executor, cache prefix guard, evidence-gated stop chain). Treat old
+vs new loop differences as intended until a failing test proves otherwise; loop changes need
+a failing-test-first reproduction, the full `vikram-loop` suite green, and a small
+single-purpose commit. See `AGENTS.md` for the standing rules and current verification
+commands.

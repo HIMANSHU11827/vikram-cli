@@ -6,7 +6,12 @@ Vikram CLI is a terminal AI runtime (Rust workspace). This file provides project
 
 ## Architecture
 
-See HARNESS.md for the full architecture.
+See HARNESS.md for the v1 architecture. v2 docs: `docs/v2/README.md` is the doc index and
+status map, `docs/v2/00_ARCHITECTURE_A_TO_Z.md` is the as-built v2 architecture;
+`docs/v2/01_AGENT_LOOP_SPEC.md` and `docs/v2/03_TOOLS_MCP_SKILLS_GATEWAY_SPEC.md` are
+historical target specs (banners at top). `docs/architecture/VIKRAM-ARCHITECTURE-A2Z.md`
+and `docs/redesign/00_MASTER_ARCHITECTURE_A2Z.md` are v1 baselines/proposals, also
+bannered.
 
 ## Technology Stack
 

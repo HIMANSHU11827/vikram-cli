@@ -1,6 +1,13 @@
 # Vikram — Combined A-to-Z Architecture
 
-**Status:** proposed design. No production source changed.
+> **Historical proposal (v1 baseline, `master` @ `86b19ce`).** This document is the
+> redesign proposal that seeded the v2 work; several of its proposals are now implemented
+> on `v2/agent-loop-redesign` (kernel/loop split, streaming tool executor, stop chain,
+> durable goal contract, lease attenuation, actor coordinator, intent layer). It is not a
+> description of the current tree. See [`docs/v2/00_ARCHITECTURE_A_TO_Z.md`](../v2/00_ARCHITECTURE_A_TO_Z.md)
+> for what exists today and [`docs/v2/README.md`](../v2/README.md) for the v2 doc map.
+
+**Status:** proposed design. No production source changed (v1 baseline).
 **Baseline:** `master` @ `86b19ce`, 23 crates, 349,719 lines of Rust (measured in `research/architecture-intelligence/02`).
 **Evidence base:** `research/architecture-intelligence/01`–`13` (~440 KB, every claim at `path:line`).
 **Labels:** `[V]` verified in Vikram source · `[R]` verified in a competitor source/docs · `[P]` proposed here, not yet built. · `[X]` unknown / not publicly knowable.

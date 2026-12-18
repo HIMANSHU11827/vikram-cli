@@ -1,5 +1,12 @@
 # TUI unified runtime inspector
 
+> **Update (2026-12-18):** the inspector now has **seven** surfaces: Skills, Hooks,
+> MCP servers, Cron jobs, Background tasks, **Goals** (listed before Memory so the
+> last-surface scroll contract holds), and Memory. `TuiRuntimeSurface::all().len()` is 7;
+> the `vikram-os` adapter lists persisted session goals from the kernel `goals` space via
+> `vikram_loop::goal::list_session_goals`. The historical text below still describes the
+> original six-surface increment.
+
 ## Scope
 
 This increment closes comparison gap A11: the V2 TUI now has ONE read-only

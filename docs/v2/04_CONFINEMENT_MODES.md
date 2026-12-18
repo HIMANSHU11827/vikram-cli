@@ -1,6 +1,6 @@
 # VIKRAM-OS v2: Confinement Modes Design
 
-> **Status:** Approved by user 2026-12-15 (`none | sandbox | docker`); confinement + permission axis implemented, docker backend pending
+> **Status:** Approved by user 2026-12-15 (`none | sandbox | docker`); `none` and `sandbox` implemented, permission axis implemented, `docker` backend not implemented in this build (flag parses and fails closed with an explicit message)
 > **Branch:** `v2/agent-loop-redesign`
 > **Supersedes:** the single `--sandbox strict|build|off` flag as the *only* isolation control (it is retained as the policy profile inside `sandbox` mode)
 
@@ -154,7 +154,7 @@ All process spawns go through one gate function (`require_enforced` + `wrap_comm
 
 The scan is **function-level**, not file-level: `crates/vikram-os/tests/spawn_gate_coverage.rs` parses each file with `syn` and checks every function body. A file with one gated spawner and one ungated spawner fails, which is what the file-level draft missed — `tools/git.rs` passed the file scan while eight of its nine git tools ran `git` on the host. Remaining debt is recorded in `PENDING_GATE` by `path::fn` with a reason; an entry whose function becomes gated, renamed, or deleted fails the test as stale.
 
-Gated today: `tools/shell.rs`, `tools/process.rs`, `tools/git.rs` (all six git tools through one `run_git`), `tools/verify.rs` (three git probes), `tools/doc.rs`, `tools/lsp.rs`, `os/verify.rs` (`CargoCheckRunner`), `os/commands.rs`, `os/mcp_client.rs` (`spawn_stdio_server`), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`. Ungated: `tools/browser.rs`, `tools/computer.rs`, `tools/media.rs`, `vikram-mcp/client.rs` (v1-only crate, v2 does not link it).
+Gated today (re-verified 2026-12-18 from `PENDING_GATE` in `crates/vikram-os/tests/spawn_gate_coverage.rs`): every spawner in the v2-linked crates — `tools/shell.rs`, `tools/process.rs`, `tools/git.rs` (all six git tools through one `run_git`), `tools/verify.rs`, `tools/doc.rs`, `tools/lsp.rs`, `tools/browser.rs`, `tools/computer.rs`, `tools/media.rs`, `os/verify.rs` (`CargoCheckRunner`), `os/commands.rs`, `os/mcp_client.rs` (`spawn_stdio_server`), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`. The only remaining `PENDING_GATE` entry is `vikram-mcp/src/client.rs::establish` (v1-only crate not linked by v2, kept in the scan so a future v2 dependency fails the test).
 
 **Stdio is configured after the wrap, never before.** `wrap_command_enforced` rebuilds the `Command` via `rewrap`, and `std::process::Command` exposes getters for program, args, env and cwd but *not* for stdio. Anything piped before the wrap is silently dropped and the child inherits the runtime's own descriptors. The failure is quiet, not loud: a wrapped `unzip` exited 0 with an empty capture, and a wrapped MCP server would have spoken to the terminal instead of its JSON-RPC pipe. A second mechanical test, `every_wrapped_command_configures_stdio_after_the_wrap`, fails the build on the wrong order; it was verified by temporarily reintroducing the bug.
 
@@ -249,13 +249,13 @@ confinement behaviour is coupled to thinking.
 1. **Flag + resolution:** `--confinement` parsed in `vikram-os`, mapped to `SandboxMechanism` + profile; unit tests for the mapping and for invalid combinations.
 2. **Doctor reporting:** capability probe report + test.
 3. **Spawner coverage test:** enumerate `Command::new` sites; RED (currently 20 ungated), then gate the remaining call sites one crate at a time.
-4. **Docker mechanism:** `wrap_command` for `SandboxMechanism::Docker`; tests with a fake `docker` binary on `PATH` (no daemon needed); integration test behind `--ignored` for a real daemon.
-5. **Approval axis:** `auto|ask|deny` wired to the existing approval store; deny-floor tests.
+4. **Docker mechanism:** `wrap_command` for `SandboxMechanism::Docker`; tests with a fake `docker` binary on `PATH` (no daemon needed); integration test behind `--ignored` for a real daemon. **(Not implemented: `SandboxMechanism` has no Docker variant; `--confinement docker` is rejected with a clear "designed but not implemented in this build" config error. The flag is parsed and resolved to fail closed.)**
+5. **Approval axis:** shipped as the seven-posture `permissions.rs` axis (D8) with two-tier floor and approval broker, not the earlier `auto|ask|deny` sketch.
 6. **Docs + `AGENTS.md`** updated in the same commits as each behaviour change.
 
 ## 7. Blockers
 
-- **Docker mode cannot be integration-tested on this machine:** user `himanshu` is not in the `docker` group; `/var/run/docker.sock` is `root:docker 660`; `docker info` returns permission-denied. Unit tests with a fake `docker` shim proceed; real-daemon verification requires group membership (sudo).
+- **Docker mode is not implemented yet and cannot be integration-tested on this machine:** user `himanshu` is not in the `docker` group; `/var/run/docker.sock` is `root:docker 660`; `docker info` returns permission-denied. `--confinement docker` fails closed in the meantime; real-daemon verification requires group membership (sudo) plus the Docker backend itself.
 
 ## 8. Sources
 

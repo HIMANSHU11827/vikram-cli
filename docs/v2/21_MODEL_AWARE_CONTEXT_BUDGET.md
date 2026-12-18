@@ -110,10 +110,10 @@ Reference files read from `/home/himanshu/Work/minimax-code`:
 ## Wiring boundary
 
 The explicit input and turn consumption are implemented and tested in the files owned by
-this increment. The live coordinator still constructs `ContextAssembler::new(...)`, so it
-continues to report an unknown window and retain the static threshold until a provider or
-configuration layer supplies a real window through
-`with_model_context_window`.
+this increment. The live coordinator wiring landed in the next increment
+(`23_MODEL_CONTEXT_WINDOW_WIRING.md`): `TurnPolicyConfig.model_context_window` flows into
+`ContextAssembler::with_model_context_window` in `coordinator.rs`. No provider/config
+lookup exists yet, so the window stays `None` unless a caller sets it.
 
 That remaining wiring requires a context-window source in the provider/configuration
 layer, which is outside this increment's file ownership. No provider trait, coordinator,

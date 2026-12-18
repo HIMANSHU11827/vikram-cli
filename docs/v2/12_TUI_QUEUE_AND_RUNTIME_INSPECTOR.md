@@ -171,10 +171,13 @@ Results:
   features rather than prerequisites for the A10 enqueue/edit/remove/promote
   flow.
 
-## A11 assessment: skipped
+## A11 assessment (superseded: implemented in a later increment)
 
 A unified runtime inspector over skills, hooks, MCP, cron, tasks, and memory
-was intentionally skipped in this bounded increment.
+was intentionally skipped in *this* bounded increment. It is now implemented:
+see `docs/v2/29_TUI_RUNTIME_INSPECTOR.md` for the as-built inspector (7 surfaces,
+including a Goals surface added later) and the `vikram-os` adapter. The text
+below records why it was deferred here.
 
 The existing `TuiRuntimeInfo` already carries skills, plugins, MCP servers,
 and cron metadata

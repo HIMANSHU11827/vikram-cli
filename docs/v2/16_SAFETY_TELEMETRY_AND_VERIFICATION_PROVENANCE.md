@@ -169,7 +169,7 @@ Invariant coverage includes:
 
 ## Limitations and remaining integration
 
-1. The actual CLI JSON report still needs additive `safety` and `verification_provenance` keys in `crates/vikram-os/src/commands.rs` and `crates/vikram-os/src/stream_json.rs`. Those files were outside this increment's ownership.
+1. ~~The actual CLI JSON report still needs additive `safety` and `verification_provenance` keys~~ — **resolved** by `22_CLI_SAFETY_REPORT_WIRING.md` (`RunReport` carries `safety` and `verification_provenance`; stream-JSON terminal event exposes both).
 2. `VerifyResult` still has its original `passed`, `skipped`, and `summary` fields. Exact provenance fields on that struct require updating the out-of-scope literals in `crates/vikram-os/src/verify.rs` and `crates/vikram-loop/tests/loop_integration.rs`.
 3. Existing checker implementations report `"unknown"` until they override `VerifyRunner::checker_identity()`.
 4. The scope contains absolute edited paths. A future report-layer projection should decide whether workspace-relative paths are required before exposing the payload outside the local report.

@@ -1,8 +1,32 @@
 # VIKRAM-OS v2: Phase 1 Agent Loop & Kernel Specification
 
-> **Status:** Authoritative Rust Crate & Trait Specification (`vikram-kernel` + `vikram-loop`)  
+> **Status:** **Historical target specification** (written before implementation). The
+> pseudocode below keeps the original design rationale; names and shapes differ from the
+> as-built code. The authoritative description of what exists today is
+> [`00_ARCHITECTURE_A_TO_Z.md`](00_ARCHITECTURE_A_TO_Z.md); the index of all v2 docs is
+> [`README.md`](README.md).  
 > **Target Rust Edition / Toolchain:** Edition `2024`, `rust-version = "1.89"` (aligned with root `Cargo.toml`)  
 > **Workspace Dependencies:** `arc-swap = "1.9"`, `tokio-util = "0.7"`, `sha2 = "0.11"`, `uuid = "1"` (`v4`), `tracing = "0.1"`, `rusqlite = "0.41"`, `tokio = "1.54"`
+
+---
+
+## 0. As-built mapping (target name → real code)
+
+| Target spec concept | As-built symbol / file |
+|---|---|
+| `ProviderRequest` / `ProviderBlock` | `CompletionRequest` (`vikram-loop/src/provider.rs`: `session_id`, `prefix`, `transcript`, `volatile_suffix`, `tools`, `max_output_tokens`, `reasoning`) |
+| `Provider::stream` returning a channel | `Provider::stream(req, cancel) -> Result<ProviderStream, ProviderError>` with an owned `ProviderStreamHandle` (`provider.rs`, doc 20) |
+| `Tool` trait (`descriptor`, `concurrency_class`, `resource_keys`, `required_capability`, `execute`) | `Tool` trait (`name`, `description`, `input_schema`, `effect_class`, `execute`) + `ToolEffectClass { PureRead, IdempotentDryRun, Mutating }` (`tool.rs`) |
+| `ResourceLockTable` | `PathLockTable` + `FileStampTracker` (`locks.rs`) |
+| `ApprovalGate` | `SessionApprovals`, `approval_broker.rs`, `permissions.rs` (7 postures + two-tier floor) |
+| `RunCoordinator` / `SessionRunCoordinator` | `SessionCoordinator` (`coordinator.rs`) with `wake` doorbell and cancel token |
+| `TurnPhase` / `StepTransition::{ContinueNextStep, ContinueWithNudge, CompactAndRetry, Finish}` | `run_turn_with_approvals` state machine; `StepTransition::{NextStep, RecoverOverflow, ContinueTruncated, VetoAndContinue, Terminate}` (`turn.rs`) |
+| `TurnState { phase, dirty_files, verified_since_last_edit }` | `TurnState` (`turn.rs`) with `policy: TurnPolicyState` (`unverified_edits`, `recently_edited_files`, `has_verified_pass`, `task_class`, `active_plan`, `active_goal`, `veto_*`, `stuck_guidance`, `extra_notes`, `reminder_policy`, `stuck_detector`, `verification_provenance`) |
+| `StopChain` four gates (`UnverifiedEditsGate`, `UnverifiedClaimGate`, `SteerPendingGate`, `AcceptGate`) | `StopChain` / `StopGate` in `policy.rs` (verification gates incl. skipped-is-a-veto, announcement/monologue/claims checks, plan-incomplete, `GoalIncomplete`, plus `LoopHook::on_stop` and optional `CompletionCritic`) |
+| `StuckDetector` basic shapes | `StuckDetector` with 8 shapes + `SafetyTelemetry` (docs 15, 16) |
+| `LcmManager::{fold_span, lcm_expand}` | `LcmManager` (`context.rs`) folding/deterministic excerpt summaries + `lcm.expand` / `lcm.describe` / `lcm.grep` builtins |
+| Not in this spec originally | `goal.rs` durable goal contract (doc 19), `intent.rs` task classifier (doc 33), provider stream silence timeout, `model_context_window` budget (docs 21, 23), append-only transcript tables in kernel (doc 27) |
+| Not implemented from this spec | `arc_swap`-backed belief exists; `ConcurrencyClass` enum does not (effect classes drive concurrency); `PASTE` speculation, background cache-warm compaction, and a process-global-free dedicated read pool are not present |
 
 ---
 

@@ -1,5 +1,11 @@
 # VIKRAM CLI — Complete Architecture, A to Z
 
+> **Historical document (v1 baseline, `master` @ `86b19ce`, 2026-11-29).** It is kept as
+> the pre-v2 baseline and research brief; the workspace and turn loop it describes are
+> being retired. For the v2 architecture as built on `v2/agent-loop-redesign`, read
+> [`docs/v2/00_ARCHITECTURE_A_TO_Z.md`](../v2/00_ARCHITECTURE_A_TO_Z.md); the index of all
+> v2 documents is [`docs/v2/README.md`](../v2/README.md).
+
 Snapshot: 2026-11-29 · repo `VIKRAM-CLI` · branch `master` · HEAD `86b19ce`
 
 This document describes the coding agent harness "Vikram" exactly as it exists in the

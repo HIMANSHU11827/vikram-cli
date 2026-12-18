@@ -1,116 +1,111 @@
-# VIKRAM-OS v2: Phased Execution Roadmap & Cutover Checklist
+# VIKRAM-OS v2: Roadmap & Cutover Checklist
 
-> **Status:** Active Execution Plan (`v2/agent-loop-redesign`)  
-> **Strategy:** Build the 8-crate acyclic v2 spine cleanly beside legacy `vikram-runtime`, prove every invariant via deterministic harness tests and benchmarks, then cut over thin clients (`cli`, `tui`, `pet`, `desktop`) and retire `vikram-runtime`.
-
----
-
-## Overview & Current State
-
-* **Already Landed on Branch (`v2/agent-loop-redesign`):**
-  * Root `Cargo.toml` updated with all 10 clean-slate v2 crates (`vikram-kernel`, `vikram-loop`, `vikram-providers`, `vikram-tools`, `vikram-memory`, `vikram-hive`, `vikram-presence`, `vikram-gateway-v2`, `vikram-tui-v2`, `vikram-os`) and locked workspace dependencies.
-  * Complete A-to-Z specs in `docs/v2/`: `00_ARCHITECTURE_A_TO_Z.md`, `01_AGENT_LOOP_SPEC.md`, `02_EXECUTION_ROADMAP.md`, and `03_TOOLS_MCP_SKILLS_GATEWAY_SPEC.md` (covering Tools, MCP, Skills, Gateway, and Plugins).
-* **Phases 1–4 Core Architecture & Runnable Binary (`vikram-os`) COMPLETE & VERIFIED:** All 10 v2 crates pass `cargo clippy` scoped to the 10 packages (`--all-targets`, no warnings) and **325 automated tests** — verified by `cargo test -p vikram-kernel -p vikram-loop -p vikram-providers -p vikram-tools -p vikram-memory -p vikram-hive -p vikram-presence -p vikram-gateway-v2 -p vikram-tui-v2 -p vikram-os` (325 passed, 0 failed; including OpenCode-ditto `vikram-tui-v2` `TestBackend` tests and full 4-Plane E2E tests). `cargo fmt --check` still fails in `vikram-tools/src/browser.rs` and three `vikram-tui-v2` files pending a scoped `cargo fmt`. Legacy `vikram-runtime` / `vikram-store` / `vikram-gateway` remain isolated and untouched pending explicit cutover deletion.
+> **Status:** Active plan and verified current state for `v2/agent-loop-redesign`
+> (updated 2026-12-18).
+> **As-built architecture:** [`00_ARCHITECTURE_A_TO_Z.md`](00_ARCHITECTURE_A_TO_Z.md).
+> **Doc index:** [`README.md`](README.md).
 
 ---
 
-## Phase 1: `vikram-kernel` + `vikram-loop` (**DONE — VERIFIED**)
+## 1. Current state (2026-12-18)
 
-### Deliverables & Exact Module Checklist
-
-1. **`crates/vikram-kernel`**:
-   * `src/protocol.rs` — `DeliveryMode`, `ApprovalDecision`, `Submission`, `Op`, `TokenUsage`, `TurnOutcome`, `Event`, `EventMsg`
-   * `src/belief.rs` — `BeliefSnapshot`, `SessionBelief`, `SessionState`, `SharedBeliefStore` (`ArcSwap`)
-   * `src/capability.rs` — `CapabilityLease` (monotonic `narrow()`), `ToolReceipt` (SHA-256)
-   * `src/store.rs` — Dedicated SQLite WAL writer thread actor over bounded `mpsc` + 7 tables (`journal_events`, `effect_log`, `inbox_items`, `awakeables`, `lcm_nodes`, `artifacts`, `blackboard_tuples`)
-   * `src/bus.rs` — Durable `EventBus` with `publish` + `subscribe_from(after_seq)`
-2. **`crates/vikram-loop`**:
-   * `src/provider.rs` — Canonical streaming `Provider` trait (`TokenUsage` strictly on `ProviderEvent::Finished`)
-   * `src/tool.rs` — `Tool` trait, `ConcurrencyClass`, `ToolContext` with `CapabilityLease`
-   * `src/locks.rs` — Per-coordinator `ResourceLockTable` (no global `OnceLock`)
-   * `src/streaming_executor.rs` — `StreamingToolExecutor` + sibling Bash abort on error
-   * `src/context.rs` — `PromptCacheGuard`, `LcmManager` (`fold_span`, `lcm_expand`), `ContextAssembler`
-   * `src/policy.rs` — `StuckDetector`, `StopChain`, `VerifyRunner`
-   * `src/step.rs` & `src/turn.rs` — `TurnState`, `StepTransition`, 6-stage `TurnLoop`
-   * `src/coordinator.rs` — `SessionCoordinator` with doorbell `wake` & epoch `interrupt`
-
-### Deterministic Integration Test Acceptance Criteria (Phase 1)
-
-| Test ID | Verification Scenario | Pass Condition |
-|---|---|---|
-| `P1-T1` | **Concurrent WAL Writer & Non-Blocking Tokio** | 32 concurrent sessions issuing 1,000 journal writes while a simulated audio tick task checks `tokio::time::sleep(5ms)` jitter; p99 tick jitter `< 2ms`, zero SQLite `SQLITE_BUSY` errors |
-| `P1-T2` | **Zero-Poll Instant Interrupt / Barge-In** | Mid-stream `Op::Interrupt` cancels active provider stream and child process; elapsed time from `interrupt()` call to `TurnFinished { outcome: Interrupted }` `< 5ms` |
-| `P1-T3` | **Streaming Tool Overlap & Sibling Bash Abort** | Scripted provider streams `fs.read` + `shell.run(sleep 10)` + `shell.run(exit 1)` before `Finished`; `fs.read` completes pre-`Finished`, failing shell aborts sibling `sleep 10` in `< 50ms` while parent turn continues |
-| `P1-T4` | **Immutable `L0` Prefix & Suffix Isolation** | Turn 1 edits a file (`unverified_edits = true`); Turn 2 `ProviderRequest.stable_prefix` SHA-256 equals Turn 1 SHA-256 (`PromptCacheGuard` passes); `UNVERIFIED_TREE_LINE` appears only in `volatile_suffix` |
-| `P1-T5` | **Evidence-Gated `StopChain`** | Model edits file and tries to stop without verification -> `StopChain` injects `VerificationNudge`; only finishes after `VerifyRunner` records passing `ToolReceipt` |
-| `P1-T6` | **LCM Fold & Lossless `lcm_expand` + Crash Replay** | Fold 100 journal messages into `lcm_nodes`, drop in-memory `SessionCoordinator`, rehydrate from SQLite WAL, call `lcm_expand` -> exact byte-for-byte recovery |
-| `P1-T7` | **Monotonic `CapabilityLease::narrow()`** | Attempting to widen `CapAction` or add a path outside parent prefix fails deterministically with `CapabilityError` |
-| `P1-T8` | **Static Hygiene Gate** | `rg "OnceLock" crates/vikram-kernel crates/vikram-loop` returns 0 matches; `rg "last_usage" crates/vikram-kernel crates/vikram-loop` returns 0 matches; `rg "from_millis\(50\)"` returns 0 matches |
+* **Ten v2 crates landed:** `vikram-kernel`, `vikram-loop`, `vikram-providers`,
+  `vikram-tools`, `vikram-memory`, `vikram-hive`, `vikram-presence`, `vikram-gateway-v2`,
+  `vikram-tui-v2`, `vikram-os`, plus reused `vikram-sandbox` and `vikram-codeindex`.
+* **Single wiring path:** every `vikram-os` command runs on `VikramOsApp`; `AppRuntime` /
+  `RuntimeOptions` / `to_runtime()` are retired; CRUD and `doctor` open kernel-only without
+  provider credentials.
+* **Tests / gates (last verified on this branch):**
+  * `vikram-loop`: 92 unit + 31 integration tests green.
+  * `vikram-os`: 92 lib + 31 `cli_e2e` green.
+  * `vikram-tui-v2`: 90 lib tests green. `vikram-gateway-v2`: lib green, ACP integration
+    green.
+  * `cargo clippy -p vikram-loop -p vikram-os -p vikram-tui-v2 --all-targets -- -D warnings`
+    clean; rustfmt clean on the files touched by recent commits.
+  * Known workspace fmt debt outside touched files: `crates/vikram-tools/src/browser.rs`
+    and parts of `vikram-tui-v2` (fix scoped, not `--all`).
+* **Legacy crates untouched:** `vikram-runtime`, `vikram-store`, `vikram-gateway`,
+  `vikram-cli`, `vikram-tui`, etc. remain in the workspace and still ship in `Dockerfile`,
+  `install.sh`/`install.ps1`, and `.github/workflows/release.yml` until the Phase 3 waves.
+* **Mercury items landed since the original plan:** intent layer + critic seam + critic
+  gating, durable goal contract wired end to end (tools, persistence, stop gate, TUI Goals
+  surface, ACP status), LCM triad (`expand`/`describe`/`grep`) + ticket resume note,
+  session-resume retrieval hook, TUI `/permissions` and `/thinking` pickers, ACP parity and
+  namespaced extensions, atomic effect journal, append-only transcript tables (kernel-only),
+  model-aware context budget (wired via `TurnPolicyConfig::model_context_window`),
+  approval fingerprint broker, post-approval revalidation, canonical protected paths,
+  foreground shell deadline/output cap, stream-JSON + exit taxonomy, session reports and
+  export, local `--profile`.
 
 ---
 
-## Phase 2: `vikram-hive`, `vikram-tools` (Code Mode + Bash AST + Wasm Plugins) & `vikram-providers` (**DONE — VERIFIED**)
+## 2. Phase 1 — Kernel + Loop (DONE)
 
-### Deliverables
+`vikram-kernel` (protocol, belief, capability, store with WAL writer thread + 7 core tables
++ transcript/session_state tables, event bus) and `vikram-loop` (`CompletionRequest`/
+`Provider`, `Tool` + builtins + `ToolRegistry`, `StreamingToolExecutor`, `locks`,
+`context` with `PromptCacheGuard` + LCM, `policy` with `StuckDetector`/`StopChain`/
+`VerifyRunner`/critic, `permissions`, `goal`, `intent`, `coordinator`, `step`, `turn`).
+Design records: `01_AGENT_LOOP_SPEC.md` (historical target; see banner) and docs 06–23.
 
-1. **`crates/vikram-providers`**:
-   * Canonical IR adapters for **Anthropic** (`cache_control: { type: "ephemeral" }`), **OpenAI** (Responses/Chat Completions), **Gemini**, and **Local** (`vikram-cactus` / `llama.cpp`).
-   * Strict per-stream `TokenUsage` extraction on terminal stream frames; normalized retry/rate-limit classifier.
-2. **`crates/vikram-sandbox` v2**:
-   * **Tree-Sitter Bash AST** (`tree-sitter-bash`) fail-closed parser: rejects unrecognized flags, subshell escapes, obfuscated command substitutions, and writes outside `CapabilityLease::path_prefixes`.
-   * OS containment backends: **Linux Landlock + `bwrap`**, **macOS Seatbelt (`sandbox-exec`)**, and **WASM** (`wasmtime` capability-bound plugins).
-   * **`<1ms` Rust Code Mode (`monty` / `rquickjs`)**: Embedded JS/Python-subset VM exposing typed host tool bindings with zero ambient filesystem/network/timer globals; replaces multi-round JSON tool ping-pong for batch search/filtering.
-3. **`crates/vikram-teams`**:
-   * Unified multi-agent runtime backed by `blackboard_tuples`, DAG `awakeables`, and isolated actor `SessionCoordinator` instances (replacing legacy `orchestrator.rs`, `hive_chat.rs`, and `bots.rs`).
-   * Parallel **`git worktree`** runner supporting Best-of-N & MCTS search.
-   * **Serial Merge Integrator + LSP Sweep**: Serialized patch integration with automated conflict resolution and workspace-wide LSP + test verification.
-   * **Fresh-Context Adversarial Evaluator**: Clean-context reviewer verifying final diff and `ToolReceipt` chain against acceptance criteria.
+## 3. Phase 2 — Providers, Tools, Multi-agent (DONE)
 
-### Acceptance Benchmarks (Phase 2)
+`vikram-providers` (OpenAI-compatible + Anthropic adapters, SSE, retries, routing),
+`vikram-tools` (all builtins, code.execute batch DSL, bash AST, protected paths, approved
+write targets, output spillover), `vikram-hive` (hives, bots, subagents, DAG, worktrees,
+integrator, verifier, `LoopCritic`), `vikram-sandbox` (bubblewrap/Seatbelt/JobObjects,
+fail-closed gate, env scrub). Design records: `03_..._SPEC.md` (historical target),
+06–18, 26, 29, 33.
 
-* **Code Mode Startup & Dispatch:** Cold-start + execution of a 10-call tool pipeline in `monty`/`rquickjs` `< 1.0ms` overhead (excluding tool I/O).
-* **Bash AST Security Suite:** 100% pass rate on fail-closed command injection corpus (unknown `env`/`find`/`xargs` flags, command substitution, unquoted variable expansion).
-* **Landlock Enforcement:** Child process inside `vikram-sandbox` receives `EACCES`/`EPERM` on unauthorized filesystem write and unauthorized socket `connect` even when invoked via `sh -c`.
-* **Best-of-N Worktree Isolation:** 4 parallel `git worktree` agents run concurrently without `GitIndex` lock contention; Serial Merge Integrator produces a clean single commit passing `cargo check` + LSP diagnostics.
+## 4. Phase 3 — Memory, Presence, Gateway, TUI, OS (DONE)
 
----
-
-## Phase 3: `vikram-memory` (Bi-Temporal KG, Git MemFS & Sleep-Time Dreamer) (**DONE — VERIFIED**)
-
-### Deliverables
-
-1. **`crates/vikram-memory`**:
-   * **`L1` LCM Engine:** Background cache-warm compaction triggered within provider cache TTL window; swapped cleanly at token budget threshold.
-   * **`L2` Bi-Temporal Graphiti KG:** Entity/edge store tracking `(valid_from, valid_to)` and `(tx_from, tx_to)` in SQLite + vector/BM25 hybrid retrieval, enabling point-in-time historical queries and non-destructive fact supersession.
-   * **`L2` Git `gix` MemFS:** Pure-Rust `gix` repository storing human-readable memory sheets, project decisions, and entity notes with atomic commits and diffs.
-   * **4-Phase Sleep-Time Dreamer:** Idle/low-load background task executing (1) Capture & Prune, (2) Consolidate `L1` -> `L2`, (3) Reflect & Cross-Link, (4) **Eval-Gated Procedural Skill Compiler** (promoting skills only after passing deterministic sandbox replay evals).
-
-### Acceptance Benchmarks (Phase 3)
-
-* **Bi-Temporal Accuracy:** Querying state as of timestamp `T1` returns superseded fact `A`, while querying `T2` returns updated fact `B` without losing `A`'s provenance.
-* **Prompt Cache Hit Rate:** `>= 90%` cached input token ratio across 20-turn coding sessions with active background `L1` warm compaction.
-* **Skill Compiler Gate:** Candidate skill failing regression replay is rejected (`status = rejected`); passing skill is committed to MemFS and indexed in `tools.search`.
+`vikram-memory` (bi-temporal KG, MemFS, dreamer, skill compiler), `vikram-presence`
+(reflex/GUM/gate/talker/pet), `vikram-gateway-v2` (HTTP/SSE, `/mcp`, ACP, adapters, web UI),
+`vikram-tui-v2` (queue, inspector, doctor, permissions/thinking pickers, render budget),
+`vikram-os` (all commands on `VikramOsApp`, profiles, settings, reports, export, stream-JSON,
+resume hook). Design records: 07, 09–12, 21–23, 25, 27, 29–32, 34.
 
 ---
 
-## Phase 4: `vikram-presence`, `vikram-gateway-v2`, `vikram-tui-v2` & `vikram-os` (**DONE — VERIFIED; Legacy Cutover Pending**)
+## 5. Phase 4 — Delete legacy, harden, cut over (NOT STARTED)
 
-### Deliverables
+### 5.1 Deletion waves (one green commit per wave)
 
-1. **`crates/vikram-presence`** *(enforcing zero dependency edge with `vikram-teams`)*:
-   * **Plane 0 Reflex Bus:** Semantic VAD + `~125ms` barge-in ring-buffer flush; event-driven OS A11y / Screenpipe-style probes; **GUM + 4-State Interruption Gate** (`SILENCE | AMBIENT_SURFACE | BATCH_DIGEST | INTERRUPT_NOW`).
-   * **Plane 1 System 1 "Talker":** `< 200ms` full-duplex voice & companion pet loop reading strictly from `SharedBeliefStore` (`ArcSwap<BeliefSnapshot>`), cancelling cleanly on monotonic `epoch` increments.
-2. **`crates/vikram-gateway`**:
-   * Async HTTP / SSE / WebSocket ingress (fully eliminating `std::thread` per WS in `socket.rs`).
-   * Native **MCP (`rmcp`)** client/server bridge, **ACP (`agent-client-protocol`)** host integration, and **A2A** external agent card & task gateway.
-3. **Thin Client Cutover & Legacy Retirement:**
-   * Wire `vikram-cli`, `vikram-tui`, `vikram-pet`, and `vikram-desktop` exclusively to `vikram-kernel` + `vikram-gateway` / `vikram-loop` / `vikram-presence`.
-   * Deprecate and delete `crates/vikram-runtime` (8,230-LOC `runtime.rs` + 8,518-LOC `turn/mod.rs`) and legacy `crates/vikram-store` (9,485-LOC `lib.rs`).
+1. Delete unreferenced legacy crates and their workspace entries.
+2. Remove `vikram-cli` / `vikram-tui` / `vikram-gateway` / `vikram-runtime` /
+   `vikram-store` and update `Dockerfile`, `install.sh`, `install.ps1`,
+   `.github/workflows/release.yml` (`-p vikram-cli` → `-p vikram-os`) in the same wave.
+3. Keep `vikram-sandbox` and `vikram-codeindex` (v2 depends on them). Do **not** delete
+   `vikram-policy` until a mandatory-floor equivalence test exists for the v2 floor.
 
-### Final Cutover Checklist (Phase 4)
+### 5.2 Hardening / known gaps before merge-readiness
 
-- [ ] `cargo xtask check-dag` (or `cargo tree`) verifies **strict acyclic 8-crate DAG** and confirms zero dependency path between `vikram-presence` and `vikram-teams`.
-- [ ] **Voice Duplex Latency:** Speech-onset barge-in stops TTS playback in `<= 125ms`; System 1 Talker first-audio latency `< 200ms` p95 even while System 2 runs a heavy `cargo build` or Best-of-N worktree swarm.
-- [ ] **Zero Legacy Coupling:** `vikram-cli`, `vikram-tui`, `vikram-pet`, and `vikram-desktop` compile with `vikram-runtime` removed from `Cargo.toml`.
-- [ ] **Protocol Interop:** End-to-end smoke suites pass for MCP (`rmcp` tool call + Code Mode binding), ACP (Zed/stdio prompt + cancel), and A2A (delegated task with attenuated `CapabilityLease`).
-- [ ] **Zero Legacy Defects:** Workspace-wide check confirms 0 `OnceLock<Mutex<HashMap>>` session globals, 0 blocking `rusqlite` calls on async executors, and 0 `sleep(50ms)` cancel polls.
+- [ ] Independent security re-test of Security Gates #1–#8 before wiring untrusted senders
+      (`AGENTS.md` lists the gate status and commits).
+- [ ] Docker confinement backend (currently parses and fails closed by design; real daemon
+      testing blocked on user membership in the `docker` group).
+- [ ] Full Phase 4 gate: `cargo fmt --all -- --check`, `cargo clippy --workspace
+      --all-targets -- -D warnings`, `cargo test --workspace --exclude wavo`,
+      `cargo doc --workspace --no-deps`, `vikram-os doctor` smoke.
+- [ ] Loop items marked "characterize with tests before changing": approval wait timeouts,
+      epoch fencing enforcement, queue durability/backpressure, ephemeral thinking text
+      (no Anthropic signature replay in v2 adapters).
+- [ ] Quick wins noted in the quality gate: browser TLS `.expect` fallback and
+      `wait_until_loaded` timeout error.
+- [ ] Remove stale `AGENTS.md` spawn-gate list (as-built debt is only the v1-only
+      `vikram-mcp` client).
+
+### 5.3 User-owned decisions (ask, do not assume)
+
+1. Binary rename `vikram` → `vikram-os`.
+2. Fresh `kernel.db` with no migration from the v1 store.
+3. Explicit go-ahead to merge into `master` (never push `master` without it).
+
+---
+
+## 6. Explicitly out of scope for this branch (target-only features)
+
+Listed in [`00_ARCHITECTURE_A_TO_Z.md`](00_ARCHITECTURE_A_TO_Z.md) §11: `vikram-teams` crate,
+`monty`/`rquickjs` Code Mode, `rmcp`/Streamable HTTP/OAuth MCP, A2A, WASI Component Model
+plugins, Docker backend, voice/desktop inside `vikram-os`, outbound gateway platforms, full
+append-only transcript wiring in loop/CLI.
