@@ -121,6 +121,8 @@ enum ErrorFamily {
     NotFound,
     InvalidArgument,
     Authentication,
+    Network,
+    RateLimit,
 }
 
 impl ErrorFamily {
@@ -131,6 +133,8 @@ impl ErrorFamily {
             Self::NotFound => "not found",
             Self::InvalidArgument => "invalid argument",
             Self::Authentication => "authentication",
+            Self::Network => "network",
+            Self::RateLimit => "rate limit",
         }
     }
 }
@@ -516,7 +520,8 @@ fn classify_error_family(text: &str) -> Option<ErrorFamily> {
         .split_once(':')
         .map_or(normalized, |(head, _)| head)
         .trim();
-    match head {
+
+    let family = match head {
         "permission denied" | "forbidden" | "access denied" => Some(ErrorFamily::PermissionDenied),
         "timeout" | "timed out" | "deadline exceeded" => Some(ErrorFamily::Timeout),
         "not found" | "enoent" => Some(ErrorFamily::NotFound),
@@ -526,8 +531,45 @@ fn classify_error_family(text: &str) -> Option<ErrorFamily> {
         "unauthorized" | "authentication failed" | "invalid api key" => {
             Some(ErrorFamily::Authentication)
         }
+        "connection refused" | "connection reset" | "network unreachable" | "dns error" => {
+            Some(ErrorFamily::Network)
+        }
+        "too many requests" | "rate limit exceeded" => Some(ErrorFamily::RateLimit),
         _ => None,
+    };
+    if family.is_some() {
+        return family;
     }
+
+    // Conservative wrapped-form fallback for common stuck loops.
+    if normalized.contains("permission denied")
+        || normalized.contains("operation not permitted")
+        || normalized.contains("access denied")
+    {
+        return Some(ErrorFamily::PermissionDenied);
+    }
+    if normalized.contains("timed out") || normalized.contains("timeout") {
+        return Some(ErrorFamily::Timeout);
+    }
+    if normalized.contains("connection refused")
+        || normalized.contains("connection reset")
+        || normalized.contains("network unreachable")
+        || normalized.contains("temporary failure in name resolution")
+        || normalized.contains("dns")
+    {
+        return Some(ErrorFamily::Network);
+    }
+    if normalized.contains("too many requests")
+        || normalized.contains("rate limit")
+        || normalized.contains(" 429")
+        || normalized.starts_with("429")
+    {
+        return Some(ErrorFamily::RateLimit);
+    }
+    if normalized.contains("unauthorized") || normalized.contains("invalid api key") {
+        return Some(ErrorFamily::Authentication);
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1231,6 +1273,18 @@ mod tests {
     #[test]
     fn error_families_use_an_explicit_taxonomy() {
         assert_eq!(
+            classify_error_family("command failed: permission denied: /tmp/a"),
+            Some(ErrorFamily::PermissionDenied)
+        );
+        assert_eq!(
+            classify_error_family("connection refused by host"),
+            Some(ErrorFamily::Network)
+        );
+        assert_eq!(
+            classify_error_family("429 Too Many Requests"),
+            Some(ErrorFamily::RateLimit)
+        );
+        assert_eq!(
             classify_error_family("Permission denied: /tmp/a"),
             Some(ErrorFamily::PermissionDenied)
         );
@@ -1250,7 +1304,11 @@ mod tests {
             classify_error_family("Authentication failed: token"),
             Some(ErrorFamily::Authentication)
         );
-        assert_eq!(classify_error_family("connection reset by peer"), None);
+        assert_eq!(
+            classify_error_family("connection reset by peer"),
+            Some(ErrorFamily::Network)
+        );
+        assert_eq!(classify_error_family("some unknown error"), None);
     }
 
     #[test]
