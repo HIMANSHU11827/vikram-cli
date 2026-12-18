@@ -36,6 +36,7 @@ pub enum KeyAction {
     OpenSessionPicker,
     OpenProviderPicker,
     OpenPermissionPicker,
+    CyclePermissionPosture,
     ToggleSidebar,
     CompactNow,
     ShowModelInfo,
@@ -236,10 +237,15 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         }
     }
 
-    // `Tab` / `Shift+Tab` open the permission posture picker. Agent mode (Build /
-    // Plan / Hive) lives behind `/mode` or the command palette, never a bare Tab.
+    // `Tab` opens the permission posture picker; `Shift+Tab` cycles through all
+    // permission postures. Agent mode (Build / Plan / Hive) lives behind `/mode`
+    // or the command palette, never a bare Tab.
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !ctrl && !alt {
-        return KeyAction::OpenPermissionPicker;
+        return if key.code == KeyCode::BackTab {
+            KeyAction::CyclePermissionPosture
+        } else {
+            KeyAction::OpenPermissionPicker
+        };
     }
 
     match key.code {

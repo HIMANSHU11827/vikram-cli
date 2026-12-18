@@ -3117,6 +3117,14 @@ impl TuiState {
                     .unwrap_or(0);
                 self.dialog = Some(DialogState::PermissionPicker { selected: idx });
             }
+            KeyAction::CyclePermissionPosture => {
+                let idx = TuiPermissionPosture::ALL
+                    .iter()
+                    .position(|p| *p == self.permission_posture)
+                    .unwrap_or(0);
+                let next = TuiPermissionPosture::ALL[(idx + 1) % TuiPermissionPosture::ALL.len()];
+                self.pending_permission_switch = Some(next);
+            }
             KeyAction::OpenSessionPicker => {
                 self.dialog = Some(DialogState::SessionPicker {
                     query: String::new(),
