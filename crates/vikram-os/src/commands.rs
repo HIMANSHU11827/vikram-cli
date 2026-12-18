@@ -3024,7 +3024,7 @@ pub async fn tickets_delete(rt: &VikramOsApp, id: &str) -> Result<()> {
         .query_tuples("tickets", Some("ticket"), 0)
         .await
         .map_err(|e| OsError::Config(e.to_string()))?;
-    let mut t = tuples
+    let t = tuples
         .into_iter()
         .find(|t| {
             t.id == id
@@ -3035,13 +3035,8 @@ pub async fn tickets_delete(rt: &VikramOsApp, id: &str) -> Result<()> {
                     .unwrap_or(false)
         })
         .ok_or_else(|| OsError::Config(format!("ticket `{id}` not found")))?;
-    if let Some(obj) = t.payload.as_object_mut() {
-        obj.insert("status".to_owned(), serde_json::json!("deleted"));
-        obj.insert("updated_ms".to_owned(), serde_json::json!(now_ms()));
-    }
-    t.expires_ms = 0;
     rt.store
-        .put_tuple(t)
+        .delete_tuple(&t.id)
         .await
         .map_err(|e| OsError::Config(e.to_string()))?;
     println!("deleted ticket {id}");

@@ -240,6 +240,10 @@ enum DbCommand {
         now_ms: u64,
         reply: oneshot::Sender<Result<Vec<BlackboardTuple>, KernelError>>,
     },
+    DeleteTuple {
+        id: String,
+        reply: oneshot::Sender<Result<(), KernelError>>,
+    },
     RecordToolReceipt {
         session_id: String,
         receipt: ToolReceipt,
@@ -706,6 +710,12 @@ impl KernelStore {
             reply,
         })
         .await
+    }
+
+    pub async fn delete_tuple(&self, id: &str) -> Result<(), KernelError> {
+        let id = id.to_owned();
+        self.call(|reply| DbCommand::DeleteTuple { id, reply })
+            .await
     }
 
     pub async fn record_tool_receipt(
@@ -1802,6 +1812,14 @@ fn handle_command(
                     });
                 }
                 Ok(tuples)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::DeleteTuple { id, reply } => {
+            let res = (|| -> Result<(), KernelError> {
+                conn.execute("DELETE FROM blackboard_tuples WHERE id = ?1", params![id])?;
+                Ok(())
             })();
             let _ = reply.send(res);
         }
