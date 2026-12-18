@@ -179,6 +179,13 @@ These rules persist. The user must never have to repeat them.
   enforced in the veto cap, workers with `max_vetoes=0` stay ungated). Tests:
   `cargo test -p vikram-loop` (103 lib + 34 integration), clippy `-D warnings` loop all-targets
   clean, rustfmt clean. Docs 33 updated.
+- Wave B2 unified session resume (2026-12-18): new `LoopHook::session_resume_sections`
+  (memory/skills from the OS hook); loop builds one bounded `[Session Resume]` block on
+  step 1 (hook sections + 3 newest open tickets + active goal + active plan, 1400-char cap,
+  suppresses duplicate `[Active Goal]`/`[Active Plan]` lines while present); OS hook no
+  longer emits its own `ModifyText` note. Checks: `cargo test -p vikram-loop` (103 lib +
+  34 integration), `cargo test -p vikram-os --lib` (92), clippy `-D warnings` loop/os
+  all-targets clean, rustfmt clean. Docs 34 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

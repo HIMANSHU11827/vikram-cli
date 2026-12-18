@@ -18,10 +18,9 @@ use vikram_hive::{
 };
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, Op, SharedBeliefStore, Submission};
 use vikram_loop::{
-    AskUserTool, ChatMessage, CompletionRequest, CoordinatorConfig, FileStampTracker, HookDecision,
-    LcmManager, LoopError, LoopHook, PathLockTable, PendingQuestionRegistry, PermissionPosture,
-    Provider, ReasoningMode, Role, SessionCoordinator, ToolRegistry, TurnPolicyConfig,
-    VerifyRunner, load_instruction_ladder,
+    AskUserTool, ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, LoopError, LoopHook,
+    PathLockTable, PendingQuestionRegistry, PermissionPosture, Provider, ReasoningMode,
+    SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner, load_instruction_ladder,
 };
 use vikram_memory::MemoryFabric;
 use vikram_presence::{GumStore, PetStateMachine, ReflexRouter, TalkerEngine};
@@ -902,8 +901,7 @@ fn matching_skill_names(
     names
 }
 
-/// Injects a compact session-resume block on the first step of each user prompt:
-/// top matching knowledge-graph facts and relevant skills for the request keywords.
+/// Provides step-1 memory/skill sections to the loop's unified `[Session Resume]` block.
 struct SessionResumeHook {
     memory: vikram_memory::BiTemporalStore,
     skills: Vec<SkillSummary>,
@@ -911,25 +909,18 @@ struct SessionResumeHook {
 
 #[async_trait]
 impl LoopHook for SessionResumeHook {
-    async fn on_pre_request(
+    async fn session_resume_sections(
         &self,
         _session_id: &str,
+        last_user_message: &str,
         step_num: u32,
-        request: &mut CompletionRequest,
-    ) -> std::result::Result<HookDecision, LoopError> {
+    ) -> std::result::Result<Option<Vec<String>>, LoopError> {
         if step_num > 1 {
-            return Ok(HookDecision::Continue);
+            return Ok(None);
         }
-        let last_user = request
-            .transcript
-            .iter()
-            .rev()
-            .find(|message| matches!(message.role, Role::User))
-            .map(|message| message.content.as_str())
-            .unwrap_or_default();
-        let keywords = resume_keywords(last_user);
+        let keywords = resume_keywords(last_user_message);
         if keywords.is_empty() && self.skills.is_empty() {
-            return Ok(HookDecision::Continue);
+            return Ok(None);
         }
 
         let mut parts: Vec<String> = Vec::new();
@@ -949,12 +940,16 @@ impl LoopHook for SessionResumeHook {
                     })
                     .collect();
                 if !lines.is_empty() {
-                    parts.push(format!("Relevant memory:\n{}", lines.join("\n")));
+                    let mut section = format!("Relevant memory:\n{}", lines.join("\n"));
+                    if section.chars().count() > 320 {
+                        section = section.chars().take(320).collect();
+                    }
+                    parts.push(section);
                 }
             }
         }
 
-        let lower_prompt = last_user.to_ascii_lowercase();
+        let lower_prompt = last_user_message.to_ascii_lowercase();
         let skills = matching_skill_names(&self.skills, &keywords, &lower_prompt);
         if !skills.is_empty() {
             parts.push(format!(
@@ -964,13 +959,10 @@ impl LoopHook for SessionResumeHook {
         }
 
         if parts.is_empty() {
-            return Ok(HookDecision::Continue);
+            Ok(None)
+        } else {
+            Ok(Some(parts))
         }
-        let mut note = format!("[Session Resume] {}", parts.join(" | "));
-        if note.chars().count() > 500 {
-            note = note.chars().take(500).collect();
-        }
-        Ok(HookDecision::ModifyText(note))
     }
 }
 
@@ -1021,37 +1013,23 @@ mod tests {
             memory: memory.graph.clone(),
             skills: vec![skill("rust-build", "Repair cargo builds")],
         };
-        let mut request = CompletionRequest {
-            session_id: "ses-resume".to_owned(),
-            prefix: Vec::new(),
-            transcript: vec![ChatMessage::user(
-                "Fix the cargo build for the rust project",
-            )],
-            volatile_suffix: Vec::new(),
-            tools: Vec::new(),
-            max_output_tokens: 256,
-            reasoning: ReasoningMode::default(),
-        };
 
-        let decision = hook
-            .on_pre_request("ses-resume", 1, &mut request)
+        let sections = hook
+            .session_resume_sections("ses-resume", "Fix the cargo build for the rust project", 1)
             .await
-            .expect("hook decision");
-        match decision {
-            HookDecision::ModifyText(note) => {
-                assert!(note.contains("[Session Resume]"), "{note}");
-                assert!(note.contains("cargo"), "{note}");
-                assert!(note.contains("rust-build"), "{note}");
-                assert!(note.chars().count() <= 500, "{note}");
-            }
-            other => panic!("expected ModifyText, got {other:?}"),
-        }
+            .expect("hook sections")
+            .expect("sections");
+        let joined = sections.join("\n");
+        assert!(joined.contains("Relevant memory"), "{joined}");
+        assert!(joined.contains("cargo"), "{joined}");
+        assert!(joined.contains("rust-build"), "{joined}");
+        assert!(joined.chars().count() <= 500, "{joined}");
 
         let no_match = hook
-            .on_pre_request("ses-resume", 2, &mut request)
+            .session_resume_sections("ses-resume", "Fix the cargo build", 2)
             .await
-            .expect("hook decision");
-        assert!(matches!(no_match, HookDecision::Continue));
+            .expect("hook sections");
+        assert!(no_match.is_none());
         memory.shutdown().await.expect("shutdown");
     }
 

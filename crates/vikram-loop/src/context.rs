@@ -331,6 +331,7 @@ pub struct VolatileContext {
     pub veto_nudges: Vec<String>,
     pub stuck_guidance: Vec<String>,
     pub extra_notes: Vec<String>,
+    pub resume_note: Option<String>,
 }
 
 const INSTRUCTION_LADDER_FILES: &[&str] = &["SOUL.md", "AGENTS.md", "USER.md", "MEMORY.md"];
@@ -449,6 +450,10 @@ impl ContextAssembler {
         max_output_tokens: u32,
     ) -> CompletionRequest {
         let mut volatile_suffix = Vec::new();
+
+        if let Some(resume) = &volatile.resume_note {
+            volatile_suffix.push(ChatMessage::user(resume.clone()));
+        }
 
         if !volatile.unverified_edits.is_empty() {
             let paths: Vec<String> = volatile

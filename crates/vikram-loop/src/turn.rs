@@ -178,7 +178,6 @@ pub async fn run_turn_with_approvals(
     state.policy.apply_intent(intent);
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
-    push_open_ticket_resume_note(&ctx.store, &mut state.policy).await?;
 
     ctx.bus
         .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
@@ -352,6 +351,26 @@ pub async fn run_turn_with_approvals(
             consume_goal_step(&ctx.store, &ctx.session_id, &mut state.policy).await?
         {
             break TurnOutcome::BudgetExhausted { reason };
+        }
+
+        if state.step_num == 1 {
+            let last_user = transcript
+                .iter()
+                .rev()
+                .find(|message| matches!(message.role, Role::User))
+                .map(|message| message.content.as_str())
+                .unwrap_or_default();
+            let resume = build_session_resume_note(
+                &ctx.store,
+                &ctx.session_id,
+                &state.policy,
+                &ctx.config.hooks,
+                last_user,
+            )
+            .await?;
+            state.policy.resume_note = resume;
+        } else {
+            state.policy.resume_note = None;
         }
 
         let volatile = state.policy.to_volatile_context();
@@ -818,14 +837,13 @@ async fn sync_plan_from_store(
     Ok(())
 }
 
-async fn push_open_ticket_resume_note(
-    store: &KernelStore,
-    policy: &mut TurnPolicyState,
-) -> Result<(), LoopError> {
+const MAX_RESUME_CHARS: usize = 1400;
+
+async fn collect_open_tickets(store: &KernelStore) -> Result<Vec<String>, LoopError> {
     let tuples = store
         .query_tuples("tickets", Some("ticket"), now_ms())
         .await?;
-    let mut lines = Vec::new();
+    let mut tickets: Vec<(u64, String)> = Vec::new();
     for tuple in tuples {
         let status = tuple
             .payload
@@ -849,21 +867,55 @@ async fn push_open_ticket_resume_note(
         if title.is_empty() {
             continue;
         }
-        lines.push(format!("- {id} [{status}] {title}"));
-        if lines.len() >= 5 {
-            break;
+        tickets.push((tuple.created_ms, format!("- {id} [{status}] {title}")));
+    }
+    tickets.sort_by_key(|ticket| std::cmp::Reverse(ticket.0));
+    Ok(tickets.into_iter().take(3).map(|(_, line)| line).collect())
+}
+
+async fn build_session_resume_note(
+    store: &KernelStore,
+    session_id: &str,
+    policy: &TurnPolicyState,
+    hooks: &[Arc<dyn LoopHook>],
+    last_user: &str,
+) -> Result<Option<String>, LoopError> {
+    let mut sections: Vec<String> = Vec::new();
+    for hook in hooks {
+        if let Some(hook_sections) = hook
+            .session_resume_sections(session_id, last_user, 1)
+            .await?
+        {
+            sections.extend(hook_sections);
         }
     }
-    if !lines.is_empty() {
-        policy.push_reminder(
-            "session.resume_tickets",
-            format!(
-                "[Session Resume] Open workspace tickets from the kernel (check ticket.list for details):\n{}",
-                lines.join("\n")
-            ),
-        );
+    let ticket_lines = collect_open_tickets(store).await?;
+    if !ticket_lines.is_empty() {
+        sections.push(format!(
+            "Open workspace tickets (check ticket.list for details):\n{}",
+            ticket_lines.join("\n")
+        ));
     }
-    Ok(())
+    if let Some(goal) = policy.active_goal.as_ref() {
+        sections.push(format!(
+            "[Active Goal]\n{}",
+            crate::goal::format_goal_summary(goal)
+        ));
+    }
+    if let Some(plan) = policy.active_plan.as_deref()
+        && !plan.trim().is_empty()
+    {
+        sections.push(format!("[Active Plan]\n{plan}"));
+    }
+    if sections.is_empty() {
+        return Ok(None);
+    }
+    let mut note = format!("[Session Resume]\n{}", sections.join("\n"));
+    if note.chars().count() > MAX_RESUME_CHARS {
+        let bounded: String = note.chars().take(MAX_RESUME_CHARS).collect();
+        note = format!("{bounded}\n... [resume truncated]");
+    }
+    Ok(Some(note))
 }
 
 async fn sync_goal_from_store(
@@ -1057,16 +1109,21 @@ mod tests {
 
         let config = TurnPolicyConfig::default();
         let mut policy = TurnPolicyState::from_config(&config);
-        push_open_ticket_resume_note(&store, &mut policy)
+        policy.active_plan = Some("- [ ] (open) p1: Ship it".to_owned());
+        let note = build_session_resume_note(&store, "ses", &policy, &[], "")
             .await
-            .unwrap();
-        let notes = policy.to_volatile_context().extra_notes;
+            .unwrap()
+            .expect("resume note");
+        assert!(note.contains("[Session Resume]"), "{note}");
         assert!(
-            notes
-                .iter()
-                .any(|n| n.contains("tkt-1") && n.contains("Fix flaky test"))
+            note.contains("tkt-1") && note.contains("Fix flaky test"),
+            "{note}"
         );
-        assert!(!notes.iter().any(|n| n.contains("tkt-done")));
+        assert!(!note.contains("tkt-done"), "{note}");
+        assert!(
+            note.contains("[Active Plan]") && note.contains("Ship it"),
+            "{note}"
+        );
     }
 
     #[tokio::test]

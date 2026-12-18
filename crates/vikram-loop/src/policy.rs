@@ -74,6 +74,17 @@ pub trait LoopHook: Send + Sync {
     ) -> Result<HookDecision, LoopError> {
         Ok(HookDecision::Continue)
     }
+
+    /// Optional sections contributing to the step-1 `[Session Resume]` block.
+    /// The loop combines these with tickets, active goal and active plan.
+    async fn session_resume_sections(
+        &self,
+        _session_id: &str,
+        _last_user_message: &str,
+        _step_num: u32,
+    ) -> Result<Option<Vec<String>>, LoopError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -963,6 +974,7 @@ pub struct TurnPolicyState {
     pub veto_reasons: Vec<String>,
     pub stuck_guidance: Vec<String>,
     pub extra_notes: Vec<String>,
+    pub resume_note: Option<String>,
     pub reminder_policy: ReminderPolicy,
     pub stuck_detector: StuckDetector,
     pub verification_provenance: Option<VerificationProvenance>,
@@ -985,6 +997,7 @@ impl TurnPolicyState {
             veto_reasons: Vec::new(),
             stuck_guidance: Vec::new(),
             extra_notes: Vec::new(),
+            resume_note: None,
             reminder_policy: config.reminder_policy.clone(),
             stuck_detector: StuckDetector::new(
                 config.repeat_threshold,
@@ -1054,9 +1067,12 @@ impl TurnPolicyState {
         self.veto_nudges.clear();
         self.stuck_guidance.clear();
         self.extra_notes.clear();
+        self.resume_note = None;
     }
 
     pub fn to_volatile_context(&self) -> VolatileContext {
+        // When a unified resume note is present it already contains active plan/goal.
+        let has_resume = self.resume_note.is_some();
         VolatileContext {
             unverified_edits: self.unverified_edits.iter().cloned().collect(),
             recently_edited_files: self.recently_edited_files.clone(),
@@ -1068,14 +1084,22 @@ impl TurnPolicyState {
             suggested_capabilities: self.intent.suggested_capabilities.clone(),
             plan_requirement: self.intent.plan_requirement,
             goal_expected: self.intent.goal_expected,
-            active_plan: self.active_plan.clone(),
-            active_goal: self
-                .active_goal
-                .as_ref()
-                .map(crate::goal::format_goal_summary),
+            active_plan: if has_resume {
+                None
+            } else {
+                self.active_plan.clone()
+            },
+            active_goal: if has_resume {
+                None
+            } else {
+                self.active_goal
+                    .as_ref()
+                    .map(crate::goal::format_goal_summary)
+            },
             veto_nudges: self.veto_nudges.clone(),
             stuck_guidance: self.stuck_guidance.clone(),
             extra_notes: self.extra_notes.clone(),
+            resume_note: self.resume_note.clone(),
         }
     }
 }
