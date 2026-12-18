@@ -594,6 +594,9 @@ enum BotCommand {
     /// Delete a bot.
     Delete { name: String },
 
+    /// Show one bot's details.
+    Show { name: String },
+
     /// Send a direct message from one bot to another (recorded, observable).
     Chat {
         from: String,
@@ -1349,6 +1352,7 @@ async fn async_main(cli: Cli) {
                             tools,
                         } => commands::bot_create(&app, &name, &role, &soul, model, tools).await,
                         BotCommand::Delete { name } => commands::bot_delete(&app, &name).await,
+                        BotCommand::Show { name } => commands::bot_show(&app, &name).await,
                         BotCommand::Chat { from, to, message } => {
                             commands::bot_chat(&app, &from, &to, &message).await
                         }

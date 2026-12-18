@@ -2468,6 +2468,25 @@ pub async fn bot_delete(rt: &VikramOsApp, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn bot_show(rt: &VikramOsApp, name: &str) -> Result<()> {
+    let bot = BotRegistry::new(rt.store.clone())
+        .get_bot_by_name(name)
+        .await?
+        .ok_or_else(|| OsError::Config(format!("bot `{name}` not found")))?;
+    println!("name: {}", bot.name);
+    println!("role: {}", bot.role);
+    println!("model: {}", bot.preferred_model.as_deref().unwrap_or("-"));
+    println!(
+        "tools: {}",
+        bot.allowed_tools
+            .as_ref()
+            .map(|s| s.len().to_string())
+            .unwrap_or_else(|| "all".to_owned())
+    );
+    println!("soul: {}", bot.soul_prompt);
+    Ok(())
+}
+
 pub async fn bot_run(
     app: &VikramOsApp,
     name: &str,
