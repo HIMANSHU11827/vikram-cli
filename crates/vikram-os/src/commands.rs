@@ -2995,6 +2995,42 @@ pub async fn tickets_search(rt: &VikramOsApp, query: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn tickets_stats(rt: &VikramOsApp) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let mut by_status: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut by_priority: std::collections::BTreeMap<String, usize> = Default::default();
+    for t in &tuples {
+        let status = t
+            .payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("open")
+            .to_owned();
+        let priority = t
+            .payload
+            .get("priority")
+            .and_then(|v| v.as_str())
+            .unwrap_or("medium")
+            .to_owned();
+        *by_status.entry(status).or_default() += 1;
+        *by_priority.entry(priority).or_default() += 1;
+    }
+    println!("total: {}", tuples.len());
+    println!("by status:");
+    for (k, v) in by_status {
+        println!("  {k}: {v}");
+    }
+    println!("by priority:");
+    for (k, v) in by_priority {
+        println!("  {k}: {v}");
+    }
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;

@@ -701,6 +701,9 @@ enum TicketsCommand {
 
     /// Search tickets by title/text.
     Search { query: String },
+
+    /// Show ticket counts by status and priority.
+    Stats,
 }
 
 fn main() {
@@ -1374,6 +1377,7 @@ async fn async_main(cli: Cli) {
                         TicketsCommand::Delete { id } => commands::tickets_delete(&app, &id).await,
                         TicketsCommand::Export { path } => commands::tickets_export(&app, &path).await,
                         TicketsCommand::Search { query } => commands::tickets_search(&app, &query).await,
+                        TicketsCommand::Stats => commands::tickets_stats(&app).await,
                     },
                     Command::Presence {
                         utterance,
