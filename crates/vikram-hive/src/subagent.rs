@@ -236,8 +236,6 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
             cancel: req.cancel,
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,

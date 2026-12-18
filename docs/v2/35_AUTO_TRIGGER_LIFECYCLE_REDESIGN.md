@@ -221,10 +221,11 @@ is assistant's own final text; `run_git` failure propagates as turn error.
 
 Target:
 
-* Always populate `recently_edited_files` during the turn (not only post-compaction);
-  change critic request to carry actual edited paths for this turn.
-* Scope diff to this turn (baseline commit/session snapshot); include untracked files;
-  tolerate git failure with fail-closed verdict/notes, not turn abort.
+* Always pass the turn's real edited paths (`TurnState.edited_paths`) to the critic — not
+  only the post-compaction `recently_edited_files` copy — and gate on them too.
+* Scope diff to this turn's edited paths; include untracked (and gitignored) edited files;
+  tolerate git probe failure with a transparent Approve note instead of aborting the turn;
+  verifier turn failures map to Reject, cancellation propagates.
 * Give critic the user prompt + goal condition + plan + diff; keep it context-isolated
   from the author's trajectory.
 * Store verdict + notes in events/receipts; surface `Approve{notes}` rather than discard.

@@ -689,7 +689,18 @@ impl StopChain {
         verify_runner: Option<&dyn VerifyRunner>,
         workspace_root: &Path,
     ) -> Result<StopDecision, LoopError> {
+        if self.max_vetoes == 0 {
+            return Ok(StopDecision::Allow);
+        }
+
         if state.veto_count >= self.max_vetoes && !state.verification_config_refused {
+            // The veto cap bounds nudges; it must not release an unfinished goal.
+            if let Some(reason) = goal_gate_veto(state.active_goal.as_ref()) {
+                return Ok(StopDecision::Veto {
+                    gate: StopGate::GoalIncomplete,
+                    reason,
+                });
+            }
             return Ok(StopDecision::Allow);
         }
 
@@ -775,23 +786,12 @@ impl StopChain {
             });
         }
 
-        if let Some(goal) = &state.active_goal {
-            use crate::goal::{
-                GoalCompletionGate, GoalFinalReplyDecision, GoalStatus, GoalVerification,
-            };
-            let gates_reply = matches!(goal.status(), GoalStatus::Active)
-                || (matches!(goal.status(), GoalStatus::Satisfied)
-                    && goal.verification() != Some(GoalVerification::Passed));
-            if gates_reply
-                && let Ok(GoalFinalReplyDecision::Veto { reason }) =
-                    GoalCompletionGate::evaluate_final_reply(goal, goal.epoch())
-            {
-                state.record_veto(reason.clone());
-                return Ok(StopDecision::Veto {
-                    gate: StopGate::GoalIncomplete,
-                    reason,
-                });
-            }
+        if let Some(reason) = goal_gate_veto(state.active_goal.as_ref()) {
+            state.record_veto(reason.clone());
+            return Ok(StopDecision::Veto {
+                gate: StopGate::GoalIncomplete,
+                reason,
+            });
         }
 
         if self.strict_completion && looks_announced_not_done(assistant_text) {
@@ -805,6 +805,15 @@ impl StopChain {
         }
 
         Ok(StopDecision::Allow)
+    }
+}
+
+fn goal_gate_veto(goal: Option<&crate::goal::GoalState>) -> Option<String> {
+    let goal = goal?;
+    match crate::goal::GoalCompletionGate::evaluate_final_reply(goal, goal.epoch()) {
+        Ok(crate::goal::GoalFinalReplyDecision::Veto { reason }) => Some(reason),
+        Ok(crate::goal::GoalFinalReplyDecision::Allow) => None,
+        Err(err) => Some(format!("goal gate failed closed: {err}")),
     }
 }
 
@@ -1515,5 +1524,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decision, StopDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn failed_goal_does_not_block_final_reply() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+        let mut goal = crate::goal::GoalState::new(
+            "goal-1",
+            "cargo test passes",
+            crate::goal::GoalBudget::new(4),
+        );
+        let epoch = goal.epoch();
+        goal.mark_failed(epoch).unwrap();
+        state.active_goal = Some(goal);
+
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert_eq!(decision, StopDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn veto_cap_does_not_release_an_active_goal() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        state.veto_count = config.max_vetoes;
+        state.active_goal = Some(crate::goal::GoalState::new(
+            "goal-1",
+            "cargo test passes",
+            crate::goal::GoalBudget::new(4),
+        ));
+        let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            StopDecision::Veto {
+                gate: StopGate::GoalIncomplete,
+                ..
+            }
+        ));
     }
 }

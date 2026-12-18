@@ -3,6 +3,7 @@
 use crate::{HiveError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -23,9 +24,8 @@ pub const VERIFIER_READONLY_TOOLS: &[&str] = &[
     "search.grep",
     "tools.search",
     "lcm.expand",
-    "output.read",
-    "bot.list",
-    "hive.status",
+    "lcm.describe",
+    "lcm.grep",
 ];
 
 const VERIFIER_SYSTEM_PROMPT: &str = "\
@@ -49,7 +49,7 @@ pub struct AdversarialVerifier;
 impl AdversarialVerifier {
     /// Builds a strictly read-only tool registry for adversarial verification.
     pub fn readonly_registry() -> Arc<ToolRegistry> {
-        let registry = ToolRegistry::with_builtins();
+        let registry = ToolRegistry::with_readonly_builtins();
         registry.register_core(Arc::new(FsReadTool));
         registry.register_core(Arc::new(SearchGlobTool));
         registry.register_core(Arc::new(SearchGrepTool));
@@ -123,8 +123,6 @@ impl AdversarialVerifier {
                 cancel,
                 config,
                 verify_runner: None,
-                initial_plan: None,
-                plan_incomplete: false,
                 auto_compact_override: None,
             },
             &mut transcript,
@@ -163,6 +161,85 @@ impl LoopCritic {
     pub fn new(sandbox_profile: SandboxProfile) -> Self {
         Self { sandbox_profile }
     }
+
+    async fn untracked_sections(&self, workspace_root: &Path, edited_paths: &[String]) -> String {
+        let mut args: Vec<&str> = vec!["ls-files", "--others", "--"];
+        args.extend(edited_paths.iter().map(String::as_str));
+        let Ok(listing) =
+            crate::worktree::run_git(self.sandbox_profile, workspace_root, &args).await
+        else {
+            return String::new();
+        };
+        const MAX_FILES: usize = 10;
+        const MAX_BYTES_PER_FILE: usize = 32 * 1024;
+        let root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let mut out = String::new();
+        for rel in listing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(MAX_FILES)
+        {
+            let candidate = if Path::new(rel).is_absolute() {
+                Path::new(rel).to_path_buf()
+            } else {
+                root.join(rel)
+            };
+            let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canonical.starts_with(&root) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&canonical) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&canonical) else {
+                continue;
+            };
+            let truncated = metadata.len() > MAX_BYTES_PER_FILE as u64;
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_BYTES_PER_FILE as u64)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            out.push_str(&format!(
+                "\n--- /dev/null\n+++ b/{rel}\n@@ untracked file @@\n{text}\n"
+            ));
+            if truncated {
+                out.push_str("... (truncated)\n");
+            }
+        }
+        out
+    }
+}
+
+fn repo_pathspec(workspace_root: &Path, path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        let value = path.display().to_string();
+        return (!value.is_empty()).then_some(value);
+    }
+    let canonical_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    if let Ok(rel) = path.strip_prefix(workspace_root) {
+        return Some(rel.display().to_string());
+    }
+    if let Ok(rel) = path.strip_prefix(&canonical_root) {
+        return Some(rel.display().to_string());
+    }
+    let canonical_path = std::fs::canonicalize(path).ok()?;
+    canonical_path
+        .strip_prefix(&canonical_root)
+        .ok()
+        .map(|rel| rel.display().to_string())
 }
 
 #[async_trait::async_trait]
@@ -176,29 +253,50 @@ impl CompletionCritic for LoopCritic {
                 notes: "no files edited in this turn".to_owned(),
             });
         }
-        let diff = crate::worktree::run_git(
-            self.sandbox_profile,
-            request.workspace_root,
-            &["diff", "--no-color", "HEAD"],
-        )
-        .await
-        .map_err(|err| LoopError::InvalidState(format!("critic diff probe failed: {err}")))?;
-        if diff.trim().is_empty() {
-            return Ok(CriticVerdict::Approve {
-                notes: "no tracked git diff available to review".to_owned(),
-            });
-        }
-        let edited = request
+        let edited_paths: Vec<String> = request
             .edited_paths
             .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .filter_map(|path| repo_pathspec(request.workspace_root, path))
+            .filter(|path| !path.trim().is_empty())
+            .collect();
+        if edited_paths.is_empty() {
+            return Ok(CriticVerdict::Approve {
+                notes: "no reviewable edited paths in the workspace".to_owned(),
+            });
+        }
+        let mut diff_args: Vec<&str> = vec!["diff", "--no-color", "HEAD", "--"];
+        diff_args.extend(edited_paths.iter().map(String::as_str));
+        let mut diff = match crate::worktree::run_git(
+            self.sandbox_profile,
+            request.workspace_root,
+            &diff_args,
+        )
+        .await
+        {
+            Ok(diff) => diff,
+            Err(err) => {
+                return Ok(CriticVerdict::Approve {
+                    notes: format!("critic diff probe skipped: {err}"),
+                });
+            }
+        };
+        let untracked = self
+            .untracked_sections(request.workspace_root, &edited_paths)
+            .await;
+        if !untracked.trim().is_empty() {
+            diff.push_str(&untracked);
+        }
+        if diff.trim().is_empty() {
+            return Ok(CriticVerdict::Approve {
+                notes: "no git diff available to review".to_owned(),
+            });
+        }
+        let edited = edited_paths.join(", ");
         let criteria = format!(
             "Final assistant reply (task context):\n{}\n\nFiles edited in this turn: {edited}",
             request.assistant_text
         );
-        let verdict = AdversarialVerifier
+        let verdict = match AdversarialVerifier
             .verify(
                 request.lease,
                 request.workspace_root,
@@ -212,7 +310,15 @@ impl CompletionCritic for LoopCritic {
                 request.cancel.clone(),
             )
             .await
-            .map_err(|err| LoopError::InvalidState(format!("critic turn failed: {err}")))?;
+        {
+            Ok(verdict) => verdict,
+            Err(_) if request.cancel.is_cancelled() => return Err(LoopError::Cancelled),
+            Err(err) => {
+                return Ok(CriticVerdict::Reject {
+                    reasons: vec![format!("critic turn failed: {err}")],
+                });
+            }
+        };
         Ok(match verdict {
             Verdict::Approve { notes } => CriticVerdict::Approve { notes },
             Verdict::Reject { reasons } => CriticVerdict::Reject { reasons },

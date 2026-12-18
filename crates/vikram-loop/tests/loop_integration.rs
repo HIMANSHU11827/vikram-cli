@@ -873,6 +873,26 @@ async fn test_3_prompt_cache_prefix_invariance_under_volatile_suffix_and_tool_se
         ]),
     ]);
 
+    store
+        .put_tuple(BlackboardTuple {
+            id: "plan-ses-cache".to_owned(),
+            space: "plans".to_owned(),
+            kind: "plan".to_owned(),
+            payload: serde_json::json!({
+                "session_id": "ses-cache",
+                "step_seq": 1,
+                "steps": [
+                    { "id": "1", "title": "Edit lib.rs", "status": "done" },
+                    { "id": "2", "title": "Run verify.tests", "status": "done" }
+                ]
+            }),
+            owner: "ses-cache".to_owned(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now_ms(),
+        })
+        .await
+        .unwrap();
+
     let mut transcript = vec![ChatMessage::user("edit lib.rs and verify")];
     let res = run_turn(
         TurnContext {
@@ -894,8 +914,6 @@ async fn test_3_prompt_cache_prefix_invariance_under_volatile_suffix_and_tool_se
             cancel: CancellationToken::new(),
             config: TurnPolicyConfig::default(),
             verify_runner: None,
-            initial_plan: Some("1. Edit lib.rs\n2. Run verify.tests".into()),
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -1285,8 +1303,6 @@ async fn test_6_stop_chain_vetoes_unverified_edits_and_stuck_detector_guides() {
             cancel: CancellationToken::new(),
             config: TurnPolicyConfig::default(),
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -1360,8 +1376,6 @@ async fn run_stalled_turn(config: TurnPolicyConfig) -> (TurnOutcome, Duration) {
                 cancel: CancellationToken::new(),
                 config,
                 verify_runner: None,
-                initial_plan: None,
-                plan_incomplete: false,
                 auto_compact_override: None,
             },
             &mut transcript,
@@ -2408,7 +2422,7 @@ async fn test_11_six_hooks_and_plan_update_tuple_drive_stop_gate() {
             kind: "plan".to_owned(),
             payload: serde_json::json!({
                 "session_id": "ses-hooks",
-                "step_seq": 0,
+                "step_seq": 1,
                 "steps": [{ "id": "p1", "title": "Implement feature", "status": "in_progress" }]
             }),
             owner: "ses-hooks".to_owned(),
@@ -2495,8 +2509,6 @@ async fn test_11_six_hooks_and_plan_update_tuple_drive_stop_gate() {
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -2659,8 +2671,6 @@ async fn test_12_proactive_compaction_renders_recently_edited_files_and_tracks_a
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -2878,8 +2888,6 @@ async fn tier2_auto_compact_triggers_on_real_usage_and_falls_back_keep_recent() 
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -3948,8 +3956,6 @@ async fn goal_contract_gates_final_reply_until_verified_satisfied() {
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -3985,6 +3991,210 @@ async fn goal_contract_gates_final_reply_until_verified_satisfied() {
         Some(vikram_loop::goal::GoalVerification::Passed)
     );
     assert_eq!(goal.budget().steps_used(), 2);
+}
+
+struct CapturingCritic {
+    seen: Arc<std::sync::Mutex<Vec<Vec<PathBuf>>>>,
+}
+
+#[async_trait]
+impl vikram_loop::CompletionCritic for CapturingCritic {
+    async fn review(
+        &self,
+        request: vikram_loop::CriticRequest<'_>,
+    ) -> Result<vikram_loop::CriticVerdict, vikram_loop::LoopError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(request.edited_paths.to_vec());
+        Ok(vikram_loop::CriticVerdict::Approve {
+            notes: "approved".into(),
+        })
+    }
+}
+
+struct EditWithVerifyTool;
+
+#[async_trait]
+impl Tool for EditWithVerifyTool {
+    fn name(&self) -> &str {
+        "edit.probe"
+    }
+
+    fn description(&self) -> &str {
+        "Edits a file and marks verification passing"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok("edited and verified")
+            .with_edited_paths(vec![PathBuf::from("src/foo.rs")])
+            .with_verified_pass(true))
+    }
+}
+
+#[tokio::test]
+async fn critic_receives_edited_paths_without_compaction_even_for_question_turns() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(EditWithVerifyTool));
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "e1".into(),
+                name: "edit.probe".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let critic = Arc::new(CapturingCritic { seen: seen.clone() });
+    let config = TurnPolicyConfig {
+        critic: Some(critic),
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("What does this project do?")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-critic-edit".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0], vec![PathBuf::from("src/foo.rs")]);
+}
+
+#[tokio::test]
+async fn queued_steer_updates_task_class_for_the_next_request() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta("done".into()),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+    store
+        .enqueue_inbox(
+            "steer-1",
+            "ses-steer",
+            vikram_kernel::DeliveryMode::Steer,
+            "Refactor the sandbox gate across all crates",
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("finish the task")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-steer".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig {
+                proactive_compact_tokens: None,
+                ..Default::default()
+            },
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let suffix = requests[0]
+        .volatile_suffix
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(suffix.contains("[Task Class] complex"), "{suffix}");
+    assert!(
+        transcript
+            .iter()
+            .any(|message| message.content.contains("[Steer]: Refactor"))
+    );
 }
 
 struct FakeCritic {
@@ -4079,8 +4289,6 @@ async fn completion_critic_veto_reasks_agent_and_allows_after_approval() {
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -4146,8 +4354,6 @@ async fn question_turn_skips_completion_critic_and_renders_task_class() {
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,
@@ -4227,8 +4433,6 @@ async fn complex_turn_renders_plan_guidance_and_runs_critic() {
             cancel: CancellationToken::new(),
             config,
             verify_runner: None,
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: None,
         },
         &mut transcript,

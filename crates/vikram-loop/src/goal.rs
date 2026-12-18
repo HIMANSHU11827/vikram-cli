@@ -231,12 +231,7 @@ impl GoalCompletionGate {
             GoalStatus::Active => Ok(GoalFinalReplyDecision::Veto {
                 reason: "goal is active and has not been satisfied".to_owned(),
             }),
-            GoalStatus::Failed => Ok(GoalFinalReplyDecision::Veto {
-                reason: "goal has failed".to_owned(),
-            }),
-            GoalStatus::Abandoned => Ok(GoalFinalReplyDecision::Veto {
-                reason: "goal has been abandoned".to_owned(),
-            }),
+            GoalStatus::Failed | GoalStatus::Abandoned => Ok(GoalFinalReplyDecision::Allow),
         }
     }
 }
@@ -321,6 +316,27 @@ pub async fn save_session_goal(
         .await
 }
 
+fn parse_optional_epoch(input: &Value) -> Result<Option<u64>, ToolError> {
+    match input.get("expected_epoch") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            ToolError::InvalidArguments(
+                "`expected_epoch` must be a non-negative integer".to_owned(),
+            )
+        }),
+    }
+}
+
+fn parse_replace(input: &Value) -> Result<bool, ToolError> {
+    match input.get("replace") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(replace)) => Ok(*replace),
+        Some(_) => Err(ToolError::InvalidArguments(
+            "`replace` must be a boolean".to_owned(),
+        )),
+    }
+}
+
 /// Formats a compact volatile-context view of the active goal.
 pub fn format_goal_summary(goal: &GoalState) -> String {
     format!(
@@ -345,7 +361,7 @@ impl Tool for GoalSetTool {
     }
 
     fn description(&self) -> &str {
-        "Declare a durable goal for this session: a verifiable completion condition plus a step budget that gates the final reply. Use when the task needs a durable, verifiable finish condition (e.g. 'tests pass', 'PR merged') or spans many steps/restarts; skip for one-off questions or small tasks already covered by plan.update. The turn cannot end until the goal is satisfied with verbatim passed verification via goal.update."
+        "Declare a durable goal for this session: a verifiable completion condition plus a step budget that gates the final reply. Use when the task needs a durable, verifiable finish condition (e.g. 'tests pass', 'PR merged') or spans many steps/restarts; skip for one-off questions or small tasks already covered by plan.update. An active goal must be finished or replaced with replace=true. The turn cannot end until the goal is satisfied with verbatim passed verification via goal.update."
     }
 
     fn input_schema(&self) -> Value {
@@ -362,6 +378,16 @@ impl Tool for GoalSetTool {
                     "maximum": 200,
                     "default": DEFAULT_GOAL_MAX_STEPS,
                     "description": "Step budget before the goal fails"
+                },
+                "replace": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Replace an active goal; required when one already exists"
+                },
+                "expected_epoch": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Epoch of the active goal when replacing (stale epoch is rejected)"
                 }
             },
             "required": ["condition"]
@@ -369,7 +395,7 @@ impl Tool for GoalSetTool {
     }
 
     fn effect_class(&self, _input: &Value) -> ToolEffectClass {
-        ToolEffectClass::IdempotentDryRun
+        ToolEffectClass::Mutating
     }
 
     fn conflict_key(&self, _input: &Value) -> Option<String> {
@@ -393,6 +419,26 @@ impl Tool for GoalSetTool {
             .and_then(Value::as_u64)
             .map(|n| n.clamp(1, 200) as u32)
             .unwrap_or(DEFAULT_GOAL_MAX_STEPS);
+        let replace = parse_replace(&input)?;
+        let expected_epoch = parse_optional_epoch(&input)?;
+        if let Some(existing) = load_session_goal(&ctx.store, &ctx.session_id).await?
+            && matches!(existing.status(), GoalStatus::Active)
+        {
+            if !replace {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "active goal `{}` already exists; satisfy, fail, or abandon it, or pass replace=true",
+                    existing.goal_id()
+                )));
+            }
+            if let Some(expected) = expected_epoch
+                && expected != existing.epoch()
+            {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "stale goal epoch: expected {expected}, current {}",
+                    existing.epoch()
+                )));
+            }
+        }
         let goal = GoalState::new(
             format!("goal-{}-{}", ctx.session_id, now_ms()),
             condition,
@@ -419,7 +465,7 @@ impl Tool for GoalUpdateTool {
     }
 
     fn description(&self) -> &str {
-        "Record verification (`passed`/`failed`/`skipped`) and/or transition the session goal (`satisfied`/`failed`/`abandoned`). Use after running the goal's completion check: record verification passed first, then mark satisfied; a goal cannot be satisfied without passed verification. Mark abandoned only when the goal is no longer wanted."
+        "Record verification (`passed`/`failed`/`skipped`) and/or transition the session goal (`satisfied`/`failed`/`abandoned`). Use after running the goal's completion check: record verification passed first, then mark satisfied; a goal cannot be satisfied without passed verification. Mark abandoned only when the goal is no longer wanted. Pass `expected_epoch` to reject a stale writer."
     }
 
     fn input_schema(&self) -> Value {
@@ -433,13 +479,18 @@ impl Tool for GoalUpdateTool {
                 "status": {
                     "type": "string",
                     "enum": ["satisfied", "failed", "abandoned"]
+                },
+                "expected_epoch": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Current goal epoch; stale epochs are rejected"
                 }
             }
         })
     }
 
     fn effect_class(&self, _input: &Value) -> ToolEffectClass {
-        ToolEffectClass::IdempotentDryRun
+        ToolEffectClass::Mutating
     }
 
     fn conflict_key(&self, _input: &Value) -> Option<String> {
@@ -450,6 +501,7 @@ impl Tool for GoalUpdateTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        let expected_epoch = parse_optional_epoch(&input)?;
         let verification = match input.get("verification").and_then(Value::as_str) {
             Some("passed") => Some(GoalVerification::Passed),
             Some("failed") => Some(GoalVerification::Failed),
@@ -483,6 +535,14 @@ impl Tool for GoalUpdateTool {
                 "no goal is set for this session; call goal.set first".to_owned(),
             ));
         };
+        if let Some(expected) = expected_epoch
+            && expected != goal.epoch()
+        {
+            return Err(ToolError::ExecutionFailed(format!(
+                "stale goal epoch: expected {expected}, current {}",
+                goal.epoch()
+            )));
+        }
         if let Some(v) = verification {
             let epoch = goal.epoch();
             goal.record_verification(epoch, v)
@@ -711,6 +771,10 @@ mod tests {
             .expect_err("a failed goal cannot become satisfied");
         assert!(matches!(error, GoalError::NotActive(GoalStatus::Failed)));
 
+        let decision = GoalCompletionGate::evaluate_final_reply(&failed, failed.epoch())
+            .expect("the current epoch is accepted");
+        assert_eq!(decision, GoalFinalReplyDecision::Allow);
+
         let mut abandoned = GoalState::new("goal-2", "tests pass", GoalBudget::new(2));
         abandoned
             .mark_abandoned(abandoned.epoch())
@@ -718,7 +782,117 @@ mod tests {
         assert_eq!(abandoned.status(), GoalStatus::Abandoned);
         let decision = GoalCompletionGate::evaluate_final_reply(&abandoned, abandoned.epoch())
             .expect("the current epoch is accepted");
-        assert!(matches!(decision, GoalFinalReplyDecision::Veto { .. }));
+        assert_eq!(decision, GoalFinalReplyDecision::Allow);
+    }
+
+    #[test]
+    fn goal_tools_are_mutating() {
+        assert_eq!(
+            GoalSetTool.effect_class(&json!({})),
+            ToolEffectClass::Mutating
+        );
+        assert_eq!(
+            GoalUpdateTool.effect_class(&json!({})),
+            ToolEffectClass::Mutating
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_set_requires_replace_for_an_active_goal_and_checks_epoch() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let ctx = test_ctx(store.clone(), "ses-replace");
+
+        GoalSetTool
+            .execute(json!({"condition": "first goal"}), ctx.clone())
+            .await
+            .expect("first goal is created");
+        let err = GoalSetTool
+            .execute(json!({"condition": "second goal"}), ctx.clone())
+            .await
+            .expect_err("an active goal cannot be silently overwritten");
+        assert!(matches!(err, ToolError::ExecutionFailed(_)));
+
+        let err = GoalSetTool
+            .execute(
+                json!({"condition": "second goal", "replace": true, "expected_epoch": 9}),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("a stale replace epoch is rejected");
+        assert!(matches!(err, ToolError::ExecutionFailed(_)));
+
+        GoalSetTool
+            .execute(
+                json!({"condition": "second goal", "replace": true, "expected_epoch": 0}),
+                ctx.clone(),
+            )
+            .await
+            .expect("a matching replace epoch is accepted");
+        let stored = load_session_goal(&store, "ses-replace")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.completion_condition(), "second goal");
+
+        GoalUpdateTool
+            .execute(json!({"status": "abandoned"}), ctx.clone())
+            .await
+            .expect("active goal is abandoned");
+        GoalSetTool
+            .execute(json!({"condition": "third goal"}), ctx.clone())
+            .await
+            .expect("terminal goal can be replaced without replace=true");
+        GoalSetTool
+            .execute(
+                json!({"condition": "fourth goal", "replace": true}),
+                ctx.clone(),
+            )
+            .await
+            .expect("replace=true without expected_epoch is accepted");
+
+        let err = GoalSetTool
+            .execute(
+                json!({"condition": "bad epoch", "replace": true, "expected_epoch": "0"}),
+                ctx,
+            )
+            .await
+            .expect_err("non-integer expected_epoch is rejected");
+        assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+
+    #[tokio::test]
+    async fn goal_update_rejects_a_stale_expected_epoch() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let ctx = test_ctx(store.clone(), "ses-stale");
+
+        GoalSetTool
+            .execute(json!({"condition": "tests pass"}), ctx.clone())
+            .await
+            .unwrap();
+        GoalUpdateTool
+            .execute(
+                json!({"verification": "passed", "expected_epoch": 0}),
+                ctx.clone(),
+            )
+            .await
+            .expect("current epoch is accepted and advances");
+        let err = GoalUpdateTool
+            .execute(
+                json!({"status": "satisfied", "expected_epoch": 0}),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("stale epoch is rejected");
+        assert!(matches!(err, ToolError::ExecutionFailed(_)));
+        GoalUpdateTool
+            .execute(json!({"status": "satisfied", "expected_epoch": 1}), ctx)
+            .await
+            .expect("next epoch is accepted");
+        let stored = load_session_goal(&store, "ses-stale")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status(), GoalStatus::Satisfied);
     }
 
     #[test]

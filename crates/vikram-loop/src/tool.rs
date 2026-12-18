@@ -253,6 +253,18 @@ impl ToolRegistry {
         registry
     }
 
+    /// Creates a registry with read-only core tools only (search + LCM, no goal mutators).
+    pub fn with_readonly_builtins() -> Self {
+        let registry = Self::new();
+        registry.register_core(Arc::new(ToolsSearchTool::new(Arc::downgrade(
+            &registry.state,
+        ))));
+        registry.register_core(Arc::new(LcmExpandTool));
+        registry.register_core(Arc::new(LcmDescribeTool));
+        registry.register_core(Arc::new(LcmGrepTool));
+        registry
+    }
+
     /// Registers the built-in core tools: `tools.search`, `lcm.expand`, `lcm.describe`, `lcm.grep`,
     /// `goal.set`, `goal.update`.
     pub fn register_builtins(&self) {
@@ -485,6 +497,9 @@ impl Tool for LcmExpandTool {
         input: serde_json::Value,
         ctx: ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         let node_id = input
             .get("node_id")
             .and_then(|v| v.as_str())
@@ -496,9 +511,17 @@ impl Tool for LcmExpandTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         let Some(node) = ctx.store.get_lcm_node(node_id).await? else {
             return Ok(ToolOutput::error(format!("lcm node `{node_id}` not found")));
         };
+        if node.session_id != ctx.session_id {
+            return Ok(ToolOutput::error(format!(
+                "lcm node `{node_id}` not found for this session"
+            )));
+        }
 
         let Some(raw_bytes) = ctx.store.get_artifact(&node.raw_artifact_uri).await? else {
             return Ok(ToolOutput::error(format!(
@@ -512,31 +535,71 @@ impl Tool for LcmExpandTool {
             return Ok(ToolOutput::ok(raw_text));
         }
 
+        let max_chars = self.max_inline_chars();
+        let root_chars = raw_text.chars().count();
+        let mut total_chars = root_chars.min(max_chars);
+        let mut truncated = root_chars > max_chars;
+        let root_text: String = if truncated {
+            raw_text.chars().take(max_chars).collect()
+        } else {
+            raw_text
+        };
         let mut sections = vec![format!(
             "=== node {} (depth={}, uri={}) ===\n{}",
-            node.node_id, node.depth, node.raw_artifact_uri, raw_text
+            node.node_id, node.depth, node.raw_artifact_uri, root_text
         )];
         let mut visited: HashSet<String> = HashSet::from([node.node_id.clone()]);
         let mut queue: std::collections::VecDeque<String> = node.child_ids.into_iter().collect();
 
         while let Some(child_id) = queue.pop_front() {
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
             if !visited.insert(child_id.clone()) {
                 continue;
             }
+            if sections.len() >= LCM_EXPAND_MAX_SECTIONS {
+                truncated = true;
+                break;
+            }
+            if total_chars >= max_chars {
+                truncated = true;
+                break;
+            }
             if let Some(child) = ctx.store.get_lcm_node(&child_id).await? {
+                if child.session_id != ctx.session_id {
+                    continue;
+                }
+                if child.depth > LCM_EXPAND_MAX_DEPTH {
+                    truncated = true;
+                    continue;
+                }
                 if let Some(bytes) = ctx.store.get_artifact(&child.raw_artifact_uri).await? {
+                    if total_chars >= max_chars {
+                        truncated = true;
+                        break;
+                    }
+                    let child_text = String::from_utf8_lossy(&bytes).into_owned();
+                    let remaining = max_chars - total_chars;
+                    let body: String = if child_text.chars().count() > remaining {
+                        truncated = true;
+                        child_text.chars().take(remaining).collect()
+                    } else {
+                        child_text
+                    };
+                    total_chars += body.chars().count();
                     sections.push(format!(
                         "=== child {} (depth={}, uri={}) ===\n{}",
-                        child.node_id,
-                        child.depth,
-                        child.raw_artifact_uri,
-                        String::from_utf8_lossy(&bytes)
+                        child.node_id, child.depth, child.raw_artifact_uri, body
                     ));
                 }
                 for next_child in child.child_ids {
                     queue.push_back(next_child);
                 }
             }
+        }
+        if truncated {
+            sections.push("... truncated: expand size limit reached".to_owned());
         }
 
         Ok(ToolOutput::ok(sections.join("\n")))
@@ -599,6 +662,11 @@ impl Tool for LcmDescribeTool {
             let Some(node) = ctx.store.get_lcm_node(node_id).await? else {
                 return Ok(ToolOutput::error(format!("lcm node `{node_id}` not found")));
             };
+            if node.session_id != ctx.session_id {
+                return Ok(ToolOutput::error(format!(
+                    "lcm node `{node_id}` not found for this session"
+                )));
+            }
             return Ok(ToolOutput::ok(format_lcm_node(&node)));
         }
         let nodes = ctx.store.list_lcm_nodes(&ctx.session_id).await?;
@@ -613,6 +681,55 @@ impl Tool for LcmDescribeTool {
 /// Built-in `lcm.grep` tool searching folded LCM summaries and raw CAS artifacts.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LcmGrepTool;
+
+const LCM_GREP_MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
+const LCM_GREP_SNIPPET_CHARS: usize = 240;
+const LCM_GREP_SNIPPET_LEAD_CHARS: usize = 80;
+const LCM_EXPAND_MAX_DEPTH: u32 = 32;
+const LCM_EXPAND_MAX_SECTIONS: usize = 256;
+
+fn lcm_grep_snippet(text: &str, needle_lower: &str) -> Option<String> {
+    let flat = text.replace(['\r', '\n'], " ");
+    let needle = needle_lower.to_lowercase();
+    let lower = flat.to_lowercase();
+    let idx = if lower.len() == flat.len() {
+        lower.find(&needle)?
+    } else {
+        flat.to_ascii_lowercase().find(needle_lower)?
+    };
+    let start_char = flat[..idx]
+        .chars()
+        .count()
+        .saturating_sub(LCM_GREP_SNIPPET_LEAD_CHARS);
+    let snippet: String = flat
+        .chars()
+        .skip(start_char)
+        .take(LCM_GREP_SNIPPET_CHARS)
+        .collect();
+    Some(snippet.trim().to_owned())
+}
+
+fn lcm_raw_message_texts(text: &str) -> Vec<String> {
+    match serde_json::from_str::<Vec<crate::provider::ChatMessage>>(text) {
+        Ok(messages) => messages
+            .into_iter()
+            .map(|message| {
+                let role = match message.role {
+                    crate::provider::Role::System => "system",
+                    crate::provider::Role::User => "user",
+                    crate::provider::Role::Assistant => "assistant",
+                    crate::provider::Role::Tool => "tool",
+                };
+                let mut parts = vec![format!("{role}: {}", message.content)];
+                for call in message.tool_calls {
+                    parts.push(format!("{} {}", call.name, call.arguments));
+                }
+                parts.join("\n")
+            })
+            .collect(),
+        Err(_) => vec![text.to_owned()],
+    }
+}
 
 #[async_trait]
 impl Tool for LcmGrepTool {
@@ -667,19 +784,31 @@ impl Tool for LcmGrepTool {
         let needle = pattern.to_lowercase();
         let nodes = ctx.store.list_lcm_nodes(&ctx.session_id).await?;
         let mut hits: Vec<String> = Vec::new();
+        let mut skipped_oversized = 0usize;
         'outer: for node in nodes {
-            let mut sources: Vec<(String, String)> =
-                vec![(format!("summary:{}", node.node_id), node.summary.clone())];
-            if let Some(bytes) = ctx.store.get_artifact(&node.raw_artifact_uri).await? {
-                sources.push((
-                    format!("raw:{}", node.node_id),
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                ));
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
             }
-            for (label, text) in sources {
-                for line in text.lines() {
-                    if line.to_lowercase().contains(&needle) {
-                        let snippet: String = line.trim().chars().take(240).collect();
+            let mut sources: Vec<(String, Vec<String>)> = vec![(
+                format!("summary:{}", node.node_id),
+                vec![node.summary.clone()],
+            )];
+            match ctx.store.get_artifact(&node.raw_artifact_uri).await? {
+                Some(bytes) if bytes.len() > LCM_GREP_MAX_ARTIFACT_BYTES => {
+                    skipped_oversized += 1;
+                }
+                Some(bytes) => {
+                    let raw_text = String::from_utf8_lossy(&bytes).into_owned();
+                    sources.push((
+                        format!("raw:{}", node.node_id),
+                        lcm_raw_message_texts(&raw_text),
+                    ));
+                }
+                None => {}
+            }
+            for (label, entries) in sources {
+                for entry in entries {
+                    if let Some(snippet) = lcm_grep_snippet(&entry, &needle) {
                         hits.push(format!("[{} depth={}] {}", label, node.depth, snippet));
                         if hits.len() >= limit {
                             break 'outer;
@@ -688,12 +817,20 @@ impl Tool for LcmGrepTool {
                 }
             }
         }
+        let oversized_note = if skipped_oversized > 0 {
+            format!("\n({skipped_oversized} oversized artifact(s) skipped)")
+        } else {
+            String::new()
+        };
         if hits.is_empty() {
             Ok(ToolOutput::ok(format!(
-                "no folded context matches `{pattern}`"
+                "no folded context matches `{pattern}`{oversized_note}"
             )))
         } else {
-            Ok(ToolOutput::ok(hits.join("\n")))
+            Ok(ToolOutput::ok(format!(
+                "{}{oversized_note}",
+                hits.join("\n")
+            )))
         }
     }
 }
@@ -1371,5 +1508,117 @@ mod tests {
             .await
             .unwrap();
         assert!(miss.text.contains("no folded context matches"));
+    }
+
+    #[tokio::test]
+    async fn lcm_grep_shows_match_context_and_lcm_tools_enforce_session_scope() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let prefix = "x".repeat(400);
+        let raw_json = serde_json::json!([
+            {"role": "user", "content": format!("{prefix} the gateway deployment failed")}
+        ])
+        .to_string();
+        let raw = store.put_artifact(raw_json.as_bytes()).await.unwrap();
+        let node = vikram_kernel::LcmNodeRecord {
+            node_id: "lcm-a".into(),
+            session_id: "ses-a".into(),
+            depth: 2,
+            summary: "summary without the phrase".into(),
+            child_ids: vec!["lcm-deep".into()],
+            raw_artifact_uri: raw,
+            token_estimate: 42,
+            created_ms: vikram_kernel::now_ms(),
+        };
+        store.put_lcm_node(node).await.unwrap();
+        let deep_raw = store
+            .put_artifact(br#"[{"role":"user","content":"deep child"}]"#)
+            .await
+            .unwrap();
+        store
+            .put_lcm_node(vikram_kernel::LcmNodeRecord {
+                node_id: "lcm-deep".into(),
+                session_id: "ses-a".into(),
+                depth: 40,
+                summary: "too deep".into(),
+                child_ids: vec![],
+                raw_artifact_uri: deep_raw,
+                token_estimate: 1,
+                created_ms: vikram_kernel::now_ms(),
+            })
+            .await
+            .unwrap();
+
+        let make_ctx = |session_id: &str| ToolContext {
+            session_id: session_id.to_owned(),
+            step_seq: 1,
+            workspace_root: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            store: store.clone(),
+            locks: Arc::new(PathLockTable::new()),
+            stamps: Arc::new(FileStampTracker::new()),
+            lease: vikram_kernel::CapabilityLease::new_root(
+                vikram_kernel::now_ms(),
+                vikram_kernel::now_ms() + 60_000,
+                None,
+                vec![],
+                false,
+                1,
+            ),
+            pre_approved: true,
+        };
+
+        let hit = LcmGrepTool
+            .execute(
+                serde_json::json!({"pattern": "DEPLOYMENT FAILED"}),
+                make_ctx("ses-a"),
+            )
+            .await
+            .unwrap();
+        assert!(hit.text.contains("raw:lcm-a"), "{}", hit.text);
+        assert!(hit.text.contains("deployment failed"), "{}", hit.text);
+
+        let foreign_expand = LcmExpandTool
+            .execute(serde_json::json!({"node_id": "lcm-a"}), make_ctx("ses-b"))
+            .await
+            .unwrap();
+        assert!(
+            foreign_expand.text.contains("not found for this session"),
+            "{}",
+            foreign_expand.text
+        );
+
+        let foreign_describe = LcmDescribeTool
+            .execute(serde_json::json!({"node_id": "lcm-a"}), make_ctx("ses-b"))
+            .await
+            .unwrap();
+        assert!(
+            foreign_describe.text.contains("not found for this session"),
+            "{}",
+            foreign_describe.text
+        );
+
+        let expanded = LcmExpandTool
+            .execute(
+                serde_json::json!({"node_id": "lcm-a", "include_children": true}),
+                make_ctx("ses-a"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            expanded
+                .text
+                .contains("truncated: expand size limit reached"),
+            "{}",
+            expanded.text
+        );
+        assert!(!expanded.text.contains("=== child lcm-deep"));
+
+        let cancelled_ctx = make_ctx("ses-a");
+        cancelled_ctx.cancel.cancel();
+        let err = LcmExpandTool
+            .execute(serde_json::json!({"node_id": "lcm-a"}), cancelled_ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Cancelled));
     }
 }

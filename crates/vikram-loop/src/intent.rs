@@ -37,7 +37,7 @@ impl TaskClass {
                 "call plan.update before editing; track steps; verify before concluding."
             }
             Self::Durable => {
-                "call goal.set with a verifiable completion condition and keep it updated."
+                "call goal.set with a verifiable completion condition and keep it updated; for recurring or delayed work check cron.list and use cron.create."
             }
         }
     }
@@ -84,8 +84,8 @@ const DURABLE_MARKERS: &[&str] = &[
     "always use",
     "permanently",
     "schedule",
-    "cron",
-    "monitor",
+    "cron job",
+    "monitor it",
     "keep running",
     "keep an eye",
     "ongoing",
@@ -94,7 +94,7 @@ const DURABLE_MARKERS: &[&str] = &[
     "going forward",
 ];
 
-const QUESTION_MARKERS: &[&str] = &[
+const INTERROGATIVE_MARKERS: &[&str] = &[
     "how do i",
     "how does",
     "how are",
@@ -109,17 +109,20 @@ const QUESTION_MARKERS: &[&str] = &[
     "where are",
     "who owns",
     "which file",
-    "explain",
-    "describe",
-    "summarize",
-    "list ",
-    "show me",
-    "tell me",
     "can you explain",
-    "does ",
+    "does",
     "do we",
     "is there",
     "are there",
+];
+
+const REQUEST_MARKERS: &[&str] = &[
+    "explain",
+    "describe",
+    "summarize",
+    "list",
+    "show me",
+    "tell me",
 ];
 
 const EDIT_VERBS: &[&str] = &[
@@ -183,51 +186,166 @@ const ACTION_VERBS: &[&str] = &[
     "search",
 ];
 
+const POLITE_PREFIXES: &[&str] = &[
+    "please",
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "can we",
+    "could we",
+    "let's",
+    "lets",
+    "go ahead and",
+];
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 fn starts_with_verb(text: &str, verbs: &[&str]) -> bool {
     verbs.iter().any(|verb| {
         text.strip_prefix(verb)
-            .is_some_and(|rest| rest.is_empty() || !rest.starts_with(|c: char| c.is_alphabetic()))
+            .is_some_and(|rest| rest.is_empty() || !rest.starts_with(is_word_char))
     })
+}
+
+fn starts_with_marker(text: &str, marker: &str) -> bool {
+    text.strip_prefix(marker)
+        .is_some_and(|rest| rest.is_empty() || !rest.starts_with(is_word_char))
+}
+
+fn contains_marker(text: &str, marker: &str) -> bool {
+    let mut from = 0;
+    while let Some(idx) = text[from..].find(marker) {
+        let start = from + idx;
+        let end = start + marker.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let after_ok = text[end..].chars().next().is_none_or(|c| !is_word_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn count_sentences(text: &str) -> usize {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut count = 0usize;
+    let mut has_content = false;
+    for (i, &ch) in chars.iter().enumerate() {
+        let boundary = match ch {
+            '\n' => true,
+            '.' | '!' | '?' => chars.get(i + 1).is_none_or(|next| next.is_whitespace()),
+            _ => false,
+        };
+        if boundary {
+            if has_content {
+                count += 1;
+            }
+            has_content = false;
+        } else if !ch.is_whitespace() {
+            has_content = true;
+        }
+    }
+    if has_content {
+        count += 1;
+    }
+    count
+}
+
+fn strip_message_wrappers(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        let next = if let Some(rest) = trimmed.strip_prefix("[Steer]: ") {
+            Some(rest)
+        } else if trimmed.starts_with("[Bot Identity:") || trimmed.starts_with("[Hive Context:") {
+            Some(skip_wrapper_header(trimmed))
+        } else {
+            None
+        };
+        match next {
+            Some(rest) => text = rest,
+            None => return trimmed,
+        }
+    }
+}
+
+fn skip_wrapper_header(text: &str) -> &str {
+    let Some((_, after_header)) = text.split_once('\n') else {
+        return "";
+    };
+    if after_header.starts_with('\n') {
+        return after_header.trim_start_matches('\n');
+    }
+    if let Some((_, remainder)) = after_header.split_once("\n\n") {
+        return remainder;
+    }
+    after_header
+}
+
+fn strip_polite_prefixes(mut text: String) -> String {
+    loop {
+        let mut changed = false;
+        for prefix in POLITE_PREFIXES {
+            let trimmed = text.trim_start();
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && (rest.is_empty() || !rest.starts_with(|c: char| c.is_alphabetic()))
+            {
+                text = rest.trim_start().to_owned();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return text;
+        }
+    }
 }
 
 /// Classifies a user prompt into a coarse task class using deterministic heuristics.
 pub fn classify_task(prompt: &str) -> TaskClass {
-    let trimmed = prompt.trim();
+    let trimmed = strip_message_wrappers(prompt).trim();
     if trimmed.is_empty() {
         return TaskClass::Standard;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let sentences = trimmed
-        .split(['.', '!', '?', '\n'])
-        .filter(|part| !part.trim().is_empty())
-        .count();
+    let leading = strip_polite_prefixes(lower.clone());
+    let sentences = count_sentences(trimmed);
 
-    let has_edit_verb = starts_with_verb(&lower, EDIT_VERBS)
-        || EDIT_VERBS
-            .iter()
-            .any(|verb| lower.contains(&format!(" {verb} ")));
-    let is_question = !has_edit_verb
-        && (lower.ends_with('?')
-            || starts_with_verb(&lower, QUESTION_MARKERS)
-            || QUESTION_MARKERS
-                .iter()
-                .any(|marker| lower.starts_with(marker)));
+    let starts_action = starts_with_verb(&leading, ACTION_VERBS);
+    let starts_durable = DURABLE_MARKERS
+        .iter()
+        .any(|marker| starts_with_marker(&leading, marker));
+    let starts_request = starts_with_verb(&leading, REQUEST_MARKERS)
+        && !EDIT_VERBS.iter().any(|verb| contains_marker(&lower, verb));
+    let is_question = starts_with_verb(&leading, INTERROGATIVE_MARKERS)
+        || starts_request
+        || (trimmed.ends_with('?') && !starts_action && !starts_durable);
     if is_question {
         return TaskClass::Question;
     }
 
-    if DURABLE_MARKERS.iter().any(|marker| lower.contains(marker)) {
+    if DURABLE_MARKERS
+        .iter()
+        .any(|marker| contains_marker(&lower, marker))
+    {
         return TaskClass::Durable;
     }
 
-    let has_complex_marker = COMPLEX_MARKERS.iter().any(|marker| lower.contains(marker));
+    let has_complex_marker = COMPLEX_MARKERS
+        .iter()
+        .any(|marker| contains_marker(&lower, marker));
     if has_complex_marker || trimmed.chars().count() > 240 || sentences >= 3 {
         return TaskClass::Complex;
     }
 
-    let has_action = starts_with_verb(&lower, ACTION_VERBS);
-    let single_clause = !lower.contains(" and ") && !lower.contains(" then ");
-    if has_action && single_clause && sentences == 1 && trimmed.chars().count() <= 80 {
+    let single_clause = !contains_marker(&lower, "and") && !contains_marker(&lower, "then");
+    if starts_action && single_clause && sentences == 1 && trimmed.chars().count() <= 80 {
         return TaskClass::Trivial;
     }
 
@@ -318,5 +436,62 @@ mod tests {
             assert!(class.runs_completion_critic(), "{class:?}");
             assert!(!class.guidance().is_empty());
         }
+        assert!(TaskClass::Durable.guidance().contains("cron.create"));
+    }
+
+    #[test]
+    fn fixes_questions_actions_filenames_and_marker_boundaries() {
+        assert_eq!(classify_task("Can you run cargo test?"), TaskClass::Trivial);
+        assert_eq!(
+            classify_task("How do I delete a branch?"),
+            TaskClass::Question
+        );
+        assert_eq!(classify_task("Fix typo in README.md"), TaskClass::Trivial);
+        assert_eq!(
+            classify_task("Please fix the typo in README"),
+            TaskClass::Trivial
+        );
+        assert_eq!(classify_task("Add a cron parser"), TaskClass::Trivial);
+        assert_eq!(
+            classify_task("Implement a monitor dashboard"),
+            TaskClass::Complex
+        );
+        assert_eq!(classify_task("Reschedule the review"), TaskClass::Standard);
+        assert_eq!(
+            classify_task("Could you schedule a nightly job?"),
+            TaskClass::Durable
+        );
+        assert_eq!(
+            classify_task("Describe and fix all crates"),
+            TaskClass::Complex
+        );
+        assert_ne!(
+            classify_task("List files and fix the build"),
+            TaskClass::Question
+        );
+        assert_eq!(classify_task("List files"), TaskClass::Question);
+        assert_eq!(classify_task("Fix_bug in parser"), TaskClass::Standard);
+    }
+
+    #[test]
+    fn strips_bot_hive_and_steer_prefixes() {
+        assert_eq!(
+            classify_task("[Bot Identity: Alex | role: reviewer]\n\nWhat does the loop do?"),
+            TaskClass::Question
+        );
+        assert_eq!(
+            classify_task(
+                "[Bot Identity: Alex | role: reviewer]\nYou review pull requests.\n\nRefactor all crates"
+            ),
+            TaskClass::Complex
+        );
+        assert_eq!(
+            classify_task("[Hive Context: hive | Members: a,b | description]\n\nExplain the gate"),
+            TaskClass::Question
+        );
+        assert_eq!(
+            classify_task("[Steer]: Refactor the sandbox gate across all crates"),
+            TaskClass::Complex
+        );
     }
 }

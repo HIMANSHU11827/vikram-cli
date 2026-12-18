@@ -120,6 +120,8 @@ const VALID_PLAN_STATUSES: &[&str] = &[
     "failed",
 ];
 
+const PLAN_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
 /// Validates and stores structured plan steps in `KernelStore` under the `"plans"` space.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlanUpdateTool;
@@ -221,7 +223,7 @@ impl Tool for PlanUpdateTool {
                 kind: "plan".to_owned(),
                 payload,
                 owner: ctx.session_id.clone(),
-                expires_ms: i64::MAX as u64,
+                expires_ms: created_ms.saturating_add(PLAN_TTL_MS),
                 created_ms,
             })
             .await?;

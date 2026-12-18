@@ -144,8 +144,6 @@ pub struct TurnContext<'a> {
     pub cancel: CancellationToken,
     pub config: TurnPolicyConfig,
     pub verify_runner: Option<&'a dyn VerifyRunner>,
-    pub initial_plan: Option<String>,
-    pub plan_incomplete: bool,
     pub auto_compact_override: Option<Arc<AtomicUsize>>,
 }
 
@@ -171,8 +169,6 @@ pub async fn run_turn_with_approvals(
         ctx.starting_step_seq,
         &ctx.config,
     );
-    state.policy.active_plan = ctx.initial_plan.clone();
-    state.policy.plan_incomplete = ctx.plan_incomplete;
     state.policy.task_class = transcript
         .iter()
         .rev()
@@ -227,7 +223,10 @@ pub async fn run_turn_with_approvals(
             };
         }
 
-        drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+        let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+        if let Some(last) = steers.last() {
+            state.policy.task_class = classify_task(last);
+        }
 
         let threshold = match &ctx.auto_compact_override {
             Some(atom) => match atom.load(Ordering::Relaxed) {
@@ -340,7 +339,13 @@ pub async fn run_turn_with_approvals(
             None,
         );
 
-        sync_plan_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+        sync_plan_from_store(
+            &ctx.store,
+            &ctx.session_id,
+            ctx.starting_step_seq,
+            &mut state.policy,
+        )
+        .await?;
         sync_goal_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
         if let Some(reason) =
             consume_goal_step(&ctx.store, &ctx.session_id, &mut state.policy).await?
@@ -412,7 +417,13 @@ pub async fn run_turn_with_approvals(
                     state.last_assistant_text = step_out.assistant_text.clone();
                 }
 
-                sync_plan_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+                sync_plan_from_store(
+                    &ctx.store,
+                    &ctx.session_id,
+                    ctx.starting_step_seq,
+                    &mut state.policy,
+                )
+                .await?;
                 sync_goal_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
 
                 evaluate_step_transition(&step_out, &mut state, &ctx, &stop_chain, transcript)
@@ -585,7 +596,11 @@ async fn evaluate_step_transition(
         return Ok(StepTransition::NextStep);
     }
 
-    if drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await? > 0 {
+    let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+    if let Some(last) = steers.last() {
+        state.policy.task_class = classify_task(last);
+    }
+    if !steers.is_empty() {
         return Ok(StepTransition::NextStep);
     }
 
@@ -639,14 +654,14 @@ async fn evaluate_step_transition(
                     }
                 }
                 let critic_applies = state.policy.task_class.runs_completion_critic()
-                    || !state.policy.recently_edited_files.is_empty();
+                    || !state.edited_paths.is_empty();
                 if critic_applies && let Some(critic) = &ctx.config.critic {
                     let verdict = critic
                         .review(CriticRequest {
                             session_id: &ctx.session_id,
                             workspace_root: &ctx.workspace_root,
                             assistant_text: &state.last_assistant_text,
-                            edited_paths: &state.policy.recently_edited_files,
+                            edited_paths: &state.edited_paths,
                             lease: &ctx.lease,
                             store: &ctx.store,
                             bus: &ctx.bus,
@@ -739,8 +754,12 @@ async fn persist_session_state(
 async fn sync_plan_from_store(
     store: &KernelStore,
     session_id: &str,
+    turn_start_step_seq: u64,
     policy: &mut TurnPolicyState,
 ) -> Result<(), LoopError> {
+    policy.active_plan = None;
+    policy.plan_incomplete = false;
+
     let tuples = store.query_tuples("plans", Some("plan"), now_ms()).await?;
     let expected_id = format!("plan-{session_id}");
     let latest = tuples
@@ -749,6 +768,12 @@ async fn sync_plan_from_store(
             t.owner == session_id
                 || t.id == expected_id
                 || t.payload.get("session_id").and_then(|v| v.as_str()) == Some(session_id)
+        })
+        .filter(|t| {
+            t.payload
+                .get("step_seq")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|seq| seq > turn_start_step_seq)
         })
         .max_by_key(|t| {
             let seq = t
@@ -767,8 +792,6 @@ async fn sync_plan_from_store(
     };
 
     if steps.is_empty() {
-        policy.active_plan = None;
-        policy.plan_incomplete = false;
         return Ok(());
     }
 
@@ -882,15 +905,16 @@ async fn drain_steers_into_transcript(
     store: &KernelStore,
     session_id: &str,
     transcript: &mut Vec<ChatMessage>,
-) -> Result<usize, LoopError> {
+) -> Result<Vec<String>, LoopError> {
     let items = store
         .drain_inbox(session_id, Some(DeliveryMode::Steer))
         .await?;
-    let count = items.len();
+    let mut drained = Vec::with_capacity(items.len());
     for item in items {
         transcript.push(ChatMessage::user(format!("[Steer]: {}", item.text)));
+        drained.push(item.text);
     }
-    Ok(count)
+    Ok(drained)
 }
 
 fn max_steps_reached(step_num: u32, max_steps: u32) -> bool {
@@ -1042,5 +1066,63 @@ mod tests {
                 .any(|n| n.contains("tkt-1") && n.contains("Fix flaky test"))
         );
         assert!(!notes.iter().any(|n| n.contains("tkt-done")));
+    }
+
+    #[tokio::test]
+    async fn plan_from_a_previous_turn_does_not_leak_into_a_new_turn() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut policy = TurnPolicyState::from_config(&TurnPolicyConfig::default());
+
+        store
+            .put_tuple(vikram_kernel::BlackboardTuple {
+                id: "plan-ses-plan".into(),
+                space: "plans".into(),
+                kind: "plan".into(),
+                payload: serde_json::json!({
+                    "session_id": "ses-plan",
+                    "step_seq": 1,
+                    "steps": [{ "id": "p1", "title": "Old step", "status": "in_progress" }]
+                }),
+                owner: "ses-plan".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+
+        policy.active_plan = Some("stale plan".into());
+        policy.plan_incomplete = true;
+        sync_plan_from_store(&store, "ses-plan", 1, &mut policy)
+            .await
+            .unwrap();
+        assert!(policy.active_plan.is_none());
+        assert!(!policy.plan_incomplete);
+
+        store
+            .put_tuple(vikram_kernel::BlackboardTuple {
+                id: "plan-ses-plan".into(),
+                space: "plans".into(),
+                kind: "plan".into(),
+                payload: serde_json::json!({
+                    "session_id": "ses-plan",
+                    "step_seq": 2,
+                    "steps": [{ "id": "p2", "title": "New step", "status": "in_progress" }]
+                }),
+                owner: "ses-plan".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        sync_plan_from_store(&store, "ses-plan", 1, &mut policy)
+            .await
+            .unwrap();
+        assert!(policy.plan_incomplete);
+        assert!(
+            policy
+                .active_plan
+                .as_deref()
+                .is_some_and(|plan| plan.contains("New step"))
+        );
     }
 }

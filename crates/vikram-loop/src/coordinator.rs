@@ -850,8 +850,6 @@ async fn run_user_prompt(
             cancel,
             config: turn_policy,
             verify_runner: ctx.verify_runner.as_deref(),
-            initial_plan: None,
-            plan_incomplete: false,
             auto_compact_override: Some(Arc::clone(&ctx.auto_compact_tokens)),
         },
         &mut transcript,

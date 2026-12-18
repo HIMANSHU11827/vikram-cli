@@ -47,8 +47,10 @@ Satisfaction is one-way and can succeed only once; a second attempt returns
 `GoalError::AlreadySatisfied`.
 
 `GoalCompletionGate::evaluate_final_reply` is the final-reply/completion-gate path. It
-allows a final reply only when the current goal is both `Satisfied` and has a recorded
-passing verification. Active, failed, abandoned, stale, or inconsistent states are vetoed.
+allows a final reply when the current goal is `Satisfied` with a recorded passing
+verification, or when it is terminal non-satisfied (`Failed` / `Abandoned`). `Active`,
+stale, or `Satisfied`-without-passed states are vetoed. (Wave A aligned the function and
+`StopChain` to this rule; the veto cap never overrides an active goal.)
 
 ## MiniMax evidence
 
@@ -125,13 +127,16 @@ All four items above are now implemented:
    `goal-{session_id}`), loaded/saved by `load_session_goal` / `save_session_goal` and
    listed by `list_session_goals` in `vikram-loop/src/goal.rs`.
 2. **Tools + loop:** `goal.set` and `goal.update` are registered in
-   `ToolRegistry::with_builtins` as `IdempotentDryRun` (so they work in `plan` and
-   `unattended` postures without approval). At turn start `turn.rs` syncs the persisted
-   goal into `TurnPolicyState.active_goal` and consumes one goal step per admitted step;
-   `ctx.config.max_steps` remains an independent hard wall.
+   `ToolRegistry::with_builtins` as `Mutating` (effect-ledger and approval-posture gated;
+   `goal.set` requires `replace=true` + matching `expected_epoch` to overwrite an active
+   goal; `goal.update` accepts a matching `expected_epoch` and rejects stale ones). At turn
+   start `turn.rs` syncs the persisted goal into `TurnPolicyState.active_goal` and consumes
+   one goal step per admitted step; `ctx.config.max_steps` remains an independent hard wall.
 3. **Stop gate:** `StopGate::GoalIncomplete` vetoes completion while an active goal is not
    `Satisfied` with `GoalVerification::Passed`; `Failed`/`Abandoned` release the turn.
-   Verification results sync into `GoalVerification` without weakening skip-is-a-veto.
+   The gate fails closed on `GoalError`, and exhausting `max_vetoes` never releases an
+   active/unsatisfied goal. Verification results sync into `GoalVerification` without
+   weakening skip-is-a-veto.
 4. **Volatile + surfacing:** `VolatileContext.active_goal` renders `[Active Goal]` via
    `format_goal_summary`; the TUI `/inspect` panel has a `Goals` surface
    (`docs/v2/29_TUI_RUNTIME_INSPECTOR.md`); gateway ACP `vikram/session/goal/status`

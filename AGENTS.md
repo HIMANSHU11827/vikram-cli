@@ -160,6 +160,18 @@ These rules persist. The user must never have to repeat them.
 - Intent/goal/LCM/critic waves (1–4) are now all implemented on this branch; remaining
   candidates are larger features from the inventory (voice, outbound platforms, session CLI
   flags/parity), not open items from this wave list.
+- Wave A lifecycle hardening (2026-12-18, docs/v2/35): intent classifier word-boundary /
+  filename-split / polite-prefix / wrapper-strip fixes + steer recompute; plan `expires_ms`
+  TTL and turn-scoped `sync_plan_from_store` (dead `initial_plan`/`plan_incomplete` removed);
+  goal gate fail-closed, veto cap never releases an active goal, `goal.set`
+  `replace`+`expected_epoch` guard, goal tools `Mutating`, `Failed`/`Abandoned` release;
+  critic receives turn `edited_paths` without compaction, `LoopCritic` scopes diff to edited
+  paths + untracked files and tolerates git failures; `lcm.grep` match-context snippet +
+  session scoping/bounds; verifier readonly registry matches its allowlist. Checks:
+  `cargo test -p vikram-loop` (101 lib + 33 integration), `cargo test -p vikram-hive --lib`
+  (2) + `--test hive_integration` (14), `cargo test -p vikram-tools --lib` (101) + plan
+  persistence test, clippy `-D warnings` all-targets loop/hive/tools clean,
+  `cargo check -p vikram-os --all-targets` clean, rustfmt clean on touched crates.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 
