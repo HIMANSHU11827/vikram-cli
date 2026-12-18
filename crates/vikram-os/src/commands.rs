@@ -1350,6 +1350,7 @@ async fn run_app_prompt_into(
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
     report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
+    persist_session_report(app, &report).await?;
 
     if let Some(mut emitter) = emitter {
         let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
@@ -1357,6 +1358,33 @@ async fn run_app_prompt_into(
     }
 
     Ok(RunResult { report, timed_out })
+}
+
+const SESSION_REPORTS_SPACE: &str = "session_reports";
+const SESSION_REPORT_KIND: &str = "report";
+const NEVER_EXPIRES_MS: u64 = i64::MAX as u64;
+
+/// Persists one durable per-session report artifact and indexes its latest report by session.
+async fn persist_session_report(app: &VikramOsApp, report: &RunReport) -> Result<()> {
+    let bytes = serde_json::to_vec(&report.to_json())?;
+    let artifact_uri = app.store.put_artifact(&bytes).await?;
+    let saved_ms = now_ms();
+    app.store
+        .put_tuple(BlackboardTuple {
+            id: format!("session-report:{}", report.session_id),
+            space: SESSION_REPORTS_SPACE.to_owned(),
+            kind: SESSION_REPORT_KIND.to_owned(),
+            payload: serde_json::json!({
+                "session_id": report.session_id,
+                "artifact_uri": artifact_uri,
+                "saved_ms": saved_ms,
+            }),
+            owner: "vikram-os".to_owned(),
+            expires_ms: NEVER_EXPIRES_MS,
+            created_ms: saved_ms,
+        })
+        .await?;
+    Ok(())
 }
 
 /// Executes one autonomous turn in the requested output format.
@@ -3965,6 +3993,44 @@ pub async fn sessions_show(runtime: &VikramOsApp, id: &str) -> Result<()> {
             compact_event_msg(&event.msg)
         );
     }
+    Ok(())
+}
+
+/// Loads the latest persisted report for a session, if one exists.
+pub async fn load_session_report(
+    runtime: &VikramOsApp,
+    id: &str,
+) -> Result<Option<serde_json::Value>> {
+    let tuples = runtime
+        .store
+        .query_tuples(SESSION_REPORTS_SPACE, Some(SESSION_REPORT_KIND), now_ms())
+        .await?;
+    let Some(tuple) = tuples.into_iter().find(|tuple| {
+        tuple.id == format!("session-report:{id}")
+            || tuple.payload.get("session_id").and_then(|v| v.as_str()) == Some(id)
+    }) else {
+        return Ok(None);
+    };
+    let uri = tuple
+        .payload
+        .get("artifact_uri")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| OsError::Config(format!("session `{id}` report is malformed")))?;
+    let bytes = runtime
+        .store
+        .get_artifact(uri)
+        .await?
+        .ok_or_else(|| OsError::Config(format!("session `{id}` report artifact is missing")))?;
+    let report = serde_json::from_slice(&bytes)?;
+    Ok(Some(report))
+}
+
+/// Prints the latest durable report for a session as JSON.
+pub async fn sessions_report(runtime: &VikramOsApp, id: &str) -> Result<()> {
+    let report = load_session_report(runtime, id)
+        .await?
+        .ok_or_else(|| OsError::Config(format!("session `{id}` report not found")))?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

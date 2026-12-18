@@ -373,6 +373,11 @@ enum SessionsCommand {
         /// Session id to inspect.
         id: String,
     },
+    /// Print the latest durable report for a session as JSON.
+    Report {
+        /// Session id whose report to print.
+        id: String,
+    },
     /// Delete a persisted session and its related rows.
     Delete {
         /// Session id to delete.
@@ -1324,6 +1329,9 @@ async fn async_main(cli: Cli) {
                             commands::sessions_list(&app, limit).await
                         }
                         SessionsCommand::Show { id } => commands::sessions_show(&app, &id).await,
+                        SessionsCommand::Report { id } => {
+                            commands::sessions_report(&app, &id).await
+                        }
                         SessionsCommand::Delete { id } => {
                             commands::sessions_delete(&app, &id).await
                         }
@@ -1656,6 +1664,18 @@ mod tests {
                 assert_eq!(new_id, "ses-new");
                 assert_eq!(from_step, Some(3));
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sessions_report_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram-os", "sessions", "report", "ses-123"])
+            .expect("sessions report parse");
+        match parsed.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::Report { id },
+            }) => assert_eq!(id, "ses-123"),
             other => panic!("unexpected command: {other:?}"),
         }
     }

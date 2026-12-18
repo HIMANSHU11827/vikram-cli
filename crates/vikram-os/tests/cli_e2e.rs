@@ -154,6 +154,121 @@ async fn run_prompt_executes_streamed_tool_then_completes() {
 }
 
 #[tokio::test]
+async fn run_persists_redacted_session_report_artifact() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta(
+            "answer uses ghp_abcdefghijklmnopqrstuvwxyz0123456789 for auth".into(),
+        ),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+    let provider: Arc<dyn vikram_loop::Provider> = Arc::new(provider);
+    let app = vikram_os::VikramOsApp::open(
+        dir.path(),
+        dir.path().join(".vikram"),
+        provider,
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        vikram_os::commands::run_app_prompt_with_options(
+            &app,
+            vikram_os::commands::RunOptions {
+                prompt: "say hello",
+                images: &[],
+                max_steps: 8,
+                session_id: "run-report-1".into(),
+                output_format: vikram_os::commands::RunOutputFormat::Json,
+                verify_runner: None,
+            },
+        ),
+    )
+    .await
+    .expect("run must finish")
+    .expect("run succeeds");
+    assert_eq!(result.report.session_id, "run-report-1");
+
+    let tuples = app
+        .store
+        .query_tuples("session_reports", Some("report"), now_ms())
+        .await
+        .expect("query session reports");
+    assert_eq!(tuples.len(), 1, "one report tuple expected: {tuples:?}");
+    let tuple = &tuples[0];
+    assert_eq!(tuple.id, "session-report:run-report-1");
+    assert_eq!(tuple.payload["session_id"], "run-report-1");
+    let uri = tuple.payload["artifact_uri"]
+        .as_str()
+        .expect("artifact_uri in tuple");
+    let bytes = app
+        .store
+        .get_artifact(uri)
+        .await
+        .expect("get report artifact")
+        .expect("report artifact exists");
+    let stored: serde_json::Value = serde_json::from_slice(&bytes).expect("valid report JSON");
+    assert_eq!(stored["session_id"], "run-report-1");
+    assert_eq!(stored["outcome"], "completed");
+    let text = stored["text"].as_str().expect("report text");
+    assert!(
+        text.contains("[REDACTED]"),
+        "stored text not redacted: {text}"
+    );
+    assert!(
+        !text.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "stored text leaked secret: {text}"
+    );
+
+    let loaded = vikram_os::commands::load_session_report(&app, "run-report-1")
+        .await
+        .expect("load report")
+        .expect("report exists for session");
+    assert_eq!(loaded["session_id"], "run-report-1");
+    assert_eq!(loaded["outcome"], "completed");
+    assert!(loaded["usage"]["input_tokens"].is_number());
+    assert!(
+        vikram_os::commands::load_session_report(&app, "run-missing")
+            .await
+            .expect("load missing report")
+            .is_none()
+    );
+    app.shutdown().await;
+}
+
+#[test]
+fn sessions_report_missing_is_a_config_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let output = Command::new(BIN)
+        .env_remove("VIKRAM_HOME")
+        .env("HOME", &home)
+        .arg("--workspace")
+        .arg(&ws)
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["sessions", "report", "ses-missing"])
+        .output()
+        .expect("binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("report not found"), "{stderr}");
+}
+
+#[tokio::test]
 async fn run_stream_json_emits_ordered_jsonl_with_terminal_event() {
     let dir = tempfile::TempDir::new().unwrap();
     let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
