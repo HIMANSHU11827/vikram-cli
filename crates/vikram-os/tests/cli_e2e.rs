@@ -1449,7 +1449,7 @@ async fn kernel_only_app_runs_crud_commands_without_credentials() {
     )
     .await
     .expect("bot create");
-    vikram_os::commands::bot_list(&app).await.expect("bot list");
+    vikram_os::commands::bot_list(&app, false).await.expect("bot list");
     vikram_os::commands::bot_delete(&app, "triage")
         .await
         .expect("bot delete");

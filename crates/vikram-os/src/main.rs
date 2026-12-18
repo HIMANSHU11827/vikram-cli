@@ -551,7 +551,10 @@ enum ProviderCommand {
 #[derive(Debug, Subcommand)]
 enum BotCommand {
     /// List saved bots.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Create or update a bot.
     Create {
@@ -1334,7 +1337,7 @@ async fn async_main(cli: Cli) {
                     Command::Doctor { .. } => commands::doctor_with_fixes(&app, &pre_fixes).await,
                     Command::Setup => Ok(()),
                     Command::Bot { cmd } => match cmd {
-                        BotCommand::List => commands::bot_list(&app).await,
+                        BotCommand::List { json } => commands::bot_list(&app, json).await,
                         BotCommand::Create {
                             name,
                             role,

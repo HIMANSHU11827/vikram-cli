@@ -2379,10 +2379,28 @@ fn print_subagent_result(result: &vikram_hive::SubagentResult) {
 // bots
 // ---------------------------------------------------------------------------
 
-pub async fn bot_list(rt: &VikramOsApp) -> Result<()> {
+pub async fn bot_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {
         println!("no bots defined. create one with: vikram-os bot create <name> ...");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = bots
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "name": b.name,
+                    "role": b.role,
+                    "model": b.preferred_model,
+                    "tools": b.allowed_tools.as_ref().map(|s| s.len()).unwrap_or(0),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         return Ok(());
     }
     for bot in bots {
