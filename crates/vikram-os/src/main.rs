@@ -617,7 +617,10 @@ enum BotCommand {
 #[derive(Debug, Subcommand)]
 enum HiveCommand {
     /// List saved hives.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Create or update a hive.
     Create {
@@ -1359,7 +1362,7 @@ async fn async_main(cli: Cli) {
                         BotCommand::Run { .. } => unreachable!(),
                     },
                     Command::Hive { cmd } => match cmd {
-                        HiveCommand::List => commands::hive_list(&app).await,
+                        HiveCommand::List { json } => commands::hive_list(&app, json).await,
                         HiveCommand::Create {
                             name,
                             description,

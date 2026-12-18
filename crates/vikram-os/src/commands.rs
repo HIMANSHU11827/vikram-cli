@@ -2503,10 +2503,27 @@ pub async fn bot_run(
 // hives
 // ---------------------------------------------------------------------------
 
-pub async fn hive_list(rt: &VikramOsApp) -> Result<()> {
+pub async fn hive_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let hives = HiveRegistry::new(rt.store.clone()).list_hives().await?;
     if hives.is_empty() {
         println!("no hives defined. create one with: vikram-os hive create <name> --member ...");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = hives
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "name": h.name,
+                    "description": h.description,
+                    "members": h.members.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         return Ok(());
     }
     for hive in hives {
