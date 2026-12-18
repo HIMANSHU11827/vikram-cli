@@ -36,6 +36,23 @@ It sits in the volatile suffix with `[recently_edited_files]`, `[Active Plan]`,
 `[Active Goal]`, veto nudges and guidance — never in the immutable `L0` prefix — so prompt
 cache stability is unaffected.
 
+### Structured intent and plan gate (Wave B)
+
+`IntentAssessment { task_class, suggested_capabilities, plan_requirement, goal_expected }` is
+produced by `classify_intent(prompt)` (a thin wrapper over `classify_task().assessment()`).
+The turn stores it on `TurnPolicyState.intent` via `apply_intent` (keeping `task_class` in
+sync) and renders one extra volatile line when it carries anything:
+
+```
+[Intent] plan_required; suggested_capabilities: plan.update, ask.user, ticket.create, subagent.spawn, memory.assert
+```
+
+Question/Trivial/Standard get no `[Intent]` line. Capabilities are advisory only and never
+alter permissions/approvals. `plan_requirement` is true for `Complex`; `StopChain` adds
+`StopGate::PlanRequired` when the flag is set and no plan checklist exists yet. The gate is
+also enforced in the veto-cap branch (like `GoalIncomplete`), leaving workers with
+`max_vetoes == 0` ungated as before.
+
 ---
 
 ## 2. Completion critic seam
@@ -104,8 +121,9 @@ reason }`, and re-enters the loop with the reason as nudge. `Approve` lets the t
 
 ## 4. Limits
 
-* Classification is heuristic, English-centric, and intentionally cheap; it never blocks a
-  turn and never changes permissions.
+* Classification is heuristic, English-centric, and intentionally cheap; it never changes
+  permissions. `suggested_capabilities` is advisory only.
 * `VIKRAM_CRITIC` is still an all-or-nothing env switch at the app level; per-class gating
   happens inside the loop as described above.
-* `LoopCritic` relies on `git diff HEAD`, so untracked files are not part of its review.
+* `LoopCritic` scopes its diff to the turn's edited paths (including untracked/ignored
+  files); a git probe failure approves with an explanatory note instead of aborting the turn.

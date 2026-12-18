@@ -172,6 +172,13 @@ These rules persist. The user must never have to repeat them.
   (2) + `--test hive_integration` (14), `cargo test -p vikram-tools --lib` (101) + plan
   persistence test, clippy `-D warnings` all-targets loop/hive/tools clean,
   `cargo check -p vikram-os --all-targets` clean, rustfmt clean on touched crates.
+- Wave B1 structured intent + plan-required gate (2026-12-18): `intent.rs` adds
+  `IntentAssessment { task_class, suggested_capabilities, plan_requirement, goal_expected }`
+  + `classify_intent`; `TurnPolicyState.intent` via `apply_intent`; volatile `[Intent]` line;
+  `StopGate::PlanRequired` vetoes a `Complex` turn until a plan checklist exists (also
+  enforced in the veto cap, workers with `max_vetoes=0` stay ungated). Tests:
+  `cargo test -p vikram-loop` (103 lib + 34 integration), clippy `-D warnings` loop all-targets
+  clean, rustfmt clean. Docs 33 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

@@ -637,6 +637,7 @@ pub enum StopGate {
     UnverifiedEdits,
     UnverifiedClaim,
     IncompletePlan,
+    PlanRequired,
     GoalIncomplete,
 }
 
@@ -647,6 +648,7 @@ impl StopGate {
             Self::UnverifiedEdits => "unverified_edits",
             Self::UnverifiedClaim => "unverified_claim",
             Self::IncompletePlan => "incomplete_plan",
+            Self::PlanRequired => "plan_required",
             Self::GoalIncomplete => "goal_incomplete",
         }
     }
@@ -694,11 +696,18 @@ impl StopChain {
         }
 
         if state.veto_count >= self.max_vetoes && !state.verification_config_refused {
-            // The veto cap bounds nudges; it must not release an unfinished goal.
+            // The veto cap bounds nudges; it must not release an unfinished goal
+            // or drop the plan requirement of a complex task.
             if let Some(reason) = goal_gate_veto(state.active_goal.as_ref()) {
                 return Ok(StopDecision::Veto {
                     gate: StopGate::GoalIncomplete,
                     reason,
+                });
+            }
+            if plan_required_missing(state) {
+                return Ok(StopDecision::Veto {
+                    gate: StopGate::PlanRequired,
+                    reason: plan_required_reason(),
                 });
             }
             return Ok(StopDecision::Allow);
@@ -786,6 +795,15 @@ impl StopChain {
             });
         }
 
+        if plan_required_missing(state) {
+            let reason = plan_required_reason();
+            state.record_veto(reason.clone());
+            return Ok(StopDecision::Veto {
+                gate: StopGate::PlanRequired,
+                reason,
+            });
+        }
+
         if let Some(reason) = goal_gate_veto(state.active_goal.as_ref()) {
             state.record_veto(reason.clone());
             return Ok(StopDecision::Veto {
@@ -815,6 +833,18 @@ fn goal_gate_veto(goal: Option<&crate::goal::GoalState>) -> Option<String> {
         Ok(crate::goal::GoalFinalReplyDecision::Allow) => None,
         Err(err) => Some(format!("goal gate failed closed: {err}")),
     }
+}
+
+fn plan_required_reason() -> String {
+    "complex task requires a plan: call plan.update with steps before completing".to_owned()
+}
+
+fn plan_required_missing(state: &TurnPolicyState) -> bool {
+    state.intent.plan_requirement
+        && state
+            .active_plan
+            .as_deref()
+            .is_none_or(|plan| plan.trim().is_empty())
 }
 
 /// Bounded admission policy for volatile reminder notes (A24).
@@ -923,6 +953,7 @@ pub struct TurnPolicyState {
     pub recently_edited_files: Vec<PathBuf>,
     pub has_verified_pass: bool,
     pub task_class: crate::intent::TaskClass,
+    pub intent: crate::intent::IntentAssessment,
     pub active_plan: Option<String>,
     pub plan_incomplete: bool,
     pub active_goal: Option<crate::goal::GoalState>,
@@ -944,6 +975,7 @@ impl TurnPolicyState {
             recently_edited_files: Vec::new(),
             has_verified_pass: false,
             task_class: crate::intent::TaskClass::Standard,
+            intent: crate::intent::IntentAssessment::default(),
             active_plan: None,
             plan_incomplete: false,
             active_goal: None,
@@ -961,6 +993,12 @@ impl TurnPolicyState {
             ),
             verification_provenance: None,
         }
+    }
+
+    /// Applies a fresh intent assessment, keeping `task_class` in sync.
+    pub fn apply_intent(&mut self, intent: crate::intent::IntentAssessment) {
+        self.task_class = intent.task_class;
+        self.intent = intent;
     }
 
     /// Admits a volatile reminder note through the bounded A24 registry policy.
@@ -1027,6 +1065,9 @@ impl TurnPolicyState {
                 self.task_class.as_str(),
                 self.task_class.guidance()
             )),
+            suggested_capabilities: self.intent.suggested_capabilities.clone(),
+            plan_requirement: self.intent.plan_requirement,
+            goal_expected: self.intent.goal_expected,
             active_plan: self.active_plan.clone(),
             active_goal: self
                 .active_goal
@@ -1570,5 +1611,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn complex_task_without_a_plan_is_vetoed_until_plan_exists() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        state.apply_intent(crate::intent::classify_intent(
+            "Refactor the sandbox gate across all crates",
+        ));
+        let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            StopDecision::Veto {
+                gate: StopGate::PlanRequired,
+                ..
+            }
+        ));
+
+        state.active_plan = Some("- [x] (done) p1: step done".to_owned());
+        let decision = chain
+            .evaluate("done", &mut state, None, Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert_eq!(decision, StopDecision::Allow);
     }
 }

@@ -47,6 +47,73 @@ impl TaskClass {
     pub fn runs_completion_critic(self) -> bool {
         !matches!(self, Self::Question)
     }
+
+    /// Whether this task class expects an explicit plan before completion.
+    pub fn plan_requirement(self) -> bool {
+        matches!(self, Self::Complex)
+    }
+
+    /// Whether this task class expects a durable goal.
+    pub fn goal_expected(self) -> bool {
+        matches!(self, Self::Durable)
+    }
+
+    /// Advisory capability hints for volatile guidance; never permissions.
+    pub fn suggested_capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::Question | Self::Trivial | Self::Standard => &[],
+            Self::Complex => &[
+                "plan.update",
+                "ask.user",
+                "ticket.create",
+                "subagent.spawn",
+                "memory.assert",
+            ],
+            Self::Durable => &[
+                "goal.set",
+                "goal.update",
+                "cron.list",
+                "cron.create",
+                "ticket.create",
+                "skill.create",
+                "memory.assert",
+            ],
+        }
+    }
+
+    /// Produces the structured intent assessment for this class.
+    pub fn assessment(self) -> IntentAssessment {
+        IntentAssessment {
+            task_class: self,
+            suggested_capabilities: self
+                .suggested_capabilities()
+                .iter()
+                .map(|capability| (*capability).to_owned())
+                .collect(),
+            plan_requirement: self.plan_requirement(),
+            goal_expected: self.goal_expected(),
+        }
+    }
+}
+
+/// Structured intent assessment used for volatile guidance and plan gating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentAssessment {
+    pub task_class: TaskClass,
+    pub suggested_capabilities: Vec<String>,
+    pub plan_requirement: bool,
+    pub goal_expected: bool,
+}
+
+impl Default for IntentAssessment {
+    fn default() -> Self {
+        TaskClass::Standard.assessment()
+    }
+}
+
+/// Classifies a user prompt into a structured [`IntentAssessment`].
+pub fn classify_intent(prompt: &str) -> IntentAssessment {
+    classify_task(prompt).assessment()
 }
 
 const COMPLEX_MARKERS: &[&str] = &[
@@ -471,6 +538,46 @@ mod tests {
         );
         assert_eq!(classify_task("List files"), TaskClass::Question);
         assert_eq!(classify_task("Fix_bug in parser"), TaskClass::Standard);
+    }
+
+    #[test]
+    fn intent_assessment_maps_capabilities_and_plan_requirement() {
+        let question = classify_intent("What does the loop do?");
+        assert_eq!(question.task_class, TaskClass::Question);
+        assert!(question.suggested_capabilities.is_empty());
+        assert!(!question.plan_requirement && !question.goal_expected);
+
+        let complex = classify_intent("Refactor the sandbox gate across all crates");
+        assert_eq!(complex.task_class, TaskClass::Complex);
+        assert!(complex.plan_requirement);
+        assert!(!complex.goal_expected);
+        assert!(
+            complex
+                .suggested_capabilities
+                .iter()
+                .any(|capability| capability == "plan.update")
+        );
+
+        let durable = classify_intent("Schedule a nightly memory consolidation job");
+        assert_eq!(durable.task_class, TaskClass::Durable);
+        assert!(durable.goal_expected);
+        assert!(
+            durable
+                .suggested_capabilities
+                .iter()
+                .any(|c| c == "goal.set")
+        );
+        assert!(
+            durable
+                .suggested_capabilities
+                .iter()
+                .any(|c| c == "cron.create")
+        );
+
+        let round: IntentAssessment =
+            serde_json::from_str(&serde_json::to_string(&complex).unwrap()).unwrap();
+        assert_eq!(round, complex);
+        assert_eq!(IntentAssessment::default().task_class, TaskClass::Standard);
     }
 
     #[test]

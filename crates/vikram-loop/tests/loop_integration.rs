@@ -4145,6 +4145,22 @@ async fn queued_steer_updates_task_class_for_the_next_request() {
         )
         .await
         .unwrap();
+    store
+        .put_tuple(BlackboardTuple {
+            id: "plan-ses-steer".into(),
+            space: "plans".into(),
+            kind: "plan".into(),
+            payload: serde_json::json!({
+                "session_id": "ses-steer",
+                "step_seq": 1,
+                "steps": [{ "id": "p1", "title": "Done", "status": "done" }]
+            }),
+            owner: "ses-steer".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now_ms(),
+        })
+        .await
+        .unwrap();
     let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
     let mut cache_guard = PromptCacheGuard::new();
     let lcm = LcmManager::default();
@@ -4412,6 +4428,22 @@ async fn complex_turn_renders_plan_guidance_and_runs_critic() {
     let mut transcript = vec![ChatMessage::user(
         "Refactor the sandbox gate across all crates so every spawn is gated",
     )];
+    store
+        .put_tuple(BlackboardTuple {
+            id: "plan-ses-complex".into(),
+            space: "plans".into(),
+            kind: "plan".into(),
+            payload: serde_json::json!({
+                "session_id": "ses-complex",
+                "step_seq": 1,
+                "steps": [{ "id": "p1", "title": "Done", "status": "done" }]
+            }),
+            owner: "ses-complex".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now_ms(),
+        })
+        .await
+        .unwrap();
 
     let res = run_turn(
         TurnContext {
@@ -4451,4 +4483,108 @@ async fn complex_turn_renders_plan_guidance_and_runs_critic() {
         "volatile suffix: {:?}",
         requests[0].volatile_suffix
     );
+    assert!(
+        requests[0]
+            .volatile_suffix
+            .iter()
+            .any(|message| message.content.contains("[Intent]")),
+        "volatile suffix: {:?}",
+        requests[0].volatile_suffix
+    );
+}
+
+#[tokio::test]
+async fn complex_turn_without_a_plan_is_vetoed_until_plan_update_records_steps() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(MockPlanUpdateTool));
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done early".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "plan-1".into(),
+                name: "plan.update".into(),
+                arguments: serde_json::json!({"status": "done"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done with plan".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user(
+        "Refactor the sandbox gate across all crates",
+    )];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-plan-required".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig {
+                proactive_compact_tokens: None,
+                ..Default::default()
+            },
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    let first_suffix = requests[0]
+        .volatile_suffix
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        first_suffix.contains("[Intent] plan_required"),
+        "{first_suffix}"
+    );
+    assert!(
+        first_suffix.contains("plan.update"),
+        "suggested capabilities should mention plan.update: {first_suffix}"
+    );
+    let events = store.list_events("ses-plan-required", 0).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.msg,
+        EventMsg::StopVetoed { gate, .. } if gate == "plan_required"
+    )));
 }

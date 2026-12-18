@@ -52,7 +52,7 @@ pub use context::{
     Summarizer, VolatileContext, load_instruction_ladder,
 };
 pub use coordinator::{CoordinatorConfig, SessionCoordinator};
-pub use intent::{TaskClass, classify_task};
+pub use intent::{IntentAssessment, TaskClass, classify_intent, classify_task};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
 pub use policy::{
     CompletionCritic, CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain,

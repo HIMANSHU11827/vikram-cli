@@ -323,6 +323,9 @@ pub struct VolatileContext {
     pub unverified_edits: Vec<PathBuf>,
     pub recently_edited_files: Vec<PathBuf>,
     pub task_class: Option<String>,
+    pub suggested_capabilities: Vec<String>,
+    pub plan_requirement: bool,
+    pub goal_expected: bool,
     pub active_plan: Option<String>,
     pub active_goal: Option<String>,
     pub veto_nudges: Vec<String>,
@@ -473,6 +476,26 @@ impl ContextAssembler {
 
         if let Some(task_class) = &volatile.task_class {
             volatile_suffix.push(ChatMessage::user(format!("[Task Class] {task_class}")));
+        }
+
+        if volatile.plan_requirement
+            || volatile.goal_expected
+            || !volatile.suggested_capabilities.is_empty()
+        {
+            let mut parts = Vec::new();
+            if volatile.plan_requirement {
+                parts.push("plan_required".to_owned());
+            }
+            if volatile.goal_expected {
+                parts.push("goal_expected".to_owned());
+            }
+            if !volatile.suggested_capabilities.is_empty() {
+                parts.push(format!(
+                    "suggested_capabilities: {}",
+                    volatile.suggested_capabilities.join(", ")
+                ));
+            }
+            volatile_suffix.push(ChatMessage::user(format!("[Intent] {}", parts.join("; "))));
         }
 
         if let Some(plan) = &volatile.active_plan {

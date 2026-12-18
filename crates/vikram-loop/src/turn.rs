@@ -3,7 +3,7 @@
 
 use crate::LoopError;
 use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
-use crate::intent::{TaskClass, classify_task};
+use crate::intent::classify_intent;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::policy::{
     CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain, StopDecision,
@@ -169,12 +169,13 @@ pub async fn run_turn_with_approvals(
         ctx.starting_step_seq,
         &ctx.config,
     );
-    state.policy.task_class = transcript
+    let intent = transcript
         .iter()
         .rev()
         .find(|message| matches!(message.role, Role::User))
-        .map(|message| classify_task(&message.content))
-        .unwrap_or(TaskClass::Standard);
+        .map(|message| classify_intent(&message.content))
+        .unwrap_or_default();
+    state.policy.apply_intent(intent);
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
     push_open_ticket_resume_note(&ctx.store, &mut state.policy).await?;
@@ -225,7 +226,7 @@ pub async fn run_turn_with_approvals(
 
         let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
         if let Some(last) = steers.last() {
-            state.policy.task_class = classify_task(last);
+            state.policy.apply_intent(classify_intent(last));
         }
 
         let threshold = match &ctx.auto_compact_override {
@@ -598,7 +599,7 @@ async fn evaluate_step_transition(
 
     let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
     if let Some(last) = steers.last() {
-        state.policy.task_class = classify_task(last);
+        state.policy.apply_intent(classify_intent(last));
     }
     if !steers.is_empty() {
         return Ok(StepTransition::NextStep);
