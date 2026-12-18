@@ -13,7 +13,6 @@ pub struct CustomSlashCommand {
     pub name: String,
     pub description: String,
     pub template: String,
-    pub mode: Option<String>,
     pub source: PathBuf,
 }
 
@@ -72,14 +71,13 @@ fn scan_commands_dir(dir: &Path, out: &mut BTreeMap<String, CustomSlashCommand>)
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let (description, mode, template) = parse_command_markdown(&raw);
+        let (description, template) = parse_command_markdown(&raw);
         out.insert(
             name.clone(),
             CustomSlashCommand {
                 name,
                 description,
                 template,
-                mode,
                 source: path,
             },
         );
@@ -101,10 +99,9 @@ fn sanitize_command_name(stem: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
-fn parse_command_markdown(raw: &str) -> (String, Option<String>, String) {
+fn parse_command_markdown(raw: &str) -> (String, String) {
     let lines: Vec<&str> = raw.lines().collect();
     let mut fm_description: Option<String> = None;
-    let mut fm_mode: Option<String> = None;
     let mut body_start = 0usize;
 
     if lines.first().is_some_and(|line| line.trim() == "---")
@@ -121,9 +118,6 @@ fn parse_command_markdown(raw: &str) -> (String, Option<String>, String) {
                 let clean = strip_quotes(val);
                 match key {
                     "description" if !clean.is_empty() => fm_description = Some(clean),
-                    "mode" if !clean.is_empty() => {
-                        fm_mode = Some(clean.to_ascii_lowercase());
-                    }
                     _ => {}
                 }
             }
@@ -142,7 +136,7 @@ fn parse_command_markdown(raw: &str) -> (String, Option<String>, String) {
         })
         .unwrap_or_else(|| "Custom command".to_owned());
 
-    (description, fm_mode, template)
+    (description, template)
 }
 
 fn strip_quotes(s: &str) -> String {
@@ -420,15 +414,12 @@ mod tests {
 
         assert_eq!(cmds[0].name, "empty-desc");
         assert_eq!(cmds[0].description, "Custom command");
-        assert_eq!(cmds[0].mode, None);
 
         assert_eq!(cmds[1].name, "lint");
         assert_eq!(cmds[1].description, "Run clippy on the workspace.");
-        assert_eq!(cmds[1].mode, None);
 
         assert_eq!(cmds[2].name, "review");
         assert_eq!(cmds[2].description, "Review staged diff");
-        assert_eq!(cmds[2].mode.as_deref(), Some("plan"));
         assert_eq!(cmds[2].template, "Inspect $ARGUMENTS carefully.");
     }
 
@@ -462,7 +453,6 @@ mod tests {
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "deploy"]);
         assert_eq!(cmds[1].description, "Project deploy");
-        assert_eq!(cmds[1].mode.as_deref(), Some("hive"));
         assert_eq!(cmds[1].template, "project deploy body");
         assert_eq!(
             cmds[1].source,

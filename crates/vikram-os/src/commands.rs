@@ -845,7 +845,6 @@ async fn collect_tui_runtime_info(app: &VikramOsApp) -> TuiRuntimeInfo {
             name: c.name,
             description: c.description,
             template: c.template,
-            mode: c.mode,
         })
         .collect();
     let providers = effective_providers(home.as_deref())
@@ -4581,7 +4580,6 @@ mod tests {
             name: "review".to_owned(),
             description: "Review code".to_owned(),
             template: "Review $ARGUMENTS carefully.".to_owned(),
-            mode: None,
             source: PathBuf::from("review.md"),
         }];
         let expanded = expand_chat_custom_command("/review src/main.rs", &cmds).unwrap();

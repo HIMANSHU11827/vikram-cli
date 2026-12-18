@@ -72,7 +72,7 @@ Three outcomes:
 | Command | Aliases | What it does |
 |---|---|---|
 | `/model` | | Choose the model this session runs on |
-| `/permissions` | | Approval posture, policy and saved rules (`Tab` also opens it) |
+| `/permissions` | | Approval posture, policy and saved rules (`Tab` cycles postures directly) |
 | `/allow` | | Saved allow-list rules |
 | `/provider` | | Choose the endpoint this session runs on |
 | `/sessions` | `/resume`, `/switch` | Switch to another conversation |

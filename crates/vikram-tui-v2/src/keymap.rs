@@ -34,7 +34,6 @@ pub enum KeyAction {
     OpenThemePicker,
     OpenSessionPicker,
     OpenProviderPicker,
-    OpenPermissionPicker,
     CyclePermissionPosture,
     ToggleSidebar,
     CompactNow,
@@ -236,14 +235,9 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         }
     }
 
-    // `Tab` opens the permission posture picker; `Shift+Tab` cycles through all
-    // permission postures.
+    // `Tab` and `Shift+Tab` cycle through all permission postures.
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !ctrl && !alt {
-        return if key.code == KeyCode::BackTab {
-            KeyAction::CyclePermissionPosture
-        } else {
-            KeyAction::OpenPermissionPicker
-        };
+        return KeyAction::CyclePermissionPosture;
     }
 
     match key.code {

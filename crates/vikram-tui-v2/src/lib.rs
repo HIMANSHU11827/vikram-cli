@@ -113,7 +113,6 @@ pub struct TuiCustomCommand {
     pub name: String,
     pub description: String,
     pub template: String,
-    pub mode: Option<String>,
 }
 
 impl TuiCustomCommand {
@@ -2996,18 +2995,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
 
-        // Tab opens the permission posture picker; Shift+Tab cycles permission
-        // postures.
+        // Tab cycles permission postures: accept edit -> plan -> auto -> ... -> ask.
         assert_eq!(state.permission_posture, TuiPermissionPosture::AcceptEdits);
         state.handle_key(key(KeyCode::Tab), 100);
-        assert!(matches!(
-            state.dialog,
-            Some(DialogState::PermissionPicker { .. })
-        ));
-        state.dialog = None;
-
-        // Shift+Tab cycles permission postures: accept edit -> plan -> auto -> ... -> ask.
-        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 100);
+        assert!(state.dialog.is_none());
         assert_eq!(
             state.pending_permission_switch,
             Some(TuiPermissionPosture::Plan)
@@ -3015,7 +3006,7 @@ mod tests {
         let mut seen = vec![TuiPermissionPosture::Plan];
         for _ in 0..6 {
             state.pending_permission_switch = None;
-            state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 100);
+            state.handle_key(key(KeyCode::Tab), 100);
             let next = state.pending_permission_switch.unwrap();
             state.permission_posture = next;
             seen.push(next);
@@ -3023,6 +3014,16 @@ mod tests {
         assert_eq!(seen.len(), 7);
         assert_eq!(seen[6], TuiPermissionPosture::Ask);
         assert_eq!(seen[0], TuiPermissionPosture::Plan);
+
+        // Shift+Tab also cycles postures directly without opening a dialog.
+        state.permission_posture = TuiPermissionPosture::AcceptEdits;
+        state.pending_permission_switch = None;
+        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 100);
+        assert!(state.dialog.is_none());
+        assert_eq!(
+            state.pending_permission_switch,
+            Some(TuiPermissionPosture::Plan)
+        );
         // Restore default posture for the rest of the test.
         state.permission_posture = TuiPermissionPosture::AcceptEdits;
         state.pending_permission_switch = None;
@@ -3713,7 +3714,6 @@ mod tests {
             name: "review".into(),
             description: "Review target file".into(),
             template: "Review $1 focus=$2 all=($ARGUMENTS)".into(),
-            mode: Some("plan".into()),
         };
         assert_eq!(
             cmd_positional.expand("src/lib.rs safety"),
@@ -3724,7 +3724,6 @@ mod tests {
             name: "summarize".into(),
             description: "Summarize changes".into(),
             template: "Summarize cleanly".into(),
-            mode: Some("hive".into()),
         };
         assert_eq!(cmd_append.expand(""), "Summarize cleanly");
         assert_eq!(
@@ -3864,13 +3863,11 @@ mod tests {
                 name: "review".into(),
                 description: "Review target file".into(),
                 template: "Review $ARGUMENTS".into(),
-                mode: None,
             },
             TuiCustomCommand {
                 name: "summarize".into(),
                 description: String::new(),
                 template: "Summarize cleanly".into(),
-                mode: None,
             },
         ];
         let mut state = TuiState::new(cfg);
