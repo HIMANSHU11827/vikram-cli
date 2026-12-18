@@ -141,8 +141,20 @@ All four items above are now implemented:
    `format_goal_summary`; the TUI `/inspect` panel has a `Goals` surface
    (`docs/v2/29_TUI_RUNTIME_INSPECTOR.md`); gateway ACP `vikram/session/goal/status`
    reports the persisted goal when `AcpHandler::with_goal_store` is wired (`vikram-os acp`).
+5. **Harness-attested checks (Wave B):** `goal.set` accepts an optional `check` shell
+   command; `GoalState` persists `check` and `verification_provenance`
+   (`GoalVerificationProvenance { checker, check, passed, summary, checked_at_ms }`).
+   `GoalCheckRunner` lives in `vikram-loop::policy`; `CommandGoalCheckRunner` in
+   `vikram-os/src/verify.rs` runs the check through the workspace sandbox and is attached
+   to both coordinator paths (`attach_goal_check_runner`). Before the final-reply gate,
+   `turn.rs::run_goal_check_if_needed` runs the check when needed and records
+   `record_harness_verification`; failed checks are not re-run until the turn's edited
+   paths change. `mark_satisfied` and `GoalCompletionGate` require provenance when
+   `check` is set, so self-reported `goal.update {verification: passed}` cannot satisfy
+   a checked goal (legacy goals without `check` keep the old self-report path).
 
-Integration test: `goal_contract_gates_final_reply_until_verified_satisfied` in
+Integration tests: `goal_contract_gates_final_reply_until_verified_satisfied` and
+`goal_with_check_requires_harness_attestation_before_satisfied` in
 `crates/vikram-loop/tests/loop_integration.rs`.
 
 ## Limitations
@@ -153,3 +165,5 @@ Integration test: `goal_contract_gates_final_reply_until_verified_satisfied` in
   goal for durable-looking prompts yet (the intent layer only frames them — see doc 33).
 - One goal per session tuple id (`goal-{session_id}`); replacing a goal overwrites the
   previous tuple.
+- Goals created without `check` still rely on self-reported `GoalVerification::Passed`;
+  new goals should pass `check` so completion is harness-attested.

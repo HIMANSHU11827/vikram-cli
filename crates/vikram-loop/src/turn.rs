@@ -624,6 +624,8 @@ async fn evaluate_step_transition(
         return Ok(StepTransition::NextStep);
     }
 
+    run_goal_check_if_needed(state, ctx).await?;
+
     match stop_chain
         .evaluate(
             &step_out.assistant_text,
@@ -717,6 +719,85 @@ async fn evaluate_step_transition(
             Ok(StepTransition::Terminate(TurnOutcome::Completed))
         }
     }
+}
+
+async fn run_goal_check_if_needed(
+    state: &mut TurnState,
+    ctx: &TurnContext<'_>,
+) -> Result<(), LoopError> {
+    let Some(check) = state
+        .policy
+        .active_goal
+        .as_ref()
+        .filter(|goal| matches!(goal.status(), crate::goal::GoalStatus::Active))
+        .and_then(|goal| goal.check())
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let already_attested = state.policy.active_goal.as_ref().is_some_and(|goal| {
+        matches!(
+            goal.verification(),
+            Some(crate::goal::GoalVerification::Passed)
+        ) && goal
+            .verification_provenance()
+            .is_some_and(|provenance| provenance.passed && provenance.check == check)
+    });
+    if already_attested {
+        return Ok(());
+    }
+    let unchanged_failed = matches!(
+        state
+            .policy
+            .active_goal
+            .as_ref()
+            .map(|goal| goal.verification()),
+        Some(Some(crate::goal::GoalVerification::Failed))
+    ) && state.policy.goal_check_attempt.as_ref()
+        == Some(&(check.clone(), state.edited_paths.len()));
+    if unchanged_failed {
+        return Ok(());
+    }
+    let Some(runner) = ctx.config.goal_check_runner.as_ref() else {
+        return Ok(());
+    };
+    let result = runner.run_goal_check(&ctx.workspace_root, &check).await;
+    let Some(mut stored) = crate::goal::load_session_goal(&ctx.store, &ctx.session_id).await?
+    else {
+        return Ok(());
+    };
+    if !matches!(stored.status(), crate::goal::GoalStatus::Active) {
+        return Ok(());
+    }
+    let (verification, summary) = match result {
+        Ok(res) if res.passed && !res.skipped => {
+            (crate::goal::GoalVerification::Passed, res.summary)
+        }
+        Ok(res) if res.skipped => (crate::goal::GoalVerification::Skipped, res.summary),
+        Ok(res) => (crate::goal::GoalVerification::Failed, res.summary),
+        Err(err) => (
+            crate::goal::GoalVerification::Failed,
+            format!("goal check could not run: {err}"),
+        ),
+    };
+    let passed = matches!(verification, crate::goal::GoalVerification::Passed);
+    let provenance = crate::goal::GoalVerificationProvenance {
+        checker: runner.checker_identity().to_owned(),
+        check: check.clone(),
+        passed,
+        summary,
+        checked_at_ms: now_ms(),
+    };
+    let epoch = stored.epoch();
+    if stored
+        .record_harness_verification(epoch, verification, provenance)
+        .is_ok()
+    {
+        crate::goal::save_session_goal(&ctx.store, &ctx.session_id, &stored).await?;
+        state.policy.active_goal = Some(stored);
+    }
+    state.policy.goal_check_attempt = Some((check, state.edited_paths.len()));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -3881,6 +3881,151 @@ async fn live_coordinator_uses_configured_model_context_window_for_compaction() 
     store.shutdown().await.unwrap();
 }
 
+struct PassingGoalCheckRunner {
+    observed: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl vikram_loop::GoalCheckRunner for PassingGoalCheckRunner {
+    fn checker_identity(&self) -> &str {
+        "test-goal-checker"
+    }
+
+    async fn run_goal_check(
+        &self,
+        _workspace_root: &Path,
+        check: &str,
+    ) -> Result<VerifyResult, LoopError> {
+        self.observed.lock().unwrap().push(check.to_owned());
+        Ok(VerifyResult {
+            passed: true,
+            skipped: false,
+            summary: format!("`{check}` passed"),
+        })
+    }
+}
+
+#[tokio::test]
+async fn goal_with_check_requires_harness_attestation_before_satisfied() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::with_builtins());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "g-set".into(),
+                name: "goal.set".into(),
+                arguments: serde_json::json!({
+                    "condition": "tests pass",
+                    "check": "cargo test",
+                    "max_steps": 5
+                }),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "g-self-report".into(),
+                name: "goal.update".into(),
+                arguments: serde_json::json!({"verification": "passed", "status": "satisfied"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done early".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "g-satisfy".into(),
+                name: "goal.update".into(),
+                arguments: serde_json::json!({"status": "satisfied"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("all work complete".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner = Arc::new(PassingGoalCheckRunner {
+        observed: observed.clone(),
+    });
+    let config = TurnPolicyConfig {
+        goal_check_runner: Some(runner),
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("finish the task")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-goal-check".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(*observed.lock().unwrap(), vec!["cargo test".to_owned()]);
+    let events = store.list_events("ses-goal-check", 0).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.msg,
+        EventMsg::StopVetoed { gate, .. } if gate == "goal_incomplete"
+    )));
+    let stored = vikram_loop::goal::load_session_goal(&store, "ses-goal-check")
+        .await
+        .unwrap()
+        .expect("goal persisted");
+    assert_eq!(stored.status(), vikram_loop::goal::GoalStatus::Satisfied);
+    let provenance = stored
+        .verification_provenance()
+        .expect("harness provenance recorded");
+    assert_eq!(provenance.checker, "test-goal-checker");
+    assert_eq!(provenance.check, "cargo test");
+    assert!(provenance.passed);
+}
+
 #[tokio::test]
 async fn goal_contract_gates_final_reply_until_verified_satisfied() {
     let dir = TempDir::new().unwrap();

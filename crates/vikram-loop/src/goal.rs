@@ -20,6 +20,16 @@ pub enum GoalVerification {
     Skipped,
 }
 
+/// Provenance for a harness-run goal completion check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalVerificationProvenance {
+    pub checker: String,
+    pub check: String,
+    pub passed: bool,
+    pub summary: String,
+    pub checked_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalBudget {
     max_steps: u32,
@@ -51,6 +61,10 @@ pub struct GoalState {
     budget: GoalBudget,
     epoch: u64,
     verification: Option<GoalVerification>,
+    #[serde(default)]
+    check: Option<String>,
+    #[serde(default)]
+    verification_provenance: Option<GoalVerificationProvenance>,
 }
 
 impl GoalState {
@@ -66,7 +80,22 @@ impl GoalState {
             budget,
             epoch: 0,
             verification: None,
+            check: None,
+            verification_provenance: None,
         }
+    }
+
+    pub fn with_check(mut self, check: Option<String>) -> Self {
+        self.check = check;
+        self
+    }
+
+    pub fn check(&self) -> Option<&str> {
+        self.check.as_deref()
+    }
+
+    pub fn verification_provenance(&self) -> Option<&GoalVerificationProvenance> {
+        self.verification_provenance.as_ref()
     }
 
     pub fn goal_id(&self) -> &str {
@@ -124,6 +153,22 @@ impl GoalState {
         self.ensure_active()?;
         let next_epoch = self.next_epoch()?;
         self.verification = Some(verification);
+        self.verification_provenance = None;
+        self.epoch = next_epoch;
+        Ok(())
+    }
+
+    pub fn record_harness_verification(
+        &mut self,
+        expected_epoch: u64,
+        verification: GoalVerification,
+        provenance: GoalVerificationProvenance,
+    ) -> Result<(), GoalError> {
+        self.ensure_epoch(expected_epoch)?;
+        self.ensure_active()?;
+        let next_epoch = self.next_epoch()?;
+        self.verification = Some(verification);
+        self.verification_provenance = Some(provenance);
         self.epoch = next_epoch;
         Ok(())
     }
@@ -138,6 +183,9 @@ impl GoalState {
         let next_epoch = self.next_epoch()?;
         match self.verification {
             Some(GoalVerification::Passed) => {
+                if self.check.is_some() && self.verification_provenance.is_none() {
+                    return Err(GoalError::VerificationNotAttested);
+                }
                 self.status = GoalStatus::Satisfied;
                 self.epoch = next_epoch;
                 Ok(())
@@ -199,6 +247,8 @@ pub enum GoalError {
     VerificationNotPassed(GoalVerification),
     #[error("goal verification has not run")]
     VerificationMissing,
+    #[error("goal has a harness check that has not attested completion")]
+    VerificationNotAttested,
     #[error("goal is already satisfied")]
     AlreadySatisfied,
     #[error("goal is not active: {0:?}")]
@@ -222,14 +272,30 @@ impl GoalCompletionGate {
     ) -> Result<GoalFinalReplyDecision, GoalError> {
         state.ensure_epoch(expected_epoch)?;
         match state.status {
-            GoalStatus::Satisfied if state.verification == Some(GoalVerification::Passed) => {
+            GoalStatus::Satisfied
+                if state.verification == Some(GoalVerification::Passed)
+                    && (state.check.is_none() || state.verification_provenance.is_some()) =>
+            {
                 Ok(GoalFinalReplyDecision::Allow)
             }
             GoalStatus::Satisfied => Ok(GoalFinalReplyDecision::Veto {
-                reason: "goal completion verification did not pass".to_owned(),
+                reason: if state.verification == Some(GoalVerification::Passed) {
+                    "goal verification was not attested by the harness".to_owned()
+                } else {
+                    "goal completion verification did not pass".to_owned()
+                },
             }),
             GoalStatus::Active => Ok(GoalFinalReplyDecision::Veto {
-                reason: "goal is active and has not been satisfied".to_owned(),
+                reason: match state.verification {
+                    Some(GoalVerification::Failed) => state
+                        .verification_provenance
+                        .as_ref()
+                        .map(|provenance| {
+                            format!("goal completion check failed: {}", provenance.summary)
+                        })
+                        .unwrap_or_else(|| "goal completion verification failed".to_owned()),
+                    _ => "goal is active and has not been satisfied".to_owned(),
+                },
             }),
             GoalStatus::Failed | GoalStatus::Abandoned => Ok(GoalFinalReplyDecision::Allow),
         }
@@ -361,7 +427,7 @@ impl Tool for GoalSetTool {
     }
 
     fn description(&self) -> &str {
-        "Declare a durable goal for this session: a verifiable completion condition plus a step budget that gates the final reply. Use when the task needs a durable, verifiable finish condition (e.g. 'tests pass', 'PR merged') or spans many steps/restarts; skip for one-off questions or small tasks already covered by plan.update. An active goal must be finished or replaced with replace=true. The turn cannot end until the goal is satisfied with verbatim passed verification via goal.update."
+        "Declare a durable goal for this session: a verifiable completion condition plus a step budget that gates the final reply. Use when the task needs a durable, verifiable finish condition (e.g. 'tests pass', 'PR merged') or spans many steps/restarts; skip for one-off questions or small tasks already covered by plan.update. An active goal must be finished or replaced with replace=true. Set `check` to a shell command the harness runs to verify completion; a goal with a check requires a harness-attested pass. The turn cannot end until the goal is satisfied with passed verification via goal.update."
     }
 
     fn input_schema(&self) -> Value {
@@ -388,6 +454,10 @@ impl Tool for GoalSetTool {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Epoch of the active goal when replacing (stale epoch is rejected)"
+                },
+                "check": {
+                    "type": "string",
+                    "description": "Shell command the harness runs to verify completion; satisfaction then requires a harness-attested pass (recommended)"
                 }
             },
             "required": ["condition"]
@@ -439,11 +509,18 @@ impl Tool for GoalSetTool {
                 )));
             }
         }
+        let check = input
+            .get("check")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let goal = GoalState::new(
             format!("goal-{}-{}", ctx.session_id, now_ms()),
             condition,
             GoalBudget::new(max_steps),
-        );
+        )
+        .with_check(check);
         save_session_goal(&ctx.store, &ctx.session_id, &goal).await?;
         Ok(ToolOutput::ok(format!(
             "goal {} set: {} (max_steps={})",
@@ -465,7 +542,7 @@ impl Tool for GoalUpdateTool {
     }
 
     fn description(&self) -> &str {
-        "Record verification (`passed`/`failed`/`skipped`) and/or transition the session goal (`satisfied`/`failed`/`abandoned`). Use after running the goal's completion check: record verification passed first, then mark satisfied; a goal cannot be satisfied without passed verification. Mark abandoned only when the goal is no longer wanted. Pass `expected_epoch` to reject a stale writer."
+        "Record verification (`passed`/`failed`/`skipped`) and/or transition the session goal (`satisfied`/`failed`/`abandoned`). Use after running the goal's completion check: record verification passed first, then mark satisfied; a goal cannot be satisfied without passed verification. A goal declared with a harness `check` requires a harness-attested pass, so self-reported verification cannot satisfy it. Mark abandoned only when the goal is no longer wanted. Pass `expected_epoch` to reject a stale writer."
     }
 
     fn input_schema(&self) -> Value {
@@ -911,5 +988,77 @@ mod tests {
         assert!(initial_epoch < step_epoch);
         assert!(step_epoch < verification_epoch);
         assert!(verification_epoch < goal.epoch());
+    }
+
+    #[tokio::test]
+    async fn goal_with_check_requires_harness_attestation() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let ctx = test_ctx(store.clone(), "ses-check");
+        GoalSetTool
+            .execute(
+                json!({"condition": "tests pass", "check": "cargo test"}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        let self_reported = GoalUpdateTool
+            .execute(
+                json!({"verification": "passed", "status": "satisfied"}),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("self-reported verification cannot satisfy a checked goal");
+        assert!(matches!(self_reported, ToolError::ExecutionFailed(_)));
+
+        let mut goal = load_session_goal(&store, "ses-check")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.check(), Some("cargo test"));
+        assert_eq!(goal.status(), GoalStatus::Active);
+        let epoch = goal.epoch();
+        goal.record_harness_verification(
+            epoch,
+            GoalVerification::Passed,
+            GoalVerificationProvenance {
+                checker: "test-checker".into(),
+                check: "cargo test".into(),
+                passed: true,
+                summary: "passed".into(),
+                checked_at_ms: now_ms(),
+            },
+        )
+        .expect("harness verification is recorded");
+        save_session_goal(&store, "ses-check", &goal).await.unwrap();
+        GoalUpdateTool
+            .execute(json!({"status": "satisfied"}), ctx)
+            .await
+            .expect("harness-attested verification satisfies the goal");
+        let stored = load_session_goal(&store, "ses-check")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status(), GoalStatus::Satisfied);
+        assert!(stored.verification_provenance().is_some());
+    }
+
+    #[test]
+    fn checked_goal_gate_rejects_unattested_satisfied_state() {
+        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2))
+            .with_check(Some("cargo test".into()));
+        let mut raw = serde_json::to_value(&goal).unwrap();
+        raw["status"] = json!("Satisfied");
+        raw["verification"] = json!("Passed");
+        let unattested: GoalState = serde_json::from_value(raw).unwrap();
+        let decision =
+            GoalCompletionGate::evaluate_final_reply(&unattested, unattested.epoch()).unwrap();
+        assert!(matches!(decision, GoalFinalReplyDecision::Veto { .. }));
+
+        goal.record_verification(goal.epoch(), GoalVerification::Passed)
+            .unwrap();
+        let error = goal
+            .mark_satisfied(goal.epoch())
+            .expect_err("checked goal needs harness provenance");
+        assert!(matches!(error, GoalError::VerificationNotAttested));
     }
 }

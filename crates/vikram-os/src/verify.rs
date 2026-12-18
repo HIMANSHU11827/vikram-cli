@@ -10,7 +10,7 @@ use tokio::process::Command;
 use vikram_hive::{
     BoundedCommandError, MAX_COMMAND_OUTPUT_BYTES, WorkspaceCheck, run_bounded_command,
 };
-use vikram_loop::{LoopError, VerifyResult, VerifyRunner};
+use vikram_loop::{GoalCheckRunner, LoopError, VerifyResult, VerifyRunner};
 use vikram_sandbox::{Sandbox, SandboxProfile};
 
 /// Default wall-clock budget for one verification invocation.
@@ -192,6 +192,41 @@ impl VerifyRunner for CommandVerifyRunner {
             self.budget(),
         )
         .await)
+    }
+}
+
+/// Harness runner executing a goal's declarative `check` command in the workspace sandbox.
+#[derive(Debug, Clone)]
+pub struct CommandGoalCheckRunner {
+    sandbox_profile: SandboxProfile,
+    pub timeout: Option<Duration>,
+}
+
+impl CommandGoalCheckRunner {
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self {
+            sandbox_profile,
+            timeout: None,
+        }
+    }
+
+    fn budget(&self) -> Duration {
+        self.timeout.unwrap_or(VERIFY_TIMEOUT)
+    }
+}
+
+#[async_trait]
+impl GoalCheckRunner for CommandGoalCheckRunner {
+    fn checker_identity(&self) -> &str {
+        "goal-command-check"
+    }
+
+    async fn run_goal_check(
+        &self,
+        workspace_root: &Path,
+        check: &str,
+    ) -> Result<VerifyResult, LoopError> {
+        Ok(run_verify_command(workspace_root, check, self.sandbox_profile, self.budget()).await)
     }
 }
 

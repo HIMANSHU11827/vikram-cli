@@ -55,8 +55,8 @@ pub use coordinator::{CoordinatorConfig, SessionCoordinator};
 pub use intent::{IntentAssessment, TaskClass, classify_intent, classify_task};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
 pub use policy::{
-    CompletionCritic, CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain,
-    StopDecision, StopGate, StuckDetector, StuckShape, StuckSignal, TurnPolicyConfig,
+    CompletionCritic, CriticRequest, CriticVerdict, GoalCheckRunner, HookDecision, LoopHook,
+    StopChain, StopDecision, StopGate, StuckDetector, StuckShape, StuckSignal, TurnPolicyConfig,
     TurnPolicyState, VerifyResult, VerifyRunner,
 };
 pub use provider::{

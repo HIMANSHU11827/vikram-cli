@@ -41,7 +41,7 @@ use crate::extensions::{
 use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{MemoryAssertTool, MemorySearchTool};
 use crate::runtime::{KernelBase, Result, stable_prefix_for};
-use crate::verify::CargoCheckRunner;
+use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct DreamSessionState {
@@ -381,6 +381,7 @@ impl VikramOsApp {
             }
 
             let policy = attach_opt_in_critic(policy, sandbox_profile);
+            let policy = attach_goal_check_runner(policy, sandbox_profile);
             let mut hooks = policy.hooks.clone();
             hooks.push(Arc::clone(&plugin_host) as Arc<dyn LoopHook>);
             hooks.push(Arc::new(SessionResumeHook {
@@ -613,6 +614,7 @@ impl VikramOsApp {
         }
 
         let policy = attach_opt_in_critic(policy, self.sandbox_profile);
+        let policy = attach_goal_check_runner(policy, self.sandbox_profile);
         let mut hooks = policy.hooks.clone();
         hooks.push(Arc::clone(&self.plugin_host) as Arc<dyn LoopHook>);
         hooks.push(Arc::new(SessionResumeHook {
@@ -849,6 +851,16 @@ fn attach_opt_in_critic(
     });
     if enabled && policy.critic.is_none() {
         policy.critic = Some(Arc::new(vikram_hive::LoopCritic::new(sandbox_profile)));
+    }
+    policy
+}
+
+fn attach_goal_check_runner(
+    mut policy: TurnPolicyConfig,
+    sandbox_profile: SandboxProfile,
+) -> TurnPolicyConfig {
+    if policy.goal_check_runner.is_none() {
+        policy.goal_check_runner = Some(Arc::new(CommandGoalCheckRunner::new(sandbox_profile)));
     }
     policy
 }

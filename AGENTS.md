@@ -186,6 +186,16 @@ These rules persist. The user must never have to repeat them.
   longer emits its own `ModifyText` note. Checks: `cargo test -p vikram-loop` (103 lib +
   34 integration), `cargo test -p vikram-os --lib` (92), clippy `-D warnings` loop/os
   all-targets clean, rustfmt clean. Docs 34 updated.
+- Wave B3 goal harness verification (2026-12-18): `goal.set` optional `check` command;
+  `GoalState` persists `check` + `GoalVerificationProvenance` (`checker/check/passed/
+  summary/checked_at_ms`); `GoalCheckRunner` trait in `vikram-loop::policy`,
+  `CommandGoalCheckRunner` in `vikram-os/src/verify.rs` attached in both coordinator paths;
+  `turn.rs::run_goal_check_if_needed` runs the check before the final-reply gate and records
+  `record_harness_verification`; `mark_satisfied`/`GoalCompletionGate` require provenance
+  for checked goals so self-report cannot satisfy; failed checks are not re-run until
+  edited paths change. Tests: `cargo test -p vikram-loop` (105 lib + 35 integration),
+  `cargo test -p vikram-os --lib` (92), clippy `-D warnings` loop/os all-targets clean.
+  Docs 19 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

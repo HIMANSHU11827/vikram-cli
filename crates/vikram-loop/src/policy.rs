@@ -612,6 +612,20 @@ pub trait VerifyRunner: Send + Sync {
     ) -> Result<VerifyResult, LoopError>;
 }
 
+/// Harness runner for a goal's declarative completion `check` command.
+#[async_trait]
+pub trait GoalCheckRunner: Send + Sync {
+    fn checker_identity(&self) -> &str {
+        "unknown"
+    }
+
+    async fn run_goal_check(
+        &self,
+        workspace_root: &Path,
+        check: &str,
+    ) -> Result<VerifyResult, LoopError>;
+}
+
 /// Input handed to an optional [`CompletionCritic`] before a turn is allowed to finish.
 pub struct CriticRequest<'a> {
     pub session_id: &'a str,
@@ -902,6 +916,8 @@ pub struct TurnPolicyConfig {
     pub reminder_policy: ReminderPolicy,
     /// Optional completion critic consulted before a turn is allowed to complete.
     pub critic: Option<Arc<dyn CompletionCritic>>,
+    /// Optional harness runner executing a goal's completion `check`.
+    pub goal_check_runner: Option<Arc<dyn GoalCheckRunner>>,
 }
 
 impl std::fmt::Debug for TurnPolicyConfig {
@@ -927,6 +943,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("hooks_len", &self.hooks.len())
             .field("reminder_policy", &self.reminder_policy)
             .field("critic", &self.critic.is_some())
+            .field("goal_check_runner", &self.goal_check_runner.is_some())
             .finish()
     }
 }
@@ -954,6 +971,7 @@ impl Default for TurnPolicyConfig {
             hooks: Vec::new(),
             reminder_policy: ReminderPolicy::default(),
             critic: None,
+            goal_check_runner: None,
         }
     }
 }
@@ -968,6 +986,7 @@ pub struct TurnPolicyState {
     pub active_plan: Option<String>,
     pub plan_incomplete: bool,
     pub active_goal: Option<crate::goal::GoalState>,
+    pub goal_check_attempt: Option<(String, usize)>,
     pub veto_count: u32,
     pub verification_config_refused: bool,
     pub veto_nudges: Vec<String>,
@@ -991,6 +1010,7 @@ impl TurnPolicyState {
             active_plan: None,
             plan_incomplete: false,
             active_goal: None,
+            goal_check_attempt: None,
             veto_count: 0,
             verification_config_refused: false,
             veto_nudges: Vec::new(),
