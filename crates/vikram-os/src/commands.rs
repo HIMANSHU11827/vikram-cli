@@ -3901,7 +3901,7 @@ fn validate_safe_extension_name(name: &str, kind: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-pub async fn skills_show(app: &VikramOsApp, name: &str) -> Result<()> {
+pub async fn skills_show(app: &VikramOsApp, name: &str, json: bool) -> Result<()> {
     let name = name.trim();
     if app.memory.is_skill_quarantined(name).await.map_err(|err| {
         OsError::Config(format!(
@@ -3919,6 +3919,20 @@ pub async fn skills_show(app: &VikramOsApp, name: &str) -> Result<()> {
         .ok_or_else(|| OsError::Config(format!("skill `{name}` not found")))?;
     let doc = SkillLoader::load_body(summary)
         .map_err(|err| OsError::Config(format!("failed loading skill `{name}`: {err}")))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": summary.name,
+                "description": summary.description,
+                "globs": summary.globs,
+                "path": summary.path,
+                "body": doc.body,
+            }))
+            .unwrap_or_default()
+        );
+        return Ok(());
+    }
     println!("name        : {}", summary.name);
     println!("description : {}", summary.description);
     println!(

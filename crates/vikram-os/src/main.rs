@@ -462,7 +462,12 @@ enum SkillsCommand {
         json: bool,
     },
     /// Show full instructions for a discovered skill.
-    Show { name: String },
+    Show {
+        name: String,
+
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a SKILL.md skill under .vikram/skills/ or ~/.vikram/skills/.
     Create {
         name: String,
@@ -1507,7 +1512,7 @@ async fn async_main(cli: Cli) {
                     },
                     Command::Skills { cmd } => match cmd {
                         SkillsCommand::List { json } => commands::skills_list(&app, json),
-                        SkillsCommand::Show { name } => commands::skills_show(&app, &name).await,
+                        SkillsCommand::Show { name, json } => commands::skills_show(&app, &name, json).await,
                         SkillsCommand::Create {
                             name,
                             description,
