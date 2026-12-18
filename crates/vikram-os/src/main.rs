@@ -694,7 +694,12 @@ enum TicketsCommand {
     },
 
     /// Show one ticket.
-    Show { id: String },
+    Show {
+        id: String,
+
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Create a new ticket.
     New {
@@ -1394,7 +1399,7 @@ async fn async_main(cli: Cli) {
                             )
                             .await
                         }
-                        TicketsCommand::Show { id } => commands::tickets_show(&app, &id).await,
+                        TicketsCommand::Show { id, json } => commands::tickets_show(&app, &id, json).await,
                         TicketsCommand::New {
                             title,
                             priority,

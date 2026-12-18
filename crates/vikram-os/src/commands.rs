@@ -2786,7 +2786,7 @@ pub async fn tickets_list(
     Ok(())
 }
 
-pub async fn tickets_show(rt: &VikramOsApp, id: &str) -> Result<()> {
+pub async fn tickets_show(rt: &VikramOsApp, id: &str, _json: bool) -> Result<()> {
     let tuples = rt
         .store
         .query_tuples("tickets", Some("ticket"), 0)
