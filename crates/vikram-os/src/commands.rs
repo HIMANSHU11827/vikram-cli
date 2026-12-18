@@ -3766,9 +3766,27 @@ pub async fn cron_run_now(app: &VikramOsApp, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn skills_list(app: &VikramOsApp) -> Result<()> {
+pub fn skills_list(app: &VikramOsApp, json: bool) -> Result<()> {
     if app.skills.is_empty() {
         println!("no skills discovered under skills/, .vikram/skills/, or ~/.vikram/skills/");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = app
+            .skills
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "globs": s.globs,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         return Ok(());
     }
     for s in &app.skills {

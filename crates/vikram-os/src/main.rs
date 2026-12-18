@@ -445,7 +445,10 @@ enum CronCommand {
 #[derive(Debug, Subcommand)]
 enum SkillsCommand {
     /// List discovered skills.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show full instructions for a discovered skill.
     Show { name: String },
     /// Create a SKILL.md skill under .vikram/skills/ or ~/.vikram/skills/.
@@ -1465,7 +1468,7 @@ async fn async_main(cli: Cli) {
                         CronCommand::Run { .. } => unreachable!(),
                     },
                     Command::Skills { cmd } => match cmd {
-                        SkillsCommand::List => commands::skills_list(&app),
+                        SkillsCommand::List { json } => commands::skills_list(&app, json),
                         SkillsCommand::Show { name } => commands::skills_show(&app, &name).await,
                         SkillsCommand::Create {
                             name,
