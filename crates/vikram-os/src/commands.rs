@@ -3073,6 +3073,7 @@ pub async fn bot_chats(
     rt: &VikramOsApp,
     from_filter: Option<&str>,
     to_filter: Option<&str>,
+    json: bool,
 ) -> Result<()> {
     let mut tuples = rt
         .store
@@ -3102,6 +3103,14 @@ pub async fn bot_chats(
         return Ok(());
     }
     tuples.sort_by_key(|t| t.created_ms);
+    if json {
+        let items: Vec<&serde_json::Value> = tuples.iter().map(|t| &t.payload).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
+        return Ok(());
+    }
     for t in tuples {
         let from = t.payload.get("from").and_then(|v| v.as_str()).unwrap_or("?");
         let to = t.payload.get("to").and_then(|v| v.as_str()).unwrap_or("?");
