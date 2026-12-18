@@ -2646,6 +2646,7 @@ pub async fn tickets_list(
     status_filter: Option<&str>,
     priority_filter: Option<&str>,
     assignee_filter: Option<&str>,
+    json: bool,
 ) -> Result<()> {
     let mut tuples = rt
         .store
@@ -2681,6 +2682,14 @@ pub async fn tickets_list(
     }
     if tuples.is_empty() {
         println!("no tickets recorded.");
+        return Ok(());
+    }
+    if json {
+        let items: Vec<&serde_json::Value> = tuples.iter().map(|t| &t.payload).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
         return Ok(());
     }
     tuples.sort_by_key(|t| std::cmp::Reverse(t.created_ms));
