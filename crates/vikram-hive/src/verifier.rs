@@ -10,9 +10,11 @@ use tracing::debug;
 use uuid::Uuid;
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, TurnOutcome};
 use vikram_loop::{
-    ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
-    PromptCacheGuard, Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
+    ChatMessage, CompletionCritic, ContextAssembler, CriticRequest, CriticVerdict,
+    FileStampTracker, LcmManager, LoopError, PathLockTable, PermissionPosture, PromptCacheGuard,
+    Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
 };
+use vikram_sandbox::SandboxProfile;
 use vikram_tools::{FsReadTool, SearchGlobTool, SearchGrepTool};
 
 pub const VERIFIER_READONLY_TOOLS: &[&str] = &[
@@ -144,6 +146,77 @@ impl AdversarialVerifier {
                 )],
             }),
         }
+    }
+}
+
+/// Loop completion critic backed by [`AdversarialVerifier`].
+///
+/// Reviews the workspace's tracked `git diff HEAD` on turns that edited files; turns with no
+/// edits or no available git diff are approved without spending a model call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoopCritic {
+    sandbox_profile: SandboxProfile,
+}
+
+impl LoopCritic {
+    /// Creates a critic whose git diff probe uses `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
+
+#[async_trait::async_trait]
+impl CompletionCritic for LoopCritic {
+    async fn review(
+        &self,
+        request: CriticRequest<'_>,
+    ) -> std::result::Result<CriticVerdict, LoopError> {
+        if request.edited_paths.is_empty() {
+            return Ok(CriticVerdict::Approve {
+                notes: "no files edited in this turn".to_owned(),
+            });
+        }
+        let diff = crate::worktree::run_git(
+            self.sandbox_profile,
+            request.workspace_root,
+            &["diff", "--no-color", "HEAD"],
+        )
+        .await
+        .map_err(|err| LoopError::InvalidState(format!("critic diff probe failed: {err}")))?;
+        if diff.trim().is_empty() {
+            return Ok(CriticVerdict::Approve {
+                notes: "no tracked git diff available to review".to_owned(),
+            });
+        }
+        let edited = request
+            .edited_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let criteria = format!(
+            "Final assistant reply (task context):\n{}\n\nFiles edited in this turn: {edited}",
+            request.assistant_text
+        );
+        let verdict = AdversarialVerifier
+            .verify(
+                request.lease,
+                request.workspace_root,
+                &diff,
+                &criteria,
+                request.provider,
+                None,
+                request.store.clone(),
+                request.bus.clone(),
+                request.belief.clone(),
+                request.cancel.clone(),
+            )
+            .await
+            .map_err(|err| LoopError::InvalidState(format!("critic turn failed: {err}")))?;
+        Ok(match verdict {
+            Verdict::Approve { notes } => CriticVerdict::Approve { notes },
+            Verdict::Reject { reasons } => CriticVerdict::Reject { reasons },
+        })
     }
 }
 

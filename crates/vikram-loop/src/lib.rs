@@ -53,8 +53,9 @@ pub use context::{
 pub use coordinator::{CoordinatorConfig, SessionCoordinator};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
 pub use policy::{
-    HookDecision, LoopHook, StopChain, StopDecision, StopGate, StuckDetector, StuckShape,
-    StuckSignal, TurnPolicyConfig, TurnPolicyState, VerifyResult, VerifyRunner,
+    CompletionCritic, CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain,
+    StopDecision, StopGate, StuckDetector, StuckShape, StuckSignal, TurnPolicyConfig,
+    TurnPolicyState, VerifyResult, VerifyRunner,
 };
 pub use provider::{
     ChatMessage, CompletionRequest, ImageAttachment, Provider, ProviderError, ProviderEvent,

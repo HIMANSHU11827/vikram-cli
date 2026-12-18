@@ -120,9 +120,15 @@ These rules persist. The user must never have to repeat them.
   `cargo test -p vikram-os -p vikram-tools -p vikram-hive --lib` (2 + 89 + 101),
   `cargo clippy -p vikram-loop -p vikram-os -p vikram-tools -p vikram-hive --all-targets -- -D warnings`
   clean, rustfmt clean on touched files.
-- Not done: Wave 4 critic verifier in the loop (AdversarialVerifier is hive-only; needs a
-  loop-side verifier trait or hive promotion), session-start memory/skill retrieval beyond the
-  existing static prefix, and TUI surfacing of `goal.*` state.
+- Wave 4 critic verifier seam: `vikram-loop::CompletionCritic` + `CriticRequest`/`CriticVerdict`
+  in `policy.rs`; a configured critic runs before `TurnOutcome::Completed` and a `Reject` records a
+  veto + `StopVetoed { gate: "critic_rejected" }`. `vikram-hive::LoopCritic` adapts
+  `AdversarialVerifier` (reviews `git diff HEAD` only when files were edited). Wired opt-in in
+  `vikram-os` via `VIKRAM_CRITIC=1` (default off so no extra provider call or scripted-test drift).
+- Still open: session-start memory/skill retrieval beyond the static prefix (tickets + active goal
+  are already resumed), TUI surfacing of `goal.*` state, and classification-based critic gating
+  (currently the whole `VIKRAM_CRITIC` env opts in and empty `git diff HEAD` approves without a
+  model call).
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

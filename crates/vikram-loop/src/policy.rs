@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use vikram_kernel::LcmNodeRecord;
+use tokio_util::sync::CancellationToken;
+use vikram_kernel::{CapabilityLease, EventBus, KernelStore, LcmNodeRecord, SharedBeliefStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookDecision {
@@ -558,6 +559,36 @@ pub trait VerifyRunner: Send + Sync {
     ) -> Result<VerifyResult, LoopError>;
 }
 
+/// Input handed to an optional [`CompletionCritic`] before a turn is allowed to finish.
+pub struct CriticRequest<'a> {
+    pub session_id: &'a str,
+    pub workspace_root: &'a Path,
+    pub assistant_text: &'a str,
+    pub edited_paths: &'a [PathBuf],
+    pub lease: &'a CapabilityLease,
+    pub store: &'a KernelStore,
+    pub bus: &'a EventBus,
+    pub belief: &'a SharedBeliefStore,
+    pub provider: &'a dyn crate::provider::Provider,
+    pub cancel: &'a CancellationToken,
+}
+
+/// Verdict returned by a [`CompletionCritic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CriticVerdict {
+    Approve { notes: String },
+    Reject { reasons: Vec<String> },
+}
+
+/// Optional pre-completion reviewer (e.g. a fresh-context adversarial verifier).
+///
+/// The loop calls `review` before allowing `TurnOutcome::Completed`; a `Reject` vetoes the
+/// final reply so the agent continues with the reasons as a completion nudge.
+#[async_trait]
+pub trait CompletionCritic: Send + Sync {
+    async fn review(&self, request: CriticRequest<'_>) -> Result<CriticVerdict, LoopError>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StopGate {
     AnnouncedNotDone,
@@ -777,6 +808,8 @@ pub struct TurnPolicyConfig {
     pub reasoning: crate::provider::ReasoningMode,
     pub hooks: Vec<Arc<dyn LoopHook>>,
     pub reminder_policy: ReminderPolicy,
+    /// Optional completion critic consulted before a turn is allowed to complete.
+    pub critic: Option<Arc<dyn CompletionCritic>>,
 }
 
 impl std::fmt::Debug for TurnPolicyConfig {
@@ -801,6 +834,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("reasoning", &self.reasoning)
             .field("hooks_len", &self.hooks.len())
             .field("reminder_policy", &self.reminder_policy)
+            .field("critic", &self.critic.is_some())
             .finish()
     }
 }
@@ -827,6 +861,7 @@ impl Default for TurnPolicyConfig {
             reasoning: crate::provider::ReasoningMode::default(),
             hooks: Vec::new(),
             reminder_policy: ReminderPolicy::default(),
+            critic: None,
         }
     }
 }

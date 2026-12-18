@@ -379,6 +379,7 @@ impl VikramOsApp {
                 stable_prefix.push(mcp_msg);
             }
 
+            let policy = attach_opt_in_critic(policy, sandbox_profile);
             let mut hooks = policy.hooks.clone();
             hooks.push(Arc::clone(&plugin_host) as Arc<dyn LoopHook>);
 
@@ -606,6 +607,7 @@ impl VikramOsApp {
             stable_prefix.push(mcp_msg);
         }
 
+        let policy = attach_opt_in_critic(policy, self.sandbox_profile);
         let mut hooks = policy.hooks.clone();
         hooks.push(Arc::clone(&self.plugin_host) as Arc<dyn LoopHook>);
 
@@ -824,6 +826,22 @@ fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn attach_opt_in_critic(
+    mut policy: TurnPolicyConfig,
+    sandbox_profile: SandboxProfile,
+) -> TurnPolicyConfig {
+    let enabled = std::env::var("VIKRAM_CRITIC").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    });
+    if enabled && policy.critic.is_none() {
+        policy.critic = Some(Arc::new(vikram_hive::LoopCritic::new(sandbox_profile)));
+    }
+    policy
 }
 
 #[cfg(test)]

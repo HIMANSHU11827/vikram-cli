@@ -3986,3 +3986,115 @@ async fn goal_contract_gates_final_reply_until_verified_satisfied() {
     );
     assert_eq!(goal.budget().steps_used(), 2);
 }
+
+struct FakeCritic {
+    calls: Arc<AtomicUsize>,
+}
+
+impl vikram_loop::CompletionCritic for FakeCritic {
+    fn review<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _request: vikram_loop::CriticRequest<'life1>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<vikram_loop::CriticVerdict, vikram_loop::LoopError>,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(vikram_loop::CriticVerdict::Reject {
+                    reasons: vec!["tests were not run".into()],
+                })
+            } else {
+                Ok(vikram_loop::CriticVerdict::Approve {
+                    notes: "verified".into(),
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn completion_critic_veto_reasks_agent_and_allows_after_approval() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("finished first".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("finished with verification".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+    let critic = Arc::new(FakeCritic {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let config = TurnPolicyConfig {
+        critic: Some(critic.clone()),
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("finish the task")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-critic".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(critic.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.recorded_requests().len(), 2);
+    let events = store.list_events("ses-critic", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::StopVetoed { gate, reason }
+            if gate == "critic_rejected" && reason.contains("tests were not run")
+    )));
+}

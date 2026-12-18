@@ -5,8 +5,8 @@ use crate::LoopError;
 use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::policy::{
-    HookDecision, LoopHook, StopChain, StopDecision, TurnPolicyConfig, TurnPolicyState,
-    VerificationProvenance, VerifyRunner,
+    CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain, StopDecision,
+    TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
 };
 use crate::provider::{ChatMessage, Provider, ProviderError, StopReason};
 use crate::step::{StepOutcome, StepParams, run_step};
@@ -629,6 +629,44 @@ async fn evaluate_step_transition(
                                 .await?;
                             return Ok(StepTransition::VetoAndContinue(reason));
                         }
+                    }
+                }
+                if let Some(critic) = &ctx.config.critic {
+                    let verdict = critic
+                        .review(CriticRequest {
+                            session_id: &ctx.session_id,
+                            workspace_root: &ctx.workspace_root,
+                            assistant_text: &state.last_assistant_text,
+                            edited_paths: &state.policy.recently_edited_files,
+                            lease: &ctx.lease,
+                            store: &ctx.store,
+                            bus: &ctx.bus,
+                            belief: &ctx.belief,
+                            provider: ctx.provider,
+                            cancel: &ctx.cancel,
+                        })
+                        .await?;
+                    if let CriticVerdict::Reject { reasons } = verdict {
+                        let reason = if reasons.is_empty() {
+                            "completion critic rejected the final reply".to_owned()
+                        } else {
+                            format!(
+                                "completion critic rejected the final reply: {}",
+                                reasons.join("; ")
+                            )
+                        };
+                        state.policy.record_veto(reason.clone());
+                        ctx.bus
+                            .publish(
+                                &ctx.session_id,
+                                ctx.epoch,
+                                EventMsg::StopVetoed {
+                                    gate: "critic_rejected".to_owned(),
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await?;
+                        return Ok(StepTransition::VetoAndContinue(reason));
                     }
                 }
             }

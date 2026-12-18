@@ -85,5 +85,5 @@ pub use process::{
     run_bounded_command,
 };
 pub use subagent::{SubagentResult, SubagentRunner, SubagentSpec};
-pub use verifier::{AdversarialVerifier, VERIFIER_READONLY_TOOLS, Verdict};
+pub use verifier::{AdversarialVerifier, LoopCritic, VERIFIER_READONLY_TOOLS, Verdict};
 pub use worktree::{GitWorktreeManager, WorktreeHandle};
