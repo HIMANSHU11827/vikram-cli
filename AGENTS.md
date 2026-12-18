@@ -102,6 +102,28 @@ These rules persist. The user must never have to repeat them.
   no verified v2 equivalent yet — **do not delete `vikram-policy` until a floor-equivalence
   test exists**; **never delete `vikram-sandbox` or `vikram-codeindex`** (v2 depends on them).
 
+### Verified state after intent/goal/LCM waves (2026-12-18, after `b56525f`)
+
+- `656ee73`: when-to-use/skip intent guidance in the meta-tool descriptions (`plan.update`,
+  `skill.create`, `memory.search/assert`, `cron.*`, `ticket.*`, `verify.run`, `shell.run`,
+  `process.*`, `ask.user`, `skills.list/read`, `tools.search`, `lcm.expand`, `subagent.spawn`,
+  `bot.run`) plus the system-prompt planning/memory/skill/ticket/delegation rules.
+- `4ce4993`: durable goal contract wired live: `goal.set`/`goal.update` tools registered in
+  `ToolRegistry::with_builtins`, GoalState persisted in the `goals` blackboard space, step budget
+  consumed each step, active goal shown in volatile context, and `StopGate::GoalIncomplete`
+  vetoes final replies until Satisfied + verification Passed (Failed/Abandoned release the turn).
+- `3e5913d` (parallel session): `ReminderPolicy` bounds volatile reminder notes (8/step, 512 chars,
+  dedupe); `10801df`: background tool ops routed through the coordinator notify.
+- `d94c2c5`: `lcm.describe` + `lcm.grep` tools complete the LCM retrieval triad before
+  `lcm.expand`, and open workspace tickets surface as a bounded turn-start resume reminder.
+- Checks after these waves: `cargo test -p vikram-loop --lib --test loop_integration` (87 + 28),
+  `cargo test -p vikram-os -p vikram-tools -p vikram-hive --lib` (2 + 89 + 101),
+  `cargo clippy -p vikram-loop -p vikram-os -p vikram-tools -p vikram-hive --all-targets -- -D warnings`
+  clean, rustfmt clean on touched files.
+- Not done: Wave 4 critic verifier in the loop (AdversarialVerifier is hive-only; needs a
+  loop-side verifier trait or hive promotion), session-start memory/skill retrieval beyond the
+  existing static prefix, and TUI surfacing of `goal.*` state.
+
 ### Refine/improve plan on this branch (Phases 1–4)
 
 1. **Polish:** fix roadmap/spec drift, scoped `cargo fmt`, clippy `-D warnings` per crate,
