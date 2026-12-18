@@ -359,7 +359,10 @@ enum ConfigCommand {
 #[derive(Debug, Subcommand)]
 enum ApprovalsCommand {
     /// List active permanent tool approval rules.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Clear all active permanent tool approval rules.
     Clear,
     /// Revoke the permanent approval rule for a specific tool.
@@ -1248,7 +1251,7 @@ async fn async_main(cli: Cli) {
         }
         Command::Approvals { cmd } => {
             let res = match cmd {
-                ApprovalsCommand::List => commands::approvals_list(&data_dir).await,
+                ApprovalsCommand::List { json } => commands::approvals_list(&data_dir, json).await,
                 ApprovalsCommand::Clear => commands::approvals_clear(&data_dir).await,
                 ApprovalsCommand::Revoke { tool } => {
                     commands::approvals_revoke(&data_dir, &tool).await

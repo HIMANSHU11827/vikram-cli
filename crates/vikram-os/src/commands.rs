@@ -4916,27 +4916,57 @@ async fn open_kernel_store(data_dir: &Path) -> Result<KernelStore> {
 }
 
 /// Lists active persisted `AllowAlways` tool approval rules.
-pub async fn approvals_list(data_dir: &Path) -> Result<()> {
+pub async fn approvals_list(data_dir: &Path, json: bool) -> Result<()> {
     let store = open_kernel_store(data_dir).await?;
     let tuples = store.query_tuples("approval_rules", None, now_ms()).await?;
     if tuples.is_empty() {
         println!("no active permanent tool approval rules");
-    } else {
-        for tuple in tuples {
-            let tool = tuple
-                .payload
-                .get("tool")
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id));
-            let created_ms = tuple
-                .payload
-                .get("created_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(tuple.created_ms);
-            match tuple.payload.get("preview").and_then(|v| v.as_str()) {
-                Some(preview) => println!("{tool}\t{preview}\tcreated_ms={created_ms}"),
-                None => println!("{tool}\tcreated_ms={created_ms}"),
-            }
+        let _ = store.shutdown().await;
+        return Ok(());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = tuples
+            .iter()
+            .map(|tuple| {
+                let tool = tuple
+                    .payload
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id));
+                let created_ms = tuple
+                    .payload
+                    .get("created_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(tuple.created_ms);
+                let preview = tuple.payload.get("preview").and_then(|v| v.as_str());
+                serde_json::json!({
+                    "tool": tool,
+                    "preview": preview,
+                    "created_ms": created_ms,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        );
+        let _ = store.shutdown().await;
+        return Ok(());
+    }
+    for tuple in tuples {
+        let tool = tuple
+            .payload
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id));
+        let created_ms = tuple
+            .payload
+            .get("created_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(tuple.created_ms);
+        match tuple.payload.get("preview").and_then(|v| v.as_str()) {
+            Some(preview) => println!("{tool}\t{preview}\tcreated_ms={created_ms}"),
+            None => println!("{tool}\tcreated_ms={created_ms}"),
         }
     }
     let _ = store.shutdown().await;
