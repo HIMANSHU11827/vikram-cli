@@ -2468,11 +2468,15 @@ pub async fn bot_delete(rt: &VikramOsApp, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn bot_show(rt: &VikramOsApp, name: &str) -> Result<()> {
+pub async fn bot_show(rt: &VikramOsApp, name: &str, json: bool) -> Result<()> {
     let bot = BotRegistry::new(rt.store.clone())
         .get_bot_by_name(name)
         .await?
         .ok_or_else(|| OsError::Config(format!("bot `{name}` not found")))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&bot).unwrap_or_default());
+        return Ok(());
+    }
     println!("name: {}", bot.name);
     println!("role: {}", bot.role);
     println!("model: {}", bot.preferred_model.as_deref().unwrap_or("-"));
