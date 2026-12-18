@@ -378,6 +378,14 @@ enum SessionsCommand {
         /// Session id whose report to print.
         id: String,
     },
+    /// Export one session as a canonical, secret-free JSON bundle.
+    Export {
+        /// Session id to export.
+        id: String,
+        /// Destination path for the bundle (must not be a symlink).
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Delete a persisted session and its related rows.
     Delete {
         /// Session id to delete.
@@ -1332,6 +1340,9 @@ async fn async_main(cli: Cli) {
                         SessionsCommand::Report { id } => {
                             commands::sessions_report(&app, &id).await
                         }
+                        SessionsCommand::Export { id, output } => {
+                            commands::sessions_export(&app, &id, &output).await
+                        }
                         SessionsCommand::Delete { id } => {
                             commands::sessions_delete(&app, &id).await
                         }
@@ -1678,6 +1689,32 @@ mod tests {
             }) => assert_eq!(id, "ses-123"),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sessions_export_subcommand_parses() {
+        let parsed = Cli::try_parse_from([
+            "vikram-os",
+            "sessions",
+            "export",
+            "ses-123",
+            "--output",
+            "bundle.json",
+        ])
+        .expect("sessions export parse");
+        match parsed.command {
+            Some(Command::Sessions {
+                cmd: SessionsCommand::Export { id, output },
+            }) => {
+                assert_eq!(id, "ses-123");
+                assert_eq!(output, PathBuf::from("bundle.json"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["vikram-os", "sessions", "export", "ses-123"]).is_err(),
+            "--output must be required"
+        );
     }
 
     #[test]

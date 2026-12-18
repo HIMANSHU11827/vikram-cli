@@ -25,7 +25,7 @@ use vikram_hive::{
 };
 use vikram_kernel::{
     ApprovalDecision, BlackboardTuple, DeliveryMode, EventMsg, ImageAttachment, KernelStore, Op,
-    Submission, TokenUsage, TurnOutcome, now_ms,
+    Submission, TokenUsage, TurnOutcome, now_ms, redact_json_value,
 };
 use vikram_loop::{
     HookDecision, LoopError, LoopHook, PermissionPosture, ReasoningMode, TurnPolicyConfig,
@@ -3996,21 +3996,25 @@ pub async fn sessions_show(runtime: &VikramOsApp, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Loads the latest persisted report for a session, if one exists.
-pub async fn load_session_report(
-    runtime: &VikramOsApp,
-    id: &str,
-) -> Result<Option<serde_json::Value>> {
-    let tuples = runtime
+async fn load_report_tuples(runtime: &VikramOsApp, id: &str) -> Result<Vec<BlackboardTuple>> {
+    let preferred_id = format!("session-report:{id}");
+    let mut tuples = runtime
         .store
         .query_tuples(SESSION_REPORTS_SPACE, Some(SESSION_REPORT_KIND), now_ms())
         .await?;
-    let Some(tuple) = tuples.into_iter().find(|tuple| {
-        tuple.id == format!("session-report:{id}")
+    tuples.retain(|tuple| {
+        tuple.id == preferred_id
             || tuple.payload.get("session_id").and_then(|v| v.as_str()) == Some(id)
-    }) else {
-        return Ok(None);
-    };
+    });
+    tuples.sort_by(|a, b| a.id.cmp(&b.id).then(a.created_ms.cmp(&b.created_ms)));
+    Ok(tuples)
+}
+
+async fn load_report_from_tuple(
+    runtime: &VikramOsApp,
+    id: &str,
+    tuple: &BlackboardTuple,
+) -> Result<serde_json::Value> {
     let uri = tuple
         .payload
         .get("artifact_uri")
@@ -4021,8 +4025,27 @@ pub async fn load_session_report(
         .get_artifact(uri)
         .await?
         .ok_or_else(|| OsError::Config(format!("session `{id}` report artifact is missing")))?;
-    let report = serde_json::from_slice(&bytes)?;
-    Ok(Some(report))
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn select_report_tuple<'a>(id: &str, tuples: &'a [BlackboardTuple]) -> Option<&'a BlackboardTuple> {
+    let preferred_id = format!("session-report:{id}");
+    tuples
+        .iter()
+        .find(|tuple| tuple.id == preferred_id)
+        .or_else(|| tuples.first())
+}
+
+/// Loads the latest persisted report for a session, if one exists.
+pub async fn load_session_report(
+    runtime: &VikramOsApp,
+    id: &str,
+) -> Result<Option<serde_json::Value>> {
+    let tuples = load_report_tuples(runtime, id).await?;
+    let Some(tuple) = select_report_tuple(id, &tuples) else {
+        return Ok(None);
+    };
+    load_report_from_tuple(runtime, id, tuple).await.map(Some)
 }
 
 /// Prints the latest durable report for a session as JSON.
@@ -4031,6 +4054,255 @@ pub async fn sessions_report(runtime: &VikramOsApp, id: &str) -> Result<()> {
         .await?
         .ok_or_else(|| OsError::Config(format!("session `{id}` report not found")))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn duplicate_key_diagnostics(
+    diagnostics: &mut Vec<serde_json::Value>,
+    code: &str,
+    label: &str,
+    keys: impl IntoIterator<Item = String>,
+) {
+    let mut counts = BTreeMap::<String, usize>::new();
+    for key in keys {
+        *counts.entry(key).or_default() += 1;
+    }
+    for (key, count) in counts {
+        if count > 1 {
+            diagnostics.push(serde_json::json!({
+                "code": code,
+                "detail": format!("duplicate {label} `{key}` appears {count} times"),
+                "count": count,
+            }));
+        }
+    }
+}
+
+/// Builds a canonical, secret-free export bundle for one session.
+async fn build_session_export_bundle(runtime: &VikramOsApp, id: &str) -> Result<serde_json::Value> {
+    let summary = runtime
+        .store
+        .list_sessions(1000)
+        .await?
+        .into_iter()
+        .find(|summary| summary.session_id == id);
+    let state = runtime.store.load_session_state(id).await?;
+    let events = runtime.store.list_events(id, 0).await?;
+    let transcript = runtime.store.transcript_path(id).await?;
+    let expected_plan_id = format!("plan-{id}");
+    let mut plans = runtime
+        .store
+        .query_tuples("plans", Some("plan"), now_ms())
+        .await?
+        .into_iter()
+        .filter(|tuple| {
+            tuple.owner == id
+                || tuple.id == expected_plan_id
+                || tuple.payload.get("session_id").and_then(|v| v.as_str()) == Some(id)
+        })
+        .collect::<Vec<_>>();
+    plans.sort_by(|a, b| a.id.cmp(&b.id).then(a.created_ms.cmp(&b.created_ms)));
+    let mut tool_receipts = runtime.store.list_tool_receipts(id).await?;
+    tool_receipts.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then(a.receipt_id.cmp(&b.receipt_id)));
+    let report_tuples = load_report_tuples(runtime, id).await?;
+    let report = match select_report_tuple(id, &report_tuples) {
+        Some(tuple) => Some(load_report_from_tuple(runtime, id, tuple).await?),
+        None => None,
+    };
+
+    if summary.is_none()
+        && state.is_none()
+        && events.is_empty()
+        && transcript.is_empty()
+        && plans.is_empty()
+        && tool_receipts.is_empty()
+        && report.is_none()
+    {
+        return Err(OsError::Config(format!("session `{id}` not found")));
+    }
+
+    let state = match state {
+        Some((next_step_seq, transcript_json)) => {
+            let messages: serde_json::Value =
+                serde_json::from_str(&transcript_json).map_err(|err| {
+                    OsError::Config(format!(
+                        "session `{id}` state transcript is not valid JSON: {err}"
+                    ))
+                })?;
+            Some(serde_json::json!({
+                "next_step_seq": next_step_seq,
+                "transcript": messages,
+            }))
+        }
+        None => None,
+    };
+
+    let mut diagnostics = Vec::new();
+    if report_tuples.len() > 1 {
+        let ids = report_tuples
+            .iter()
+            .map(|tuple| tuple.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        diagnostics.push(serde_json::json!({
+            "code": "duplicate_report_index",
+            "detail": format!(
+                "multiple report index tuples for session `{id}`: {ids}"
+            ),
+            "count": report_tuples.len(),
+        }));
+    }
+    duplicate_key_diagnostics(
+        &mut diagnostics,
+        "duplicate_event_seq",
+        "event seq",
+        events.iter().map(|event| event.seq.to_string()),
+    );
+    duplicate_key_diagnostics(
+        &mut diagnostics,
+        "duplicate_transcript_entry_id",
+        "transcript entry id",
+        transcript.iter().map(|entry| entry.id.clone()),
+    );
+    duplicate_key_diagnostics(
+        &mut diagnostics,
+        "duplicate_plan_tuple_id",
+        "plan tuple id",
+        plans.iter().map(|tuple| tuple.id.clone()),
+    );
+    duplicate_key_diagnostics(
+        &mut diagnostics,
+        "duplicate_tool_receipt_id",
+        "tool receipt id",
+        tool_receipts
+            .iter()
+            .map(|receipt| receipt.receipt_id.clone()),
+    );
+    diagnostics.sort_by(|a, b| {
+        let key = |value: &serde_json::Value| {
+            (
+                value
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                value
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+
+    let mut bundle = serde_json::json!({
+        "schema": "vikram.session-bundle.v1",
+        "session_id": id,
+        "report": report,
+        "state": state,
+        "events": events,
+        "transcript": transcript,
+        "plans": plans,
+        "tool_receipts": tool_receipts,
+        "diagnostics": diagnostics,
+    });
+    redact_json_value(&mut bundle);
+    Ok(bundle)
+}
+
+fn write_session_bundle(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    if path.file_name().is_none() {
+        return Err(OsError::Config(format!(
+            "session export output path `{}` has no file name",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let kind = if meta.file_type().is_symlink() {
+                "symlink"
+            } else if meta.is_dir() {
+                "directory"
+            } else if meta.is_file() {
+                "existing file"
+            } else {
+                "existing special file"
+            };
+            return Err(OsError::Config(format!(
+                "refusing to write session export to {kind} `{}`",
+                path.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|err| {
+        OsError::Config(format!(
+            "session export parent `{}` is not accessible: {err}",
+            parent.display()
+        ))
+    })?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(OsError::Config(format!(
+            "refusing to write session export under symlink directory `{}`",
+            parent.display()
+        )));
+    }
+    if !parent_meta.is_dir() {
+        return Err(OsError::Config(format!(
+            "session export parent `{}` is not a directory",
+            parent.display()
+        )));
+    }
+
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(path.file_name().expect("file name checked above"));
+    temp_name.push(format!(".tmp-{}", Uuid::new_v4()));
+    let temp_path = parent.join(temp_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_result.map_err(Into::into)
+}
+
+/// Exports one session as a canonical, secret-free JSON bundle.
+pub async fn sessions_export(runtime: &VikramOsApp, id: &str, output: &Path) -> Result<()> {
+    let bundle = build_session_export_bundle(runtime, id).await?;
+    let mut bytes = serde_json::to_vec_pretty(&bundle)?;
+    bytes.push(b'\n');
+    write_session_bundle(output, &bytes)?;
+    let diagnostics = bundle
+        .get("diagnostics")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    println!(
+        "exported session {id} to {} ({} bytes, {} diagnostic(s))",
+        output.display(),
+        bytes.len(),
+        diagnostics
+    );
     Ok(())
 }
 

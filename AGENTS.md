@@ -194,7 +194,11 @@ hard-coded secrets (all `sk-…` hits are redaction-test fixtures).
    `VIKRAM_HOME` (default `~/.vikram`). Use a temp `VIKRAM_HOME` for smoke tests.
    `--profile <name>` isolates `VIKRAM_HOME` to `~/.vikram-<name>` (global flag; conflicts
    with explicit `VIKRAM_HOME`, exit 3; kernel state still follows `--data-dir`). See
-   `docs/v2/30_LOCAL_PROFILES.md`.
+   `docs/v2/30_LOCAL_PROFILES.md`. `run` persists a redacted per-session report artifact
+   readable via `sessions report <id>` (`docs/v2/31_SESSION_REPORTS.md`); `sessions export <id>
+   --output <path>` writes a canonical secret-free JSON bundle (report/state/events/plans/
+   transcript/tool receipts + duplicate diagnostics, symlink/unsafe-target refusal;
+   `docs/v2/32_SESSION_EXPORT.md`).
 2. **Vikram's own sandbox** (`crates/vikram-sandbox`, used by v2 tools at runtime — it does
    not sandbox the OpenCode agent itself): profiles `Off` / `Build` (toolchain + target
    writable) / `Strict` (default; workspace writable, network unshared, `$HOME` hidden).

@@ -241,6 +241,246 @@ async fn run_persists_redacted_session_report_artifact() {
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn sessions_export_writes_canonical_redacted_bundle() {
+    use vikram_kernel::{BlackboardTuple, ToolReceipt, TranscriptEntryKind};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = vikram_os::VikramOsApp::open_kernel_only(
+        dir.path(),
+        dir.path().join(".vikram"),
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens");
+    let session = "ses-export";
+    app.store
+        .append_event(
+            session,
+            0,
+            10,
+            &EventMsg::TextDelta {
+                text: "hello ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            },
+        )
+        .await
+        .unwrap();
+    app.store
+        .save_session_state(
+            session,
+            3,
+            r#"[{"role":"user","content":"secret ghp_abcdefghijklmnopqrstuvwxyz0123456789"}]"#,
+            11,
+        )
+        .await
+        .unwrap();
+    app.store
+        .append_transcript_entry(
+            session,
+            TranscriptEntryKind::Message,
+            &serde_json::json!({"content": "transcript ghp_abcdefghijklmnopqrstuvwxyz0123456789"}),
+            12,
+        )
+        .await
+        .unwrap();
+    app.store
+        .put_tuple(BlackboardTuple {
+            id: "plan-ses-export".into(),
+            space: "plans".into(),
+            kind: "plan".into(),
+            payload: serde_json::json!({
+                "session_id": session,
+                "api_key": "plain-plan-secret",
+                "note": "plan ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            }),
+            owner: session.into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 13,
+        })
+        .await
+        .unwrap();
+    app.store
+        .record_tool_receipt(
+            session,
+            &ToolReceipt::compute("lease-1", "fs.read", b"in", b"out", 14, true),
+        )
+        .await
+        .unwrap();
+    let report_bytes = serde_json::to_vec(&serde_json::json!({
+        "session_id": session,
+        "outcome": "completed",
+        "text": "done",
+    }))
+    .unwrap();
+    let artifact_uri = app.store.put_artifact(&report_bytes).await.unwrap();
+    app.store
+        .put_tuple(BlackboardTuple {
+            id: format!("session-report:{session}"),
+            space: "session_reports".into(),
+            kind: "report".into(),
+            payload: serde_json::json!({
+                "session_id": session,
+                "artifact_uri": artifact_uri,
+                "saved_ms": 15,
+            }),
+            owner: "vikram-os".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 15,
+        })
+        .await
+        .unwrap();
+
+    let out_one = dir.path().join("bundle-one.json");
+    let out_two = dir.path().join("bundle-two.json");
+    vikram_os::commands::sessions_export(&app, session, &out_one)
+        .await
+        .expect("first export succeeds");
+    vikram_os::commands::sessions_export(&app, session, &out_two)
+        .await
+        .expect("second export succeeds");
+    let bytes_one = std::fs::read(&out_one).unwrap();
+    let bytes_two = std::fs::read(&out_two).unwrap();
+    assert_eq!(bytes_one, bytes_two, "export must be byte-deterministic");
+    let raw = String::from_utf8(bytes_one.clone()).unwrap();
+    assert!(
+        !raw.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "export leaked inline secret: {raw}"
+    );
+    assert!(
+        !raw.contains("plain-plan-secret"),
+        "export leaked key: {raw}"
+    );
+    assert!(
+        raw.contains("[REDACTED]"),
+        "redaction marker missing: {raw}"
+    );
+
+    let bundle: serde_json::Value = serde_json::from_slice(&bytes_one).unwrap();
+    assert_eq!(bundle["schema"], "vikram.session-bundle.v1");
+    assert_eq!(bundle["session_id"], session);
+    assert_eq!(bundle["report"]["session_id"], session);
+    assert_eq!(bundle["state"]["next_step_seq"], 3);
+    assert_eq!(bundle["events"].as_array().unwrap().len(), 1);
+    assert_eq!(bundle["transcript"].as_array().unwrap().len(), 1);
+    assert_eq!(bundle["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(bundle["tool_receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(bundle["diagnostics"].as_array().unwrap().len(), 0);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn sessions_export_reports_duplicate_report_index_entries() {
+    use vikram_kernel::BlackboardTuple;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = vikram_os::VikramOsApp::open_kernel_only(
+        dir.path(),
+        dir.path().join(".vikram"),
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens");
+    let session = "ses-dup";
+    let artifact_uri = app
+        .store
+        .put_artifact(br#"{"session_id":"ses-dup","text":"ok"}"#)
+        .await
+        .unwrap();
+    for (id, created_ms) in [
+        ("session-report:ses-dup", 20),
+        ("session-report:ses-dup-copy", 21),
+    ] {
+        app.store
+            .put_tuple(BlackboardTuple {
+                id: id.into(),
+                space: "session_reports".into(),
+                kind: "report".into(),
+                payload: serde_json::json!({
+                    "session_id": session,
+                    "artifact_uri": artifact_uri,
+                    "saved_ms": created_ms,
+                }),
+                owner: "vikram-os".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms,
+            })
+            .await
+            .unwrap();
+    }
+
+    let out = dir.path().join("dup.json");
+    vikram_os::commands::sessions_export(&app, session, &out)
+        .await
+        .expect("export succeeds");
+    let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let diagnostics = bundle["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "diagnostics: {diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "duplicate_report_index");
+    assert_eq!(diagnostics[0]["count"], 2);
+    let detail = diagnostics[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("session-report:ses-dup"));
+    assert!(detail.contains("session-report:ses-dup-copy"));
+    app.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sessions_export_refuses_symlink_output_and_preserves_target() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = vikram_os::VikramOsApp::open_kernel_only(
+        dir.path(),
+        dir.path().join(".vikram"),
+        SandboxProfile::Off,
+    )
+    .await
+    .expect("app opens");
+    app.store
+        .append_event("ses-link", 0, 1, &EventMsg::TurnStarted)
+        .await
+        .unwrap();
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "keep me").unwrap();
+    let link = dir.path().join("bundle.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let err = vikram_os::commands::sessions_export(&app, "ses-link", &link)
+        .await
+        .expect_err("symlink output must be refused");
+    assert!(err.to_string().contains("symlink"), "error: {err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+    app.shutdown().await;
+}
+
+#[test]
+fn sessions_export_missing_session_is_a_config_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let out = dir.path().join("missing.json");
+    let output = Command::new(BIN)
+        .env_remove("VIKRAM_HOME")
+        .env("HOME", &home)
+        .arg("--workspace")
+        .arg(&ws)
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["sessions", "export", "ses-missing", "--output"])
+        .arg(&out)
+        .output()
+        .expect("binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not found"), "{stderr}");
+    assert!(!out.exists(), "missing export must not create output");
+}
+
 #[test]
 fn sessions_report_missing_is_a_config_error() {
     let dir = tempfile::TempDir::new().unwrap();
