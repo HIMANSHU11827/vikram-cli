@@ -90,6 +90,11 @@ impl AcpHandler {
             "session/new" => self.handle_session_new(&req.params).await,
             "session/prompt" => self.handle_session_prompt(&req.params).await,
             "session/cancel" => self.handle_session_cancel(&req.params).await,
+            "vikram/session/safety/status"
+            | "vikram/session/goal/status"
+            | "vikram/session/queue/status" => {
+                self.handle_extension_status(req.method.as_str(), &req.params)
+            }
             other => Err((-32601, format!("method not found: {other}"))),
         };
 
@@ -202,6 +207,21 @@ impl AcpHandler {
             "sessionId": session_id,
             "epoch": epoch,
         }))
+    }
+
+    fn handle_extension_status(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let _session_id = extract_session_id(params)
+            .ok_or_else(|| (-32602, "missing string field `sessionId`".to_owned()))?;
+        Err((
+            -32601,
+            format!(
+                "{method} is unavailable: no safety/goal/queue provider is wired for this ACP handler"
+            ),
+        ))
     }
 
     /// Runs a newline-delimited JSON-RPC 2.0 loop over any async reader/writer pair

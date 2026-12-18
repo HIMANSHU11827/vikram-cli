@@ -629,6 +629,105 @@ async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
     serve_task.await.unwrap();
 }
 
+#[tokio::test]
+async fn acp_namespaced_status_extensions_return_clean_unavailable_errors() {
+    let (submit_tx, _submit_rx) = mpsc::channel(16);
+    let handler = AcpHandler::new(submit_tx);
+    let cancel = CancellationToken::new();
+
+    let (client_in, server_out) = tokio::io::duplex(4096);
+    let (server_in, mut client_out) = tokio::io::duplex(4096);
+
+    let loop_handler = handler.clone();
+    let loop_cancel = cancel.clone();
+    let serve_task = tokio::spawn(async move {
+        loop_handler
+            .serve_stdio(server_in, server_out, loop_cancel)
+            .await
+            .unwrap();
+    });
+
+    let mut reader = BufReader::new(client_in).lines();
+
+    client_out
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
+        )
+        .await
+        .unwrap();
+    let _ = reader.next_line().await.unwrap().unwrap();
+
+    client_out
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n",
+        )
+        .await
+        .unwrap();
+    let new_line = reader.next_line().await.unwrap().unwrap();
+    let new_val: Value = serde_json::from_str(&new_line).unwrap();
+    let session_id = new_val["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    for (id, method) in [
+        (3, "vikram/session/safety/status"),
+        (4, "vikram/session/goal/status"),
+        (5, "vikram/session/queue/status"),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": { "sessionId": session_id }
+        });
+        client_out
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = reader.next_line().await.unwrap().unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(val["id"], id, "method {method}");
+        assert_eq!(val["error"]["code"], -32601, "method {method}: {val}");
+        let msg = val["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("unavailable"),
+            "method {method} should report unavailable: {msg}"
+        );
+    }
+
+    // Malformed params => invalid params.
+    let bad = json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "vikram/session/safety/status",
+        "params": {}
+    });
+    client_out
+        .write_all(format!("{bad}\n").as_bytes())
+        .await
+        .unwrap();
+    let bad_line = reader.next_line().await.unwrap().unwrap();
+    let bad_val: Value = serde_json::from_str(&bad_line).unwrap();
+    assert_eq!(bad_val["error"]["code"], -32602);
+
+    // Standard method still works after extension errors.
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/prompt",
+        "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "ok" }] }
+    });
+    client_out
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let prompt_line = reader.next_line().await.unwrap().unwrap();
+    let prompt_val: Value = serde_json::from_str(&prompt_line).unwrap();
+    assert_eq!(prompt_val["result"]["stopReason"], "accepted");
+
+    drop(client_out);
+    cancel.cancel();
+    serve_task.await.unwrap();
+}
+
 #[test]
 fn channel_router_attenuates_lease_and_node_pairing_verifies_ed25519() {
     let dir = TempDir::new().unwrap();
