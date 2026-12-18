@@ -152,19 +152,21 @@ supporting         vikram-skills · vikram-mcp · vikram-sandbox · vikram-termi
 
 ## Security model
 
-- **Permission-based policy** with posture modes: `ask`, `accept edit` (default), `plan` (read-only),
-  `auto`, `auto safe`, `unattended`, `bypass`, `allow list`.
-- **Mandatory floor** — mutations outside the workspace root are always denied; delegation depth
-  capped at 3; shell commands that smuggle redirection/substitution past an allow rule are caught
-  by segment-level matching.
-- **Gateway authorization** — every inbound platform message passes `authorize_source`
-  (default-deny) before it can reach the runtime.
+- **Permission-based.** You choose one of 7 postures — `ask`, `accept edit`, `plan`, `auto`,
+  `unattended`, `bypass`, `allow list`:
+  - `ask` — reads, in-workspace writes and ordinary commands run; gated actions prompt.
+  - `accept edit` — ask + workspace writes auto-approved.
+  - `plan` — read-only; mutations refused.
+  - `auto` — deterministic risk tiers; `Destructive` is never auto-approved.
+  - `unattended` — prompts become denials.
+  - `bypass` — prompts auto-approved; the safety floor still applies.
+  - `allow list` — only saved rules run quietly.
+- **Safety floor** — a few dangerous cases are always blocked, no matter the posture.
+- **Gateway authorization** — inbound platform messages are checked before they reach the runtime.
 - **Sandboxed execution** — shell/PTY/verify tools honour the sandbox profile (bubblewrap on
-  Linux, Seatbelt on macOS, pass-through on Windows where only a Job-Objects stub exists);
-  timeouts kill the whole process group.
-- **Plugin isolation** — plugin ids validated and canonicalized under the plugin root.
-- **File-integrity watch** — `evolution.integrity_watch` lists absolute paths whose SHA-256 the
-  MAPEK loop re-hashes every pass.
+  Linux, Seatbelt on macOS; pass-through on Windows with the reason reported).
+- **Plugin isolation** — plugin ids are validated and canonicalized under the plugin root.
+- **File-integrity watch** — watched paths are re-hashed every pass; changes are reported.
 
 📖 [`docs/security.md`](docs/security.md) · [`docs/permissions.md`](docs/permissions.md) ·
 [`docs/gateway-platforms.md`](docs/gateway-platforms.md)
