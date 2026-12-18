@@ -403,12 +403,12 @@ impl VikramOsApp {
                     config,
                 )
                 .with_question_registry(Arc::clone(&pending_questions))
+                .with_background_notify(proc_mgr.background_notify())
                 .with_hooks(hooks),
             );
 
             let fwd_cancel = forwarder_cancel.clone();
             let fwd_coord = Arc::clone(&coordinator);
-            let fwd_proc_mgr = Arc::clone(&proc_mgr);
             let fwd_questions = Arc::clone(&pending_questions);
             let fwd_bots = bots.clone();
             let fwd_hives = hives.clone();
@@ -418,10 +418,6 @@ impl VikramOsApp {
                         _ = fwd_cancel.cancelled() => break,
                         maybe_sub = submit_rx.recv() => {
                             let Some(mut sub) = maybe_sub else { break; };
-                            if matches!(sub.op, Op::BackgroundActiveTool) {
-                                fwd_proc_mgr.request_background_active();
-                                continue;
-                            }
                             if let Op::AnswerAskUser { request_id, answer } = sub.op {
                                 fwd_questions.answer(&request_id, answer);
                                 continue;

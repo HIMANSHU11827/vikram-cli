@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -94,6 +94,7 @@ pub struct SessionCoordinator {
     permissions: Arc<StdMutex<PermissionPosture>>,
     reasoning: Arc<StdMutex<ReasoningMode>>,
     pending_questions: Option<Arc<PendingQuestionRegistry>>,
+    background_notify: Option<Arc<Notify>>,
     sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
 }
 
@@ -133,6 +134,7 @@ impl SessionCoordinator {
             permissions,
             reasoning,
             pending_questions: None,
+            background_notify: None,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -157,6 +159,11 @@ impl SessionCoordinator {
 
     pub fn with_question_registry(mut self, q: Arc<PendingQuestionRegistry>) -> Self {
         self.pending_questions = Some(q);
+        self
+    }
+
+    pub fn with_background_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.background_notify = Some(notify);
         self
     }
 
@@ -409,7 +416,12 @@ impl SessionCoordinator {
                 self.auto_compact_tokens.store(new_val, Ordering::Relaxed);
                 Ok(())
             }
-            Op::BackgroundActiveTool => Ok(()),
+            Op::BackgroundActiveTool => {
+                if let Some(notify) = &self.background_notify {
+                    notify.notify_waiters();
+                }
+                Ok(())
+            }
             Op::Rewind { .. } | Op::Branch { .. } => {
                 let _ = tx.send(sub).await;
                 Ok(())
@@ -896,4 +908,57 @@ async fn run_user_prompt(
     }
 
     mark_op_finished(&ctx.control);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{DeterministicSummarizer, LcmManager};
+    use crate::provider::{ScriptedProvider, ScriptedResponse};
+    use crate::tool::ToolRegistry;
+    use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore};
+
+    #[tokio::test]
+    async fn background_active_tool_notifies_background_hook() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let provider: Arc<dyn Provider> =
+            Arc::new(ScriptedProvider::new(Vec::<ScriptedResponse>::new()));
+        let lease = CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1);
+        let notify = Arc::new(Notify::new());
+        let notified = notify.clone();
+        let mut notified_fut = Box::pin(notified.notified());
+        notified_fut.as_mut().enable();
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider,
+            registry,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            LcmManager::new(Arc::new(DeterministicSummarizer)),
+            lease,
+            None,
+            CoordinatorConfig::new(std::env::temp_dir(), vec![]),
+        )
+        .with_background_notify(notify);
+        coord
+            .submit(Submission {
+                id: "s1".into(),
+                session_id: "ses".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::BackgroundActiveTool,
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), notified_fut)
+                .await
+                .is_ok()
+        );
+    }
 }
