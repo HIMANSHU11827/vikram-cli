@@ -35,6 +35,7 @@ pub enum KeyAction {
     OpenAgentPicker,
     OpenSessionPicker,
     OpenProviderPicker,
+    OpenPermissionPicker,
     ToggleSidebar,
     CompactNow,
     ShowModelInfo,
@@ -50,7 +51,6 @@ pub enum KeyAction {
     NextTab,
     PrevTab,
     SelectTab(usize),
-    CycleMode,
     EscPressed,
     ScrollUp(usize),
     ScrollDown(usize),
@@ -236,9 +236,10 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         }
     }
 
-    // Mode cycling (`Shift+Tab` or `Tab` when autocomplete isn't open).
-    if matches!(key.code, KeyCode::BackTab) || matches!(key.code, KeyCode::Tab if !ctrl && !alt) {
-        return KeyAction::CycleMode;
+    // `Tab` / `Shift+Tab` open the permission posture picker. Agent mode (Build /
+    // Plan / Hive) lives behind `/mode` or the command palette, never a bare Tab.
+    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !ctrl && !alt {
+        return KeyAction::OpenPermissionPicker;
     }
 
     match key.code {

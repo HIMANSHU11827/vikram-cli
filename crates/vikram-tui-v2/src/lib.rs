@@ -2995,12 +2995,33 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
 
-        // Shift+Tab cycles Build -> Plan -> Hive -> Build.
+        // Tab opens the permission posture picker; it never cycles agent mode.
         assert_eq!(state.mode, AgentMode::Build);
         state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 100);
-        assert_eq!(state.mode, AgentMode::Plan);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::PermissionPicker { .. })
+        ));
+        assert_eq!(state.mode, AgentMode::Build);
+        state.dialog = None;
         state.handle_key(key(KeyCode::Tab), 100);
-        assert_eq!(state.mode, AgentMode::Hive);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::PermissionPicker { .. })
+        ));
+        assert_eq!(state.mode, AgentMode::Build);
+        state.dialog = None;
+
+        // Agent mode (Build / Plan / Hive) is chosen through `/mode`.
+        for ch in "/mode".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::AgentPicker { .. })
+        ));
+        state.dialog = None;
 
         // `!` at col 0 enters shell mode; multi-line paste creates `[Pasted ~3 lines]` chip.
         state.handle_key(key(KeyCode::Char('!')), 100);
@@ -3184,8 +3205,13 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
 
-        // Plan mode prepends read-only directive while UserCard keeps clean prompt text.
-        state.handle_key(key(KeyCode::Tab), 140);
+        // Plan mode (via `/mode`) prepends read-only directive while UserCard keeps clean prompt text.
+        for ch in "/mode".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        state.handle_key(key(KeyCode::Down), 140);
+        state.handle_key(key(KeyCode::Enter), 140);
         assert_eq!(state.mode, AgentMode::Plan);
         for ch in "audit auth".chars() {
             state.handle_key(key(KeyCode::Char(ch)), 140);

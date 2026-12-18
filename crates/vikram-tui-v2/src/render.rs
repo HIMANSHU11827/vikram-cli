@@ -3761,7 +3761,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.belief_version,
         state.belief_snapshot.active_sessions.len()
     );
-    let hints_text = "ctrl+o hide thinking  shift+tab mode  ctrl+t new tab  ctrl+p commands ";
+    let hints_text = "ctrl+o hide thinking  tab permissions  ctrl+t new tab  ctrl+p commands ";
     let right_text = format!("{belief_text}  {hints_text}");
 
     let left_w: usize = left_spans.iter().map(|s| s.content.width()).sum();

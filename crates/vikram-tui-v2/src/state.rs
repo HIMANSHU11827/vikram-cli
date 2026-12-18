@@ -519,6 +519,10 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Open theme picker",
     },
     SlashCommandSpec {
+        name: "/mode",
+        detail: "Select agent mode (Build, Plan, Hive)",
+    },
+    SlashCommandSpec {
         name: "/permissions",
         detail: "Select permission posture (ask, accept edit, plan, auto, unattended, bypass, allow list)",
     },
@@ -1389,7 +1393,7 @@ impl PaletteCommand {
             Self::CronList => "/cron",
             Self::Compact => "<leader>c",
             Self::ThemePicker => "<leader>t",
-            Self::AgentPicker => "shift+tab",
+            Self::AgentPicker => "/mode",
             Self::PermissionPicker => "/permissions",
             Self::ReasoningPicker => "/thinking",
             Self::SessionPicker => "<leader>s",
@@ -3106,6 +3110,13 @@ impl TuiState {
                     .unwrap_or(0);
                 self.dialog = Some(DialogState::AgentPicker { selected: idx });
             }
+            KeyAction::OpenPermissionPicker => {
+                let idx = TuiPermissionPosture::ALL
+                    .iter()
+                    .position(|p| *p == self.permission_posture)
+                    .unwrap_or(0);
+                self.dialog = Some(DialogState::PermissionPicker { selected: idx });
+            }
             KeyAction::OpenSessionPicker => {
                 self.dialog = Some(DialogState::SessionPicker {
                     query: String::new(),
@@ -3192,9 +3203,6 @@ impl TuiState {
             }
             KeyAction::SelectTab(idx) => {
                 self.select_tab(idx);
-            }
-            KeyAction::CycleMode => {
-                self.mode = self.mode.next();
             }
             KeyAction::EscPressed => {
                 if !self.is_running && !self.mouse_capture_enabled {
@@ -5319,6 +5327,14 @@ impl TuiState {
                     self.pending_provider_switch =
                         Some((self.provider_label.clone(), Some(arg.to_owned())));
                 }
+                Some(vec![])
+            }
+            "/mode" => {
+                let idx = AgentMode::all()
+                    .iter()
+                    .position(|m| *m == self.mode)
+                    .unwrap_or(0);
+                self.dialog = Some(DialogState::AgentPicker { selected: idx });
                 Some(vec![])
             }
             "/permissions" | "/permission" => {

@@ -344,8 +344,8 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
   `--sandbox build` for coding sessions, `strict` for untrusted commands.** Consequence to fix
   next: under default `strict` + verification the stop chain burns its 4 vetoes on a refusal
   that the agent cannot fix; decide whether a configuration refusal should stop vetoing.
-- **TUI `/permissions` picker (2026-12-18):** `/permissions` (alias `/permission`; `/mode` removed)
-  opens the seven postures (ask, accept edit, plan, auto, unattended, bypass, allow list) in the
+- **TUI `/permissions` picker (2026-12-18):** `/permissions` (alias `/permission`) and `Tab`
+  open the seven postures (ask, accept edit, plan, auto, unattended, bypass, allow list) in the
   TUI; confirming calls `SessionCoordinator::set_permissions` for the next turn and persists via
   `settings::persist_permissions`. `/status` shows the current posture; `/approvals` manages saved
   rules used by `allow list`. OpenCode V2 uses an ordered wildcard `action`/`resource`/`effect`

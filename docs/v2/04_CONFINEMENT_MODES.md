@@ -179,8 +179,8 @@ Skipped verification is never a pass: `VerifyRunner` returning `passed && skippe
 
 ### 3.6 TUI `/permissions` picker and OpenCode comparison (2026-12-18)
 
-The interactive TUI now exposes the posture axis directly: `/permissions` (alias `/permission`; the old
-`/mode` command is removed) opens a picker over the seven postures in `PermissionPosture::ALL` order,
+The interactive TUI now exposes the posture axis directly: `/permissions` (alias `/permission`, and the
+`Tab` / `Shift+Tab` keys) opens a picker over the seven postures in `PermissionPosture::ALL` order,
 showing each posture's label and what it allows. Confirming a posture immediately updates the
 running coordinator via `SessionCoordinator::set_permissions`, so the next turn uses it without a
 restart, and persists the choice to `config.json` (`settings::persist_permissions`). `/status` shows
