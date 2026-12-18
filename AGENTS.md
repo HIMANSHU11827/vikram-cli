@@ -130,12 +130,19 @@ These rules persist. The user must never have to repeat them.
   the `goals` space via `vikram_loop::goal::list_session_goals`; gateway ACP
   `vikram/session/goal/status` reports the persisted session goal when `AcpHandler::with_goal_store`
   is wired (done in `vikram-os acp`), and still returns unavailable when no goal exists.
-- Still open: session-start memory/skill retrieval beyond the static prefix (tickets + active goal
-  are already resumed), and classification-based critic gating (currently the whole `VIKRAM_CRITIC`
-  env opts in and empty `git diff HEAD` approves without a model call).
-- Checks after goal-surfacing commit: `cargo test -p vikram-tui-v2 --lib` (90),
-  `cargo test -p vikram-os --lib` (89), `cargo test -p vikram-gateway-v2 --test gateway_integration acp_`
-  (6), clippy `-D warnings` on loop/tui-v2/gateway-v2/os all-targets clean, rustfmt clean.
+- Session-resume hook (`SessionResumeHook` in `crates/vikram-os/src/app.rs`): on step 1 of every user
+  prompt (both `open` and `coordinator_with` coordinators) extracts up to 6 non-stopword keywords
+  (len >= 4) from the last user message, queries the knowledge graph (`query_at` top 3 facts,
+  secret-scrubbed) and matches skills by name/description keywords, then pushes one compact
+  `[Session Resume]` volatile-suffix note (<=500 chars, under the 512-char hook cap). Returns
+  `Continue` when nothing matches and skips step > 1. Tests: keyword/stopword filter, skill
+  matching, async hook with a temp `MemoryFabric`. `cli_e2e` core-tool count updated to 79
+  (lcm.describe/lcm.grep/goal.set/goal.update).
+- Still open: classification-based critic gating (currently the whole `VIKRAM_CRITIC` env opts in
+  and empty `git diff HEAD` approves without a model call).
+- Checks after session-resume commit: `cargo test -p vikram-os --lib` (92),
+  `cargo test -p vikram-os --test cli_e2e` (31), clippy `-D warnings` on `vikram-os --all-targets`
+  clean, rustfmt clean.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

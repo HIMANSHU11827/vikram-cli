@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -17,9 +18,10 @@ use vikram_hive::{
 };
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, Op, SharedBeliefStore, Submission};
 use vikram_loop::{
-    AskUserTool, ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, LoopHook,
-    PathLockTable, PendingQuestionRegistry, PermissionPosture, Provider, ReasoningMode,
-    SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner, load_instruction_ladder,
+    AskUserTool, ChatMessage, CompletionRequest, CoordinatorConfig, FileStampTracker, HookDecision,
+    LcmManager, LoopError, LoopHook, PathLockTable, PendingQuestionRegistry, PermissionPosture,
+    Provider, ReasoningMode, Role, SessionCoordinator, ToolRegistry, TurnPolicyConfig,
+    VerifyRunner, load_instruction_ladder,
 };
 use vikram_memory::MemoryFabric;
 use vikram_presence::{GumStore, PetStateMachine, ReflexRouter, TalkerEngine};
@@ -382,6 +384,10 @@ impl VikramOsApp {
             let policy = attach_opt_in_critic(policy, sandbox_profile);
             let mut hooks = policy.hooks.clone();
             hooks.push(Arc::clone(&plugin_host) as Arc<dyn LoopHook>);
+            hooks.push(Arc::new(SessionResumeHook {
+                memory: memory.graph.clone(),
+                skills: skills.clone(),
+            }) as Arc<dyn LoopHook>);
 
             let config = CoordinatorConfig {
                 workspace_root: workspace_root.clone(),
@@ -610,6 +616,10 @@ impl VikramOsApp {
         let policy = attach_opt_in_critic(policy, self.sandbox_profile);
         let mut hooks = policy.hooks.clone();
         hooks.push(Arc::clone(&self.plugin_host) as Arc<dyn LoopHook>);
+        hooks.push(Arc::new(SessionResumeHook {
+            memory: self.memory.graph.clone(),
+            skills: self.skills.clone(),
+        }) as Arc<dyn LoopHook>);
 
         let config = CoordinatorConfig {
             workspace_root: self.workspace_root.clone(),
@@ -844,10 +854,206 @@ fn attach_opt_in_critic(
     policy
 }
 
+const RESUME_STOPWORDS: &[&str] = &[
+    "about", "could", "file", "files", "from", "have", "into", "just", "make", "need", "please",
+    "should", "some", "task", "than", "that", "them", "then", "there", "they", "this", "want",
+    "what", "when", "where", "which", "will", "with", "work", "would", "your",
+];
+
+fn resume_keywords(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|word| word.len() >= 4)
+        .map(|word| word.to_ascii_lowercase())
+        .filter(|word| !RESUME_STOPWORDS.contains(&word.as_str()))
+        .collect();
+    words.sort();
+    words.dedup();
+    words.truncate(6);
+    words
+}
+
+fn matching_skill_names(
+    skills: &[SkillSummary],
+    keywords: &[String],
+    lower_prompt: &str,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for skill in skills {
+        let name = skill.name.to_ascii_lowercase();
+        let name_words = name.replace(['_', '-'], " ");
+        let by_name =
+            name.len() >= 3 && (lower_prompt.contains(&name) || lower_prompt.contains(&name_words));
+        let by_haystack = if by_name {
+            true
+        } else {
+            let haystack = format!("{} {}", skill.name, skill.description).to_ascii_lowercase();
+            keywords
+                .iter()
+                .any(|keyword| haystack.contains(keyword.as_str()))
+        };
+        if by_haystack {
+            names.push(skill.name.clone());
+            if names.len() >= 3 {
+                break;
+            }
+        }
+    }
+    names
+}
+
+/// Injects a compact session-resume block on the first step of each user prompt:
+/// top matching knowledge-graph facts and relevant skills for the request keywords.
+struct SessionResumeHook {
+    memory: vikram_memory::BiTemporalStore,
+    skills: Vec<SkillSummary>,
+}
+
+#[async_trait]
+impl LoopHook for SessionResumeHook {
+    async fn on_pre_request(
+        &self,
+        _session_id: &str,
+        step_num: u32,
+        request: &mut CompletionRequest,
+    ) -> std::result::Result<HookDecision, LoopError> {
+        if step_num > 1 {
+            return Ok(HookDecision::Continue);
+        }
+        let last_user = request
+            .transcript
+            .iter()
+            .rev()
+            .find(|message| matches!(message.role, Role::User))
+            .map(|message| message.content.as_str())
+            .unwrap_or_default();
+        let keywords = resume_keywords(last_user);
+        if keywords.is_empty() && self.skills.is_empty() {
+            return Ok(HookDecision::Continue);
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if !keywords.is_empty() {
+            let query = keywords.join(" ");
+            if let Ok(facts) = self
+                .memory
+                .query_at(&query, vikram_kernel::now_ms(), 3)
+                .await
+            {
+                let lines: Vec<String> = facts
+                    .iter()
+                    .take(3)
+                    .map(|fact| {
+                        let line = format!("{} {} {}", fact.subject, fact.predicate, fact.object);
+                        format!("- {}", vikram_memory::scrub_secrets(&line))
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    parts.push(format!("Relevant memory:\n{}", lines.join("\n")));
+                }
+            }
+        }
+
+        let lower_prompt = last_user.to_ascii_lowercase();
+        let skills = matching_skill_names(&self.skills, &keywords, &lower_prompt);
+        if !skills.is_empty() {
+            parts.push(format!(
+                "Matching skills (load with skills.read): {}",
+                skills.join(", ")
+            ));
+        }
+
+        if parts.is_empty() {
+            return Ok(HookDecision::Continue);
+        }
+        let mut note = format!("[Session Resume] {}", parts.join(" | "));
+        if note.chars().count() > 500 {
+            note = note.chars().take(500).collect();
+        }
+        Ok(HookDecision::ModifyText(note))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn skill(name: &str, description: &str) -> SkillSummary {
+        SkillSummary {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            globs: Vec::new(),
+            path: PathBuf::from("/tmp/SKILL.md"),
+        }
+    }
+
+    #[test]
+    fn resume_keywords_drop_stopwords_and_deduplicate() {
+        let words = resume_keywords("Please fix the cargo build, cargo test, and this thing");
+        assert_eq!(words, vec!["build", "cargo", "test", "thing"]);
+    }
+
+    #[test]
+    fn matching_skill_names_match_names_and_keywords() {
+        let skills = vec![
+            skill("rust-check", "Run cargo clippy and tests"),
+            skill("deploy", "Ship releases"),
+        ];
+        let keywords = vec!["cargo".to_owned(), "parser".to_owned()];
+        let names = matching_skill_names(&skills, &keywords, "fix the cargo parser");
+        assert_eq!(names, vec!["rust-check"]);
+        let poem_keywords = resume_keywords("write a poem");
+        assert!(matching_skill_names(&skills, &poem_keywords, "write a poem").is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_resume_hook_injects_matching_memory_and_skill_on_first_step() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let memory = MemoryFabric::open(dir.path()).await.expect("memory fabric");
+        let now = vikram_kernel::now_ms();
+        memory
+            .graph
+            .assert_fact("cargo", "uses", "rust 1.89", 0.9, now, now, "test")
+            .await
+            .expect("assert fact");
+        let hook = SessionResumeHook {
+            memory: memory.graph.clone(),
+            skills: vec![skill("rust-build", "Repair cargo builds")],
+        };
+        let mut request = CompletionRequest {
+            session_id: "ses-resume".to_owned(),
+            prefix: Vec::new(),
+            transcript: vec![ChatMessage::user(
+                "Fix the cargo build for the rust project",
+            )],
+            volatile_suffix: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: 256,
+            reasoning: ReasoningMode::default(),
+        };
+
+        let decision = hook
+            .on_pre_request("ses-resume", 1, &mut request)
+            .await
+            .expect("hook decision");
+        match decision {
+            HookDecision::ModifyText(note) => {
+                assert!(note.contains("[Session Resume]"), "{note}");
+                assert!(note.contains("cargo"), "{note}");
+                assert!(note.contains("rust-build"), "{note}");
+                assert!(note.chars().count() <= 500, "{note}");
+            }
+            other => panic!("expected ModifyText, got {other:?}"),
+        }
+
+        let no_match = hook
+            .on_pre_request("ses-resume", 2, &mut request)
+            .await
+            .expect("hook decision");
+        assert!(matches!(no_match, HookDecision::Continue));
+        memory.shutdown().await.expect("shutdown");
+    }
 
     #[tokio::test]
     async fn dream_scheduler_coalesces_without_overlap() {

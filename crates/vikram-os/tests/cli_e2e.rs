@@ -1369,12 +1369,12 @@ fn completions_helper_writes_output_and_ignores_broken_pipe() {
 }
 
 #[tokio::test]
-async fn doctor_registers_75_core_tools_including_computer_focus_and_browser_stream() {
+async fn doctor_registers_79_core_tools_including_computer_focus_and_browser_stream() {
     let dir = tempfile::TempDir::new().unwrap();
     let empty_home = dir.path().join("empty-vikram-home");
     std::fs::create_dir_all(&empty_home).unwrap();
 
-    // Runtime check: code_mode = false registers 75 core tools including the new ones.
+    // Runtime check: code_mode = false registers 79 core tools including the new ones.
     let app = vikram_os::VikramOsApp::open_kernel_only(
         dir.path(),
         dir.path().join(".vikram-rt"),
@@ -1389,9 +1389,15 @@ async fn doctor_registers_75_core_tools_including_computer_focus_and_browser_str
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(tool_names.len(), 75, "tools: {tool_names:?}");
+    assert_eq!(tool_names.len(), 79, "tools: {tool_names:?}");
     assert!(tool_names.iter().any(|n| n == "computer.focus"));
     assert!(tool_names.iter().any(|n| n == "browser.stream"));
+    for expected in ["lcm.describe", "lcm.grep", "goal.set", "goal.update"] {
+        assert!(
+            tool_names.iter().any(|n| n == expected),
+            "missing {expected}"
+        );
+    }
     app.shutdown().await;
 
     // CLI `doctor` check with dummy provider credentials.
@@ -1411,7 +1417,7 @@ async fn doctor_registers_75_core_tools_including_computer_focus_and_browser_str
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("core tools    : 75 ["), "{stdout}");
+    assert!(stdout.contains("core tools    : 79 ["), "{stdout}");
     assert!(stdout.contains("computer.focus"), "{stdout}");
     assert!(stdout.contains("browser.stream"), "{stdout}");
 }
