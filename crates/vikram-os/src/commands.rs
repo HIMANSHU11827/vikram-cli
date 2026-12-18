@@ -2907,6 +2907,36 @@ pub async fn tickets_comment(rt: &VikramOsApp, id: &str, text: &str) -> Result<(
     Ok(())
 }
 
+pub async fn tickets_delete(rt: &VikramOsApp, id: &str) -> Result<()> {
+    let tuples = rt
+        .store
+        .query_tuples("tickets", Some("ticket"), 0)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    let mut t = tuples
+        .into_iter()
+        .find(|t| {
+            t.id == id
+                || t.payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v == id)
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| OsError::Config(format!("ticket `{id}` not found")))?;
+    if let Some(obj) = t.payload.as_object_mut() {
+        obj.insert("status".to_owned(), serde_json::json!("deleted"));
+        obj.insert("updated_ms".to_owned(), serde_json::json!(now_ms()));
+    }
+    t.expires_ms = 0;
+    rt.store
+        .put_tuple(t)
+        .await
+        .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("deleted ticket {id}");
+    Ok(())
+}
+
 async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
     let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;

@@ -689,6 +689,9 @@ enum TicketsCommand {
 
     /// Add a comment to a ticket.
     Comment { id: String, text: String },
+
+    /// Delete a ticket (soft delete).
+    Delete { id: String },
 }
 
 fn main() {
@@ -1349,6 +1352,7 @@ async fn async_main(cli: Cli) {
                         TicketsCommand::Comment { id, text } => {
                             commands::tickets_comment(&app, &id, &text).await
                         }
+                        TicketsCommand::Delete { id } => commands::tickets_delete(&app, &id).await,
                     },
                     Command::Presence {
                         utterance,
