@@ -4098,3 +4098,153 @@ async fn completion_critic_veto_reasks_agent_and_allows_after_approval() {
             if gate == "critic_rejected" && reason.contains("tests were not run")
     )));
 }
+
+#[tokio::test]
+async fn question_turn_skips_completion_critic_and_renders_task_class() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta("it is a terminal agent runtime".into()),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+    let critic = Arc::new(FakeCritic {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let config = TurnPolicyConfig {
+        critic: Some(critic.clone()),
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("What does this project do?")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-question".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(critic.calls.load(Ordering::SeqCst), 0);
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .volatile_suffix
+            .iter()
+            .any(|message| message.content.contains("[Task Class] question")),
+        "volatile suffix: {:?}",
+        requests[0].volatile_suffix
+    );
+}
+
+#[tokio::test]
+async fn complex_turn_renders_plan_guidance_and_runs_critic() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("first attempt".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("verified attempt".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+    let critic = Arc::new(FakeCritic {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let config = TurnPolicyConfig {
+        critic: Some(critic.clone()),
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user(
+        "Refactor the sandbox gate across all crates so every spawn is gated",
+    )];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-complex".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(critic.calls.load(Ordering::SeqCst), 2);
+    let requests = provider.recorded_requests();
+    assert!(
+        requests[0].volatile_suffix.iter().any(|message| {
+            message.content.contains("[Task Class] complex")
+                && message.content.contains("plan.update")
+        }),
+        "volatile suffix: {:?}",
+        requests[0].volatile_suffix
+    );
+}

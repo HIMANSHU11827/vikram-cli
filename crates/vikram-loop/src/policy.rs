@@ -871,6 +871,7 @@ pub struct TurnPolicyState {
     pub unverified_edits: BTreeSet<PathBuf>,
     pub recently_edited_files: Vec<PathBuf>,
     pub has_verified_pass: bool,
+    pub task_class: crate::intent::TaskClass,
     pub active_plan: Option<String>,
     pub plan_incomplete: bool,
     pub active_goal: Option<crate::goal::GoalState>,
@@ -891,6 +892,7 @@ impl TurnPolicyState {
             unverified_edits: BTreeSet::new(),
             recently_edited_files: Vec::new(),
             has_verified_pass: false,
+            task_class: crate::intent::TaskClass::Standard,
             active_plan: None,
             plan_incomplete: false,
             active_goal: None,
@@ -969,6 +971,11 @@ impl TurnPolicyState {
         VolatileContext {
             unverified_edits: self.unverified_edits.iter().cloned().collect(),
             recently_edited_files: self.recently_edited_files.clone(),
+            task_class: Some(format!(
+                "{} — {}",
+                self.task_class.as_str(),
+                self.task_class.guidance()
+            )),
             active_plan: self.active_plan.clone(),
             active_goal: self
                 .active_goal

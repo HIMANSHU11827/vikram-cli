@@ -3,12 +3,13 @@
 
 use crate::LoopError;
 use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
+use crate::intent::{TaskClass, classify_task};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::policy::{
     CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain, StopDecision,
     TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
 };
-use crate::provider::{ChatMessage, Provider, ProviderError, StopReason};
+use crate::provider::{ChatMessage, Provider, ProviderError, Role, StopReason};
 use crate::step::{StepOutcome, StepParams, run_step};
 use crate::tool::{SessionApprovals, ToolRegistry};
 use std::collections::BTreeMap;
@@ -172,6 +173,12 @@ pub async fn run_turn_with_approvals(
     );
     state.policy.active_plan = ctx.initial_plan.clone();
     state.policy.plan_incomplete = ctx.plan_incomplete;
+    state.policy.task_class = transcript
+        .iter()
+        .rev()
+        .find(|message| matches!(message.role, Role::User))
+        .map(|message| classify_task(&message.content))
+        .unwrap_or(TaskClass::Standard);
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
     push_open_ticket_resume_note(&ctx.store, &mut state.policy).await?;
@@ -631,7 +638,9 @@ async fn evaluate_step_transition(
                         }
                     }
                 }
-                if let Some(critic) = &ctx.config.critic {
+                let critic_applies = state.policy.task_class.runs_completion_critic()
+                    || !state.policy.recently_edited_files.is_empty();
+                if critic_applies && let Some(critic) = &ctx.config.critic {
                     let verdict = critic
                         .review(CriticRequest {
                             session_id: &ctx.session_id,

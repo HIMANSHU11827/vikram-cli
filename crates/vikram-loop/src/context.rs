@@ -322,6 +322,7 @@ fn extract_lcm_reference(content: &str) -> Option<(String, u32)> {
 pub struct VolatileContext {
     pub unverified_edits: Vec<PathBuf>,
     pub recently_edited_files: Vec<PathBuf>,
+    pub task_class: Option<String>,
     pub active_plan: Option<String>,
     pub active_goal: Option<String>,
     pub veto_nudges: Vec<String>,
@@ -468,6 +469,10 @@ impl ContextAssembler {
                 "[recently_edited_files] {}",
                 paths.join(", ")
             )));
+        }
+
+        if let Some(task_class) = &volatile.task_class {
+            volatile_suffix.push(ChatMessage::user(format!("[Task Class] {task_class}")));
         }
 
         if let Some(plan) = &volatile.active_plan {

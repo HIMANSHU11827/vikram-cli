@@ -138,11 +138,23 @@ These rules persist. The user must never have to repeat them.
   `Continue` when nothing matches and skips step > 1. Tests: keyword/stopword filter, skill
   matching, async hook with a temp `MemoryFabric`. `cli_e2e` core-tool count updated to 79
   (lcm.describe/lcm.grep/goal.set/goal.update).
-- Still open: classification-based critic gating (currently the whole `VIKRAM_CRITIC` env opts in
-  and empty `git diff HEAD` approves without a model call).
-- Checks after session-resume commit: `cargo test -p vikram-os --lib` (92),
-  `cargo test -p vikram-os --test cli_e2e` (31), clippy `-D warnings` on `vikram-os --all-targets`
-  clean, rustfmt clean.
+- Task-intent layer (`crates/vikram-loop/src/intent.rs`): `TaskClass` (`question` / `trivial` /
+  `standard` / `complex` / `durable`) from deterministic heuristics on the last user message
+  (question markers without edit verbs, durable markers, complex markers/length/sentences,
+  single-clause action => trivial). Turn start stores it on `TurnPolicyState.task_class`; the
+  volatile suffix renders `[Task Class] <class> — <guidance>` (complex prompts say call
+  `plan.update` before editing, durable say `goal.set`). Critic gating: the completion critic
+  is skipped for `question` turns unless the turn edited files (`recently_edited_files`), so
+  `VIKRAM_CRITIC=1` no longer pays for pure Q&A; other classes still run the critic. Tests:
+  classifier unit tests + `loop_integration` `question_turn_skips_completion_critic_and_renders_task_class`
+  and `complex_turn_renders_plan_guidance_and_runs_critic`.
+- Checks after intent-layer commit: `cargo test -p vikram-loop --lib` (92),
+  `cargo test -p vikram-loop --test loop_integration` (31), `cargo test -p vikram-os --lib` (92),
+  `cargo test -p vikram-os --test cli_e2e` (31), `cargo test -p vikram-gateway-v2 --lib` (5),
+  clippy `-D warnings` loop/os/tui-v2 all-targets clean, rustfmt clean.
+- Intent/goal/LCM/critic waves (1–4) are now all implemented on this branch; remaining
+  candidates are larger features from the inventory (voice, outbound platforms, session CLI
+  flags/parity), not open items from this wave list.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

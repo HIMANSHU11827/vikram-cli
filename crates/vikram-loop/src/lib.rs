@@ -6,6 +6,7 @@ pub mod ask_user;
 pub mod context;
 pub mod coordinator;
 pub mod goal;
+pub mod intent;
 pub mod locks;
 pub mod permissions;
 pub use permissions::PermissionPosture;
@@ -51,6 +52,7 @@ pub use context::{
     Summarizer, VolatileContext, load_instruction_ladder,
 };
 pub use coordinator::{CoordinatorConfig, SessionCoordinator};
+pub use intent::{TaskClass, classify_task};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
 pub use policy::{
     CompletionCritic, CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain,
