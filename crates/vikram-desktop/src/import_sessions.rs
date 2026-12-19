@@ -5,6 +5,7 @@
 //! never on a remote hub. All parsing is defensive — malformed lines are
 //! skipped, oversized files are refused, and nothing here panics on input.
 
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,8 @@ pub const MAX_MESSAGE_CHARS: usize = 4_000;
 /// (well under the link server's 2 MiB request-body ceiling).
 pub const MAX_IMPORT_CHARS: usize = 120_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ExternalSource {
     ClaudeCode,
     Codex,
@@ -36,7 +38,8 @@ impl ExternalSource {
 }
 
 /// One discovered external session (list row).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExternalSession {
     pub source: ExternalSource,
     pub path: PathBuf,
@@ -48,13 +51,15 @@ pub struct ExternalSession {
 }
 
 /// Outcome of a discovery sweep, including the honest skip count.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Discovery {
     pub sessions: Vec<ExternalSession>,
     pub skipped_huge: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExternalRole {
     User,
     Assistant,
@@ -72,14 +77,15 @@ impl ExternalRole {
 }
 
 /// One previewable message: a role and flattened-or-verbatim text.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PreviewMessage {
     pub role: ExternalRole,
     pub text: String,
 }
 
 /// A parsed external session: capped previews plus the true total count.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParsedSession {
     pub messages: Vec<PreviewMessage>,
     pub total_count: usize,
@@ -214,6 +220,7 @@ fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
 
 /// Parse one external session file into capped message previews.
 /// Oversized files are refused with an error, never read whole.
+#[cfg(test)]
 pub fn parse_session(path: &Path, source: ExternalSource) -> Result<Vec<PreviewMessage>, String> {
     parse_session_full(path, source).map(|parsed| parsed.messages)
 }

@@ -29,6 +29,7 @@
 //! CLI's `list`/`set_flag` also surface `load()` errors (`:505`, `:562`),
 //! unlike `load_for_run`'s warn-and-treat-as-auto (`:457-464`).
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -40,8 +41,8 @@ use vikram_runtime::config::{parse_dotenv, vikram_home};
 /// only when `gateway.json` explicitly sets `enabled: false` for the
 /// platform; `enabled: true` and absence (auto) both report `true`,
 /// mirroring `GatewayConfig::is_disabled` (CLI `gateway_config.rs:476-478`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlatformInfo {
     pub name: String,
     pub configured: bool,
@@ -248,6 +249,15 @@ const SPECS: &[Spec] = &[
 /// The shared listener bind a webhook platform also needs (gateway_config.rs:419).
 const WEBHOOK_BIND: &str = "GATEWAY_WEBHOOK_BIND";
 
+/// Every environment variable name any built-in gateway platform accepts,
+/// including the shared webhook listener bind, sorted and deduplicated.
+pub fn env_field_names() -> Vec<String> {
+    let mut names: Vec<String> = SPECS.iter().flat_map(fields_of).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn fields_of(spec: &Spec) -> Vec<String> {
     let mut fields: Vec<String> = spec
         .required
@@ -296,7 +306,6 @@ fn is_present(
 /// manifest platforms (`$VIKRAM_HOME/platforms/<name>/platform.json`;
 /// gateway_config.rs:284) are not listed here. A corrupt `gateway.json` is
 /// an error, mirroring the CLI's `list` (`load()?`, gateway_config.rs:505).
-#[allow(dead_code)]
 pub fn list_platforms() -> Result<Vec<PlatformInfo>, String> {
     let home = vikram_home();
     list_platforms_at(&dotenv_path_at(&home), &gateway_path_at(&home), &|name| {
@@ -348,7 +357,6 @@ fn read_dotenv(env_path: &Path) -> Result<BTreeMap<String, String>, String> {
 /// is trimmed; empty values are refused rather than silently clearing a
 /// stored credential — edit `.env` by hand to forget one. Unknown
 /// platforms/fields are errors, never panics, and leave the file untouched.
-#[allow(dead_code)]
 pub fn set_credential(platform: &str, field: &str, value: &str) -> Result<(), String> {
     set_credential_at(&dotenv_path_at(&vikram_home()), platform, field, value)
 }
@@ -458,7 +466,6 @@ fn platform_enabled(gateway: &serde_json::Value, name: &str) -> bool {
 /// Unknown platforms are errors and leave the file untouched. A missing
 /// file starts fresh as `{"platforms": {}}`; a corrupt file is an error
 /// and is never overwritten. Other platforms and keys are preserved.
-#[allow(dead_code)]
 pub fn set_enabled(platform: &str, enabled: bool) -> Result<(), String> {
     set_enabled_at(&gateway_path_at(&vikram_home()), platform, enabled)
 }

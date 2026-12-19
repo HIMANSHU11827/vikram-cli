@@ -1,0 +1,2130 @@
+
+(function () {
+  "use strict";
+
+  window.VK_MODULES = window.VK_MODULES || {};
+  const VK = window.VK = window.VK || {};
+
+  const ICON_SET = window.ICONS || {};
+  const KIT = window.VKKit || {};
+  const tauriCore = window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core : null;
+  const tauriEvent = window.__TAURI__ && window.__TAURI__.event ? window.__TAURI__.event : null;
+  const PIN_KEY = "vikram.desktop.pins";
+
+  function icon(name, size) {
+    if (KIT.icon) return KIT.icon(name, size);
+    const wrap = document.createElement("span");
+    wrap.className = "ic";
+    const svg = ICON_SET[name];
+    if (svg) wrap.innerHTML = svg;
+    const el = wrap.firstElementChild;
+    if (el) {
+      const px = String(size || 16);
+      el.setAttribute("width", px);
+      el.setAttribute("height", px);
+    }
+    return wrap;
+  }
+
+  function hydrateIcons(root) {
+    if (KIT.hydrateIcons) return KIT.hydrateIcons(root || document);
+    const hosts = (root || document).querySelectorAll("[data-icon]");
+    Array.prototype.forEach.call(hosts, function (host) {
+      const name = host.getAttribute("data-icon");
+      const size = parseInt(host.getAttribute("data-icon-size"), 10) || 16;
+      host.removeAttribute("data-icon");
+      host.removeAttribute("data-icon-size");
+      host.classList.add("ic-host");
+      host.textContent = "";
+      host.appendChild(icon(name, size));
+    });
+  }
+
+  function makeNode(tag, className, text) {
+    if (KIT.makeNode) return KIT.makeNode(tag, className, text);
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function loadPins() {
+    try {
+      const raw = window.localStorage.getItem(PIN_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(list) ? list.map(String) : []);
+    } catch (err) {
+      return new Set();
+    }
+  }
+
+  function savePins(pins) {
+    try {
+      window.localStorage.setItem(PIN_KEY, JSON.stringify(Array.from(pins)));
+    } catch (err) {
+      return;
+    }
+  }
+
+  function hasBackend() {
+    return !!(tauriCore && typeof tauriCore.invoke === "function");
+  }
+
+  function invokeCore(cmd, args) {
+    if (!hasBackend()) {
+      return Promise.reject(new Error("desktop backend bridge is unavailable"));
+    }
+    return tauriCore.invoke(cmd, args || {});
+  }
+
+  function errorText(err) {
+    if (!err) return "unknown error";
+    if (typeof err === "string") return err;
+    if (err.message) return err.message;
+    try {
+      return JSON.stringify(err);
+    } catch (e) {
+      return String(err);
+    }
+  }
+
+  function initialState() {
+    return {
+      appVersion: "",
+      appUpdate: "",
+      backend: "Connecting",
+      workspace: "",
+      profileInitial: "",
+      model: "",
+      reasoning: "Off",
+      models: [],
+      reasoningOptions: ["Off", "On", "Low", "Med", "High"],
+      mode: "",
+      allowedModes: [],
+      sessions: [],
+      pins: loadPins(),
+      activeSessionId: null,
+      viewingSessionId: null,
+      view: "landing",
+      renderedView: "",
+      viewDirty: true,
+      tab: "sessions",
+      search: "",
+      sidebarOpen: true,
+      rightPanelOpen: false,
+      streaming: null,
+      busy: false,
+      sending: false,
+      pendingNew: false,
+      pendingText: "",
+      toolStatus: "",
+      loadingId: null,
+      bots: null,
+      botsLoading: false,
+      pendingApprovals: {},
+      pendingQuestions: {},
+      notice: null,
+      settingsTab: "about"
+    };
+  }
+
+  const state = initialState();
+  const expandedReasoning = Object.create(null);
+
+  const el = {
+    app: document.getElementById("app"),
+    sidebar: document.getElementById("sidebar"),
+    tabs: document.getElementById("sb-tabs"),
+    sbSessions: document.getElementById("sb-sessions"),
+    sbBots: document.getElementById("sb-bots"),
+    nav: document.getElementById("sb-nav"),
+    searchInput: document.getElementById("search-input"),
+    pinEmpty: document.getElementById("pin-empty"),
+    pinnedList: document.getElementById("pinned-list"),
+    sessionList: document.getElementById("session-list"),
+    landingView: document.getElementById("landing-view"),
+    chatView: document.getElementById("chat-view"),
+    chatScroll: document.getElementById("chat-scroll"),
+    viewPanel: document.getElementById("view-panel"),
+    composerShell: document.getElementById("composer-shell"),
+    notice: document.getElementById("notice"),
+    noticeTitle: document.getElementById("notice-title"),
+    noticeText: document.getElementById("notice-text"),
+    msgInput: document.getElementById("msg-input"),
+    modelWrap: document.getElementById("model-wrap"),
+    modelBtn: document.getElementById("model-btn"),
+    modelLabel: document.getElementById("model-label"),
+    modelMenu: document.getElementById("model-menu"),
+    reasonWrap: document.getElementById("reason-wrap"),
+    reasonBtn: document.getElementById("reason-btn"),
+    reasonLabel: document.getElementById("reason-label"),
+    reasonMenu: document.getElementById("reason-menu"),
+    btnSend: document.getElementById("btn-send"),
+    btnSidebar: document.getElementById("btn-sidebar"),
+    btnNewTab: document.getElementById("btn-new-tab"),
+    sessionTab: document.getElementById("session-tab"),
+    sessionTabLabel: document.getElementById("session-tab-label"),
+    btnSettings: document.getElementById("btn-settings"),
+    btnCapabilities: document.getElementById("btn-capabilities"),
+    btnMessaging: document.getElementById("btn-messaging"),
+    btnSwap: document.getElementById("btn-swap"),
+    btnPanelRight: document.getElementById("btn-panel-right"),
+    btnAttach: document.getElementById("btn-attach"),
+    btnMic: document.getElementById("btn-mic"),
+    btnEnd: document.getElementById("btn-end"),
+    stBackend: document.getElementById("st-backend"),
+    stWorkspace: document.getElementById("st-workspace"),
+    modeWrap: document.getElementById("mode-wrap"),
+    stModeBtn: document.getElementById("st-mode-btn"),
+    stMode: document.getElementById("st-mode"),
+    modeMenu: document.getElementById("mode-menu"),
+    stVersion: document.getElementById("st-version"),
+    stUpdate: document.getElementById("st-update"),
+    footHome: document.getElementById("foot-home"),
+    footProfile: document.getElementById("foot-profile"),
+    profileInitial: document.getElementById("profile-initial"),
+    footNew: document.getElementById("foot-new"),
+    footImport: document.getElementById("foot-import"),
+    footMore: document.getElementById("foot-more"),
+    footPlug: document.getElementById("foot-plug"),
+    rightPanel: document.getElementById("right-panel"),
+    rpBody: document.getElementById("rp-body")
+  };
+
+  function showNotice(title, text) {
+    state.notice = { title: title || "Notice", text: text || "" };
+    renderNotice();
+  }
+
+  function clearNotice() {
+    state.notice = null;
+    renderNotice();
+  }
+
+  function showError(prefix, err) {
+    const message = errorText(err);
+    showNotice("Error", prefix ? prefix + ": " + message : message);
+  }
+
+  function backendLabel(status) {
+    if (!status) return "Backend unknown";
+    if (typeof status === "string") {
+      if (status === "Active" || status === "Idle") return "Backend ready";
+      if (status === "Initializing") return "Backend starting";
+      if (status === "Stopping") return "Backend stopping";
+      return status;
+    }
+    if (typeof status === "object" && status.Error) {
+      return "Backend error: " + String(status.Error);
+    }
+    return "Backend unknown";
+  }
+
+  function modeLabel(mode) {
+    const text = String(mode || "").trim();
+    if (!text) return "";
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  function activeSession() {
+    const list = state.sessions || [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].id === state.activeSessionId) return list[i];
+    }
+    return null;
+  }
+
+  function findSessionById(id) {
+    const list = state.sessions || [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function normalizeKind(kind) {
+    if (kind === "user") return "user";
+    if (kind === "reasoning") return "reasoning";
+    if (kind === "tool") return "tool";
+    return "assistant";
+  }
+
+  function normalizeMessages(list) {
+    const out = [];
+    if (!Array.isArray(list)) return out;
+    for (let i = 0; i < list.length; i += 1) {
+      const raw = list[i];
+      if (!raw || typeof raw !== "object") continue;
+      const item = {
+        kind: normalizeKind(raw.kind),
+        text: String(raw.text === undefined || raw.text === null ? "" : raw.text)
+      };
+      if (raw.title) item.title = String(raw.title);
+      if (typeof raw.ok === "boolean") item.ok = raw.ok;
+      out.push(item);
+    }
+    return out;
+  }
+
+  function normalizeApproval(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const approvalId = raw.approval === undefined || raw.approval === null ? "" : String(raw.approval);
+    if (!approvalId) return null;
+    const sessionId = raw.session === undefined || raw.session === null ? (raw.sessionId ? String(raw.sessionId) : "") : String(raw.session);
+    return {
+      approval: approvalId,
+      session: sessionId,
+      verb: raw.verb === undefined || raw.verb === null ? "" : String(raw.verb),
+      resource: raw.resource === undefined || raw.resource === null ? "" : String(raw.resource),
+      reason: raw.reason === undefined || raw.reason === null ? "" : String(raw.reason),
+      amendment: raw.amendment === undefined || raw.amendment === null ? "" : String(raw.amendment),
+      preview: raw.preview === undefined ? null : raw.preview
+    };
+  }
+
+  function normalizeQuestion(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const requestId = raw.requestId === undefined || raw.requestId === null
+      ? (raw.request_id === undefined || raw.request_id === null ? "" : String(raw.request_id))
+      : String(raw.requestId);
+    if (!requestId) return null;
+    const sessionId = raw.session === undefined || raw.session === null ? (raw.sessionId ? String(raw.sessionId) : "") : String(raw.session);
+    const choices = Array.isArray(raw.choices) ? raw.choices.map(function (choice) { return String(choice); }) : [];
+    return {
+      requestId: requestId,
+      session: sessionId,
+      question: raw.question === undefined || raw.question === null ? "" : String(raw.question),
+      choices: choices
+    };
+  }
+
+  function approvalPreviewText(preview) {
+    if (KIT.approvalPreviewText) return KIT.approvalPreviewText(preview);
+    if (preview === null || preview === undefined) return "";
+    try {
+      return typeof preview === "string" ? preview : JSON.stringify(preview, null, 2);
+    } catch (err) {
+      return String(preview);
+    }
+  }
+
+  function capText(text, max) {
+    if (KIT.capText) return KIT.capText(text, max);
+    const value = String(text === null || text === undefined ? "" : text);
+    if (!max || value.length <= max) return value;
+    return value.slice(0, max) + "…";
+  }
+
+  function forgetApproval(approvalId) {
+    const key = approvalId === undefined || approvalId === null ? "" : String(approvalId);
+    if (!key) return;
+    if (state.pendingApprovals[key]) {
+      delete state.pendingApprovals[key];
+      if (state.view === "chat") renderChat();
+    }
+  }
+
+  function forgetQuestion(requestId) {
+    const key = requestId === undefined || requestId === null ? "" : String(requestId);
+    if (!key) return;
+    if (state.pendingQuestions[key]) {
+      delete state.pendingQuestions[key];
+      if (state.view === "chat") renderChat();
+    }
+  }
+
+  function normalizeRows(result) {
+    const raw = Array.isArray(result)
+      ? result
+      : result && typeof result === "object" && Array.isArray(result.rows)
+        ? result.rows
+        : [];
+    return normalizeMessages(raw);
+  }
+
+  function normalizeGroup(group) {
+    if (group === "today" || group === "thisWeek" || group === "thisMonth" || group === "older") {
+      return group;
+    }
+    if (typeof group === "string" && group) return group;
+    return "today";
+  }
+
+  function normalizeSession(raw) {
+    if (!raw || typeof raw !== "object" || !raw.id) return null;
+    const hasMessages = Array.isArray(raw.messages);
+    return {
+      id: String(raw.id),
+      title: typeof raw.title === "string" && raw.title ? raw.title : "New session",
+      age: typeof raw.age === "string" ? raw.age : "",
+      group: normalizeGroup(raw.group),
+      status: typeof raw.status === "string" ? raw.status : "idle",
+      updatedMs: typeof raw.updatedMs === "number" ? raw.updatedMs : 0,
+      messageCount: typeof raw.messages === "number" ? raw.messages : 0,
+      model: typeof raw.model === "string" ? raw.model : null,
+      open: !!raw.open,
+      loaded: hasMessages,
+      messages: hasMessages ? normalizeMessages(raw.messages) : null
+    };
+  }
+
+  function isPinned(id) {
+    return state.pins.has(String(id));
+  }
+
+  function scrollToBottom() {
+    if (!el.chatScroll) return;
+    el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(function () {
+        el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+      });
+    }
+  }
+
+  function rowsForWireMessage(message) {
+    const out = [];
+    if (!message || typeof message !== "object") return out;
+    const role = message.role;
+    const blocks = Array.isArray(message.blocks) ? message.blocks : [];
+    if (role === "system") return out;
+    if (role === "tool") {
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        if (block && block.type === "tool_result") {
+          out.push({ kind: "tool", text: String(block.content || ""), ok: !!block.ok });
+        }
+      }
+      return out;
+    }
+    if (role === "user") {
+      const parts = [];
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        if (block && block.type === "text" && block.text) parts.push(String(block.text));
+      }
+      const text = parts.join("\n");
+      if (text.trim()) out.push({ kind: "user", text: text });
+      return out;
+    }
+    let pending = "";
+    const flush = function () {
+      if (pending.trim()) out.push({ kind: "assistant", text: pending });
+      pending = "";
+    };
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text") {
+        if (pending) pending += "\n";
+        pending += String(block.text || "");
+      } else if (block.type === "reasoning") {
+        flush();
+        const text = String(block.text || "");
+        if (text.trim()) out.push({ kind: "reasoning", text: text });
+      } else if (block.type === "tool_call") {
+        flush();
+        const call = block.call || {};
+        let args = "";
+        try {
+          args = JSON.stringify(call.arguments === undefined ? {} : call.arguments);
+        } catch (err) {
+          args = "";
+        }
+        out.push({
+          kind: "tool",
+          title: String(call.name || "tool"),
+          text: args.length > 200 ? args.slice(0, 200) + "…" : args
+        });
+      } else if (block.type === "tool_result") {
+        flush();
+        out.push({ kind: "tool", text: String(block.content || ""), ok: !!block.ok });
+      }
+    }
+    flush();
+    return out;
+  }
+
+  function messageNode(session, message, index) {
+    const kind = message.kind || "assistant";
+
+    if (kind === "user") {
+      return makeNode("div", "msg-user", message.text || "");
+    }
+
+    if (kind === "reasoning") {
+      const wrap = makeNode("div", "msg-reasoning");
+      const key = message.streamKey || String(session.id || "") + ":" + String(index);
+      const row = makeNode("button", "msg-reasoning-row");
+      row.type = "button";
+      row.appendChild(makeNode("span", null, "Thought"));
+      const chev = makeNode("span", "reasoning-chev");
+      chev.appendChild(icon("chevron-right", 11));
+      row.appendChild(chev);
+      const body = makeNode("div", "msg-reasoning-text", message.text || "");
+      const open = !!expandedReasoning[key];
+      row.classList.toggle("is-open", open);
+      body.hidden = !open;
+      row.addEventListener("click", function () {
+        const next = !expandedReasoning[key];
+        if (next) expandedReasoning[key] = true;
+        else delete expandedReasoning[key];
+        row.classList.toggle("is-open", next);
+        body.hidden = !next;
+      });
+      wrap.appendChild(row);
+      wrap.appendChild(body);
+      return wrap;
+    }
+
+    if (kind === "tool") {
+      const row = makeNode(
+        "div",
+        "msg-tool" + (message.ok === true ? " is-ok" : message.ok === false ? " is-fail" : "")
+      );
+      row.appendChild(icon("terminal", 12));
+      if (message.title) {
+        row.appendChild(makeNode("span", "msg-tool-name", message.title));
+      }
+      const text = String(message.text || "");
+      const preview = text.length > 240 ? text.slice(0, 240) + "…" : text;
+      const body = makeNode("span", "msg-tool-text", preview);
+      if (text.length > 240) body.title = text;
+      row.appendChild(body);
+      return row;
+    }
+
+    return makeNode("div", "msg-assistant", message.text || "");
+  }
+
+  function pendingForSession(sessionId) {
+    const approvals = [];
+    const questions = [];
+    Object.keys(state.pendingApprovals || {}).forEach(function (key) {
+      const item = state.pendingApprovals[key];
+      if (item && item.session === sessionId) approvals.push(item);
+    });
+    Object.keys(state.pendingQuestions || {}).forEach(function (key) {
+      const item = state.pendingQuestions[key];
+      if (item && item.session === sessionId) questions.push(item);
+    });
+    return { approvals: approvals, questions: questions };
+  }
+
+  function pendingButton(label, className, onClick) {
+    const btn = makeNode("button", "mini-btn " + (className || ""));
+    btn.type = "button";
+    btn.textContent = label;
+    btn.addEventListener("click", function (event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      onClick();
+    });
+    return btn;
+  }
+
+  function buildApprovalCard(approval) {
+    const card = makeNode("div", "approval-card");
+    const head = makeNode("div", "approval-head");
+    head.appendChild(makeNode("span", "approval-title", "Allow " + (approval.verb || "this action") + "?"));
+    card.appendChild(head);
+    if (approval.resource) {
+      const resource = makeNode("div", "approval-resource-full", approval.resource);
+      resource.title = approval.resource;
+      card.appendChild(resource);
+    }
+    if (approval.reason) card.appendChild(makeNode("div", "approval-reason", approval.reason));
+    if (approval.amendment) {
+      card.appendChild(makeNode("div", "approval-amendment", "Amendment: " + approval.amendment));
+    }
+    const previewText = approvalPreviewText(approval.preview);
+    if (previewText) {
+      const pre = makeNode("pre", "preview-block", capText(previewText, 6000));
+      if (previewText.length > 6000) pre.title = "Preview truncated";
+      card.appendChild(pre);
+    }
+    const actions = makeNode("div", "row-actions");
+    actions.appendChild(pendingButton("Allow once", "is-primary", function () { answerChatApproval(approval, true, false); }));
+    if (approval.amendment) {
+      actions.appendChild(pendingButton("Always allow", "", function () { answerChatApproval(approval, true, true); }));
+    }
+    actions.appendChild(pendingButton("Deny", "is-danger", function () { answerChatApproval(approval, false, false); }));
+    card.appendChild(actions);
+    return card;
+  }
+
+  function buildQuestionCard(question) {
+    const card = makeNode("div", "question-card");
+    const head = makeNode("div", "approval-head");
+    head.appendChild(makeNode("span", "approval-title", "Question"));
+    card.appendChild(head);
+    card.appendChild(makeNode("div", "question-text", question.question || ""));
+    if (question.choices && question.choices.length) {
+      const choices = makeNode("div", "question-choices");
+      question.choices.forEach(function (choice) {
+        choices.appendChild(pendingButton(choice, "", function () { answerChatQuestion(question, choice); }));
+      });
+      card.appendChild(choices);
+    }
+    const row = makeNode("div", "question-answer-row");
+    const input = makeNode("input", "ui-input");
+    input.type = "text";
+    input.placeholder = "Type an answer";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    const submit = function () {
+      const answer = String(input.value || "").trim();
+      if (!answer) {
+        input.focus();
+        return;
+      }
+      answerChatQuestion(question, answer);
+    };
+    input.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
+    });
+    row.appendChild(input);
+    row.appendChild(pendingButton("Send", "is-primary", submit));
+    row.appendChild(pendingButton("Dismiss", "", function () { dismissChatQuestion(question); }));
+    card.appendChild(row);
+    return card;
+  }
+
+  function answerChatApproval(approval, allow, persist) {
+    const saved = state.pendingApprovals[approval.approval];
+    delete state.pendingApprovals[approval.approval];
+    if (state.view === "chat") renderChat();
+    invokeCore("answer_approval", {
+      approval: approval.approval,
+      allow: !!allow,
+      persist: !!persist
+    }).then(
+      function () {
+        refreshSessions();
+        reloadActiveTranscript();
+        refreshInboxModule();
+      },
+      function (err) {
+        if (saved) state.pendingApprovals[saved.approval] = saved;
+        if (state.view === "chat") renderChat();
+        showError("Approval failed", err);
+      }
+    );
+  }
+
+  function answerChatQuestion(question, answer) {
+    const saved = state.pendingQuestions[question.requestId];
+    delete state.pendingQuestions[question.requestId];
+    if (state.view === "chat") renderChat();
+    invokeCore("answer_question", {
+      requestId: question.requestId,
+      answer: String(answer || "")
+    }).then(
+      function () {
+        refreshSessions();
+        reloadActiveTranscript();
+        refreshInboxModule();
+      },
+      function (err) {
+        if (saved) state.pendingQuestions[saved.requestId] = saved;
+        if (state.view === "chat") renderChat();
+        showError("Answer failed", err);
+      }
+    );
+  }
+
+  function dismissChatQuestion(question) {
+    const saved = state.pendingQuestions[question.requestId];
+    delete state.pendingQuestions[question.requestId];
+    if (state.view === "chat") renderChat();
+    invokeCore("dismiss_question", { requestId: question.requestId }).then(
+      function () {
+        refreshInboxModule();
+      },
+      function (err) {
+        if (saved) state.pendingQuestions[saved.requestId] = saved;
+        if (state.view === "chat") renderChat();
+        showError("Dismiss failed", err);
+      }
+    );
+  }
+
+  function refreshInboxModule() {
+    if (state.view !== "inbox") return;
+    const mod = getModule("inbox");
+    if (mod && typeof mod.refresh === "function") {
+      try { mod.refresh(VK); return; } catch (err) { /* fall through to rerender */ }
+    }
+    refreshView();
+  }
+
+  function renderChat() {
+    const session = activeSession();
+    const messages = session && Array.isArray(session.messages) ? session.messages : [];
+    el.chatScroll.textContent = "";
+
+    if (!session) {
+      el.chatScroll.appendChild(makeNode("div", "chat-empty", "Select or start a session."));
+      return;
+    }
+
+    const pending = pendingForSession(session.id);
+    const pendingCount = pending.approvals.length + pending.questions.length;
+
+    if (messages.length === 0 && !state.busy && !state.streaming && !pendingCount) {
+      el.chatScroll.appendChild(makeNode("div", "chat-empty", "Start a conversation"));
+      return;
+    }
+
+    for (let i = 0; i < messages.length; i += 1) {
+      el.chatScroll.appendChild(messageNode(session, messages[i], i));
+    }
+
+    if (state.streaming) {
+      const base = messages.length;
+      if (state.streaming.reasoning) {
+        el.chatScroll.appendChild(
+          messageNode(
+            session,
+            { kind: "reasoning", text: state.streaming.reasoning, streamKey: "stream:" + session.id },
+            base
+          )
+        );
+      }
+      if (state.streaming.assistant) {
+        el.chatScroll.appendChild(
+          messageNode(session, { kind: "assistant", text: state.streaming.assistant }, base + 1)
+        );
+      }
+    }
+
+    if (state.busy) {
+      const status = makeNode("div", "msg-status", state.toolStatus || "Working…");
+      el.chatScroll.appendChild(status);
+    }
+
+    if (pendingCount) {
+      const wrap = makeNode("div", "chat-pending");
+      pending.approvals.forEach(function (approval) {
+        wrap.appendChild(buildApprovalCard(approval));
+      });
+      pending.questions.forEach(function (question) {
+        wrap.appendChild(buildQuestionCard(question));
+      });
+      el.chatScroll.appendChild(wrap);
+    }
+  }
+
+  function filteredSessions() {
+    const query = String(state.search || "").trim().toLowerCase();
+    const list = state.sessions || [];
+    if (!query) return list;
+    return list.filter(function (session) {
+      return String(session.title || "").toLowerCase().indexOf(query) !== -1;
+    });
+  }
+
+  function findRow(sessionId) {
+    const groups = [el.pinnedList, el.sessionList];
+    for (let g = 0; g < groups.length; g += 1) {
+      const rows = groups[g].children;
+      for (let i = 0; i < rows.length; i += 1) {
+        if (rows[i].getAttribute("data-session-id") === sessionId) return rows[i];
+      }
+    }
+    return null;
+  }
+
+  function startRename(session, titleNode) {
+    if (!titleNode || !titleNode.parentNode) return;
+    const previous = session.title || "";
+    const input = makeNode("input", "session-rename");
+    input.type = "text";
+    input.value = previous;
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    titleNode.replaceWith(input);
+    input.focus();
+    input.select();
+    let finished = false;
+
+    const finish = function (commit) {
+      if (finished) return;
+      finished = true;
+      const next = input.value.trim();
+      if (!commit || !next || next === previous) {
+        renderAll();
+        return;
+      }
+      session.title = next;
+      renderAll();
+      invokeCore("rename_session", { sessionId: session.id, title: next }).then(
+        function (ok) {
+          if (ok === false) {
+            session.title = previous;
+            renderAll();
+          }
+          refreshSessions();
+        },
+        function (err) {
+          session.title = previous;
+          renderAll();
+          showError("Rename failed", err);
+        }
+      );
+    };
+
+    input.addEventListener("mousedown", function (event) { event.stopPropagation(); });
+    input.addEventListener("click", function (event) { event.stopPropagation(); });
+    input.addEventListener("dblclick", function (event) { event.stopPropagation(); });
+    input.addEventListener("keydown", function (event) {
+      event.stopPropagation();
+      if (event.key === "Enter") { event.preventDefault(); finish(true); }
+      else if (event.key === "Escape") { event.preventDefault(); finish(false); }
+    });
+    input.addEventListener("blur", function () { finish(true); });
+  }
+
+  function beginRename(sessionId) {
+    const session = activeSession();
+    if (!session || session.id !== sessionId) return;
+    const row = findRow(sessionId);
+    const titleNode = row ? row.querySelector(".session-title") : null;
+    if (titleNode) startRename(session, titleNode);
+  }
+
+  function sessionRow(session) {
+    const row = makeNode("div", "session-row");
+    row.setAttribute("data-session-id", session.id);
+    row.setAttribute("tabindex", "0");
+    row.setAttribute("role", "button");
+    if (session.id === state.activeSessionId && state.view === "chat") {
+      row.classList.add("is-selected");
+    }
+    row.appendChild(makeNode("span", "session-dot"));
+    const title = makeNode("span", "session-title", session.title || "New session");
+    row.appendChild(title);
+    row.appendChild(makeNode("span", "session-age", session.age || ""));
+
+    row.addEventListener("click", function (event) {
+      if (event.shiftKey) {
+        event.preventDefault();
+        togglePin(session.id);
+        return;
+      }
+      openSession(session.id);
+    });
+
+    row.addEventListener("keydown", function (event) {
+      if (event.target !== row) return;
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      if (event.shiftKey) togglePin(session.id);
+      else openSession(session.id);
+    });
+
+    title.addEventListener("dblclick", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (state.activeSessionId !== session.id || state.view !== "chat") {
+        openSession(session.id);
+      } else {
+        beginRename(session.id);
+      }
+    });
+
+    return row;
+  }
+
+  function groupCaption(label) {
+    const cap = makeNode("div", "group-caption");
+    cap.appendChild(makeNode("span", "caption-text", label));
+    cap.appendChild(makeNode("span", "caption-line"));
+    return cap;
+  }
+
+  function renderSessions() {
+    const visible = filteredSessions();
+    const pinned = visible.filter(function (session) { return isPinned(session.id); });
+    const rest = visible.filter(function (session) { return !isPinned(session.id); });
+
+    el.pinnedList.textContent = "";
+    for (let i = 0; i < pinned.length; i += 1) {
+      el.pinnedList.appendChild(sessionRow(pinned[i]));
+    }
+
+    const anyPinned = (state.sessions || []).some(function (session) { return isPinned(session.id); });
+    el.pinEmpty.hidden = anyPinned;
+
+    const groups = ["today", "thisWeek", "thisMonth", "older"];
+    const groupOrder = groups.slice();
+    for (let u = 0; u < rest.length; u += 1) {
+      if (groupOrder.indexOf(rest[u].group) === -1) groupOrder.push(rest[u].group);
+    }
+
+    el.sessionList.textContent = "";
+    for (let g = 0; g < groupOrder.length; g += 1) {
+      const group = groupOrder[g];
+      const rows = rest.filter(function (session) { return session.group === group; });
+      if (!rows.length) continue;
+      if (group === "thisWeek") el.sessionList.appendChild(groupCaption("EARLIER THIS WEEK"));
+      else if (group === "thisMonth") el.sessionList.appendChild(groupCaption("EARLIER THIS MONTH"));
+      else if (group === "older") el.sessionList.appendChild(groupCaption("EARLIER"));
+      else if (group !== "today") el.sessionList.appendChild(groupCaption(String(group).toUpperCase()));
+      for (let r = 0; r < rows.length; r += 1) {
+        el.sessionList.appendChild(sessionRow(rows[r]));
+      }
+    }
+  }
+
+  function formatUpdate(value) {
+    if (typeof value !== "string" || !value) return "";
+    if (value.charAt(0) === "(" && value.charAt(value.length - 1) === ")") return value;
+    return "(" + value + ")";
+  }
+
+  function renderStatus() {
+    el.stBackend.textContent = state.backend || "";
+    el.stWorkspace.textContent = state.workspace || "";
+    el.stMode.textContent = modeLabel(state.mode) || "";
+    if (el.stModeBtn) {
+      el.stModeBtn.title = "Permission mode" + (state.mode ? ": " + modeLabel(state.mode) : "");
+    }
+    el.stVersion.textContent = state.appVersion || "";
+    const update = formatUpdate(state.appUpdate);
+    el.stUpdate.textContent = update;
+    el.stUpdate.hidden = !update;
+    el.profileInitial.textContent = state.profileInitial || "V";
+  }
+
+  function renderModelMenu() {
+    el.modelMenu.textContent = "";
+    const models = (state.models || []).slice();
+    if (state.model && models.indexOf(state.model) === -1) models.unshift(state.model);
+    if (!models.length) {
+      const empty = makeNode("div", "popover-empty", "No models reported yet");
+      el.modelMenu.appendChild(empty);
+      return;
+    }
+    for (let i = 0; i < models.length; i += 1) {
+      const name = models[i];
+      const item = makeNode("button", "popover-item" + (name === state.model ? " is-selected" : ""));
+      item.type = "button";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", name === state.model ? "true" : "false");
+      item.title = name;
+      item.appendChild(makeNode("span", "popover-item-name", name));
+      if (name === state.model) {
+        const check = makeNode("span", "popover-item-check");
+        check.appendChild(icon("check", 12));
+        item.appendChild(check);
+      }
+      item.addEventListener("click", function (event) { event.stopPropagation(); chooseModel(name); });
+      el.modelMenu.appendChild(item);
+    }
+  }
+
+  function renderReasonMenu() {
+    el.reasonMenu.textContent = "";
+    const options = state.reasoningOptions || [];
+    for (let i = 0; i < options.length; i += 1) {
+      const name = options[i];
+      const item = makeNode("button", "popover-item" + (name === state.reasoning ? " is-selected" : ""));
+      item.type = "button";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", name === state.reasoning ? "true" : "false");
+      item.appendChild(makeNode("span", "popover-item-name", name));
+      if (name === state.reasoning) {
+        const check = makeNode("span", "popover-item-check");
+        check.appendChild(icon("check", 12));
+        item.appendChild(check);
+      }
+      item.addEventListener("click", function (event) { event.stopPropagation(); chooseReasoning(name); });
+      el.reasonMenu.appendChild(item);
+    }
+  }
+
+  function renderModeMenu() {
+    if (!el.modeMenu) return;
+    el.modeMenu.textContent = "";
+    const modes = state.allowedModes || [];
+    if (!modes.length) {
+      el.modeMenu.appendChild(makeNode("div", "popover-empty", "No permission modes reported"));
+      return;
+    }
+    for (let i = 0; i < modes.length; i += 1) {
+      const mode = String(modes[i]);
+      const item = makeNode("button", "popover-item" + (mode === state.mode ? " is-selected" : ""));
+      item.type = "button";
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", mode === state.mode ? "true" : "false");
+      item.appendChild(makeNode("span", "popover-item-name", modeLabel(mode)));
+      if (mode === state.mode) {
+        const check = makeNode("span", "popover-item-check");
+        check.appendChild(icon("check", 12));
+        item.appendChild(check);
+      }
+      item.addEventListener("click", function (event) { event.stopPropagation(); chooseMode(mode); });
+      el.modeMenu.appendChild(item);
+    }
+  }
+
+  function renderModel() {
+    el.modelLabel.textContent = state.model || "No model";
+    el.modelBtn.title = state.model || "No model configured";
+    el.reasonLabel.textContent = state.reasoning || "Off";
+    renderModelMenu();
+    renderReasonMenu();
+    renderModeMenu();
+  }
+
+  function renderTab() {
+    const session = activeSession();
+    const title = session ? session.title || "New session" : "New session";
+    el.sessionTabLabel.textContent = title.toUpperCase();
+    el.sessionTab.title = title;
+  }
+
+  function renderTabs() {
+    const tabs = el.tabs.querySelectorAll(".sb-tab");
+    Array.prototype.forEach.call(tabs, function (tab) {
+      tab.classList.toggle("is-active", tab.getAttribute("data-tab") === state.tab);
+    });
+    el.sbSessions.hidden = state.tab !== "sessions";
+    el.sbBots.hidden = state.tab !== "bots";
+    if (state.tab === "bots" && state.bots === null && !state.botsLoading) {
+      loadBots();
+    }
+  }
+
+  function renderSidebar() {
+    el.sidebar.classList.toggle("is-collapsed", !state.sidebarOpen);
+    el.app.classList.toggle("sidebar-collapsed", !state.sidebarOpen);
+  }
+
+  function normalizeView(name) {
+    const v = String(name || "landing").trim().toLowerCase();
+    if (v === "scheduled") return "cron";
+    if (v === "import") return "session-import";
+    if (v === "chat/new" || v === "new") return "chat";
+    return v;
+  }
+
+  function isChatView(name) {
+    const v = normalizeView(name);
+    return v === "landing" || v === "chat";
+  }
+
+  function getModule(name) {
+    const key = normalizeView(name);
+    return window.VK_MODULES[key] || null;
+  }
+
+  function renderNavCurrent() {
+    const current = normalizeView(state.view);
+    const rows = el.nav.querySelectorAll(".nav-row");
+    Array.prototype.forEach.call(rows, function (row) {
+      const view = normalizeView(row.getAttribute("data-view"));
+      row.classList.toggle("is-current", !!view && !isChatView(current) && current === view);
+    });
+  }
+
+  function renderNotice() {
+    const notice = state.notice;
+    if (!notice) {
+      el.notice.classList.add("hidden");
+      el.noticeTitle.textContent = "";
+      el.noticeText.textContent = "";
+      return;
+    }
+    el.noticeTitle.textContent = notice.title || "Notice";
+    el.noticeText.textContent = notice.text ? " " + notice.text : "";
+    el.noticeTitle.title = notice.text || "";
+    el.notice.classList.remove("hidden");
+  }
+
+  function renderRightPanel() {
+    el.rightPanel.hidden = !state.rightPanelOpen;
+    const session = activeSession();
+    const rows = [];
+    if (session) {
+      rows.push(["Session", session.title || "New session"]);
+      rows.push(["Status", session.status || "idle"]);
+      rows.push(["Loaded messages", String(session.messageCount || 0)]);
+      rows.push(["Model", session.model || state.model || ""]);
+    }
+    rows.push(["Selected model", state.model || ""]);
+    rows.push(["Reasoning", state.reasoning || ""]);
+    rows.push(["Permission mode", modeLabel(state.mode) || ""]);
+    rows.push(["Workspace", state.workspace || ""]);
+    rows.push(["Backend", state.backend || ""]);
+    rows.push(["Version", state.appVersion || ""]);
+    el.rpBody.textContent = "";
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = makeNode("div", "rp-row");
+      row.appendChild(makeNode("span", "rp-key", rows[i][0]));
+      row.appendChild(makeNode("span", "rp-val", rows[i][1]));
+      el.rpBody.appendChild(row);
+    }
+  }
+
+  function viewHeadDefault(iconName, title, sub) {
+    if (KIT.viewHead) return KIT.viewHead(iconName, title, sub);
+    const frag = document.createDocumentFragment();
+    const head = makeNode("div", "view-head");
+    const ic = icon(iconName, 18);
+    ic.classList.add("view-icon");
+    head.appendChild(ic);
+    head.appendChild(makeNode("h1", "view-title", title));
+    frag.appendChild(head);
+    if (sub) frag.appendChild(makeNode("p", "view-sub", sub));
+    return frag;
+  }
+
+  function renderView(name) {
+    const key = normalizeView(name);
+    const mod = getModule(key);
+    el.viewPanel.textContent = "";
+    const iconName = (mod && mod.icon) || "shapes";
+    const title = (mod && mod.title) || key;
+    const sub = (mod && mod.sub) || "";
+    const headWrap = makeNode("div", "view-head-wrap");
+    const headMain = makeNode("div", "view-head-main");
+    headMain.appendChild(viewHeadDefault(iconName, title, sub));
+    headWrap.appendChild(headMain);
+    const actions = makeNode("div", "view-actions");
+    if (mod && typeof mod.actions === "function") {
+      try {
+        const built = mod.actions(VK);
+        if (Array.isArray(built)) built.forEach(function (n) { if (n) actions.appendChild(n); });
+        else if (built) actions.appendChild(built);
+      } catch (err) {
+        console.error("view actions failed", key, err);
+      }
+    }
+    if (actions.childNodes.length) headWrap.appendChild(actions);
+    el.viewPanel.appendChild(headWrap);
+
+    if (!mod || typeof mod.build !== "function") {
+      el.viewPanel.appendChild(KIT.emptyState ? KIT.emptyState("shapes", "View not available", "No module is registered for " + key + ".") : makeNode("div", "empty-state", "View not available: " + key));
+      return;
+    }
+    try {
+      const body = mod.build(VK);
+      if (body instanceof Node) el.viewPanel.appendChild(body);
+      else if (Array.isArray(body)) body.forEach(function (n) { if (n) el.viewPanel.appendChild(n); });
+      else if (body !== null && body !== undefined) el.viewPanel.appendChild(makeNode("div", "view-error", String(body)));
+    } catch (err) {
+      console.error("view build failed", key, err);
+      el.viewPanel.appendChild(makeNode("p", "view-error", "This view failed to render: " + errorText(err)));
+    }
+  }
+
+  function renderStage() {
+    if (state.view === "chat" && !activeSession()) state.view = "landing";
+    state.view = normalizeView(state.view);
+    const isLanding = state.view === "landing";
+    const isChat = state.view === "chat";
+    const isView = !isLanding && !isChat;
+    el.landingView.hidden = !isLanding;
+    el.chatView.hidden = !isChat;
+    el.viewPanel.hidden = !isView;
+    el.composerShell.hidden = isView;
+    if (isChat) {
+      renderChat();
+    } else if (isView) {
+      if (state.viewDirty || state.renderedView !== state.view) {
+        renderView(state.view);
+        state.renderedView = state.view;
+        state.viewDirty = false;
+      }
+    }
+  }
+
+  function refreshView() {
+    state.viewDirty = true;
+    if (!isChatView(state.view)) {
+      renderStage();
+    }
+  }
+
+  function renderBots() {
+    el.sbBots.textContent = "";
+    if (state.botsLoading) {
+      el.sbBots.appendChild(makeNode("div", "sb-empty", "Loading bots…"));
+      return;
+    }
+    const list = state.bots || [];
+    if (!list.length) {
+      el.sbBots.appendChild(makeNode("div", "sb-empty", "No bots."));
+      return;
+    }
+    const wrap = makeNode("div", "sb-bots-list");
+    for (let i = 0; i < list.length; i += 1) {
+      const bot = list[i];
+      const row = makeNode("div", "session-row");
+      row.setAttribute("tabindex", "0");
+      row.setAttribute("role", "button");
+      row.appendChild(makeNode("span", "session-dot"));
+      row.appendChild(makeNode("span", "session-title", bot.name || bot.id));
+      row.appendChild(makeNode("span", "session-age", bot.state || ""));
+      row.title = (bot.role || "") + (bot.task ? " — " + bot.task : "");
+      row.addEventListener("click", function () {
+        if (bot.session) openSession(bot.session);
+        else showNotice("Bot", (bot.name || bot.id) + " has no chat session yet.");
+      });
+      wrap.appendChild(row);
+    }
+    el.sbBots.appendChild(wrap);
+  }
+
+  function renderAll() {
+    renderTab();
+    renderStatus();
+    renderModel();
+    renderTabs();
+    renderSidebar();
+    renderNavCurrent();
+    renderNotice();
+    renderSessions();
+    renderBots();
+    renderStage();
+    renderRightPanel();
+  }
+
+  function loadBots() {
+    state.botsLoading = true;
+    renderBots();
+    invokeCore("list_bots").then(
+      function (list) {
+        state.bots = Array.isArray(list) ? list : [];
+        state.botsLoading = false;
+        renderBots();
+      },
+      function (err) {
+        state.bots = [];
+        state.botsLoading = false;
+        renderBots();
+        showError("Bots unavailable", err);
+      }
+    );
+  }
+
+  function leaveView(name) {
+    const mod = getModule(name);
+    if (mod && typeof mod.leave === "function") {
+      try { mod.leave(VK); } catch (err) { console.error("view leave failed", name, err); }
+    }
+  }
+
+  function enterView(name) {
+    const mod = getModule(name);
+    if (mod && typeof mod.enter === "function") {
+      try { mod.enter(VK); } catch (err) { console.error("view enter failed", name, err); }
+    }
+  }
+
+  function openSession(id) {
+    if (!hasBackend()) {
+      showError("Cannot open session", "desktop backend bridge is unavailable");
+      return;
+    }
+    if (state.loadingId === id) return;
+    state.loadingId = id;
+    invokeCore("open_session", { sessionId: id }).then(
+      function (reply) {
+        state.loadingId = null;
+        let session = findSessionById(reply.sessionId) || findSessionById(id);
+        if (!session) {
+          session = normalizeSession({
+            id: reply.sessionId || id,
+            title: reply.title || "Session",
+            group: "today",
+            age: "now",
+            status: "idle"
+          });
+          state.sessions.unshift(session);
+        }
+        session.id = reply.sessionId || session.id;
+        if (reply.title) session.title = reply.title;
+        if (reply.model) {
+          session.model = reply.model;
+          state.model = reply.model;
+        }
+        session.messages = normalizeRows(reply.rows);
+        session.loaded = true;
+        session.messageCount = session.messages.length;
+        const prev = state.view;
+        if (!isChatView(prev)) leaveView(prev);
+        state.activeSessionId = session.id;
+        state.view = "chat";
+        state.tab = "sessions";
+        state.streaming = null;
+        state.busy = false;
+        state.toolStatus = "";
+        renderAll();
+        scrollToBottom();
+        loadPendingItems();
+      },
+      function (err) {
+        state.loadingId = null;
+        showError("Could not open session", err);
+      }
+    );
+  }
+
+  function togglePin(id) {
+    const key = String(id);
+    if (state.pins.has(key)) state.pins.delete(key);
+    else state.pins.add(key);
+    savePins(state.pins);
+    renderSessions();
+    renderRightPanel();
+  }
+
+  function setView(view) {
+    const next = normalizeView(view || "landing");
+    const prev = normalizeView(state.view);
+    if (!isChatView(prev) && prev !== next) leaveView(prev);
+    state.view = next;
+    state.viewDirty = true;
+    if (!isChatView(next)) {
+      // entering a non-chat view
+    } else {
+      state.renderedView = "";
+    }
+    renderAll();
+    if (!isChatView(next)) enterView(next);
+    if (state.view === "chat") scrollToBottom();
+  }
+
+  function setTab(tab) {
+    state.tab = tab === "bots" ? "bots" : "sessions";
+    renderTabs();
+    if (state.tab === "bots" && state.bots === null && !state.botsLoading) loadBots();
+  }
+
+  function toggleSidebar() {
+    state.sidebarOpen = !state.sidebarOpen;
+    renderSidebar();
+  }
+
+  function toggleRightPanel() {
+    state.rightPanelOpen = !state.rightPanelOpen;
+    renderRightPanel();
+  }
+
+  function refreshActiveView() {
+    refreshView();
+  }
+
+  function requestModelList() {
+    invokeCore("refresh_models").then(function () {}, function (err) { showError("Model list unavailable", err); });
+  }
+
+  function closeModeMenu() {
+    if (!el.modeMenu || !el.modeMenu.hidden) {
+      if (el.modeMenu) el.modeMenu.hidden = true;
+      if (el.stModeBtn) el.stModeBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function openPopover(which) {
+    if (which === "model") {
+      el.reasonMenu.hidden = true;
+      el.reasonBtn.setAttribute("aria-expanded", "false");
+      closeModeMenu();
+      renderModelMenu();
+      el.modelMenu.hidden = false;
+      el.modelBtn.setAttribute("aria-expanded", "true");
+      if (state.model) requestModelList();
+    } else {
+      el.modelMenu.hidden = true;
+      el.modelBtn.setAttribute("aria-expanded", "false");
+      closeModeMenu();
+      renderReasonMenu();
+      el.reasonMenu.hidden = false;
+      el.reasonBtn.setAttribute("aria-expanded", "true");
+    }
+  }
+
+  function closePopovers() {
+    if (!el.modelMenu.hidden) {
+      el.modelMenu.hidden = true;
+      el.modelBtn.setAttribute("aria-expanded", "false");
+    }
+    if (!el.reasonMenu.hidden) {
+      el.reasonMenu.hidden = true;
+      el.reasonBtn.setAttribute("aria-expanded", "false");
+    }
+    closeModeMenu();
+  }
+
+  function togglePopover(which) {
+    if (which === "model") {
+      if (el.modelMenu.hidden) openPopover("model");
+      else closePopovers();
+    } else {
+      if (el.reasonMenu.hidden) openPopover("reason");
+      else closePopovers();
+    }
+  }
+
+  function toggleModeMenu() {
+    if (!el.modeMenu) return;
+    if (!el.modeMenu.hidden) {
+      closeModeMenu();
+      return;
+    }
+    el.modelMenu.hidden = true;
+    el.modelBtn.setAttribute("aria-expanded", "false");
+    el.reasonMenu.hidden = true;
+    el.reasonBtn.setAttribute("aria-expanded", "false");
+    renderModeMenu();
+    el.modeMenu.hidden = false;
+    el.stModeBtn.setAttribute("aria-expanded", "true");
+  }
+
+  function chooseMode(mode) {
+    closePopovers();
+    if (!state.activeSessionId) {
+      showNotice("Permission mode", "Open a session to change permission mode");
+      if (KIT.toast) KIT.toast("Open a session to change permission mode", { kind: "warn" });
+      return;
+    }
+    invokeCore("set_mode", {
+      sessionId: state.activeSessionId || "",
+      mode: mode
+    }).then(
+      function (result) {
+        state.mode = typeof result === "string" && result ? result : mode;
+        renderAll();
+      },
+      function (err) {
+        showError("Mode change failed", err);
+        if (KIT.toast) KIT.toast("Mode change failed: " + errorText(err), { kind: "error" });
+      }
+    );
+  }
+
+  function chooseModel(model) {
+    closePopovers();
+    invokeCore("set_model", {
+      sessionId: state.activeSessionId || "",
+      model: model
+    }).then(
+      function (result) {
+        state.model = typeof result === "string" && result ? result : model;
+        const session = activeSession();
+        if (session) session.model = state.model;
+        renderAll();
+      },
+      function (err) {
+        showError("Model change failed", err);
+      }
+    );
+  }
+
+  function chooseReasoning(reasoning) {
+    closePopovers();
+    invokeCore("set_reasoning", { reasoning: reasoning }).then(
+      function (result) {
+        state.reasoning = typeof result === "string" && result ? result : reasoning;
+        renderAll();
+      },
+      function (err) {
+        showError("Reasoning change failed", err);
+      }
+    );
+  }
+
+  function newSession() {
+    const prev = normalizeView(state.view);
+    if (!isChatView(prev)) leaveView(prev);
+    state.tab = "sessions";
+    state.activeSessionId = null;
+    state.view = "landing";
+    state.renderedView = "";
+    state.streaming = null;
+    state.busy = false;
+    state.toolStatus = "";
+    renderAll();
+    el.msgInput.focus();
+  }
+
+  function ensureUserRow(session, text) {
+    if (!Array.isArray(session.messages)) session.messages = [];
+    const last = session.messages[session.messages.length - 1];
+    if (last && last.kind === "user" && last.text === text) return;
+    session.messages.push({ kind: "user", text: text });
+  }
+
+  function adoptPendingSession(id) {
+    if (!state.pendingNew) return;
+    let session = findSessionById(id);
+    if (!session) {
+      session = normalizeSession({
+        id: id,
+        title: "New session",
+        age: "now",
+        group: "today",
+        status: "running",
+        updatedMs: Date.now(),
+        messages: []
+      });
+      state.sessions.unshift(session);
+    }
+    session.loaded = true;
+    if (!Array.isArray(session.messages)) session.messages = [];
+    ensureUserRow(session, state.pendingText);
+    session.messageCount = session.messages.length;
+    state.activeSessionId = id;
+    state.pendingNew = false;
+    state.pendingText = "";
+  }
+
+  function sendMessage() {
+    const text = String(el.msgInput.value || "").trim();
+    if (!text) return;
+    closePopovers();
+    const session = activeSession();
+    const sessionId = session ? session.id : "";
+    if (session && session.loaded) {
+      ensureUserRow(session, text);
+      session.messageCount = session.messages.length;
+    } else if (!session) {
+      state.pendingNew = true;
+      state.pendingText = text;
+    }
+    state.busy = true;
+    state.sending = true;
+    state.streaming = { assistant: "", reasoning: "" };
+    state.toolStatus = "Working…";
+    el.msgInput.value = "";
+    renderAll();
+    scrollToBottom();
+    invokeCore("send_message", {
+      sessionId: sessionId,
+      text: text,
+      model: state.model || null
+    }).then(
+      function (ack) {
+        state.sending = false;
+        if (ack && ack.sessionId) {
+          if (state.pendingNew) adoptPendingSession(ack.sessionId);
+          else if (!state.activeSessionId) state.activeSessionId = ack.sessionId;
+        }
+        refreshSessions();
+      },
+      function (err) {
+        state.sending = false;
+        state.busy = false;
+        state.streaming = null;
+        state.toolStatus = "";
+        if (state.pendingNew) {
+          state.pendingNew = false;
+          state.pendingText = "";
+        }
+        showError("Send failed", err);
+        renderAll();
+      }
+    );
+  }
+
+  function cancelTurn() {
+    const session = activeSession();
+    if (!session) return;
+    invokeCore("cancel_turn", { sessionId: session.id }).then(
+      function () {
+        state.busy = false;
+        state.streaming = null;
+        state.toolStatus = "";
+        renderAll();
+      },
+      function (err) {
+        showError("Cancel failed", err);
+      }
+    );
+  }
+
+  function refreshSessions() {
+    if (!hasBackend()) return Promise.resolve();
+    return invokeCore("refresh_sessions").then(
+      function (list) {
+        const old = {};
+        for (let i = 0; i < state.sessions.length; i += 1) {
+          old[state.sessions[i].id] = state.sessions[i];
+        }
+        const merged = [];
+        (Array.isArray(list) ? list : []).forEach(function (raw) {
+          const session = normalizeSession(raw);
+          if (!session) return;
+          const previous = old[session.id];
+          if (previous && previous.loaded) {
+            session.loaded = true;
+            session.messages = previous.messages;
+          }
+          merged.push(session);
+        });
+        state.sessions = merged;
+        if (state.activeSessionId && !findSessionById(state.activeSessionId)) {
+          state.activeSessionId = null;
+          if (state.view === "chat") state.view = "landing";
+        }
+        renderTab();
+        renderSessions();
+        renderRightPanel();
+      },
+      function () {}
+    );
+  }
+
+  function loadPendingItems() {
+    if (!hasBackend()) return;
+    invokeCore("list_approvals").then(
+      function (list) {
+        const map = {};
+        (Array.isArray(list) ? list : []).forEach(function (raw) {
+          const item = normalizeApproval(raw);
+          if (item) map[item.approval] = item;
+        });
+        state.pendingApprovals = map;
+        if (state.view === "chat") renderChat();
+        if (state.view === "inbox") refreshInboxModule();
+      },
+      function () {}
+    );
+    invokeCore("list_questions").then(
+      function (list) {
+        const map = {};
+        (Array.isArray(list) ? list : []).forEach(function (raw) {
+          const item = normalizeQuestion(raw);
+          if (item) map[item.requestId] = item;
+        });
+        state.pendingQuestions = map;
+        if (state.view === "chat") renderChat();
+        if (state.view === "inbox") refreshInboxModule();
+      },
+      function () {}
+    );
+  }
+
+  function reloadActiveTranscript() {
+    const session = activeSession();
+    if (!session) return;
+    invokeCore("open_session", { sessionId: session.id }).then(
+      function (reply) {
+        if (!reply) return;
+        session.messages = normalizeRows(reply.rows);
+        session.loaded = true;
+        session.messageCount = session.messages.length;
+        if (reply.title) session.title = reply.title;
+        if (reply.model) session.model = reply.model;
+        renderAll();
+        scrollToBottom();
+      },
+      function () {}
+    );
+  }
+
+  function handleVikramEvent(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const kind = String(payload.type || payload.kind || "");
+    const id = payload.session ? String(payload.session) : "";
+
+    if (kind === "approval_requested") {
+      const approval = normalizeApproval(payload);
+      if (approval) {
+        state.pendingApprovals[approval.approval] = approval;
+        if (state.view === "chat" && approval.session && state.activeSessionId === approval.session) {
+          renderChat();
+          scrollToBottom();
+        }
+      }
+      refreshInboxModule();
+      return;
+    }
+
+    if (kind === "approval_resolved") {
+      const approvalId = payload.approval === undefined || payload.approval === null ? "" : String(payload.approval);
+      if (approvalId && state.pendingApprovals[approvalId]) {
+        delete state.pendingApprovals[approvalId];
+      }
+      if (state.view === "chat") renderChat();
+      refreshInboxModule();
+      return;
+    }
+
+    if (kind === "user_question") {
+      const question = normalizeQuestion(payload);
+      if (question) {
+        state.pendingQuestions[question.requestId] = question;
+        if (state.view === "chat" && question.session && state.activeSessionId === question.session) {
+          renderChat();
+          scrollToBottom();
+        }
+      }
+      refreshInboxModule();
+      return;
+    }
+
+    if (kind === "user_answer_resolved") {
+      const requestId = payload.request_id !== undefined && payload.request_id !== null
+        ? String(payload.request_id)
+        : (payload.requestId !== undefined && payload.requestId !== null ? String(payload.requestId) : "");
+      if (requestId && state.pendingQuestions[requestId]) {
+        delete state.pendingQuestions[requestId];
+      }
+      if (state.view === "chat") renderChat();
+      refreshInboxModule();
+      return;
+    }
+
+    if (kind === "stream_started") {
+      if (state.pendingNew) adoptPendingSession(id);
+      if (id && state.activeSessionId === id) {
+        state.busy = true;
+        state.streaming = { assistant: "", reasoning: "" };
+        state.toolStatus = "Working…";
+        renderAll();
+        scrollToBottom();
+      }
+      return;
+    }
+
+    if (kind === "stream_thinking_delta") {
+      if (id && state.activeSessionId === id && state.streaming) {
+        state.streaming.reasoning += String(payload.text || "");
+        state.busy = true;
+        renderChat();
+        scrollToBottom();
+      }
+      return;
+    }
+
+    if (kind === "stream_delta") {
+      if (id && state.activeSessionId === id && state.streaming) {
+        state.streaming.assistant += String(payload.text || "");
+        state.busy = true;
+        renderChat();
+        scrollToBottom();
+      }
+      return;
+    }
+
+    if (kind === "stream_reset") {
+      if (id && state.activeSessionId === id && state.streaming) {
+        state.streaming.assistant = "";
+        state.streaming.reasoning = "";
+        renderChat();
+      }
+      return;
+    }
+
+    if (kind === "message_committed") {
+      if (state.pendingNew) adoptPendingSession(id);
+      const session = findSessionById(id);
+      if (session && session.loaded && payload.message) {
+        const rows = rowsForWireMessage(payload.message);
+        for (let i = 0; i < rows.length; i += 1) session.messages.push(rows[i]);
+        session.messageCount = session.messages.length;
+      }
+      if (id && state.activeSessionId === id) {
+        if (state.streaming) {
+          state.streaming.assistant = "";
+          state.streaming.reasoning = "";
+        }
+        renderAll();
+        scrollToBottom();
+      }
+      return;
+    }
+
+    if (kind === "tool_started") {
+      if (id && state.activeSessionId === id) {
+        state.toolStatus = "Running " + String(payload.name || "tool") + "…";
+        state.busy = true;
+        renderAll();
+      }
+      return;
+    }
+
+    if (kind === "tool_finished") {
+      if (id && state.activeSessionId === id) {
+        state.toolStatus = payload.ok ? "Working…" : "Tool failed";
+        renderAll();
+      }
+      return;
+    }
+
+    if (kind === "turn_finished") {
+      if (id && state.activeSessionId === id) {
+        state.busy = false;
+        state.streaming = null;
+        state.toolStatus = "";
+        renderAll();
+      }
+      refreshSessions();
+      if (id && state.activeSessionId === id) reloadActiveTranscript();
+      return;
+    }
+
+    if (kind === "session_created" || kind === "session_updated" || kind === "session_closed") {
+      refreshSessions();
+      return;
+    }
+
+    if (kind === "status") {
+      if (payload.status) state.backend = backendLabel(payload.status);
+      renderStatus();
+      return;
+    }
+
+    if (kind === "metrics") {
+      renderStatus();
+      return;
+    }
+
+    if (kind === "models_listed") {
+      const models = Array.isArray(payload.models) ? payload.models.map(String) : [];
+      state.models = models;
+      if (payload.selectedModel) state.model = String(payload.selectedModel);
+      if (state.model && state.models.indexOf(state.model) === -1) {
+        state.models.unshift(state.model);
+      }
+      renderModel();
+      return;
+    }
+
+    if (kind === "error") {
+      showError("Runtime", payload.message || payload.detail || payload.text || "unknown error");
+      if (id && state.activeSessionId === id) {
+        state.busy = false;
+        state.streaming = null;
+        state.toolStatus = "";
+        renderAll();
+      }
+      return;
+    }
+
+    if (kind === "notice") {
+      const level = payload.level ? String(payload.level) : "";
+      const title = payload.title || (level ? level.charAt(0).toUpperCase() + level.slice(1) : "Notice");
+      showNotice(title, payload.text || "");
+      return;
+    }
+
+    if (kind === "stream_closed") {
+      return;
+    }
+  }
+
+  function listenEvents() {
+    if (!tauriEvent || typeof tauriEvent.listen !== "function") return;
+    tauriEvent.listen("vikram-event", function (event) {
+      handleVikramEvent(event && event.payload ? event.payload : null);
+    }).then(
+      function () {},
+      function (err) {
+        showError("Event bridge unavailable", err);
+      }
+    );
+  }
+
+  function mergeBootstrap(data) {
+    if (!data || typeof data !== "object") return;
+    state.appVersion = data.appVersion || state.appVersion;
+    state.appUpdate = data.appUpdate || "";
+    state.backend = data.backend || state.backend;
+    state.workspace = data.workspace || state.workspace;
+    state.profileInitial = data.profileInitial || state.profileInitial;
+    state.model = data.model || state.model;
+    state.reasoning = data.reasoning || state.reasoning;
+    state.models = Array.isArray(data.models) ? data.models.slice() : state.models;
+    state.reasoningOptions = Array.isArray(data.reasoningOptions)
+      ? data.reasoningOptions.slice()
+      : state.reasoningOptions;
+    state.mode = data.mode || state.mode;
+    state.allowedModes = Array.isArray(data.allowedModes) ? data.allowedModes.slice() : state.allowedModes;
+    const sessions = [];
+    (Array.isArray(data.sessions) ? data.sessions : []).forEach(function (raw) {
+      const session = normalizeSession(raw);
+      if (session) sessions.push(session);
+    });
+    state.sessions = sessions;
+  }
+
+  function boot() {
+    renderAll();
+    if (!hasBackend()) {
+      showNotice("Desktop bridge unavailable", "Open this UI inside the Vikram Tauri app.");
+      return;
+    }
+    invokeCore("bootstrap").then(
+      function (data) {
+        mergeBootstrap(data);
+        renderAll();
+        refreshSessions();
+        loadPendingItems();
+      },
+      function (err) {
+        showError("Bootstrap failed", err);
+        renderAll();
+      }
+    );
+  }
+
+  function openSettings(tab) {
+    if (tab) state.settingsTab = String(tab);
+    setView("settings");
+    const mod = getModule("settings");
+    if (mod && typeof mod.selectTab === "function") {
+      try { mod.selectTab(state.settingsTab); } catch (err) { /* ignore */ }
+    }
+    refreshView();
+  }
+
+  function prefillComposer(text) {
+    el.msgInput.value = String(text || "");
+    el.msgInput.focus();
+  }
+
+  function openComposerActions() {
+    const session = activeSession();
+    const body = makeNode("div", "menu-list");
+    const add = function (label, iconName, fn, danger) {
+      const btn = makeNode("button", "menu-item" + (danger ? " is-danger" : ""));
+      btn.type = "button";
+      btn.appendChild(icon(iconName, 14));
+      btn.appendChild(makeNode("span", null, label));
+      btn.addEventListener("click", function () { KIT.closeModal(); fn(); });
+      body.appendChild(btn);
+    };
+
+    add("New session", "plus", function () { newSession(); });
+    add("Open settings", "settings", function () { openSettings("about"); });
+    add("Command palette", "search", function () { if (window.VKPalette && window.VKPalette.open) window.VKPalette.open(); else showNotice("Command palette", "Palette is not available yet."); });
+
+    if (session) {
+      add("Compact session", "layers", function () {
+        invokeCore("compact_session", { sessionId: session.id }).then(function () {
+          showNotice("Session compacted", "Context was compacted.");
+          reloadActiveTranscript();
+        }, function (err) { showError("Compact failed", err); });
+      });
+      add("Archive session", "archive", function () {
+        invokeCore("archive_session", { sessionId: session.id }).then(function () {
+          showNotice("Session archived", session.title || session.id);
+          state.activeSessionId = null;
+          state.view = "landing";
+          refreshSessions();
+          renderAll();
+        }, function (err) { showError("Archive failed", err); });
+      });
+      add("Export session (markdown)", "file-text", function () {
+        invokeCore("export_session", { sessionId: session.id, format: "markdown" }).then(function (text) {
+          if (KIT.openModal) {
+            KIT.openModal({
+              title: "Session export",
+              sub: "Markdown export (copy it from here).",
+              wide: true,
+              render: function (node) { node.appendChild(KIT.codeBlock(String(text || ""))); },
+              actions: [{ label: "Copy", primary: true, onClick: function (close) { KIT.copyText(String(text || "")); close(); } }, { label: "Close", onClick: function (close) { close(); } }]
+            });
+          }
+        }, function (err) { showError("Export failed", err); });
+      });
+      add("Copy session ID", "copy", function () { KIT.copyText(session.id); });
+      add("Set verify command", "badge-check", function () {
+        const current = "";
+        KIT.openModal({
+          title: "Verify command",
+          sub: "Runs as the session verification command. Leave empty to clear.",
+          render: function (node, close) {
+            const f = KIT.field({ label: "Command", placeholder: "cargo test -p ...", value: current });
+            node.appendChild(f.wrap);
+            const bar = makeNode("div", "modal-inline-actions");
+            bar.appendChild(KIT.button("Save", { primary: true, onClick: function () {
+              invokeCore("set_verify_command", { sessionId: session.id, command: f.value.trim() || null }).then(function () {
+                close(); showNotice("Verify command saved", f.value.trim() || "Cleared");
+              }, function (err) { showError("Save failed", err); });
+            }}));
+            bar.appendChild(KIT.button("Clear", { onClick: function () {
+              invokeCore("set_verify_command", { sessionId: session.id, command: null }).then(function () { close(); showNotice("Verify command cleared", ""); }, function (err) { showError("Clear failed", err); });
+            }}));
+            node.appendChild(bar);
+          }
+        });
+      });
+      add("Send feedback note", "message-square", function () {
+        KIT.openModal({
+          title: "Session feedback",
+          sub: "Saved as runtime feedback for this session.",
+          render: function (node, close) {
+            const f = KIT.field({ label: "Feedback", kind: "textarea", rows: 5, placeholder: "What should Vikram learn or remember?" });
+            node.appendChild(f.wrap);
+            node.appendChild(KIT.button("Save feedback", { primary: true, onClick: function () {
+              const text = f.value.trim();
+              if (!text) return;
+              invokeCore("record_feedback", { sessionId: session.id, text: text }).then(function () { close(); showNotice("Feedback saved", ""); }, function (err) { showError("Feedback failed", err); });
+            }}));
+          }
+        });
+      });
+    }
+
+    if (KIT.openModal) {
+      KIT.openModal({ title: "Actions", sub: session ? (session.title || "Current session") : "Desktop actions", render: function (node) { node.appendChild(body); } });
+    }
+  }
+
+  function wireEvents() {
+    el.btnSidebar.addEventListener("click", toggleSidebar);
+    el.btnNewTab.addEventListener("click", newSession);
+    el.footNew.addEventListener("click", newSession);
+    el.footHome.addEventListener("click", function () { setView("landing"); });
+    el.btnSettings.addEventListener("click", function () { openSettings("about"); });
+    el.btnCapabilities.addEventListener("click", function () { setView("capabilities"); });
+    el.btnMessaging.addEventListener("click", function () { setView("messaging"); });
+    el.btnPanelRight.addEventListener("click", toggleRightPanel);
+    el.btnSwap.addEventListener("click", function () {
+      setTab(state.tab === "sessions" ? "bots" : "sessions");
+    });
+    el.footProfile.addEventListener("click", function () { openSettings("about"); });
+    el.footImport.addEventListener("click", function () { setView("session-import"); });
+    el.footPlug.addEventListener("click", function () { setView("connections"); });
+    el.footMore.addEventListener("click", openComposerActions);
+    el.btnEnd.addEventListener("click", openComposerActions);
+    el.btnAttach.addEventListener("click", function () { showNotice("Attachments", "File attachments are not wired in the Tauri desktop yet. Use a file path in your message."); });
+    el.btnMic.addEventListener("click", function () { showNotice("Voice input", "Voice capture is not wired in the Tauri desktop yet."); });
+
+    el.searchInput.addEventListener("input", function (event) {
+      state.search = event.target.value || "";
+      renderSessions();
+    });
+
+    el.sessionTab.addEventListener("dblclick", function () {
+      const session = activeSession();
+      if (session && state.view === "chat") beginRename(session.id);
+    });
+
+    el.tabs.addEventListener("click", function (event) {
+      const btn = event.target.closest(".sb-tab");
+      if (!btn) return;
+      setTab(btn.getAttribute("data-tab"));
+    });
+
+    el.nav.addEventListener("click", function (event) {
+      const row = event.target.closest(".nav-row");
+      if (!row) return;
+      const action = row.getAttribute("data-action");
+      if (action === "new-session") {
+        newSession();
+        return;
+      }
+      if (action === "view") {
+        const view = row.getAttribute("data-view");
+        if (view) setView(view);
+      }
+    });
+
+    el.modelBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      togglePopover("model");
+    });
+    el.reasonBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      togglePopover("reason");
+    });
+    if (el.stModeBtn) {
+      el.stModeBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        toggleModeMenu();
+      });
+    }
+    document.addEventListener("click", function (event) {
+      const inMode = el.modeWrap && el.modeWrap.contains(event.target);
+      if (!el.modelWrap.contains(event.target) && !el.reasonWrap.contains(event.target) && !inMode) {
+        closePopovers();
+      }
+    });
+
+    el.btnSend.addEventListener("click", function () {
+      if (state.busy) cancelTurn();
+      else sendMessage();
+    });
+
+    el.msgInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        if (!state.busy) sendMessage();
+      }
+    });
+
+    window.addEventListener("keydown", function (event) {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && String(event.key).toLowerCase() === "n") {
+        event.preventDefault();
+        newSession();
+      }
+      if (event.key === "Escape") {
+        closePopovers();
+      }
+    });
+  }
+
+  // Expose VK API for route modules / palette.
+  VK.state = state;
+  VK.el = el;
+  VK.invoke = invokeCore;
+  VK.hasBackend = hasBackend;
+  VK.errorText = errorText;
+  VK.showNotice = showNotice;
+  VK.showError = showError;
+  VK.clearNotice = clearNotice;
+  VK.renderAll = renderAll;
+  VK.renderStage = renderStage;
+  VK.renderView = renderView;
+  VK.refreshView = refreshView;
+  VK.setView = setView;
+  VK.refreshViewNow = refreshView;
+  VK.openSession = openSession;
+  VK.newSession = newSession;
+  VK.refreshSessions = refreshSessions;
+  VK.loadBots = loadBots;
+  VK.refreshBots = loadBots;
+  VK.togglePin = togglePin;
+  VK.setTab = setTab;
+  VK.toggleSidebar = toggleSidebar;
+  VK.toggleRightPanel = toggleRightPanel;
+  VK.icon = icon;
+  VK.hydrateIcons = hydrateIcons;
+  VK.makeNode = makeNode;
+  VK.kit = KIT;
+  VK.prefillComposer = prefillComposer;
+  VK.openSettings = openSettings;
+  VK.normalizeView = normalizeView;
+  VK.getModule = getModule;
+  VK.reloadActiveTranscript = reloadActiveTranscript;
+  VK.forgetApproval = forgetApproval;
+  VK.forgetQuestion = forgetQuestion;
+  VK.refreshPending = loadPendingItems;
+  VK.approvalPreviewText = approvalPreviewText;
+
+  function init() {
+    hydrateIcons(document);
+    wireEvents();
+    listenEvents();
+    boot();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

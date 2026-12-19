@@ -17,7 +17,7 @@
 //! * a hub that exits removes its own file, so a crash is the only way a stale one survives — and
 //!   a stale file fails the same ping a live one passes.
 
-use crate::server::{Server, ServerConfig, Shutdown};
+use crate::server::{Server, ServerConfig, Shutdown, TriggerSink};
 use crate::token::new_secret;
 use crate::wire::{ApprovalRow, WireEvent};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -126,6 +127,17 @@ impl Hub {
         tokio: tokio::runtime::Handle,
         surface: &str,
     ) -> Result<Hosted, String> {
+        Self::start_with_triggers(handle, tokio, surface, None)
+    }
+
+    /// Like [`Self::start`], with an optional trigger sink so this hub can serve
+    /// `GET /triggers` and `POST /triggers/<name>` (for example the daemon's webhook hooks).
+    pub fn start_with_triggers(
+        handle: RuntimeHandle,
+        tokio: tokio::runtime::Handle,
+        surface: &str,
+        triggers: Option<Arc<dyn TriggerSink>>,
+    ) -> Result<Hosted, String> {
         if let Some(live) = HubFile::read()
             && Client::from_file(live.clone()).ping()
         {
@@ -146,6 +158,10 @@ impl Hub {
             env_token: Some(token.clone()),
         })?
         .with_audit(audit)?;
+        let server = match triggers {
+            Some(sink) => server.with_triggers(sink),
+            None => server,
+        };
         let addr = server.local_addr();
         let file = HubFile {
             version: VERSION,
@@ -1274,6 +1290,35 @@ impl Client {
     pub fn reload_config(&self) -> Result<(), String> {
         self.request("POST", "/link/config/reload", None)?;
         Ok(())
+    }
+
+    /// Hook names the hub's trigger backend subscribes to (`GET /triggers`). A hub with no
+    /// trigger backend answers 503, which surfaces as an error here rather than an empty list.
+    pub fn list_triggers(&self) -> Result<Vec<String>, String> {
+        let value = self.request("GET", "/triggers", None)?;
+        value
+            .get("hooks")
+            .and_then(Value::as_array)
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .ok_or_else(|| "the hub's trigger list has no `hooks` field".to_string())
+    }
+
+    /// Fire hook `name` (`POST /triggers/<name>`). The optional detail is stored verbatim as
+    /// the event payload; an empty value or `None` posts an empty body.
+    pub fn fire_trigger(&self, name: &str, detail: Option<&Value>) -> Result<Value, String> {
+        if !vikram_contracts::hook::hook_name_ok(name) {
+            return Err(format!(
+                "`{name}` is not a hook name: letters, digits and `-._~`, at most {} characters",
+                vikram_contracts::hook::HOOK_NAME_MAX
+            ));
+        }
+        self.request("POST", &format!("/triggers/{name}"), detail)
     }
 
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
