@@ -598,6 +598,8 @@ pub struct SkillSummary {
     pub description: String,
     pub globs: Vec<String>,
     pub path: PathBuf,
+    /// Activation policy from frontmatter: `auto`, `suggested` (default), or `manual`.
+    pub activation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -629,6 +631,7 @@ impl SkillLoader {
         let mut name: Option<String> = None;
         let mut description = String::new();
         let mut globs: Vec<String> = Vec::new();
+        let mut activation = "suggested".to_owned();
         let mut in_globs_list = false;
         let mut closed = false;
 
@@ -660,6 +663,13 @@ impl SkillLoader {
                 match key {
                     "name" => name = Some(strip_quotes(val)),
                     "description" => description = strip_quotes(val),
+                    "activation" => {
+                        activation = match strip_quotes(val).to_ascii_lowercase().as_str() {
+                            "auto" => "auto".to_owned(),
+                            "manual" => "manual".to_owned(),
+                            _ => "suggested".to_owned(),
+                        };
+                    }
                     "globs" | "trigger_globs" => {
                         if val.is_empty() {
                             in_globs_list = true;
@@ -699,6 +709,7 @@ impl SkillLoader {
             description,
             globs,
             path: path.to_path_buf(),
+            activation,
         })
     }
 

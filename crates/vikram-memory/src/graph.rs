@@ -652,7 +652,13 @@ fn query_at_sync(
              FROM kg_facts
              WHERE valid_from_ms <= ?1
                AND (valid_to_ms IS NULL OR valid_to_ms > ?1)
-             ORDER BY confidence DESC, valid_from_ms DESC, rowid DESC
+             ORDER BY confidence * CASE
+                        WHEN valid_from_ms >= ?1 - 86400000 THEN 1.0
+                        WHEN valid_from_ms >= ?1 - 604800000 THEN 0.85
+                        WHEN valid_from_ms >= ?1 - 2592000000 THEN 0.6
+                        ELSE 0.35
+                      END DESC,
+                      confidence DESC, valid_from_ms DESC, rowid DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![as_of, limit_i64], row_to_fact)?;
@@ -673,7 +679,14 @@ fn query_at_sync(
              WHERE kg_facts_fts MATCH ?1
                AND f.valid_from_ms <= ?2
                AND (f.valid_to_ms IS NULL OR f.valid_to_ms > ?2)
-             ORDER BY bm25(kg_facts_fts) ASC, f.confidence DESC, f.valid_from_ms DESC
+             ORDER BY bm25(kg_facts_fts) ASC,
+                      f.confidence * CASE
+                        WHEN f.valid_from_ms >= ?2 - 86400000 THEN 1.0
+                        WHEN f.valid_from_ms >= ?2 - 604800000 THEN 0.85
+                        WHEN f.valid_from_ms >= ?2 - 2592000000 THEN 0.6
+                        ELSE 0.35
+                      END DESC,
+                      f.confidence DESC, f.valid_from_ms DESC
              LIMIT ?3",
         )?;
 
@@ -705,7 +718,13 @@ fn query_at_sync(
                    OR predicate LIKE ?1 ESCAPE '\\'
                    OR object LIKE ?1 ESCAPE '\\'
                )
-             ORDER BY confidence DESC, valid_from_ms DESC, rowid DESC
+             ORDER BY confidence * CASE
+                        WHEN valid_from_ms >= ?2 - 86400000 THEN 1.0
+                        WHEN valid_from_ms >= ?2 - 604800000 THEN 0.85
+                        WHEN valid_from_ms >= ?2 - 2592000000 THEN 0.6
+                        ELSE 0.35
+                      END DESC,
+                      confidence DESC, valid_from_ms DESC, rowid DESC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![like_pattern, as_of, limit_i64], row_to_fact)?;
@@ -1018,6 +1037,26 @@ mod tests {
         let current = store.query_at("editor", 600, 10).await.unwrap();
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].object, "vim");
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_at_prefers_recent_facts_over_stale_high_confidence() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+        let as_of = 60 * 24 * 60 * 60 * 1_000u64;
+        store
+            .assert_fact("user", "old_pref", "stale", 0.95, 0, 0, "test")
+            .await
+            .unwrap();
+        store
+            .assert_fact("user", "new_pref", "fresh", 0.6, as_of, as_of, "test")
+            .await
+            .unwrap();
+
+        let ranked = store.query_at("", as_of + 1, 10).await.unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].object, "fresh");
+        assert_eq!(ranked[1].object, "stale");
         store.shutdown().await.unwrap();
     }
 }

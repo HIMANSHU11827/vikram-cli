@@ -27,7 +27,7 @@ use vikram_presence::{GumStore, PetStateMachine, ReflexRouter, TalkerEngine};
 use vikram_providers::vikram_home_dir;
 use vikram_sandbox::SandboxProfile;
 use vikram_tools::{
-    ProcessManager, SkillSummary, WasmPluginHost, register_core_tools_with_handles,
+    ProcessManager, SkillLoader, SkillSummary, WasmPluginHost, register_core_tools_with_handles,
 };
 
 use crate::cron::{
@@ -990,12 +990,33 @@ impl LoopHook for SessionResumeHook {
         }
 
         let lower_prompt = last_user_message.to_ascii_lowercase();
-        let matched = matching_skill_names(&skills, &keywords, &lower_prompt);
+        let matchable: Vec<SkillSummary> = skills
+            .iter()
+            .filter(|skill| skill.activation != "manual")
+            .cloned()
+            .collect();
+        let matched = matching_skill_names(&matchable, &keywords, &lower_prompt);
         if !matched.is_empty() {
             parts.push(format!(
                 "Matching skills (load with skills.read): {}",
                 matched.join(", ")
             ));
+            let auto_skill = matched.iter().find_map(|name| {
+                skills
+                    .iter()
+                    .find(|skill| &skill.name == name && skill.activation == "auto")
+            });
+            if let Some(auto_skill) = auto_skill
+                && let Ok(document) = SkillLoader::load_body(auto_skill)
+            {
+                let mut body = document.body.trim().to_owned();
+                if body.chars().count() > 600 {
+                    body = body.chars().take(600).collect();
+                }
+                if !body.is_empty() {
+                    parts.push(format!("Auto-loaded skill `{}`:\n{body}", auto_skill.name));
+                }
+            }
         }
 
         if parts.is_empty() {
@@ -1017,6 +1038,7 @@ mod tests {
             description: description.to_owned(),
             globs: Vec::new(),
             path: PathBuf::from("/tmp/SKILL.md"),
+            activation: "suggested".to_owned(),
         }
     }
 
@@ -1073,6 +1095,49 @@ mod tests {
             .await
             .expect("hook sections");
         assert!(no_match.is_none());
+        memory.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn resume_hook_auto_loads_auto_skills_and_skips_manual_skills() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let auto_dir = ws.join(".vikram/skills/auto-skill");
+        std::fs::create_dir_all(&auto_dir).unwrap();
+        std::fs::write(
+            auto_dir.join("SKILL.md"),
+            "---\nname: auto-skill\ndescription: \"Repair cargo builds\"\nactivation: auto\n---\n\nAUTO BODY",
+        )
+        .unwrap();
+        let manual_dir = ws.join(".vikram/skills/manual-skill");
+        std::fs::create_dir_all(&manual_dir).unwrap();
+        std::fs::write(
+            manual_dir.join("SKILL.md"),
+            "---\nname: manual-skill\ndescription: \"Repair cargo builds\"\nactivation: manual\n---\n\nMANUAL BODY",
+        )
+        .unwrap();
+        let memory = MemoryFabric::open(dir.path()).await.expect("memory");
+        let hook = SessionResumeHook {
+            memory: memory.graph.clone(),
+            skills: Vec::new(),
+            workspace_root: Some(ws),
+            vikram_home: None,
+            memory_fabric: Some(memory.clone()),
+        };
+        let sections = hook
+            .session_resume_sections("ses-resume", "Fix the cargo build for the rust project", 1)
+            .await
+            .expect("hook sections")
+            .expect("sections");
+        let joined = sections.join("\n");
+        assert!(joined.contains("auto-skill"), "{joined}");
+        assert!(
+            joined.contains("Auto-loaded skill `auto-skill`"),
+            "{joined}"
+        );
+        assert!(joined.contains("AUTO BODY"), "{joined}");
+        assert!(!joined.contains("manual-skill"), "{joined}");
+        assert!(!joined.contains("MANUAL BODY"), "{joined}");
         memory.shutdown().await.expect("shutdown");
     }
 

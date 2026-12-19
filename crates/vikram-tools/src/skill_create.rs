@@ -100,7 +100,12 @@ fn require_non_empty_text<'a>(input: &'a Value, field: &str) -> Result<&'a str, 
     Ok(val)
 }
 
-fn format_skill_markdown(name: &str, description: &str, instructions: &str) -> String {
+fn format_skill_markdown(
+    name: &str,
+    description: &str,
+    instructions: &str,
+    activation: &str,
+) -> String {
     let clean_desc = description
         .lines()
         .map(str::trim)
@@ -109,7 +114,9 @@ fn format_skill_markdown(name: &str, description: &str, instructions: &str) -> S
         .join(" ");
     let quoted_desc = serde_json::to_string(&clean_desc).unwrap_or_else(|_| "\"\"".to_owned());
     let body = instructions.trim_matches('\r');
-    let mut doc = format!("---\nname: {name}\ndescription: {quoted_desc}\n---\n\n{body}");
+    let mut doc = format!(
+        "---\nname: {name}\ndescription: {quoted_desc}\nactivation: {activation}\n---\n\n{body}"
+    );
     if !doc.ends_with('\n') {
         doc.push('\n');
     }
@@ -173,6 +180,24 @@ impl SkillCreateTool {
         let description = require_non_empty_text(&input, "description")?;
         let instructions = require_non_empty_text(&input, "instructions")?;
         let scope = SkillScope::from_input(&input)?;
+        let activation = match input.get("activation") {
+            None | Some(Value::Null) => "suggested",
+            Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => "auto",
+                "suggested" => "suggested",
+                "manual" => "manual",
+                other => {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "invalid `activation` `{other}` (expected `auto`, `suggested`, or `manual`)"
+                    )));
+                }
+            },
+            Some(_) => {
+                return Err(ToolError::InvalidArguments(
+                    "`activation` must be a string (`auto`, `suggested`, or `manual`)".to_owned(),
+                ));
+            }
+        };
 
         let target_path = match scope {
             SkillScope::Workspace => {
@@ -208,7 +233,7 @@ impl SkillCreateTool {
             crate::checkpoint::record_file_snapshot(&ctx, &target_path, "skill_create").await;
         }
 
-        let content = format_skill_markdown(&name, description, instructions);
+        let content = format_skill_markdown(&name, description, instructions, activation);
         let bytes = content.len();
         atomic_write_bytes(&target_path, content.as_bytes()).await?;
 
@@ -216,6 +241,7 @@ impl SkillCreateTool {
             "created": true,
             "name": name,
             "scope": scope.as_str(),
+            "activation": activation,
             "path": target_path.display().to_string(),
             "bytes": bytes,
         });
@@ -261,6 +287,12 @@ impl Tool for SkillCreateTool {
                     "enum": ["workspace", "user"],
                     "default": "workspace",
                     "description": "Target scope (`workspace` or `user`; `user` requires approval)"
+                },
+                "activation": {
+                    "type": "string",
+                    "enum": ["auto", "suggested", "manual"],
+                    "default": "suggested",
+                    "description": "Activation policy: auto loads the skill body automatically on matching prompts, suggested only names it, manual never auto-matches"
                 }
             },
             "required": ["name", "description", "instructions"]

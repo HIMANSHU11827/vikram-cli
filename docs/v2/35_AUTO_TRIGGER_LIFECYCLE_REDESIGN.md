@@ -505,6 +505,9 @@ to merge to `master`.
 * **Wave C partial** (2026-12-18): lifecycle CRUD pieces landed — `ticket.delete`,
   `skill.delete` (+ live skill rediscovery for `skills.list`/`skills.read`/resume),
   `memory.forget` (bi-temporal KG tombstone), `cron.update` (edit schedule/prompt/enabled/
-  bot_name in place, preserving run history).
+  bot_name in place, preserving run history), plus KG recall ranking with confidence decay
+  (age buckets) and skill activation policy (`auto`/`suggested`/`manual`), live skill
+  rediscovery, manual-skill auto-match exclusion, and auto-loading of matched `auto` skill
+  bodies in the resume block.
 * Remaining: plan artifact + plan-mode approve bridge; full Wave C (MCP/plugin/cron daemon
   catch-up, memory scopes/decay, background/session/custom-command polish); Waves D–E.

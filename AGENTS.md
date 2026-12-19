@@ -217,6 +217,14 @@ These rules persist. The user must never have to repeat them.
   --lib` (104), `cargo test -p vikram-memory --lib` (10), `cargo test -p vikram-os --lib`
   (96), cli_e2e `doctor_registers_81_core_tools...` passes, clippy `-D warnings`
   loop/tools/memory/os all-targets clean. Docs 35 updated.
+- Memory decay + skill activation (2026-12-18): KG query ordering multiplies confidence
+  by age buckets (`<1d 1.0`, `<7d 0.85`, `<30d 0.6`, older `0.35`) for empty/FTS/LIKE
+  paths; `SkillSummary.activation` (`auto`/`suggested`/`manual`, parsed from SKILL.md
+  frontmatter; `skill.create` optional `activation`), shown by `skills.list`; resume hook
+  skips `manual` skills and auto-loads one matched `auto` skill body (600-char cap).
+  Tests: `cargo test -p vikram-tools --lib` (104), `cargo test -p vikram-memory --lib`
+  (11), `cargo test -p vikram-os --lib` (97), clippy `-D warnings` all-targets clean.
+  Docs 35 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

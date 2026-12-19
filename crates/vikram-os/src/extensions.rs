@@ -337,6 +337,7 @@ impl Tool for SkillsListTool {
                 "name": s.name,
                 "description": s.description,
                 "globs": s.globs,
+                "activation": s.activation,
                 "path": s.path.display().to_string(),
             }));
         }
@@ -587,6 +588,7 @@ mod tests {
             description: String::new(),
             globs: Vec::new(),
             path: dir.path().join("missing").join("SKILL.md"),
+            activation: "suggested".to_owned(),
         };
         let read = SkillsReadTool {
             skills: vec![broken],
