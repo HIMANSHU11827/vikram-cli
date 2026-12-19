@@ -271,6 +271,19 @@ fn parse_verifying_key_hex(hex: &str) -> Option<VerifyingKey> {
 pub struct SkillsListTool {
     pub skills: Vec<SkillSummary>,
     pub memory: Option<MemoryFabric>,
+    pub workspace_root: Option<PathBuf>,
+    pub vikram_home: Option<PathBuf>,
+}
+
+fn resolve_skills(
+    cached: &[SkillSummary],
+    workspace_root: Option<&Path>,
+    vikram_home: Option<&Path>,
+) -> Vec<SkillSummary> {
+    match workspace_root {
+        Some(root) => discover_skills(root, vikram_home),
+        None => cached.to_vec(),
+    }
 }
 
 #[async_trait]
@@ -299,8 +312,13 @@ impl Tool for SkillsListTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let mut items: Vec<Value> = Vec::with_capacity(self.skills.len());
-        for s in &self.skills {
+        let skills = resolve_skills(
+            &self.skills,
+            self.workspace_root.as_deref(),
+            self.vikram_home.as_deref(),
+        );
+        let mut items: Vec<Value> = Vec::with_capacity(skills.len());
+        for s in &skills {
             if let Some(memory) = &self.memory {
                 match memory.is_skill_quarantined(&s.name).await {
                     Ok(true) => continue,
@@ -336,6 +354,8 @@ impl Tool for SkillsListTool {
 pub struct SkillsReadTool {
     pub skills: Vec<SkillSummary>,
     pub memory: Option<MemoryFabric>,
+    pub workspace_root: Option<PathBuf>,
+    pub vikram_home: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -378,8 +398,12 @@ impl Tool for SkillsReadTool {
             .ok_or_else(|| {
                 ToolError::InvalidArguments("missing non-empty string field `name`".to_owned())
             })?;
-        let summary = self
-            .skills
+        let skills = resolve_skills(
+            &self.skills,
+            self.workspace_root.as_deref(),
+            self.vikram_home.as_deref(),
+        );
+        let summary = skills
             .iter()
             .find(|s| s.name == name)
             .ok_or_else(|| ToolError::NotFound(format!("unknown skill `{name}`")))?;
@@ -483,6 +507,8 @@ mod tests {
         let list = SkillsListTool {
             skills: skills.clone(),
             memory: Some(memory.clone()),
+            workspace_root: None,
+            vikram_home: None,
         };
         let out = list
             .execute(serde_json::json!({}), skills_test_ctx().await)
@@ -494,6 +520,8 @@ mod tests {
         let read = SkillsReadTool {
             skills: skills.clone(),
             memory: Some(memory.clone()),
+            workspace_root: None,
+            vikram_home: None,
         };
         let err = read
             .execute(
@@ -563,6 +591,8 @@ mod tests {
         let read = SkillsReadTool {
             skills: vec![broken],
             memory: Some(memory.clone()),
+            workspace_root: None,
+            vikram_home: None,
         };
         let err = read
             .execute(
@@ -697,5 +727,59 @@ mod tests {
             "warnings: {:?}",
             report.warnings
         );
+    }
+
+    #[tokio::test]
+    async fn skills_tools_rediscover_new_and_deleted_skills_without_restart() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let list = SkillsListTool {
+            skills: Vec::new(),
+            memory: None,
+            workspace_root: Some(ws.clone()),
+            vikram_home: None,
+        };
+        let read = SkillsReadTool {
+            skills: Vec::new(),
+            memory: None,
+            workspace_root: Some(ws.clone()),
+            vikram_home: None,
+        };
+        let empty = list
+            .execute(serde_json::json!({}), skills_test_ctx().await)
+            .await
+            .unwrap();
+        assert!(!empty.text.contains("live-skill"));
+
+        write_skill(&ws, "live-skill", "Created live", "LIVE BODY");
+        let listed = list
+            .execute(serde_json::json!({}), skills_test_ctx().await)
+            .await
+            .unwrap();
+        assert!(listed.text.contains("live-skill"), "{}", listed.text);
+        let body = read
+            .execute(
+                serde_json::json!({ "name": "live-skill" }),
+                skills_test_ctx().await,
+            )
+            .await
+            .unwrap();
+        assert!(body.text.contains("LIVE BODY"));
+
+        std::fs::remove_dir_all(ws.join("skills").join("live-skill")).unwrap();
+        let after = list
+            .execute(serde_json::json!({}), skills_test_ctx().await)
+            .await
+            .unwrap();
+        assert!(!after.text.contains("live-skill"));
+        let missing = read
+            .execute(
+                serde_json::json!({ "name": "live-skill" }),
+                skills_test_ctx().await,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, ToolError::NotFound(_)));
     }
 }

@@ -32,14 +32,14 @@ use vikram_tools::{
 
 use crate::cron::{
     CronCreateTool, CronDeleteTool, CronListTool, CronRegistry, CronRunNowTool, CronToggleTool,
-    spawn_scheduler,
+    CronUpdateTool, spawn_scheduler,
 };
 use crate::extensions::{
     SkillsListTool, SkillsReadTool, discover_skills, filter_quarantined_skills,
     format_skills_prefix, load_verified_plugins,
 };
 use crate::mcp_client::{McpClientManager, McpServerStatus};
-use crate::memory_tools::{MemoryAssertTool, MemorySearchTool};
+use crate::memory_tools::{MemoryAssertTool, MemoryForgetTool, MemorySearchTool};
 use crate::runtime::{KernelBase, Result, stable_prefix_for};
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
 
@@ -300,6 +300,7 @@ impl VikramOsApp {
             )));
             registry.register_core(Arc::new(MemorySearchTool::new(memory.graph.clone())));
             registry.register_core(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
+            registry.register_core(Arc::new(MemoryForgetTool::new(memory.graph.clone())));
             registry.register_core(Arc::new(BotListTool));
         }
         if let Some(provider) = &provider {
@@ -325,6 +326,10 @@ impl VikramOsApp {
                 registry: cron.clone(),
                 notify: Arc::clone(&cron_notify),
             }));
+            registry.register_core(Arc::new(CronUpdateTool {
+                registry: cron.clone(),
+                notify: Arc::clone(&cron_notify),
+            }));
             registry.register_core(Arc::new(CronListTool {
                 registry: cron.clone(),
             }));
@@ -344,10 +349,14 @@ impl VikramOsApp {
             registry.register_core(Arc::new(SkillsListTool {
                 skills: skills.clone(),
                 memory: Some(memory.clone()),
+                workspace_root: Some(workspace_root.clone()),
+                vikram_home: home_dir.clone(),
             }));
             registry.register_core(Arc::new(SkillsReadTool {
                 skills: skills.clone(),
                 memory: Some(memory.clone()),
+                workspace_root: Some(workspace_root.clone()),
+                vikram_home: home_dir.clone(),
             }));
         }
 
@@ -387,6 +396,9 @@ impl VikramOsApp {
             hooks.push(Arc::new(SessionResumeHook {
                 memory: memory.graph.clone(),
                 skills: skills.clone(),
+                workspace_root: Some(workspace_root.clone()),
+                vikram_home: home_dir.clone(),
+                memory_fabric: Some(memory.clone()),
             }) as Arc<dyn LoopHook>);
 
             let config = CoordinatorConfig {
@@ -620,6 +632,9 @@ impl VikramOsApp {
         hooks.push(Arc::new(SessionResumeHook {
             memory: self.memory.graph.clone(),
             skills: self.skills.clone(),
+            workspace_root: Some(self.workspace_root.clone()),
+            vikram_home: vikram_home_dir(),
+            memory_fabric: Some(self.memory.clone()),
         }) as Arc<dyn LoopHook>);
 
         let config = CoordinatorConfig {
@@ -917,6 +932,9 @@ fn matching_skill_names(
 struct SessionResumeHook {
     memory: vikram_memory::BiTemporalStore,
     skills: Vec<SkillSummary>,
+    workspace_root: Option<PathBuf>,
+    vikram_home: Option<PathBuf>,
+    memory_fabric: Option<MemoryFabric>,
 }
 
 #[async_trait]
@@ -931,7 +949,17 @@ impl LoopHook for SessionResumeHook {
             return Ok(None);
         }
         let keywords = resume_keywords(last_user_message);
-        if keywords.is_empty() && self.skills.is_empty() {
+        let skills = match &self.workspace_root {
+            Some(workspace_root) => {
+                let discovered = discover_skills(workspace_root, self.vikram_home.as_deref());
+                match &self.memory_fabric {
+                    Some(memory) => filter_quarantined_skills(discovered, memory).await,
+                    None => discovered,
+                }
+            }
+            None => self.skills.clone(),
+        };
+        if keywords.is_empty() && skills.is_empty() {
             return Ok(None);
         }
 
@@ -962,11 +990,11 @@ impl LoopHook for SessionResumeHook {
         }
 
         let lower_prompt = last_user_message.to_ascii_lowercase();
-        let skills = matching_skill_names(&self.skills, &keywords, &lower_prompt);
-        if !skills.is_empty() {
+        let matched = matching_skill_names(&skills, &keywords, &lower_prompt);
+        if !matched.is_empty() {
             parts.push(format!(
                 "Matching skills (load with skills.read): {}",
-                skills.join(", ")
+                matched.join(", ")
             ));
         }
 
@@ -1024,6 +1052,9 @@ mod tests {
         let hook = SessionResumeHook {
             memory: memory.graph.clone(),
             skills: vec![skill("rust-build", "Repair cargo builds")],
+            workspace_root: None,
+            vikram_home: None,
+            memory_fabric: None,
         };
 
         let sections = hook

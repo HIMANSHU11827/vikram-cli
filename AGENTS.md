@@ -206,6 +206,17 @@ These rules persist. The user must never have to repeat them.
   the access boundary instead of silently getting Bypass access. Checks: `cargo test -p
   vikram-loop` (107 lib + 36 integration), `cargo test -p vikram-os --lib` (92), clippy
   `-D warnings` loop/os/hive all-targets clean. Docs 04 updated.
+- Lifecycle CRUD completion (2026-12-18): `ticket.delete` (core, hard delete with
+  find-first), `skill.delete` (core, workspace/user scope, symlink/lease guards),
+  `memory.forget` (provider-gated, `BiTemporalStore::forget_fact` tombstones active KG
+  edges preserving history), `cron.update` (provider-gated, edits schedule/prompt/enabled/
+  bot_name, recomputes next_run, preserves run history), plus live skill rediscovery in
+  `skills.list`/`skills.read` and `SessionResumeHook` (new/edited/deleted SKILL.md files
+  appear without restart; quarantine filtering still applied). Core tool counts: 76
+  vikram-tools (was 74) and 81 kernel-only `vikram-os`. Tests: `cargo test -p vikram-tools
+  --lib` (104), `cargo test -p vikram-memory --lib` (10), `cargo test -p vikram-os --lib`
+  (96), cli_e2e `doctor_registers_81_core_tools...` passes, clippy `-D warnings`
+  loop/tools/memory/os all-targets clean. Docs 35 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

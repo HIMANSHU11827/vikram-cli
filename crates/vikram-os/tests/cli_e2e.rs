@@ -1369,12 +1369,12 @@ fn completions_helper_writes_output_and_ignores_broken_pipe() {
 }
 
 #[tokio::test]
-async fn doctor_registers_79_core_tools_including_computer_focus_and_browser_stream() {
+async fn doctor_registers_81_core_tools_including_computer_focus_and_browser_stream() {
     let dir = tempfile::TempDir::new().unwrap();
     let empty_home = dir.path().join("empty-vikram-home");
     std::fs::create_dir_all(&empty_home).unwrap();
 
-    // Runtime check: code_mode = false registers 79 core tools including the new ones.
+    // Runtime check: code_mode = false registers 81 core tools including the new ones.
     let app = vikram_os::VikramOsApp::open_kernel_only(
         dir.path(),
         dir.path().join(".vikram-rt"),
@@ -1389,9 +1389,11 @@ async fn doctor_registers_79_core_tools_including_computer_focus_and_browser_str
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(tool_names.len(), 79, "tools: {tool_names:?}");
+    assert_eq!(tool_names.len(), 81, "tools: {tool_names:?}");
     assert!(tool_names.iter().any(|n| n == "computer.focus"));
     assert!(tool_names.iter().any(|n| n == "browser.stream"));
+    assert!(tool_names.iter().any(|n| n == "skill.delete"));
+    assert!(tool_names.iter().any(|n| n == "ticket.delete"));
     for expected in ["lcm.describe", "lcm.grep", "goal.set", "goal.update"] {
         assert!(
             tool_names.iter().any(|n| n == expected),
@@ -1417,7 +1419,7 @@ async fn doctor_registers_79_core_tools_including_computer_focus_and_browser_str
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("core tools    : 79 ["), "{stdout}");
+    assert!(stdout.contains("core tools    : 81 ["), "{stdout}");
     assert!(stdout.contains("computer.focus"), "{stdout}");
     assert!(stdout.contains("browser.stream"), "{stdout}");
 }
@@ -1449,7 +1451,9 @@ async fn kernel_only_app_runs_crud_commands_without_credentials() {
     )
     .await
     .expect("bot create");
-    vikram_os::commands::bot_list(&app, false).await.expect("bot list");
+    vikram_os::commands::bot_list(&app, false)
+        .await
+        .expect("bot list");
     vikram_os::commands::bot_delete(&app, "triage")
         .await
         .expect("bot delete");
@@ -1481,7 +1485,9 @@ async fn kernel_only_app_runs_crud_commands_without_credentials() {
     vikram_os::commands::sessions_list(&app, 10, false)
         .await
         .expect("sessions list");
-    vikram_os::commands::usage(&app, 10, false).await.expect("usage");
+    vikram_os::commands::usage(&app, 10, false)
+        .await
+        .expect("usage");
 
     app.shutdown().await;
 }

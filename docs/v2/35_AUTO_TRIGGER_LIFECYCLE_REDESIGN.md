@@ -489,3 +489,22 @@ to merge to `master`.
 4. Background processes: persist across restart or explicitly session-only?
 5. Skill activation: revive v1 `Auto/Suggested/Manual` + selector, or simply keep
    description-matching hints?
+
+---
+
+## 8. Implementation progress (2026-12-18)
+
+* **Wave A complete** (`89b58d5`): intent classifier fixes, plan turn scoping/TTL, goal gate
+  hardening, critic edited paths/diff scope, LCM session/bounds/snippet, verifier allowlist.
+* **Wave B complete**:
+  * `bdf9c62` — structured intent (`IntentAssessment`, `[Intent]`, `PlanRequired` gate).
+  * `3b89ef7` — unified step-1 `[Session Resume]` block (hook memory/skills + tickets/goal/plan).
+  * `f3e796f` — harness-attested goal checks (`goal.set check`, provenance, OS runner).
+  * `740b30a` — permission postures judge access only (Read/Write/Shell); Meta + Delegate
+    allowed everywhere; delegate child lease narrowed to parent posture's access.
+* **Wave C partial** (2026-12-18): lifecycle CRUD pieces landed — `ticket.delete`,
+  `skill.delete` (+ live skill rediscovery for `skills.list`/`skills.read`/resume),
+  `memory.forget` (bi-temporal KG tombstone), `cron.update` (edit schedule/prompt/enabled/
+  bot_name in place, preserving run history).
+* Remaining: plan artifact + plan-mode approve bridge; full Wave C (MCP/plugin/cron daemon
+  catch-up, memory scopes/decay, background/session/custom-command polish); Waves D–E.

@@ -22,6 +22,7 @@ pub mod search;
 pub mod session_search;
 pub mod shell;
 pub mod skill_create;
+pub mod skill_delete;
 pub mod system;
 pub mod tickets;
 pub mod time;
@@ -78,10 +79,11 @@ pub use search::{SearchGlobTool, SearchGrepTool};
 pub use session_search::SessionSearchTool;
 pub use shell::ShellRunTool;
 pub use skill_create::SkillCreateTool;
+pub use skill_delete::SkillDeleteTool;
 pub use system::SystemInfoTool;
 pub use tickets::{
-    TicketComment, TicketCommentTool, TicketCreateTool, TicketListTool, TicketUpdateTool,
-    WorkspaceTicket,
+    TicketComment, TicketCommentTool, TicketCreateTool, TicketDeleteTool, TicketListTool,
+    TicketUpdateTool, WorkspaceTicket,
 };
 pub use time::TimeNowTool;
 pub use verify::VerifyRunTool;
@@ -209,6 +211,7 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(TicketListTool));
     registry.register_core(Arc::new(TicketUpdateTool));
     registry.register_core(Arc::new(TicketCommentTool));
+    registry.register_core(Arc::new(TicketDeleteTool));
 
     registry.register_core(Arc::new(DocReadTool::new(sandbox_profile)));
 
@@ -219,6 +222,7 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(MediaProbeTool));
 
     registry.register_core(Arc::new(SkillCreateTool));
+    registry.register_core(Arc::new(SkillDeleteTool));
 
     registry.register_core(Arc::new(VerifyRunTool::new(sandbox_profile)));
 
@@ -234,13 +238,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_core_tools_registers_all_74_tools() {
+    fn register_core_tools_registers_all_76_tools() {
         let registry = ToolRegistry::new();
         let _proc_mgr =
             register_core_tools_with_handles(&registry, true, SandboxProfile::Off, None);
 
         let specs = registry.core_tool_specs();
-        assert_eq!(specs.len(), 74);
+        assert_eq!(specs.len(), 76);
 
         for name in [
             "browser.scroll",
@@ -256,6 +260,8 @@ mod tests {
             "git.checkout",
             "media.probe",
             "skill.create",
+            "skill.delete",
+            "ticket.delete",
         ] {
             assert!(
                 registry.get(name).is_some(),

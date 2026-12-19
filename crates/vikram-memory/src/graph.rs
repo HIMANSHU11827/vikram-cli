@@ -53,6 +53,13 @@ enum GraphCmd {
         source_uri: String,
         reply: oneshot::Sender<Result<KgFact>>,
     },
+    ForgetFact {
+        subject: String,
+        predicate: String,
+        object: Option<String>,
+        as_of_ms: u64,
+        reply: oneshot::Sender<Result<usize>>,
+    },
     QueryAt {
         query: String,
         as_of_valid_ms: u64,
@@ -191,6 +198,45 @@ impl BiTemporalStore {
             valid_from_ms,
             tx_from_ms,
             source_uri,
+            reply,
+        })
+        .await
+    }
+
+    /// Tombstone active edges matching `(subject, predicate)` (and `object` when given) by
+    /// ending their validity and transaction time at `as_of_ms`, keeping history intact.
+    pub async fn forget_fact(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: Option<&str>,
+        as_of_ms: u64,
+    ) -> Result<usize> {
+        if subject.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "fact subject must not be empty".to_owned(),
+            ));
+        }
+        if predicate.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "fact predicate must not be empty".to_owned(),
+            ));
+        }
+        if let Some(value) = object
+            && value.trim().is_empty()
+        {
+            return Err(MemoryError::InvalidInput(
+                "fact object must not be empty".to_owned(),
+            ));
+        }
+        let subject = subject.to_owned();
+        let predicate = predicate.to_owned();
+        let object = object.map(str::to_owned);
+        self.call(|reply| GraphCmd::ForgetFact {
+            subject,
+            predicate,
+            object,
+            as_of_ms,
             reply,
         })
         .await
@@ -382,6 +428,16 @@ fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
             );
             let _ = reply.send(res);
         }
+        GraphCmd::ForgetFact {
+            subject,
+            predicate,
+            object,
+            as_of_ms,
+            reply,
+        } => {
+            let res = forget_fact_tx(conn, subject, predicate, object, as_of_ms);
+            let _ = reply.send(res);
+        }
         GraphCmd::QueryAt {
             query,
             as_of_valid_ms,
@@ -493,6 +549,35 @@ fn assert_fact_tx(
         tx_to_ms: None,
         source_uri,
     })
+}
+
+fn forget_fact_tx(
+    conn: &mut Connection,
+    subject: String,
+    predicate: String,
+    object: Option<String>,
+    as_of_ms: u64,
+) -> Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let invalidated = tx.execute(
+        "UPDATE kg_facts
+         SET valid_to_ms = MAX(valid_from_ms, ?1), tx_to_ms = ?2
+         WHERE subject = ?3 AND predicate = ?4
+           AND valid_to_ms IS NULL AND tx_to_ms IS NULL
+           AND (?5 IS NULL OR object = ?5)",
+        params![as_of_ms as i64, as_of_ms as i64, subject, predicate, object],
+    )?;
+    tx.commit()?;
+    if invalidated > 0 {
+        tracing::debug!(
+            subject = %subject,
+            predicate = %predicate,
+            invalidated,
+            as_of_ms,
+            "tombstoned knowledge graph edge(s)"
+        );
+    }
+    Ok(invalidated)
 }
 
 fn row_to_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<KgFact> {
@@ -880,5 +965,59 @@ mod tests {
         assert!(row.quarantined);
         assert_eq!(row.updated_ms, 40);
         reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forget_fact_tombstones_current_edges_and_keeps_history() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+        store
+            .assert_fact("user", "editor", "neovim", 0.9, 100, 100, "test")
+            .await
+            .unwrap();
+        store
+            .assert_fact("user", "editor", "helix", 0.9, 200, 200, "test")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .forget_fact("user", "editor", Some("wrong"), 300)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .forget_fact("user", "editor", None, 300)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store.query_at("editor", 350, 10).await.unwrap().is_empty());
+        assert!(store.query_at("neovim", 350, 10).await.unwrap().is_empty());
+        let historical = store.query_at("editor", 250, 10).await.unwrap();
+        assert_eq!(historical.len(), 1);
+        assert_eq!(historical[0].object, "helix");
+        let history = store.all_history("user").await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|fact| fact.object == "helix"
+            && fact.valid_to_ms == Some(300)
+            && fact.tx_to_ms == Some(300)));
+        assert_eq!(
+            store
+                .forget_fact("user", "editor", None, 400)
+                .await
+                .unwrap(),
+            0
+        );
+
+        store
+            .assert_fact("user", "editor", "vim", 0.9, 500, 500, "test")
+            .await
+            .unwrap();
+        let current = store.query_at("editor", 600, 10).await.unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].object, "vim");
+        store.shutdown().await.unwrap();
     }
 }

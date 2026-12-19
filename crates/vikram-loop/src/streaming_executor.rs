@@ -1992,7 +1992,7 @@ pub fn summarize_tool_call(tool: &str, args: &serde_json::Value) -> Option<Strin
             (None, Some(sched)) => Some(clip_72(sched)),
             (None, None) => None,
         },
-        "cron.delete" | "cron.toggle" | "cron.run_now" => non_empty_str(args, "id")
+        "cron.delete" | "cron.toggle" | "cron.run_now" | "cron.update" => non_empty_str(args, "id")
             .or_else(|| non_empty_str(args, "name"))
             .map(clip_72),
         "skills.read" => non_empty_str(args, "name").map(clip_72),
@@ -2018,6 +2018,9 @@ pub fn summarize_tool_call(tool: &str, args: &serde_json::Value) -> Option<Strin
         "memory.assert" => non_empty_str(args, "subject")
             .or_else(|| non_empty_str(args, "fact"))
             .or_else(|| non_empty_str(args, "content"))
+            .map(clip_72),
+        "memory.forget" => non_empty_str(args, "subject")
+            .or_else(|| non_empty_str(args, "predicate"))
             .map(clip_72),
         "subagent.spawn" => {
             match (

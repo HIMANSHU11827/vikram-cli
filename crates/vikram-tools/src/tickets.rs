@@ -1,5 +1,5 @@
 //! Durable workspace ticket / kanban tools backed by `KernelStore` blackboard tuples
-//! (`ticket.create`, `ticket.list`, `ticket.update`, `ticket.comment`).
+//! (`ticket.create`, `ticket.list`, `ticket.update`, `ticket.comment`, `ticket.delete`).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -499,6 +499,52 @@ impl Tool for TicketCommentTool {
     }
 }
 
+/// Deletes a persistent workspace ticket from KernelStore (`ticket.delete`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TicketDeleteTool;
+
+#[async_trait]
+impl Tool for TicketDeleteTool {
+    fn name(&self) -> &str {
+        "ticket.delete"
+    }
+
+    fn description(&self) -> &str {
+        "Permanently delete a workspace ticket from KernelStore. Use only for duplicates, test artifacts, or mistaken tickets that should no longer appear in ticket.list; prefer ticket.update with status=done for finished work so history stays visible. Search ticket.list first to confirm the id; skip deleting anything you are not sure is a duplicate. Fails if the ticket id does not exist."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Ticket ID (e.g. tkt-1a2b3c4d)" }
+            },
+            "required": ["id"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, input: &Value) -> Option<String> {
+        input
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| format!("ticket:{id}"))
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let id = require_non_empty_string(&input, "id")?;
+        let ticket = find_ticket(&ctx.store, &id).await?;
+        ctx.store.delete_tuple(&ticket.id).await?;
+        Ok(ToolOutput::ok(format!("deleted {}", ticket.id)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +686,36 @@ mod tests {
 
         let missing = TicketCommentTool
             .execute(json!({ "id": "tkt-00000000", "body": "hello" }), ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, ToolError::InvalidArguments(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_removes_ticket_and_reports_missing() {
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        let created = TicketCreateTool
+            .execute(json!({ "title": "Duplicate ticket" }), ctx.clone())
+            .await
+            .unwrap();
+        let id = extract_ticket_id(&created.text);
+
+        let deleted = TicketDeleteTool
+            .execute(json!({ "id": id }), ctx.clone())
+            .await
+            .unwrap();
+        assert!(deleted.text.contains(&format!("deleted {id}")));
+        assert!(find_ticket(&ctx.store, &id).await.is_err());
+
+        let listed = TicketListTool
+            .execute(json!({}), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!listed.text.contains(&id));
+
+        let missing = TicketDeleteTool
+            .execute(json!({ "id": id }), ctx)
             .await
             .unwrap_err();
         assert!(matches!(missing, ToolError::InvalidArguments(_)));

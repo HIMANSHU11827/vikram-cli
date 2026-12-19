@@ -436,6 +436,59 @@ impl CronRegistry {
         Ok(Some(job))
     }
 
+    /// Updates schedule, prompt, enabled state, or target bot of an existing job.
+    pub async fn update(
+        &self,
+        id_or_name: &str,
+        schedule: Option<&str>,
+        prompt: Option<&str>,
+        enabled: Option<bool>,
+        bot_name: Option<Option<&str>>,
+    ) -> Result<Option<CronJob>> {
+        let Some(mut job) = self.find(id_or_name).await? else {
+            return Ok(None);
+        };
+        let now = now_ms();
+        if let Some(schedule) = schedule {
+            let trimmed = schedule.trim();
+            if trimmed.is_empty() {
+                return Err(OsError::Config(
+                    "cron job `schedule` must be non-empty".to_owned(),
+                ));
+            }
+            let parsed = CronSchedule::parse_at(trimmed, now).map_err(OsError::Config)?;
+            job.schedule = trimmed.to_owned();
+            job.one_shot = parsed.is_one_shot();
+        }
+        if let Some(prompt) = prompt {
+            let trimmed = prompt.trim();
+            if trimmed.is_empty() {
+                return Err(OsError::Config(
+                    "cron job `prompt` must be non-empty".to_owned(),
+                ));
+            }
+            job.prompt = trimmed.to_owned();
+        }
+        if let Some(enabled) = enabled {
+            job.enabled = enabled;
+        }
+        if let Some(bot) = bot_name {
+            job.bot_name = bot
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+        }
+        job.next_run_ms = if job.enabled {
+            CronSchedule::parse_at(&job.schedule, now)
+                .map_err(OsError::Config)?
+                .next_fire_ms(now)
+        } else {
+            None
+        };
+        self.save(&job).await?;
+        Ok(Some(job))
+    }
+
     /// Records a single execution entry in `"cron_runs"`.
     pub async fn record_run(&self, record: &CronRunRecord) -> Result<()> {
         let tuple = BlackboardTuple {
@@ -644,6 +697,114 @@ impl Tool for CronCreateTool {
         Ok(ToolOutput::ok(
             serde_json::to_string_pretty(&job).unwrap_or_else(|_| job.id.clone()),
         ))
+    }
+}
+
+/// Agent tool editing an existing scheduled cron job (`cron.update`).
+pub struct CronUpdateTool {
+    pub registry: CronRegistry,
+    pub notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for CronUpdateTool {
+    fn name(&self) -> &str {
+        "cron.update"
+    }
+
+    fn description(&self) -> &str {
+        "Edit an existing scheduled cron job in place: change its schedule, prompt, enabled state, or target bot. Use when a job already exists and needs rescheduling, rewording, pausing, or retargeting; check cron.list first so you update the existing job instead of creating a duplicate. Skip for creating a new schedule (cron.create), deleting a job (cron.delete), or work you can finish in this turn."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Cron job id or exact name" },
+                "schedule": { "type": "string", "description": "New schedule: 5-field UTC cron (`*/15 * * * *`), `@hourly`, `@daily`, `@every 5m`, or `in 10m`" },
+                "prompt": { "type": "string", "description": "New prompt delivered when the schedule fires" },
+                "enabled": { "type": "boolean", "description": "Enable or disable the job" },
+                "bot_name": { "type": ["string", "null"], "description": "New permanent target bot; null or empty clears it" }
+            },
+            "required": ["id"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("cron_registry".to_owned())
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        ctx: ToolContext,
+    ) -> std::result::Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let id = input
+            .get("id")
+            .or_else(|| input.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("missing `id`".to_owned()))?;
+        let schedule = optional_cron_str(&input, "schedule")?;
+        let prompt = optional_cron_str(&input, "prompt")?;
+        let enabled = match input.get("enabled") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => {
+                return Err(ToolError::InvalidArguments(
+                    "field `enabled` must be a boolean".to_owned(),
+                ));
+            }
+        };
+        let bot_name = match input.get("bot_name") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(value)) => Some(Some(value.as_str())),
+            Some(_) => {
+                return Err(ToolError::InvalidArguments(
+                    "field `bot_name` must be a string or null".to_owned(),
+                ));
+            }
+        };
+        if schedule.is_none() && prompt.is_none() && enabled.is_none() && bot_name.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "at least one of `schedule`, `prompt`, `enabled`, or `bot_name` must be provided"
+                    .to_owned(),
+            ));
+        }
+
+        let updated = self
+            .registry
+            .update(id, schedule, prompt, enabled, bot_name)
+            .await
+            .map_err(|e| match e {
+                OsError::Config(msg) => ToolError::InvalidArguments(msg),
+                other => ToolError::ExecutionFailed(other.to_string()),
+            })?
+            .ok_or_else(|| ToolError::ExecutionFailed(format!("cron job `{id}` not found")))?;
+        self.notify.notify_one();
+        Ok(ToolOutput::ok(
+            serde_json::to_string_pretty(&updated).unwrap_or_else(|_| updated.id.clone()),
+        ))
+    }
+}
+
+fn optional_cron_str<'a>(
+    input: &'a Value,
+    field: &str,
+) -> std::result::Result<Option<&'a str>, ToolError> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "field `{field}` must be a string"
+        ))),
     }
 }
 
@@ -961,6 +1122,100 @@ mod tests {
         assert!(reg.delete("heartbeat-check").await.unwrap());
         assert!(reg.list().await.unwrap().is_empty());
 
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cron_registry_update_edits_fields_and_recomputes_next_run() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let reg = CronRegistry::new(store.clone());
+        let job = reg
+            .create("nightly", "@every 60s", "old prompt", Some("ops".into()))
+            .await
+            .unwrap();
+        let updated = reg
+            .update(
+                "nightly",
+                Some("@every 120s"),
+                Some("new prompt"),
+                Some(false),
+                Some(None),
+            )
+            .await
+            .unwrap()
+            .expect("job exists");
+        assert_eq!(updated.id, job.id);
+        assert_eq!(updated.schedule, "@every 120s");
+        assert_eq!(updated.prompt, "new prompt");
+        assert!(!updated.enabled);
+        assert_eq!(updated.bot_name, None);
+        assert_eq!(updated.next_run_ms, None);
+        assert_eq!(updated.created_ms, job.created_ms);
+        assert_eq!(updated.run_count, 0);
+
+        let reenabled = reg
+            .update("nightly", None, None, Some(true), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reenabled.enabled);
+        assert!(reenabled.next_run_ms.is_some());
+
+        assert!(
+            reg.update("missing", Some("@hourly"), None, None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reg.update("nightly", Some("not a cron"), None, None, None)
+                .await
+                .is_err()
+        );
+        let still = reg.find("nightly").await.unwrap().unwrap();
+        assert_eq!(still.schedule, "@every 120s");
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cron_update_tool_validates_fields_and_updates_job() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let reg = CronRegistry::new(store.clone());
+        let job = reg.create("t", "@every 60s", "old", None).await.unwrap();
+        let tool = CronUpdateTool {
+            registry: reg.clone(),
+            notify: Arc::new(Notify::new()),
+        };
+        let ctx = ToolContext {
+            session_id: "ses-cron".into(),
+            step_seq: 1,
+            workspace_root: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            store: store.clone(),
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: vikram_kernel::CapabilityLease::new_root(0, u64::MAX, None, vec![], false, 1),
+            pre_approved: true,
+        };
+
+        let err = tool
+            .execute(json!({"id": job.id}), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)));
+
+        let out = tool
+            .execute(json!({"id": job.id, "prompt": "new prompt"}), ctx.clone())
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(value["prompt"], "new prompt");
+
+        let missing = tool
+            .execute(json!({"id": "missing", "prompt": "x"}), ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, ToolError::ExecutionFailed(_)));
         store.shutdown().await.unwrap();
     }
 }
