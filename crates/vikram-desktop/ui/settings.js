@@ -265,18 +265,50 @@
     }});
   }
 
+  function isSecretKey(key) {
+    return /(token|secret|password|api[_-]?key|credential|auth|private[_-]?key|bearer)/i.test(String(key || ""));
+  }
+  function redactConfig(value, keyName) {
+    if (Array.isArray(value)) return value.map(function (v) { return redactConfig(v, keyName); });
+    if (value && typeof value === "object") {
+      const out = {};
+      Object.keys(value).forEach(function (k) {
+        out[k] = isSecretKey(k) ? redactConfig(value[k], k) : redactConfig(value[k], k);
+      });
+      return out;
+    }
+    if (keyName && isSecretKey(keyName)) {
+      if (value === null || value === undefined || value === "") return value;
+      return "***REDACTED***";
+    }
+    return value;
+  }
+  function containsRedacted(value) {
+    if (value === "***REDACTED***") return true;
+    if (Array.isArray(value)) return value.some(containsRedacted);
+    if (value && typeof value === "object") return Object.keys(value).some(function (k) { return containsRedacted(value[k]); });
+    return false;
+  }
+
   function buildAdvanced(vk, cfg) {
     const box = K.makeNode("div", "settings-pane");
-    box.appendChild(K.banner("warn", "Advanced config", "Edits are merged into config.json via config_update. Unknown keys are rejected by backend validation."));
-    const raw = K.field({ label: "Config JSON (merge patch)", kind: "textarea", rows: 20, value: JSON.stringify(cfg, null, 2), mono: true });
+    let revealed = false;
+    box.appendChild(K.banner("warn", "Advanced config", "Edits are merged into config.json via config_update. Unknown keys are rejected by backend validation. Secret-like fields are masked by default."));
+    const raw = K.field({ label: "Config JSON (merge patch)", kind: "textarea", rows: 20, value: JSON.stringify(redactConfig(cfg), null, 2), mono: true });
     box.appendChild(raw.wrap);
+    const reveal = K.toggle({ label: "Show secret-like values", desc: "Off by default to avoid accidental leakage. Revealing shows raw config values in this UI.", checked: false, onChange: function (v) {
+      revealed = v;
+      raw.value = JSON.stringify(v ? (S.effective || S.config || {}) : redactConfig(S.effective || S.config || {}), null, 2);
+    }});
+    box.appendChild(reveal.wrap);
     box.appendChild(K.toolbar([
       K.button("Apply JSON patch", { primary: true, onClick: function () {
         let patch;
         try { patch = JSON.parse(raw.value); } catch (e) { vk.showError("Invalid JSON", e); return; }
+        if (containsRedacted(patch)) { vk.showError("Refusing to apply", "Config contains ***REDACTED*** placeholders. Reveal secrets or remove masked fields before applying."); return; }
         savePatch(vk, patch, "Config updated");
       }}),
-      K.button("Reload from disk", { onClick: async function () { try { await vk.invoke("config_reload"); loadCore(vk, true); } catch (e) { vk.showError("Reload failed", e); } } }),
+      K.button("Reload from disk", { onClick: async function () { try { await vk.invoke("config_reload"); await loadCore(vk, true); raw.value = JSON.stringify(revealed ? (S.effective || S.config || {}) : redactConfig(S.effective || S.config || {}), null, 2); } catch (e) { vk.showError("Reload failed", e); } } }),
       K.button("Copy JSON", { onClick: function () { K.copyText(raw.value); } })
     ]));
     return box;

@@ -184,6 +184,7 @@
 
   function installPlugin(vk) {
     K.openModal({ title: "Install plugin", sub: "Install a plugin from a local path.", render: function (body, close) {
+      body.appendChild(K.banner("warn", "Security note", "Install only plugins you trust. The plugin path is passed to the runtime plugin installer."));
       const f = K.field({ label: "Plugin path", placeholder: "/path/to/plugin" });
       body.appendChild(f.wrap);
       body.appendChild(K.button("Install", { primary: true, onClick: async function () {
