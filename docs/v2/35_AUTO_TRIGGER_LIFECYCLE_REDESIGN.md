@@ -514,6 +514,7 @@ to merge to `master`.
   rediscovery, manual-skill auto-match exclusion, and auto-loading of matched `auto` skill
   bodies in the resume block; all 61 remaining `vikram-tools` core descriptions + 3 provider
   extras (`bot.list`, `hive.message`, `hive.status`) now carry "when to use / skip" trigger
-  guidance.
-* Remaining: skill eval-gate/Compiler wiring, full Wave C (MCP/plugin/cron daemon
-  catch-up, memory scopes, background/session/custom-command polish); Waves D–E.
+  guidance; skill eval gate wired via provider-gated `skill.compile` (`skill_compiler` +
+  deterministic replay evaluator + holdout cases, delegates persistence to `skill.create`).
+* Remaining: full Wave C (MCP/plugin/cron daemon catch-up, memory scopes/TTL purge,
+  background/session/custom-command polish); Waves D–E.

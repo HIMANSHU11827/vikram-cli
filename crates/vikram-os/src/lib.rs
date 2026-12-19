@@ -15,6 +15,7 @@ pub mod profile;
 pub mod render;
 pub mod runtime;
 pub mod settings;
+pub mod skill_compile;
 pub mod stream_json;
 pub mod verify;
 

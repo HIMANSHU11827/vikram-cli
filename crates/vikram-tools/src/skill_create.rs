@@ -262,7 +262,7 @@ impl Tool for SkillCreateTool {
     }
 
     fn description(&self) -> &str {
-        "Author a reusable SKILL.md procedure with YAML frontmatter in workspace (`.vikram/skills/<name>/SKILL.md`) or user scope (`~/.vikram/skills/<name>/SKILL.md`, requires approval). Use when you completed a non-trivial workflow worth repeating (5+ tool calls, dead ends resolved, or the user corrected your approach) or the user asks; call skills.list first and patch an existing skill instead of duplicating. Skills store procedures; stable facts about the user/environment belong in memory.assert."
+        "Author a reusable SKILL.md procedure with YAML frontmatter in workspace (`.vikram/skills/<name>/SKILL.md`) or user scope (`~/.vikram/skills/<name>/SKILL.md`, requires approval). Use when you completed a non-trivial workflow worth repeating (5+ tool calls, dead ends resolved, or the user corrected your approach) or the user asks; call skills.list first and patch an existing skill instead of duplicating. Skills store procedures; stable facts about the user/environment belong in memory.assert. This is the fast ungated path; when you can state at least one concrete check that must appear literally in the instructions, prefer `skill.compile` (same inputs plus `holdout_cases`) which runs a static policy scan and a deterministic replay eval gate before writing."
     }
 
     fn input_schema(&self) -> Value {

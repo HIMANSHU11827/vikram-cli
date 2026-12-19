@@ -1032,3 +1032,27 @@ async fn bots_subagents_and_hives_tools_work_end_to_end() {
 
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn skill_compile_is_provider_gated() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    let data = dir.path().join("data");
+    let kernel_data = dir.path().join("kernel-data");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let app = VikramOsApp::open(&ws, &data, provider, SandboxProfile::Off)
+        .await
+        .expect("app opens");
+    assert!(app.registry.get("skill.compile").is_some());
+    assert!(app.registry.get("skills.list").is_some());
+    app.shutdown().await;
+
+    let kernel_only = VikramOsApp::open_kernel_only(&ws, &kernel_data, SandboxProfile::Off)
+        .await
+        .expect("kernel-only app opens");
+    assert!(kernel_only.registry.get("skill.compile").is_none());
+    assert!(kernel_only.registry.get("skills.list").is_none());
+    kernel_only.shutdown().await;
+}

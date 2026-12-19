@@ -242,6 +242,17 @@ These rules persist. The user must never have to repeat them.
   plan.update/ticket.create. Descriptions only; no behavior/schema/tests changed. Tests:
   `cargo test -p vikram-tools` (104 lib + 20 integration), clippy `-D warnings` tools clean.
   Docs 35 updated.
+- Eval-gated skill authoring (2026-12-18): provider-gated `skill.compile` in `vikram-os`
+  (registration gated on `provider.is_some()`) requires non-empty `holdout_cases` and runs
+  `MemoryFabric::compile_skill` + `ReplaySkillEvaluator` (static policy scan, deterministic
+  replay, >=0.80 pass rate). Rejected writes nothing and returns `{admitted:false,reason}`;
+  Admitted commits audit `skills/<name>/SKILL.md` to MemFS then delegates workspace/user
+  persistence to `SkillCreateTool` (lease/approval errors propagate; MemFS audit entry is
+  retained if delegation fails). `skills.list` remains the discovery path; runtime guidance
+  and `skill.create` description point to `skill.compile` when holdout checks exist.
+  Tests: `cargo test -p vikram-os --lib` (103), `skill_compile_is_provider_gated` e2e,
+  `cargo test -p vikram-tools --lib` (104), clippy `-D warnings` os/tools all-targets clean.
+  Docs 35 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

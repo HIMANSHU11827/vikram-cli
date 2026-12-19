@@ -127,12 +127,12 @@ pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
              - For work with a durable, verifiable finish condition (e.g. 'tests pass'), declare it with `goal.set` before working; record `goal.update` verification passed and then status satisfied once the check actually passed. The turn cannot end while an active goal is unsatisfied, and abandoned/failed goals end the obligation.\n\
              - When earlier history was compacted, use `lcm.describe` to list folded nodes and `lcm.grep` to locate details across folded summaries/artifacts before `lcm.expand`.\n\
              - Use `memory.search` at task start when prior context may matter, and `memory.assert` only for facts true in every session (user preferences, stable environment facts, standing conventions). Procedures belong in `skill.create`, never in memory.\n\
-             - Before `skill.create`, check `skills.list` and patch an existing skill instead of duplicating; create a skill only for a workflow worth repeating.\n\
+             - Before authoring a skill, check `skills.list` and patch an existing skill instead of duplicating; use `skill.compile` (with holdout cases) for new repeatable procedures and `skill.create` for updates or when you have no holdout cases.\n\
              - Durable work that outlives the session or needs human visibility belongs in `ticket.create`/`ticket.update`; recurring or delayed work belongs in `cron.create` (check `cron.list` first).\n\
              - Delegate to `subagent.spawn` when exploration would flood context or subtasks are independent; do small reads and sequential work inline.\n\
              - Use `browser.*` (`navigate`, `click`, `type`, `screenshot`, `eval`, `close`, `scroll`, `text`, `links`, `dom`, `tabs`, `console`, `browser.stream` for live viewport streaming) for browser inspection and automation.\n\
              - Use `computer.*` (`screenshot`, `windows`, `computer.focus` for focusing windows or switching workspaces, `click`, `type`, `key`, `scroll`) for desktop GUI control.\n\
-             - Use `cron.*` for recurring or one-shot schedules, `skills.*` and `skill.create` for reading or authoring reusable `SKILL.md` skills, and `tools.search` to load deferred or external MCP tools.",
+             - Use `cron.*` for recurring or one-shot schedules, `skills.*` for reading reusable `SKILL.md` skills, `skill.compile` (with holdout cases) for new repeatable procedures and `skill.create` for updates or when no holdout cases exist, and `tools.search` to load deferred or external MCP tools.",
         ),
         ChatMessage::system(format!(
             "Workspace root: {}\n\

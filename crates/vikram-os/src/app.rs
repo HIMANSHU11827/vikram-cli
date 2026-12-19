@@ -41,6 +41,7 @@ use crate::extensions::{
 use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{MemoryAssertTool, MemoryForgetTool, MemorySearchTool};
 use crate::runtime::{KernelBase, Result, stable_prefix_for};
+use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +358,9 @@ impl VikramOsApp {
                 memory: Some(memory.clone()),
                 workspace_root: Some(workspace_root.clone()),
                 vikram_home: home_dir.clone(),
+            }));
+            registry.register_core(Arc::new(SkillCompileTool {
+                memory: memory.clone(),
             }));
         }
 
