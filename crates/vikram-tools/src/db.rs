@@ -277,7 +277,7 @@ impl Tool for DbTablesTool {
     }
 
     fn description(&self) -> &str {
-        "List tables and views with their SQL schemas from a workspace SQLite database (read-only)."
+        "List tables and views with their SQL schema definitions from a workspace SQLite database, opened read-only. Use first to learn the schema before running SQL in db.query; skip for non-SQLite files, and note the database file must exist as a regular non-protected file inside the workspace."
     }
 
     fn input_schema(&self) -> Value {
@@ -375,7 +375,7 @@ impl Tool for DbQueryTool {
     }
 
     fn description(&self) -> &str {
-        "Run a SQL query against a workspace SQLite database (read-only by default; pass allow_write=true for mutations)."
+        "Run one SQL statement against a workspace SQLite database, read-only by default (limit default 100, max 1000); pass allow_write=true for mutations or DDL, which requires a write lease plus explicit approval. Use after db.tables to inspect or change rows; the authorizer blocks ATTACH/DETACH, readfile/writefile, load_extension, virtual tables, writable pragmas, and pragma_/dbstat table functions, and statements stop after 15s or on cancellation."
     }
 
     fn input_schema(&self) -> Value {

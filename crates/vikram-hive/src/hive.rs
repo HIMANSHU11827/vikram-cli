@@ -932,7 +932,7 @@ impl Tool for HiveMessageTool {
     }
 
     fn description(&self) -> &str {
-        "Post or read peer messages on a Hive's KernelStore blackboard."
+        "Post or read peer messages on a Hive's KernelStore blackboard. Use to coordinate with other Hive members when a shared Hive context exists; skip for one-off tasks with no Hive."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -1053,7 +1053,7 @@ impl Tool for HiveStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect persisted Hive definition, task graph status, and blackboard message count."
+        "Inspect persisted Hive definition, task graph status, and blackboard message count. Use when coordinating or debugging a Hive task graph; skip for simple single-agent work."
     }
 
     fn input_schema(&self) -> serde_json::Value {

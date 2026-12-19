@@ -512,6 +512,8 @@ to merge to `master`.
   bot_name in place, preserving run history), plus KG recall ranking with confidence decay
   (age buckets) and skill activation policy (`auto`/`suggested`/`manual`), live skill
   rediscovery, manual-skill auto-match exclusion, and auto-loading of matched `auto` skill
-  bodies in the resume block.
+  bodies in the resume block; all 61 remaining `vikram-tools` core descriptions + 3 provider
+  extras (`bot.list`, `hive.message`, `hive.status`) now carry "when to use / skip" trigger
+  guidance.
 * Remaining: skill eval-gate/Compiler wiring, full Wave C (MCP/plugin/cron daemon
   catch-up, memory scopes, background/session/custom-command polish); Waves D–E.

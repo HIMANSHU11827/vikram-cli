@@ -251,7 +251,7 @@ impl Tool for FsReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a workspace file with 1-based line numbering and optional offset/limit."
+        "Read a workspace text file with 1-based numbered lines and optional offset/limit (default 500 lines). Use before editing or overwriting an existing file, since fs.edit, fs.patch, and fs.write reject files not read this session; use search.grep to locate text and output.read for cas:// artifacts. Fails on non-UTF-8 content; use shell.run for binary files."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -406,7 +406,7 @@ impl Tool for FsWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Atomically write a file inside writable workspace roots (requires prior read if overwriting)."
+        "Atomically write a full file inside the workspace or lease writable roots, creating it if needed. Use for new files or whole-file rewrites; an existing file must have been read with fs.read first or the write is rejected as stale. Use fs.edit or fs.patch instead for targeted changes to existing files."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -450,7 +450,7 @@ impl Tool for FsEditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace an exact unique target string in a workspace file atomically."
+        "Replace an exact, unique `target` string in a workspace file atomically. Use for a focused change to a file already read with fs.read this session (stale unread edits are rejected) and include enough context for `target` to match exactly once. Use fs.write for whole-file rewrites and fs.patch for several edits or several files at once."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -550,7 +550,7 @@ impl Tool for FsPatchTool {
     }
 
     fn description(&self) -> &str {
-        "Apply a batch of exact unique edits across one or more workspace files atomically."
+        "Apply a batch of exact unique `target` edits across one or more workspace files, validating every target in memory before anything is written; every file must have been read with fs.read first. Use when several coordinated edits belong in one step; use fs.edit for a single change in one file and fs.write for new files or full rewrites."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -686,7 +686,7 @@ impl Tool for FsListTool {
     }
 
     fn description(&self) -> &str {
-        "List files and directories under a workspace path with deterministic ordering and depth limit."
+        "List files and directories under a workspace path as sorted JSON entries (path, kind, size), bounded by max_depth (1-5, default 2) and limit (default 200); hidden entries are skipped unless include_hidden. Use to see directory layout or confirm a path exists; use search.glob to find files by pattern and search.grep to search contents."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -871,7 +871,7 @@ impl Tool for FsDeleteTool {
     }
 
     fn description(&self) -> &str {
-        "Delete a file or directory inside the workspace (refuses deleting workspace root or protected paths)."
+        "Delete a workspace file, symlink, or directory; non-empty directories need recursive: true. Use when removing scratch or obsolete files you created, keeping in mind files are checkpointed before deletion so checkpoint.restore can bring one back. Refuses the workspace root and protected paths."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -979,7 +979,7 @@ impl Tool for FsMoveTool {
     }
 
     fn description(&self) -> &str {
-        "Rename or move a file or directory within the workspace."
+        "Rename or move a workspace file or directory, creating missing destination parent directories and checkpointing an overwritten destination file. Use to relocate or rename; use fs.copy instead to leave the source in place."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -1116,7 +1116,7 @@ impl Tool for FsCopyTool {
     }
 
     fn description(&self) -> &str {
-        "Copy a file to another workspace-contained path atomically, checkpointing an existing destination before overwrite."
+        "Copy one workspace file to another workspace-contained path, checkpointing an existing destination before overwrite. Use to duplicate a file or take a backup; use fs.move to relocate the original and fs.write to create new content. The source must be a regular file and the destination must not be an existing directory."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -1234,7 +1234,7 @@ impl Tool for FsStatTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect workspace-contained path metadata (`exists`, `is_file`, `is_dir`, `size_bytes`, `modified_ms`, `readonly`)."
+        "Inspect a workspace path's metadata as JSON (exists, is_file, is_dir, size_bytes, modified_ms, readonly) without reading content. Use to check existence, size, or modification time; use fs.read for contents and fs.list to enumerate a directory. It does not record a read stamp, so use fs.read before an edit or overwrite."
     }
 
     fn input_schema(&self) -> serde_json::Value {

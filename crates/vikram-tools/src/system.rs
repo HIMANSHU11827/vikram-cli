@@ -92,7 +92,7 @@ impl Tool for SystemInfoTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect host OS, architecture, CPU thread count, memory, display environment, workspace path, and PATH availability of common CLI tools."
+        "Report host OS, architecture, CPU thread count, memory totals from /proc/meminfo (null when unavailable), display variables (WAYLAND_DISPLAY, DISPLAY, HYPRLAND_INSTANCE_SIGNATURE), workspace path, and PATH availability of common CLI tools (git, cargo, rustc, python3, node, desktop/browser tools). Use before invoking desktop, browser, or toolchain commands to confirm a binary exists; skip for inspecting workspace files."
     }
 
     fn input_schema(&self) -> Value {

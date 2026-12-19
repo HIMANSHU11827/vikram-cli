@@ -80,7 +80,7 @@ impl Tool for DocReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read extracted text from a workspace .pdf, .docx, or .xlsx document (PDF via pdftotext; DOCX/XLSX via unzip)."
+        "Read extracted text from a workspace .pdf, .docx, or .xlsx document (PDF via pdftotext, DOCX/XLSX via unzip, optionally one named or 1-based xlsx sheet). Use for document contents that fs.read cannot decode; skip for plain text, code, or unsupported extensions. Limits: 16 MiB max file size, 256 KiB or max_chars of returned text with a truncation marker, 60s helper timeout, sandboxed extractors, and scanned PDFs with no text layer return an empty-text note."
     }
 
     fn input_schema(&self) -> Value {

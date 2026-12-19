@@ -110,7 +110,7 @@ impl Tool for CodeSymbolsTool {
     }
 
     fn description(&self) -> &str {
-        "Search indexed workspace symbols (functions, structs, traits, methods, classes) by name."
+        "Search indexed workspace symbols (functions, structs, traits, methods, classes) by name substring, up to limit (default 25, max 100); the index covers the workspace minus target, node_modules, .git, and .vikram. Use to locate definitions across the repo without a language server; skip for regex text matches (search.grep) or column-accurate call sites (lsp.references)."
     }
 
     fn input_schema(&self) -> Value {
@@ -167,7 +167,7 @@ impl Tool for CodeOutlineTool {
     }
 
     fn description(&self) -> &str {
-        "Show the structural symbol outline (definitions, kinds, line ranges, signatures) for a workspace file or directory."
+        "Show the structural symbol outline (definitions, kinds, line ranges, signatures) for a workspace file or directory, up to limit (default 50, max 200). Use to understand a file's or module's shape before reading code in full; skip for a single small file you can read with fs.read, or for searching by name (code.symbols)."
     }
 
     fn input_schema(&self) -> Value {
@@ -236,7 +236,7 @@ impl Tool for CodeReferencesTool {
     }
 
     fn description(&self) -> &str {
-        "Find symbol definitions and per-file reference hit counts across the workspace."
+        "Find definitions of an exact symbol name plus per-file reference hit counts across the indexed workspace. Use to see where a symbol is defined and how widely it is used; use lsp.references instead when you need exact column-accurate reference locations from a language server, or search.grep for arbitrary text matches."
     }
 
     fn input_schema(&self) -> Value {
@@ -308,7 +308,7 @@ impl Tool for CodeRepoMapTool {
     }
 
     fn description(&self) -> &str {
-        "Build a ranked repository symbol map ordered by definition and reference importance within a token budget."
+        "Build a ranked repository symbol map ordered by definition and reference importance within a token budget (default 1500, max 8000). Use at the start of unfamiliar-repo exploration for a compact structural orientation; skip once you know where to look and use code.symbols or code.outline for targeted queries."
     }
 
     fn input_schema(&self) -> Value {

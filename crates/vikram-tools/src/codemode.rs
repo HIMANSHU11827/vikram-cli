@@ -94,7 +94,7 @@ impl Tool for CodeExecuteTool {
     }
 
     fn description(&self) -> &str {
-        "Run a multi-step or parallel pipeline of read-only tools in memory and return a distilled summary."
+        "Run a batch DSL of read-only tool calls (`parallel` and/or ordered `steps`) in memory with optional transforms (filter_contains, max_lines, pick_fields, count_only) and return a distilled JSON summary with line counts instead of raw output. Use to fan out many independent read-only calls without flooding context; skip for a single tool call or when you need the untouched raw output. Recursive code.execute is forbidden, mutating subtools require allow_mutations=true and still pass lease and approval checks, and at most 16 calls run at once."
     }
 
     fn input_schema(&self) -> serde_json::Value {

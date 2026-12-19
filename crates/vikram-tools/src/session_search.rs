@@ -39,7 +39,7 @@ impl Tool for SessionSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search past persisted sessions and event transcripts by keyword."
+        "Search persisted session transcripts by case-insensitive keyword, returning snippets with session id, event seq, timestamp, and kind (limit default 20, max 100; scans the 50 most recent sessions unless session_id is given). Use to recall what an earlier session decided, found, or failed on; skip for workspace file contents, which search.grep covers."
     }
 
     fn input_schema(&self) -> Value {

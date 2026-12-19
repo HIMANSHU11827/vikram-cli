@@ -194,7 +194,7 @@ impl Tool for GitStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect git repository branch, ahead/behind status, and staged, unstaged, and untracked paths."
+        "Report the workspace repository's branch, upstream, ahead/behind counts, and staged, unstaged, and untracked paths as JSON (`clean` true when all are empty). Use before committing or switching branches to see what changed; use git.diff to read the changes themselves and git.log for recent history."
     }
 
     fn input_schema(&self) -> Value {
@@ -250,7 +250,7 @@ impl Tool for GitDiffTool {
     }
 
     fn description(&self) -> &str {
-        "Show working-tree or staged git diff, optionally filtered by workspace path or --stat."
+        "Show the working-tree diff (or the staged diff with staged: true), optionally filtered by workspace path and context_lines, with stat_only for a summary; output is clipped at 32 KiB. Use to review changes before committing or to explain a change; use git.status for the list of changed paths and fs.read for a file's full content."
     }
 
     fn input_schema(&self) -> Value {
@@ -348,7 +348,7 @@ impl Tool for GitLogTool {
     }
 
     fn description(&self) -> &str {
-        "Read recent git commits (hash, author, ISO date, subject), optionally scoped to a path."
+        "Read recent commits as JSON (hash, short_hash, author, ISO date, subject), 10 by default and optionally scoped to a workspace path. Use to match commit style or check whether a change is already committed; use git.status and git.diff for uncommitted work."
     }
 
     fn input_schema(&self) -> Value {
@@ -488,7 +488,7 @@ impl Tool for GitBranchTool {
     }
 
     fn description(&self) -> &str {
-        "List local git branches, or create/checkout a branch (requires approval)."
+        "List local branches (action: list, the default, read-only), or create/checkout a branch with action: create or checkout and a validated `name` (needs a write-capable lease and approval). Use action=list to inspect branches; for switching or creating a branch, git.checkout is the dedicated tool with the same git checkout behavior."
     }
 
     fn input_schema(&self) -> Value {
@@ -611,7 +611,7 @@ impl Tool for GitCommitTool {
     }
 
     fn description(&self) -> &str {
-        "Optionally stage workspace-contained files and create a git commit (requires approval)."
+        "Create a git commit with `message`, optionally staging workspace-contained `files` first; with no `files` it commits what is already staged and errors when nothing is staged. Use when asked to commit finished work, after reviewing with git.status and git.diff; it needs a write-capable lease and approval, rejects protected paths such as .env, and does not push."
     }
 
     fn input_schema(&self) -> Value {
@@ -767,7 +767,7 @@ impl Tool for GitCheckoutTool {
     }
 
     fn description(&self) -> &str {
-        "Switch to a git branch or ref (`target`/`branch`), optionally creating a new branch (`create: true`, requires approval)."
+        "Switch to an existing git branch, tag, or commit ref (`target`, alias `branch`), or create and switch with create: true; needs a write-capable lease and approval, and names must not start with `-` or contain whitespace. Use after checking git.status and git.branch action=list; use git.branch action=list alone when you only need to list branches."
     }
 
     fn input_schema(&self) -> Value {

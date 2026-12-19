@@ -305,7 +305,7 @@ impl Tool for BotListTool {
     }
 
     fn description(&self) -> &str {
-        "List permanent specialist bots persisted in KernelStore."
+        "List permanent specialist bots persisted in KernelStore. Use before bot.run to find an existing specialist by name; skip for one-off work that has no persisted bot (use subagent.spawn)."
     }
 
     fn input_schema(&self) -> serde_json::Value {

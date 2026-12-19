@@ -1409,7 +1409,7 @@ impl Tool for BrowserNavigateTool {
     }
 
     fn description(&self) -> &str {
-        "Navigate headless Chromium to a URL, extract title and visible text, capture a PNG screenshot artifact, and stream to the live viewport."
+        "Open an http(s) URL in headless Chromium (spawning the browser on first use), wait for load, and return url, title, bounded visible text, and a PNG screenshot artifact while streaming to the live viewport. Use when starting browser work or moving to a new page; it must run before any browser.* tool that needs an active session. Skip when a plain HTTP read suffices, use web.fetch instead; `allow_local` permits localhost/private targets but requires approval."
     }
 
     fn input_schema(&self) -> Value {
@@ -1517,7 +1517,7 @@ impl Tool for BrowserClickTool {
     }
 
     fn description(&self) -> &str {
-        "Click an element by CSS selector or viewport (x, y) coordinates in the active browser page."
+        "Click an element by CSS selector (scrolled into view first) or by viewport (x, y) CSS-pixel coordinates in the active browser page, returning the click position, url, title, and a fresh screenshot artifact. Requires an active session from browser.navigate and approval; use browser.dom or browser.text to check the result. Skip when you only want to observe the page, use browser.screenshot or browser.text instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -1643,7 +1643,7 @@ impl Tool for BrowserTypeTool {
     }
 
     fn description(&self) -> &str {
-        "Insert text into a CSS selector or focused element in the active browser page, optionally submitting with Enter."
+        "Insert literal text into a CSS selector (focused and scrolled into view first) or the currently focused element, optionally pressing Enter, and return the typed character count plus a fresh screenshot artifact. Requires an active session from browser.navigate and approval, and text is capped at 10000 characters. Skip for clicks or key combinations, use browser.click or browser.eval instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -1760,7 +1760,7 @@ impl Tool for BrowserScreenshotTool {
     }
 
     fn description(&self) -> &str {
-        "Capture a PNG screenshot artifact of the active browser page and stream it to the live viewport."
+        "Capture a PNG screenshot artifact of the active browser page, returning url, title, artifact_uri, and screenshot_bytes while streaming the frame to the live viewport. Use when you need the visual layout or rendered state that text output cannot convey. Requires an active session from browser.navigate; skip when text or markup is enough, use browser.text or browser.dom instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -1830,7 +1830,7 @@ impl Tool for BrowserEvalTool {
     }
 
     fn description(&self) -> &str {
-        "Evaluate a JavaScript expression inside the active browser page and return its serialized value."
+        "Evaluate a JavaScript expression in the active browser page and return its serialized value, awaiting promises and unwrapping the result value. Requires an active session from browser.navigate and approval; eval can mutate the page, so prefer browser.text, browser.links, or browser.dom for plain reading. Skip when a dedicated tool already covers the interaction."
     }
 
     fn input_schema(&self) -> Value {
@@ -1908,7 +1908,7 @@ impl Tool for BrowserCloseTool {
     }
 
     fn description(&self) -> &str {
-        "Close the active headless browser session and clear the live viewport."
+        "Close the active headless Chromium session, stop any live viewport stream, clear the viewport, and report whether a session was closed. Use when finished with browser work so the Chromium process, temp profile, and stream are released. Skip while follow-up browser.* calls remain; calling it with no session is harmless."
     }
 
     fn input_schema(&self) -> Value {
@@ -2040,7 +2040,7 @@ impl Tool for BrowserScrollTool {
     }
 
     fn description(&self) -> &str {
-        "Scroll the active browser page by (dx, dy) or direction (`up`, `down`, `top`, `bottom`), capture a screenshot, and stream to the live viewport."
+        "Scroll the active browser page by (dx, dy) CSS pixels or a direction preset (`up`, `down`, `top`, `bottom`; with no arguments it scrolls down 600px), then return scroll_x, scroll_y, and a screenshot artifact streamed to the live viewport. Use to bring below-the-fold content into view before a screenshot or coordinate click. Requires an active session from browser.navigate; skip when you only need text or HTML, since browser.text and browser.dom read the whole document regardless of scroll."
     }
 
     fn input_schema(&self) -> Value {
@@ -2138,7 +2138,7 @@ impl Tool for BrowserTextTool {
     }
 
     fn description(&self) -> &str {
-        "Extract `{ url, title, text }` from the active browser page."
+        "Return the active page's url, title, and visible innerText clipped to 8000 characters. Use for the readable content of a loaded page without an image; use browser.dom for raw HTML, browser.links for anchors, and browser.screenshot for visuals. Requires an active session from browser.navigate; skip it in favor of web.fetch when no browser session is needed."
     }
 
     fn input_schema(&self) -> Value {
@@ -2195,7 +2195,7 @@ impl Tool for BrowserLinksTool {
     }
 
     fn description(&self) -> &str {
-        "Extract up to 100 `{ text, href }` anchor links from the active browser page."
+        "Extract up to 100 `{ text, href }` anchor links from the active browser page, with text trimmed and collapsed to 200 characters, plus the total count. Use to pick the next URL to open with browser.navigate. Requires an active session from browser.navigate; skip for non-anchor content, use browser.dom or browser.text instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -2260,7 +2260,7 @@ impl Tool for BrowserDomTool {
     }
 
     fn description(&self) -> &str {
-        "Return truncated outerHTML/innerHTML for a CSS selector (default `body`) in the active browser page."
+        "Return the tag name and outerHTML (innerHTML fallback) of the first element matching a CSS selector (default `body`), clipped to max_chars (default 8000, cap 32000) with a truncated flag. Use to inspect markup, attributes, or form fields before interacting with them. Requires an active session from browser.navigate; skip when only readable text is needed, use browser.text instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -2398,7 +2398,7 @@ impl Tool for BrowserTabsTool {
     }
 
     fn description(&self) -> &str {
-        "List open browser tabs (`id`, `title`, `url`, `type`) from the active CDP `/json/list` endpoint."
+        "List the open browser targets (`id`, `title`, `url`, `type`) reported by the active session's CDP /json/list endpoint, plus the count. Use to confirm which tabs or pages the headless browser has open. Requires an active session from browser.navigate; skip when you only need the current page, since browser.text already reports its url and title."
     }
 
     fn input_schema(&self) -> Value {
@@ -2514,7 +2514,7 @@ impl Tool for BrowserConsoleTool {
     }
 
     fn description(&self) -> &str {
-        "Install/read captured console logs and uncaught page errors (`window.__vikramConsoleLogs`) from the active browser page."
+        "Install and read the window.__vikramConsoleLogs hook that buffers console log/info/warn/error/debug output plus uncaught errors and unhandled rejections (last 500 entries), optionally clearing the buffer with `clear`. Use to diagnose page errors or confirm script output after browser.navigate or browser.eval. Requires an active session from browser.navigate; skip when console output is irrelevant, and note the hook only captures output emitted after it was first installed."
     }
 
     fn input_schema(&self) -> Value {
@@ -2586,7 +2586,7 @@ impl Tool for BrowserStreamTool {
     }
 
     fn description(&self) -> &str {
-        "Start, stop, or inspect live periodic viewport streaming for the active headless browser session."
+        "Control live periodic viewport streaming for the active browser session: `start` (fps clamped to 1..=8, default 2), `stop`, or `status`. Use to resume or pause frame publishing to the UI; each tick costs a CDP screenshot and the stream auto-stops after 60s idle. `start` requires an active session from browser.navigate; other browser actions already auto-start a 4 FPS stream unless you stop it here."
     }
 
     fn input_schema(&self) -> Value {

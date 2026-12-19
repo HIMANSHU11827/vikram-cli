@@ -102,7 +102,7 @@ impl Tool for MediaPlayTool {
     }
 
     fn description(&self) -> &str {
-        "Play audio from a direct http(s) URL or a YouTube search query via yt-dlp and mpv."
+        "Start audio-only playback in mpv from a direct http(s) url, or from a YouTube query resolved to the first result by yt-dlp (url wins when both are given), replacing any playback already running. Use when the operator asks to play music or a track. Requires a network-enabled lease, approval, and mpv (yt-dlp for queries); it returns after an 800ms startup check rather than blocking for the track's length, so use media.status and media.stop for control."
     }
 
     fn input_schema(&self) -> Value {
@@ -281,7 +281,7 @@ impl Tool for MediaStopTool {
     }
 
     fn description(&self) -> &str {
-        "Stop active media playback started by media.play."
+        "Terminate the active mpv playback started by media.play and report whether anything was stopped, returning status idle. Use when the operator asks to stop the music. Safe when nothing is playing (returns stopped: false); skip when a media.play call is about to replace playback anyway, since play stops the previous player itself."
     }
 
     fn input_schema(&self) -> Value {
@@ -354,7 +354,7 @@ impl Tool for MediaStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Report the currently playing media track and elapsed playback seconds."
+        "Report whether media is playing, with label, url, pid, and elapsed_secs while playing, or status idle when nothing is active (plus ended_label if the player exited on its own). Use to confirm a track started or to check whether playback ended. Read-only and safe to repeat; skip when you only want to stop playback, use media.stop instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -428,7 +428,7 @@ impl Tool for MediaProbeTool {
     }
 
     fn description(&self) -> &str {
-        "Probe a workspace-contained or readable local media file with ffprobe and return format, duration, size, and stream metadata."
+        "Inspect a local media file with ffprobe and return format_name, duration, size, and per-stream codec, dimensions, sample rate, channels, and bitrate. Use when you need technical metadata for a media file already on disk; relative paths resolve inside the workspace and protected or escaping paths are refused. Skip for remote URLs or playback control, use media.play instead."
     }
 
     fn input_schema(&self) -> Value {

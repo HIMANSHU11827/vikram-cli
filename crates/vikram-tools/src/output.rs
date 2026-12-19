@@ -20,7 +20,7 @@ impl Tool for OutputReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a spilled cas://<sha256> artifact with optional line offset, limit, and substring/regex filter."
+        "Page a spilled cas://<sha256> artifact from the kernel store with 1-based line offset, limit (default 200), and an optional `find` filter matched as a regex or substring. Use when a tool output was truncated to a cas:// URI and you need the full text, a later slice, or matching lines; use fs.read for workspace files instead."
     }
 
     fn input_schema(&self) -> serde_json::Value {

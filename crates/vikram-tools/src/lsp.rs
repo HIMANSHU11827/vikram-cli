@@ -882,7 +882,7 @@ impl Tool for LspDiagnosticsTool {
     }
 
     fn description(&self) -> &str {
-        "Fetch language-server diagnostics (errors/warnings/hints) for a workspace file."
+        "Fetch language-server diagnostics (errors, warnings, hints) for a workspace file (Rust, Python, TypeScript, Go, and C++ only). Use after editing code to see real compiler errors as line:col entries; skip when the matching language server binary is not installed (servers start lazily in the sandbox and each request times out after 8s), and use verify.run for project-level build or test checks."
     }
 
     fn input_schema(&self) -> Value {
@@ -933,7 +933,7 @@ impl Tool for LspDefinitionTool {
     }
 
     fn description(&self) -> &str {
-        "Resolve go-to-definition location(s) for a symbol at a 1-based line and column."
+        "Resolve go-to-definition location(s) for the symbol at a 1-based line and column via the file's language server. Use when you need the exact definition site, including across files; skip when code.outline or search.grep is enough, or when no language server is installed for that language."
     }
 
     fn input_schema(&self) -> Value {
@@ -1001,7 +1001,7 @@ impl Tool for LspHoverTool {
     }
 
     fn description(&self) -> &str {
-        "Fetch hover type/documentation info for a symbol at a 1-based line and column."
+        "Fetch hover type signature and documentation for the symbol at a 1-based line and column from the file's language server. Use to learn a symbol's type or doc comment without jumping to its definition; skip when you can just read the source with fs.read or the language server is unavailable."
     }
 
     fn input_schema(&self) -> Value {
@@ -1065,7 +1065,7 @@ impl Tool for LspReferencesTool {
     }
 
     fn description(&self) -> &str {
-        "Find all references to a symbol at a 1-based line and column."
+        "Find all references to the symbol at a 1-based line and column, including its declaration, via the file's language server. Use before renaming or changing a symbol to see every call site; skip for cheap per-file hit counts (code.references) or plain text matches (search.grep), especially when no language server is installed."
     }
 
     fn input_schema(&self) -> Value {

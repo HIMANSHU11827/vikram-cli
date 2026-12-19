@@ -263,7 +263,7 @@ impl Tool for CheckpointListTool {
     }
 
     fn description(&self) -> &str {
-        "List recent pre-mutation file checkpoints with id, action, path, timestamp, and byte size."
+        "List recent pre-mutation file checkpoints with id, session, step, action, path, existed_before, byte size, and timestamp, newest first (limit default 20, max 500, optional session_id filter). Use to find the checkpoint id to hand to checkpoint.restore; skip when you already have the id or have nothing to undo."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -351,7 +351,7 @@ impl Tool for CheckpointRestoreTool {
     }
 
     fn description(&self) -> &str {
-        "Restore a file to a recorded checkpoint snapshot (defaults to the most recent checkpoint)."
+        "Restore one file to a recorded checkpoint snapshot: rewrites the previous bytes, or deletes the file if it did not exist before, defaulting to the newest checkpoint for this session when id is omitted. This reverts the file's current contents, so confirm the id with checkpoint.list first, and it requires write capability. It touches only the single checkpointed path and cannot remove a directory."
     }
 
     fn input_schema(&self) -> serde_json::Value {

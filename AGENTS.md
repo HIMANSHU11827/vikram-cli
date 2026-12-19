@@ -236,6 +236,12 @@ These rules persist. The user must never have to repeat them.
   `cargo test -p vikram-tools` (104 lib + 20 integration), `cargo test -p vikram-tui-v2 --lib`
   (90), `cargo test -p vikram-os --lib` (97), clippy `-D warnings` loop/tools/tui-v2/os
   all-targets clean. Docs 35 updated.
+- Tool trigger guidance completed (2026-12-18): all remaining 61 `vikram-tools` core tool
+  descriptions plus the 3 provider extras (`bot.list`, `hive.message`, `hive.status`) now
+  state what they do + "Use when …; skip when …" (or use X instead), matching shell.run/
+  plan.update/ticket.create. Descriptions only; no behavior/schema/tests changed. Tests:
+  `cargo test -p vikram-tools` (104 lib + 20 integration), clippy `-D warnings` tools clean.
+  Docs 35 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

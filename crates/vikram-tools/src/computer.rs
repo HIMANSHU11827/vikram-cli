@@ -692,7 +692,7 @@ impl Tool for ComputerScreenshotTool {
     }
 
     fn description(&self) -> &str {
-        "Capture the desktop screen as a PNG artifact and stream a preview to the live viewport."
+        "Capture the full desktop screen as a PNG artifact (grim on Wayland, scrot or ImageMagick import on X11), returning backend, artifact_uri, and size_bytes while streaming the frame to the live viewport. Use to see the operator's desktop, including before clicking, typing, or focusing windows. Skip when you want a web page instead, use browser.screenshot; a graphical display and the screenshot helper must be present."
     }
 
     fn input_schema(&self) -> Value {
@@ -759,7 +759,7 @@ impl Tool for ComputerWindowsTool {
     }
 
     fn description(&self) -> &str {
-        "List open desktop windows concisely using hyprctl (Wayland/Hyprland) or wmctrl/xdotool (X11)."
+        "List open desktop windows with the detected backend: hyprctl clients on Hyprland (address, title, class, workspace, at, size) or wmctrl/xdotool lines on X11. Use to find a window title, class, or address to pass to computer.focus before typing or keying into it. Skip when you only need pixels, use computer.screenshot instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -851,7 +851,7 @@ impl Tool for ComputerClickTool {
     }
 
     fn description(&self) -> &str {
-        "Move the desktop cursor to (x, y) and click a mouse button (`left`, `right`, or `middle`)."
+        "Move the desktop cursor to screen pixel (x, y) and click left, right, or middle via ydotool/wlrctl/xdotool on Wayland or xdotool on X11, then refresh the desktop viewport artifact. Requires approval and a graphical display; take a computer.screenshot first to pick coordinates, and computer.focus if the target window is not focused. Skip for in-page clicks, use browser.click instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -1029,7 +1029,7 @@ impl Tool for ComputerTypeTool {
     }
 
     fn description(&self) -> &str {
-        "Type literal text into the focused desktop window via wtype/ydotool (Wayland) or xdotool (X11)."
+        "Type literal text into the currently focused desktop window via wtype or ydotool on Wayland or xdotool on X11, then refresh the desktop viewport artifact. Use after computer.focus or computer.click has put the caret in the target field; text must be non-empty and is capped at 10000 characters. Requires approval and a graphical display; for a known web page prefer browser.type, and for special keys use computer.key."
     }
 
     fn input_schema(&self) -> Value {
@@ -1278,7 +1278,7 @@ impl Tool for ComputerKeyTool {
     }
 
     fn description(&self) -> &str {
-        "Send a key press or key combination via `wtype -k` / `ydotool` (Wayland) or `xdotool key` (X11)."
+        "Send a single key or key combination such as Return, Escape, or ctrl+l via hyprctl shortcuts, wtype, or ydotool on Wayland or xdotool key on X11, then refresh the desktop viewport artifact. Requires approval and a graphical display; the key must not start with `-`. Skip when you only need to enter text, use computer.type instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -1398,7 +1398,7 @@ impl Tool for ComputerScrollTool {
     }
 
     fn description(&self) -> &str {
-        "Scroll the mouse wheel `up` or `down` at the current pointer position."
+        "Scroll the mouse wheel up or down by 1 to 50 clicks (default 3) at the current pointer position via ydotool or xdotool, then refresh the desktop viewport artifact. Use after computer.click has put the pointer inside the scrollable area. Requires approval and a graphical display; skip for scrolling inside a browser page, use browser.scroll instead."
     }
 
     fn input_schema(&self) -> Value {
@@ -1568,7 +1568,7 @@ impl Tool for ComputerFocusTool {
     }
 
     fn description(&self) -> &str {
-        "Focus a desktop window by title, class, or address, or switch workspace via hyprctl (Wayland) or wmctrl/xdotool (X11)."
+        "Focus a desktop window by title, class, or address, or switch to a workspace, providing at least one of those fields, via hyprctl on Wayland or wmctrl/xdotool on X11, then refresh the desktop viewport artifact. Use to raise the target window before computer.type or computer.key. Requires approval and the matching window-manager helper; skip when you only need a window list, use computer.windows instead."
     }
 
     fn input_schema(&self) -> Value {
