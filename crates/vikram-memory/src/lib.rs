@@ -8,7 +8,7 @@ pub mod memfs;
 pub mod skill_compiler;
 
 pub use dreamer::{DreamReport, Dreamer, MAX_MEMORY_LINES, prune_memory_lines, scrub_secrets};
-pub use graph::{BiTemporalStore, GRAPH_CHANNEL_CAPACITY, KgFact, SkillTelemetryRow};
+pub use graph::{BiTemporalStore, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport, SkillTelemetryRow};
 pub use memfs::{GitCommit, MemFs};
 pub use skill_compiler::{
     CandidateSkill, DEFAULT_MIN_PASS_RATE, EvalCaseResult, HoldoutCase, MIN_RUNS_FOR_QUARANTINE,
@@ -153,6 +153,11 @@ impl MemoryFabric {
             .await
     }
 
+    /// Soft-sweep expired knowledge-graph facts into tombstones, preserving audit history.
+    pub async fn sweep_expired(&self, now_ms: u64) -> Result<PurgeReport> {
+        self.graph.purge_expired(now_ms, None, false).await
+    }
+
     /// Gracefully shut down the underlying knowledge-graph writer thread.
     pub async fn shutdown(&self) -> Result<()> {
         self.graph.shutdown().await
@@ -208,5 +213,56 @@ mod tests {
 
         fabric.shutdown().await.unwrap();
         store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_fabric_sweep_expired_tombstones_and_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let fabric = MemoryFabric::open(dir.path()).await.unwrap();
+
+        let fact = fabric
+            .graph
+            .assert_fact_scoped(
+                "svc",
+                "temp_pred",
+                "temp_value",
+                0.9,
+                100,
+                100,
+                "test",
+                "session:s1",
+                Some(500),
+            )
+            .await
+            .unwrap();
+
+        let report = fabric.sweep_expired(1_000).await.unwrap();
+        assert_eq!(
+            report,
+            PurgeReport {
+                tombstoned: 1,
+                purged: 0
+            }
+        );
+        assert_eq!(
+            fabric.sweep_expired(1_000).await.unwrap(),
+            PurgeReport::default()
+        );
+
+        let history = fabric.graph.all_history("svc").await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, fact.id);
+        assert_eq!(history[0].valid_to_ms, Some(500));
+        assert_eq!(history[0].tx_to_ms, Some(1_000));
+        assert!(
+            fabric
+                .graph
+                .query_at("temp_pred", 1_000, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        fabric.shutdown().await.unwrap();
     }
 }

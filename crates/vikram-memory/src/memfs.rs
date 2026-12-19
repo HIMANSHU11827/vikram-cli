@@ -175,6 +175,73 @@ impl MemFs {
         Ok(sha.trim().to_owned())
     }
 
+    /// Delete `rel_path` from the MemFS repository and stage + commit the removal.
+    ///
+    /// Path containment is validated like [`Self::write_and_commit`]; traversal,
+    /// absolute paths, `.git` access, and symlinks resolving outside the repository
+    /// root are rejected. Deleting an absent path is an idempotent no-op that creates
+    /// no new commit.
+    pub async fn delete_and_commit(&self, rel_path: &str, commit_msg: &str) -> Result<()> {
+        self.delete_many_and_commit(&[rel_path], commit_msg).await
+    }
+
+    /// Delete multiple relative paths and stage + commit the removals in one commit.
+    ///
+    /// Absent paths are ignored; when nothing was removed no commit is created.
+    pub async fn delete_many_and_commit(&self, rel_paths: &[&str], commit_msg: &str) -> Result<()> {
+        if rel_paths.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "delete_many_and_commit requires at least one path".to_owned(),
+            ));
+        }
+        if commit_msg.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "commit message must not be empty".to_owned(),
+            ));
+        }
+
+        let mut normalized = Vec::with_capacity(rel_paths.len());
+        for raw in rel_paths {
+            normalized.push(validate_rel_path(raw)?);
+        }
+        normalized.sort();
+        normalized.dedup();
+
+        let _guard = self.write_lock.lock().await;
+
+        let root_for_delete = self.root.clone();
+        let removed =
+            spawn_fs(move || remove_paths_within_root(&root_for_delete, &normalized)).await?;
+        if removed.is_empty() {
+            return Ok(());
+        }
+
+        let rel_args: Vec<String> = removed
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+
+        let mut add_args = Vec::with_capacity(rel_args.len() + 3);
+        add_args.push("add".to_owned());
+        add_args.push("-A".to_owned());
+        add_args.push("--".to_owned());
+        add_args.extend(rel_args.iter().cloned());
+        self.git_owned(&add_args).await?;
+
+        let mut status_args = Vec::with_capacity(rel_args.len() + 3);
+        status_args.push("status".to_owned());
+        status_args.push("--porcelain".to_owned());
+        status_args.push("--".to_owned());
+        status_args.extend(rel_args);
+        let status = self.git_owned(&status_args).await?;
+
+        if !status.trim().is_empty() {
+            self.git(&["commit", "-m", commit_msg]).await?;
+        }
+
+        Ok(())
+    }
+
     /// Read a markdown or context file relative to the MemFS root.
     pub async fn read(&self, rel_path: &str) -> Result<String> {
         let clean = validate_rel_path(rel_path)?;
@@ -322,6 +389,67 @@ where
         .map_err(std::io::Error::other)?
 }
 
+fn resolve_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            return Some(canon);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn remove_paths_within_root(root: &Path, clean_paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let root_canon = std::fs::canonicalize(root)?;
+    let mut removed = Vec::new();
+
+    for clean in clean_paths {
+        let abs = root.join(clean);
+        let metadata = match std::fs::symlink_metadata(&abs) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+
+        let resolved = match &metadata {
+            Some(_) => std::fs::canonicalize(&abs).map_err(|err| {
+                MemoryError::InvalidPath(format!(
+                    "failed to resolve MemFS path `{}` for deletion: {err}",
+                    clean.display()
+                ))
+            })?,
+            None => resolve_existing_ancestor(&abs).ok_or_else(|| {
+                MemoryError::InvalidPath(format!(
+                    "unable to resolve MemFS root for `{}`",
+                    clean.display()
+                ))
+            })?,
+        };
+        if !resolved.starts_with(&root_canon) {
+            return Err(MemoryError::InvalidPath(format!(
+                "path escapes MemFS root through symlink: `{}`",
+                clean.display()
+            )));
+        }
+
+        let Some(meta) = metadata else {
+            // Missing path: idempotent no-op.
+            continue;
+        };
+        if meta.is_dir() {
+            return Err(MemoryError::InvalidInput(format!(
+                "refusing to delete directory from MemFs: `{}`",
+                clean.display()
+            )));
+        }
+        std::fs::remove_file(&abs)?;
+        removed.push(clean.clone());
+    }
+
+    Ok(removed)
+}
+
 fn validate_rel_path(raw: &str) -> Result<PathBuf> {
     if raw.trim().is_empty() || raw.contains('\\') || raw.contains('\0') {
         return Err(MemoryError::InvalidPath(format!(
@@ -405,5 +533,122 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn memfs_delete_and_commit_removes_file_commits_and_keeps_git_clean() {
+        let dir = TempDir::new().unwrap();
+        let memfs = MemFs::init(dir.path()).await.unwrap();
+
+        memfs
+            .write_and_commit(
+                "projects/scratch.md",
+                "# Scratch\n\ntemporary notes.\n",
+                "docs(memfs): add scratch notes",
+            )
+            .await
+            .unwrap();
+        assert!(memfs.read("projects/scratch.md").await.is_ok());
+
+        memfs
+            .delete_and_commit("projects/scratch.md", "docs(memfs): remove scratch notes")
+            .await
+            .unwrap();
+        assert!(memfs.read("projects/scratch.md").await.is_err());
+
+        let log = memfs.log(5).await.unwrap();
+        assert_eq!(log[0].message, "docs(memfs): remove scratch notes");
+
+        let status = memfs.git(&["status", "--porcelain"]).await.unwrap();
+        assert!(status.trim().is_empty(), "git status dirty: {status}");
+        let staged = memfs
+            .git(&["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert!(
+            staged.trim().is_empty(),
+            "staged deletion left behind: {staged}"
+        );
+
+        // Deleting an already-absent path is an idempotent no-op with no new commit.
+        let commits_before = memfs.log(10).await.unwrap();
+        memfs
+            .delete_and_commit("projects/scratch.md", "docs(memfs): remove scratch again")
+            .await
+            .unwrap();
+        let commits_after = memfs.log(10).await.unwrap();
+        assert_eq!(commits_before.len(), commits_after.len());
+
+        // Traversal, absolute paths, `.git` access, and missing commit messages are rejected.
+        assert!(
+            memfs
+                .delete_and_commit("../escape.md", "bad")
+                .await
+                .is_err()
+        );
+        assert!(memfs.delete_and_commit("/etc/passwd", "bad").await.is_err());
+        assert!(memfs.delete_and_commit(".git/config", "bad").await.is_err());
+        assert!(
+            memfs
+                .delete_and_commit("projects/../../escape.md", "bad")
+                .await
+                .is_err()
+        );
+        assert!(
+            memfs
+                .delete_and_commit("projects/scratch.md", "   ")
+                .await
+                .is_err()
+        );
+        assert!(memfs.delete_and_commit("projects", "bad").await.is_err());
+        assert!(memfs.root().join("projects").is_dir());
+
+        // Multi-delete helper removes both files in one commit.
+        memfs
+            .write_and_commit("projects/a.md", "a\n", "add a")
+            .await
+            .unwrap();
+        memfs
+            .write_and_commit("projects/b.md", "b\n", "add b")
+            .await
+            .unwrap();
+        memfs
+            .delete_many_and_commit(&["projects/a.md", "projects/b.md"], "remove a and b")
+            .await
+            .unwrap();
+        assert!(memfs.read("projects/a.md").await.is_err());
+        assert!(memfs.read("projects/b.md").await.is_err());
+        assert_eq!(memfs.log(1).await.unwrap()[0].message, "remove a and b");
+        let status = memfs.git(&["status", "--porcelain"]).await.unwrap();
+        assert!(status.trim().is_empty(), "git status dirty: {status}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn memfs_delete_rejects_symlink_escaping_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+
+        let memfs = MemFs::init(dir.path()).await.unwrap();
+
+        symlink(&outside_file, dir.path().join("projects/escape_link.md")).unwrap();
+        let err = memfs
+            .delete_and_commit("projects/escape_link.md", "bad delete")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidPath(_)));
+        assert!(outside_file.exists());
+
+        symlink(outside.path(), dir.path().join("projects/outside_dir")).unwrap();
+        let err = memfs
+            .delete_and_commit("projects/outside_dir/secret.txt", "bad delete")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidPath(_)));
+        assert!(outside_file.exists());
     }
 }

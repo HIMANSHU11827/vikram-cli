@@ -253,6 +253,15 @@ These rules persist. The user must never have to repeat them.
   Tests: `cargo test -p vikram-os --lib` (103), `skill_compile_is_provider_gated` e2e,
   `cargo test -p vikram-tools --lib` (104), clippy `-D warnings` os/tools all-targets clean.
   Docs 35 updated.
+- Memory KG scope + TTL layer (2026-12-18): `KgFact` gains serde-defaulted `scope`
+  ("global") and `expires_at_ms` (None); idempotent schema migration adds columns/indexes.
+  New `assert_fact_scoped`, `query_at_scoped` (scope filter in all query paths + expiry
+  filter against as_of), `forget_fact_scoped` (optional scope), `purge_expired` soft
+  tombstone or hard delete with FTS cleanup (idempotent, actor-threaded), legacy methods
+  unchanged. `Dreamer` Phase 4 soft-purges expired facts and reports counts;
+  `MemoryFabric::sweep_expired`; `MemFs::delete_and_commit`/`delete_many_and_commit` keep
+  git clean. Tests: `cargo test -p vikram-memory --lib` (20), clippy `-D warnings` memory
+  all-targets clean. OS tools/resume scoped wiring still pending. Docs 35 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

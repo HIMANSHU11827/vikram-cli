@@ -515,6 +515,9 @@ to merge to `master`.
   bodies in the resume block; all 61 remaining `vikram-tools` core descriptions + 3 provider
   extras (`bot.list`, `hive.message`, `hive.status`) now carry "when to use / skip" trigger
   guidance; skill eval gate wired via provider-gated `skill.compile` (`skill_compiler` +
-  deterministic replay evaluator + holdout cases, delegates persistence to `skill.create`).
-* Remaining: full Wave C (MCP/plugin/cron daemon catch-up, memory scopes/TTL purge,
-  background/session/custom-command polish); Waves D–E.
+  deterministic replay evaluator + holdout cases, delegates persistence to `skill.create`);
+  memory KG layer gained scope + expires_at columns/migration, scoped assert/query/forget,
+  expiry filters, soft/hard `purge_expired` with FTS cleanup, Dreamer sweep, and MemFS
+  `delete_and_commit`.
+* Remaining: memory tools/resume scoped TTL wiring; full Wave C (MCP/plugin/cron daemon
+  catch-up, background/session/custom-command polish); Waves D–E.

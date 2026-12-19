@@ -21,6 +21,10 @@ pub struct DreamReport {
     pub facts_consolidated: usize,
     pub pruned_lines: usize,
     pub git_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expired_tombstoned: usize,
+    #[serde(default)]
+    pub expired_purged: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +108,10 @@ impl Dreamer {
 
         // Phase 4: Prune & Index
         let (pruned_memory, pruned_lines) = prune_memory_lines(&updated_memory, MAX_MEMORY_LINES);
+        // Soft expiry sweep: tombstone expired facts while preserving audit history.
+        let purge = kg.purge_expired(now_ms, None, false).await?;
+        let expired_tombstoned = purge.tombstoned;
+        let expired_purged = purge.purged;
 
         let git_commit_sha = if facts_consolidated > 0 || pruned_lines > 0 {
             let session_rel_path =
@@ -136,6 +144,8 @@ impl Dreamer {
             gathered_events,
             facts_consolidated,
             pruned_lines,
+            expired_tombstoned,
+            expired_purged,
             committed = git_commit_sha.is_some(),
             "completed dreamer consolidation cycle"
         );
@@ -146,6 +156,8 @@ impl Dreamer {
             facts_consolidated,
             pruned_lines,
             git_commit_sha,
+            expired_tombstoned,
+            expired_purged,
         })
     }
 }
@@ -965,6 +977,84 @@ mod tests {
                 );
             }
         }
+
+        kg.shutdown().await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dreamer_soft_purges_expired_facts_preserving_history_and_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let kg = BiTemporalStore::open_in_memory().await.unwrap();
+        let memfs = MemFs::init(dir.path()).await.unwrap();
+
+        let expired = kg
+            .assert_fact_scoped(
+                "session:ses-ttl",
+                "ephemeral_pref",
+                "temporary-value",
+                0.9,
+                100,
+                100,
+                "test",
+                "session:ses-ttl",
+                Some(500),
+            )
+            .await
+            .unwrap();
+        let live = kg
+            .assert_fact_scoped(
+                "session:ses-ttl",
+                "durable_pref",
+                "lasting-value",
+                0.9,
+                100,
+                100,
+                "test",
+                "session:ses-ttl",
+                Some(50_000),
+            )
+            .await
+            .unwrap();
+
+        let dreamer = Dreamer::new();
+        let report = dreamer
+            .run_cycle(&store, "ses-ttl", &kg, &memfs, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(report.expired_tombstoned, 1);
+        assert_eq!(report.expired_purged, 0);
+
+        // Expired fact is hidden from queries but its history row is tombstoned, not deleted.
+        assert!(
+            kg.query_at("ephemeral_pref", 1_000, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let history = kg.all_history("session:ses-ttl").await.unwrap();
+        let expired_row = history.iter().find(|f| f.id == expired.id).unwrap();
+        assert_eq!(expired_row.valid_to_ms, Some(500));
+        assert_eq!(expired_row.tx_to_ms, Some(1_000));
+        assert_eq!(expired_row.expires_at_ms, Some(500));
+        assert_eq!(expired_row.scope, "session:ses-ttl");
+
+        // Live fact is untouched and still queryable.
+        let live_hits = kg.query_at("durable_pref", 1_000, 10).await.unwrap();
+        assert_eq!(live_hits.len(), 1);
+        assert_eq!(live_hits[0].id, live.id);
+        assert_eq!(live_hits[0].valid_to_ms, None);
+
+        // A second cycle has nothing left to sweep.
+        let report2 = dreamer
+            .run_cycle(&store, "ses-ttl", &kg, &memfs, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(report2.expired_tombstoned, 0);
+        assert_eq!(report2.expired_purged, 0);
+        let history_after = kg.all_history("session:ses-ttl").await.unwrap();
+        assert_eq!(history_after.len(), 2);
 
         kg.shutdown().await.unwrap();
         store.shutdown().await.unwrap();

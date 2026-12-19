@@ -5,7 +5,8 @@
 
 use crate::skill_compiler::MIN_RUNS_FOR_QUARANTINE;
 use crate::{MemoryError, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,23 @@ pub struct KgFact {
     pub tx_from_ms: u64,
     pub tx_to_ms: Option<u64>,
     pub source_uri: String,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+}
+
+fn default_scope() -> String {
+    "global".to_owned()
+}
+
+/// Summary of a `purge_expired` sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReport {
+    /// Rows soft-tombstoned during this sweep (valid_to/tx_to set, history kept).
+    pub tombstoned: usize,
+    /// Rows hard-deleted during this sweep (row and FTS entry removed).
+    pub purged: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +69,8 @@ enum GraphCmd {
         valid_from_ms: u64,
         tx_from_ms: u64,
         source_uri: String,
+        scope: String,
+        expires_at_ms: Option<u64>,
         reply: oneshot::Sender<Result<KgFact>>,
     },
     ForgetFact {
@@ -58,17 +78,25 @@ enum GraphCmd {
         predicate: String,
         object: Option<String>,
         as_of_ms: u64,
+        scope: Option<String>,
         reply: oneshot::Sender<Result<usize>>,
     },
     QueryAt {
         query: String,
         as_of_valid_ms: u64,
         limit: usize,
+        scopes: Vec<String>,
         reply: oneshot::Sender<Result<Vec<KgFact>>>,
     },
     AllHistory {
         subject: String,
         reply: oneshot::Sender<Result<Vec<KgFact>>>,
+    },
+    PurgeExpired {
+        now_ms: u64,
+        scope: Option<String>,
+        hard_delete: bool,
+        reply: oneshot::Sender<Result<PurgeReport>>,
     },
     GetDreamWatermark {
         session_id: String,
@@ -157,7 +185,7 @@ impl BiTemporalStore {
 
     /// Assert a fact into the knowledge graph, automatically invalidating any
     /// prior active edge (`valid_to_ms IS NULL AND tx_to_ms IS NULL`) matching
-    /// `(subject, predicate)`.
+    /// `(subject, predicate)` in the default `"global"` scope with no expiry.
     #[allow(clippy::too_many_arguments)]
     pub async fn assert_fact(
         &self,
@@ -168,6 +196,38 @@ impl BiTemporalStore {
         valid_from_ms: u64,
         tx_from_ms: u64,
         source_uri: &str,
+    ) -> Result<KgFact> {
+        self.assert_fact_scoped(
+            subject,
+            predicate,
+            object,
+            confidence,
+            valid_from_ms,
+            tx_from_ms,
+            source_uri,
+            "global",
+            None,
+        )
+        .await
+    }
+
+    /// Assert a fact into `scope`, optionally with an expiry timestamp, invalidating
+    /// prior active edges matching `(subject, predicate, scope)`.
+    ///
+    /// Rows of other scopes are never superseded, and already-expired rows are treated
+    /// as inactive (so re-asserting the same edge inserts a fresh fact cleanly).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assert_fact_scoped(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        confidence: f64,
+        valid_from_ms: u64,
+        tx_from_ms: u64,
+        source_uri: &str,
+        scope: &str,
+        expires_at_ms: Option<u64>,
     ) -> Result<KgFact> {
         if subject.trim().is_empty() {
             return Err(MemoryError::InvalidInput(
@@ -184,11 +244,18 @@ impl BiTemporalStore {
                 "fact confidence `{confidence}` must be finite and within [0.0, 1.0]"
             )));
         }
+        let scope = scope.trim();
+        if scope.is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "fact scope must not be empty".to_owned(),
+            ));
+        }
 
         let subject = subject.to_owned();
         let predicate = predicate.to_owned();
         let object = object.to_owned();
         let source_uri = source_uri.to_owned();
+        let scope = scope.to_owned();
 
         self.call(|reply| GraphCmd::AssertFact {
             subject,
@@ -198,6 +265,8 @@ impl BiTemporalStore {
             valid_from_ms,
             tx_from_ms,
             source_uri,
+            scope,
+            expires_at_ms,
             reply,
         })
         .await
@@ -211,6 +280,20 @@ impl BiTemporalStore {
         predicate: &str,
         object: Option<&str>,
         as_of_ms: u64,
+    ) -> Result<usize> {
+        self.forget_fact_scoped(subject, predicate, object, as_of_ms, None)
+            .await
+    }
+
+    /// Scoped variant of [`Self::forget_fact`]: when `scope` is `Some`, only active
+    /// rows in that scope are tombstoned; `None` matches every scope.
+    pub async fn forget_fact_scoped(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: Option<&str>,
+        as_of_ms: u64,
+        scope: Option<&str>,
     ) -> Result<usize> {
         if subject.trim().is_empty() {
             return Err(MemoryError::InvalidInput(
@@ -229,31 +312,56 @@ impl BiTemporalStore {
                 "fact object must not be empty".to_owned(),
             ));
         }
+        if let Some(value) = scope
+            && value.trim().is_empty()
+        {
+            return Err(MemoryError::InvalidInput(
+                "fact scope must not be empty".to_owned(),
+            ));
+        }
         let subject = subject.to_owned();
         let predicate = predicate.to_owned();
         let object = object.map(str::to_owned);
+        let scope = scope.map(str::to_owned);
         self.call(|reply| GraphCmd::ForgetFact {
             subject,
             predicate,
             object,
             as_of_ms,
+            scope,
             reply,
         })
         .await
     }
 
     /// Query facts valid at `as_of_valid_ms` using hybrid FTS5 + `LIKE` fallback.
+    /// Matches every scope; expired facts are hidden.
     pub async fn query_at(
         &self,
         query: &str,
         as_of_valid_ms: u64,
         limit: usize,
     ) -> Result<Vec<KgFact>> {
+        self.query_at_scoped(query, as_of_valid_ms, limit, &[])
+            .await
+    }
+
+    /// Scoped variant of [`Self::query_at`]: when `scopes` is non-empty, only facts
+    /// whose `scope` is in `scopes` are returned. Expired facts are always hidden.
+    pub async fn query_at_scoped(
+        &self,
+        query: &str,
+        as_of_valid_ms: u64,
+        limit: usize,
+        scopes: &[String],
+    ) -> Result<Vec<KgFact>> {
         let query = query.to_owned();
+        let scopes = scopes.to_vec();
         self.call(|reply| GraphCmd::QueryAt {
             query,
             as_of_valid_ms,
             limit,
+            scopes,
             reply,
         })
         .await
@@ -264,6 +372,34 @@ impl BiTemporalStore {
         let subject = subject.to_owned();
         self.call(|reply| GraphCmd::AllHistory { subject, reply })
             .await
+    }
+
+    /// Sweep facts whose `expires_at_ms <= now_ms`, scoped to `scope` when given.
+    ///
+    /// Soft mode (`hard_delete = false`) tombstones active expired rows while retaining
+    /// their audit history. Hard mode additionally deletes all expired tombstoned rows
+    /// (and their FTS entries). Idempotent: a second sweep returns zero counts.
+    pub async fn purge_expired(
+        &self,
+        now_ms: u64,
+        scope: Option<&str>,
+        hard_delete: bool,
+    ) -> Result<PurgeReport> {
+        if let Some(value) = scope
+            && value.trim().is_empty()
+        {
+            return Err(MemoryError::InvalidInput(
+                "fact scope must not be empty".to_owned(),
+            ));
+        }
+        let scope = scope.map(str::to_owned);
+        self.call(|reply| GraphCmd::PurgeExpired {
+            now_ms,
+            scope,
+            hard_delete,
+            reply,
+        })
+        .await
     }
 
     /// Return the last consolidated event sequence number for `session_id` (0 if none).
@@ -371,7 +507,9 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection> {
             valid_to_ms INTEGER,
             tx_from_ms INTEGER NOT NULL,
             tx_to_ms INTEGER,
-            source_uri TEXT NOT NULL
+            source_uri TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'global',
+            expires_at_ms INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_kg_facts_subject_pred
             ON kg_facts(subject, predicate, valid_to_ms, tx_to_ms);
@@ -401,7 +539,39 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection> {
         "#,
     )?;
 
+    // Idempotent column migration for databases created before memory scopes/TTL.
+    if !column_exists(&conn, "kg_facts", "scope")? {
+        conn.execute(
+            "ALTER TABLE kg_facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'",
+            [],
+        )?;
+    }
+    if !column_exists(&conn, "kg_facts", "expires_at_ms")? {
+        conn.execute("ALTER TABLE kg_facts ADD COLUMN expires_at_ms INTEGER", [])?;
+    }
+
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_kg_facts_scope_subject_pred
+            ON kg_facts(scope, subject, predicate, valid_to_ms, tx_to_ms);
+        CREATE INDEX IF NOT EXISTS idx_kg_facts_expires_at
+            ON kg_facts(expires_at_ms);
+        "#,
+    )?;
+
     Ok(conn)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
@@ -414,6 +584,8 @@ fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
             valid_from_ms,
             tx_from_ms,
             source_uri,
+            scope,
+            expires_at_ms,
             reply,
         } => {
             let res = assert_fact_tx(
@@ -425,6 +597,8 @@ fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
                 valid_from_ms,
                 tx_from_ms,
                 source_uri,
+                &scope,
+                expires_at_ms,
             );
             let _ = reply.send(res);
         }
@@ -433,22 +607,33 @@ fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
             predicate,
             object,
             as_of_ms,
+            scope,
             reply,
         } => {
-            let res = forget_fact_tx(conn, subject, predicate, object, as_of_ms);
+            let res = forget_fact_tx(conn, subject, predicate, object, as_of_ms, scope.as_deref());
             let _ = reply.send(res);
         }
         GraphCmd::QueryAt {
             query,
             as_of_valid_ms,
             limit,
+            scopes,
             reply,
         } => {
-            let res = query_at_sync(conn, &query, as_of_valid_ms, limit);
+            let res = query_at_sync(conn, &query, as_of_valid_ms, limit, &scopes);
             let _ = reply.send(res);
         }
         GraphCmd::AllHistory { subject, reply } => {
             let res = all_history_sync(conn, &subject);
+            let _ = reply.send(res);
+        }
+        GraphCmd::PurgeExpired {
+            now_ms,
+            scope,
+            hard_delete,
+            reply,
+        } => {
+            let res = purge_expired_tx(conn, now_ms, scope.as_deref(), hard_delete);
             let _ = reply.send(res);
         }
         GraphCmd::GetDreamWatermark { session_id, reply } => {
@@ -491,21 +676,34 @@ fn assert_fact_tx(
     valid_from_ms: u64,
     tx_from_ms: u64,
     source_uri: String,
+    scope: &str,
+    expires_at_ms: Option<u64>,
 ) -> Result<KgFact> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+    // Only supersede active rows in the same scope that are not already expired at
+    // the new fact's valid time; expired rows are treated as inactive.
     let superseded = tx.execute(
         "UPDATE kg_facts
          SET valid_to_ms = ?1, tx_to_ms = ?2
          WHERE subject = ?3 AND predicate = ?4
-           AND valid_to_ms IS NULL AND tx_to_ms IS NULL",
-        params![valid_from_ms as i64, tx_from_ms as i64, subject, predicate],
+           AND scope = ?5
+           AND valid_to_ms IS NULL AND tx_to_ms IS NULL
+           AND (expires_at_ms IS NULL OR expires_at_ms > ?1)",
+        params![
+            valid_from_ms as i64,
+            tx_from_ms as i64,
+            subject,
+            predicate,
+            scope
+        ],
     )?;
 
     if superseded > 0 {
         tracing::debug!(
             subject = %subject,
             predicate = %predicate,
+            scope = %scope,
             superseded,
             valid_to_ms = valid_from_ms,
             "invalidated prior active knowledge graph edge(s)"
@@ -513,11 +711,13 @@ fn assert_fact_tx(
     }
 
     let id = format!("fact-{}", Uuid::new_v4());
+    let expires_param = expires_at_ms.map(|v| v as i64);
     tx.execute(
         "INSERT INTO kg_facts (
             id, subject, predicate, object, confidence,
-            valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, ?8)",
+            valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri,
+            scope, expires_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, ?8, ?9, ?10)",
         params![
             id,
             subject,
@@ -527,6 +727,8 @@ fn assert_fact_tx(
             valid_from_ms as i64,
             tx_from_ms as i64,
             source_uri,
+            scope,
+            expires_param,
         ],
     )?;
 
@@ -548,6 +750,8 @@ fn assert_fact_tx(
         tx_from_ms,
         tx_to_ms: None,
         source_uri,
+        scope: scope.to_owned(),
+        expires_at_ms,
     })
 }
 
@@ -557,6 +761,7 @@ fn forget_fact_tx(
     predicate: String,
     object: Option<String>,
     as_of_ms: u64,
+    scope: Option<&str>,
 ) -> Result<usize> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let invalidated = tx.execute(
@@ -564,14 +769,23 @@ fn forget_fact_tx(
          SET valid_to_ms = MAX(valid_from_ms, ?1), tx_to_ms = ?2
          WHERE subject = ?3 AND predicate = ?4
            AND valid_to_ms IS NULL AND tx_to_ms IS NULL
-           AND (?5 IS NULL OR object = ?5)",
-        params![as_of_ms as i64, as_of_ms as i64, subject, predicate, object],
+           AND (?5 IS NULL OR object = ?5)
+           AND (?6 IS NULL OR scope = ?6)",
+        params![
+            as_of_ms as i64,
+            as_of_ms as i64,
+            subject,
+            predicate,
+            object,
+            scope
+        ],
     )?;
     tx.commit()?;
     if invalidated > 0 {
         tracing::debug!(
             subject = %subject,
             predicate = %predicate,
+            scope = ?scope,
             invalidated,
             as_of_ms,
             "tombstoned knowledge graph edge(s)"
@@ -580,11 +794,73 @@ fn forget_fact_tx(
     Ok(invalidated)
 }
 
+fn purge_expired_tx(
+    conn: &mut Connection,
+    now_ms: u64,
+    scope: Option<&str>,
+    hard_delete: bool,
+) -> Result<PurgeReport> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_i64 = now_ms as i64;
+
+    let tombstoned = tx.execute(
+        "UPDATE kg_facts
+         SET valid_to_ms = MAX(valid_from_ms, expires_at_ms),
+             tx_to_ms = ?1
+         WHERE valid_to_ms IS NULL
+           AND tx_to_ms IS NULL
+           AND expires_at_ms IS NOT NULL
+           AND expires_at_ms <= ?1
+           AND (?2 IS NULL OR scope = ?2)",
+        params![now_i64, scope],
+    )?;
+
+    let purged = if hard_delete {
+        tx.execute(
+            "DELETE FROM kg_facts_fts
+             WHERE id IN (
+                 SELECT id FROM kg_facts
+                 WHERE expires_at_ms IS NOT NULL
+                   AND expires_at_ms <= ?1
+                   AND tx_to_ms IS NOT NULL
+                   AND (?2 IS NULL OR scope = ?2)
+             )",
+            params![now_i64, scope],
+        )?;
+        tx.execute(
+            "DELETE FROM kg_facts
+             WHERE expires_at_ms IS NOT NULL
+               AND expires_at_ms <= ?1
+               AND tx_to_ms IS NOT NULL
+               AND (?2 IS NULL OR scope = ?2)",
+            params![now_i64, scope],
+        )?
+    } else {
+        0
+    };
+
+    tx.commit()?;
+
+    if tombstoned > 0 || purged > 0 {
+        tracing::debug!(
+            now_ms,
+            scope = ?scope,
+            hard_delete,
+            tombstoned,
+            purged,
+            "purged expired knowledge graph fact(s)"
+        );
+    }
+
+    Ok(PurgeReport { tombstoned, purged })
+}
+
 fn row_to_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<KgFact> {
     let valid_from = row.get::<_, i64>(5)?;
     let valid_to = row.get::<_, Option<i64>>(6)?;
     let tx_from = row.get::<_, i64>(7)?;
     let tx_to = row.get::<_, Option<i64>>(8)?;
+    let expires_at = row.get::<_, Option<i64>>(11)?;
 
     Ok(KgFact {
         id: row.get(0)?,
@@ -597,6 +873,8 @@ fn row_to_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<KgFact> {
         tx_from_ms: tx_from.max(0) as u64,
         tx_to_ms: tx_to.map(|v| v.max(0) as u64),
         source_uri: row.get(9)?,
+        scope: row.get(10)?,
+        expires_at_ms: expires_at.map(|v| v.max(0) as u64),
     })
 }
 
@@ -631,11 +909,26 @@ fn escape_like_pattern(raw: &str) -> String {
     escaped
 }
 
+fn scope_filter_clause(
+    column: &str,
+    scopes: &[String],
+    first_param_index: usize,
+) -> Option<String> {
+    if scopes.is_empty() {
+        return None;
+    }
+    let placeholders: Vec<String> = (0..scopes.len())
+        .map(|i| format!("?{}", first_param_index + i))
+        .collect();
+    Some(format!("AND {column} IN ({})", placeholders.join(", ")))
+}
+
 fn query_at_sync(
     conn: &Connection,
     query: &str,
     as_of_valid_ms: u64,
     limit: usize,
+    scopes: &[String],
 ) -> Result<Vec<KgFact>> {
     if limit == 0 {
         return Ok(Vec::new());
@@ -646,12 +939,16 @@ fn query_at_sync(
     let limit_i64 = limit as i64;
 
     if trimmed.is_empty() {
-        let mut stmt = conn.prepare(
+        let scope_clause = scope_filter_clause("scope", scopes, 3).unwrap_or_default();
+        let sql = format!(
             "SELECT id, subject, predicate, object, confidence,
-                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri,
+                    scope, expires_at_ms
              FROM kg_facts
              WHERE valid_from_ms <= ?1
                AND (valid_to_ms IS NULL OR valid_to_ms > ?1)
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+               {scope_clause}
              ORDER BY confidence * CASE
                         WHEN valid_from_ms >= ?1 - 86400000 THEN 1.0
                         WHEN valid_from_ms >= ?1 - 604800000 THEN 0.85
@@ -659,9 +956,12 @@ fn query_at_sync(
                         ELSE 0.35
                       END DESC,
                       confidence DESC, valid_from_ms DESC, rowid DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![as_of, limit_i64], row_to_fact)?;
+             LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<SqlValue> = vec![SqlValue::Integer(as_of), SqlValue::Integer(limit_i64)];
+        binds.extend(scopes.iter().cloned().map(SqlValue::Text));
+        let rows = stmt.query_map(params_from_iter(binds), row_to_fact)?;
         return rows
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(MemoryError::from);
@@ -671,14 +971,18 @@ fn query_at_sync(
     let mut seen_ids = HashSet::new();
 
     if let Some(fts_query) = escape_fts5_query(trimmed) {
-        let mut stmt = conn.prepare(
+        let scope_clause = scope_filter_clause("f.scope", scopes, 4).unwrap_or_default();
+        let sql = format!(
             "SELECT f.id, f.subject, f.predicate, f.object, f.confidence,
-                    f.valid_from_ms, f.valid_to_ms, f.tx_from_ms, f.tx_to_ms, f.source_uri
+                    f.valid_from_ms, f.valid_to_ms, f.tx_from_ms, f.tx_to_ms, f.source_uri,
+                    f.scope, f.expires_at_ms
              FROM kg_facts_fts fts
              JOIN kg_facts f ON f.id = fts.id
              WHERE kg_facts_fts MATCH ?1
                AND f.valid_from_ms <= ?2
                AND (f.valid_to_ms IS NULL OR f.valid_to_ms > ?2)
+               AND (f.expires_at_ms IS NULL OR f.expires_at_ms > ?2)
+               {scope_clause}
              ORDER BY bm25(kg_facts_fts) ASC,
                       f.confidence * CASE
                         WHEN f.valid_from_ms >= ?2 - 86400000 THEN 1.0
@@ -687,10 +991,17 @@ fn query_at_sync(
                         ELSE 0.35
                       END DESC,
                       f.confidence DESC, f.valid_from_ms DESC
-             LIMIT ?3",
-        )?;
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<SqlValue> = vec![
+            SqlValue::Text(fts_query),
+            SqlValue::Integer(as_of),
+            SqlValue::Integer(limit_i64),
+        ];
+        binds.extend(scopes.iter().cloned().map(SqlValue::Text));
 
-        match stmt.query_map(params![fts_query, as_of, limit_i64], row_to_fact) {
+        match stmt.query_map(params_from_iter(binds), row_to_fact) {
             Ok(rows) => {
                 for row in rows {
                     let fact = row?;
@@ -707,17 +1018,21 @@ fn query_at_sync(
 
     if results.len() < limit {
         let like_pattern = escape_like_pattern(trimmed);
-        let mut stmt = conn.prepare(
+        let scope_clause = scope_filter_clause("scope", scopes, 4).unwrap_or_default();
+        let sql = format!(
             "SELECT id, subject, predicate, object, confidence,
-                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri,
+                    scope, expires_at_ms
              FROM kg_facts
              WHERE valid_from_ms <= ?2
                AND (valid_to_ms IS NULL OR valid_to_ms > ?2)
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
                AND (
                    subject LIKE ?1 ESCAPE '\\'
                    OR predicate LIKE ?1 ESCAPE '\\'
                    OR object LIKE ?1 ESCAPE '\\'
                )
+               {scope_clause}
              ORDER BY confidence * CASE
                         WHEN valid_from_ms >= ?2 - 86400000 THEN 1.0
                         WHEN valid_from_ms >= ?2 - 604800000 THEN 0.85
@@ -725,9 +1040,16 @@ fn query_at_sync(
                         ELSE 0.35
                       END DESC,
                       confidence DESC, valid_from_ms DESC, rowid DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![like_pattern, as_of, limit_i64], row_to_fact)?;
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<SqlValue> = vec![
+            SqlValue::Text(like_pattern),
+            SqlValue::Integer(as_of),
+            SqlValue::Integer(limit_i64),
+        ];
+        binds.extend(scopes.iter().cloned().map(SqlValue::Text));
+        let rows = stmt.query_map(params_from_iter(binds), row_to_fact)?;
         for row in rows {
             let fact = row?;
             if seen_ids.insert(fact.id.clone()) {
@@ -745,7 +1067,8 @@ fn query_at_sync(
 fn all_history_sync(conn: &Connection, subject: &str) -> Result<Vec<KgFact>> {
     let mut stmt = conn.prepare(
         "SELECT id, subject, predicate, object, confidence,
-                valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+                valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri,
+                scope, expires_at_ms
          FROM kg_facts
          WHERE subject = ?1
          ORDER BY valid_from_ms ASC, tx_from_ms ASC, rowid ASC",
@@ -1058,5 +1381,517 @@ mod tests {
         assert_eq!(ranked[0].object, "fresh");
         assert_eq!(ranked[1].object, "stale");
         store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_asserts_supersede_only_same_scope_and_queries_filter_scopes() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+
+        let global_fact = store
+            .assert_fact_scoped(
+                "user", "editor", "neovim", 0.9, 100, 100, "test", "global", None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(global_fact.scope, "global");
+        assert_eq!(global_fact.expires_at_ms, None);
+
+        let _scope_x = store
+            .assert_fact_scoped(
+                "user",
+                "editor",
+                "helix",
+                0.9,
+                200,
+                200,
+                "test",
+                "project:x",
+                None,
+            )
+            .await
+            .unwrap();
+        let scope_y = store
+            .assert_fact_scoped(
+                "user",
+                "editor",
+                "emacs",
+                0.9,
+                300,
+                300,
+                "test",
+                "project:y",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_y.scope, "project:y");
+
+        // Default query spans every scope; cross-scope rows are not superseded.
+        assert_eq!(store.query_at("editor", 400, 10).await.unwrap().len(), 3);
+        assert_eq!(store.query_at("", 400, 10).await.unwrap().len(), 3);
+
+        // Scope filter applies in the FTS path.
+        let x_only = store
+            .query_at_scoped("editor", 400, 10, &["project:x".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(x_only.len(), 1);
+        assert_eq!(x_only[0].object, "helix");
+
+        // ...and in the LIKE fallback path (token is not a full FTS match).
+        let y_like = store
+            .query_at_scoped("emac", 400, 10, &["project:y".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(y_like.len(), 1);
+        assert_eq!(y_like[0].object, "emacs");
+
+        // ...and in the empty-query path.
+        let multi = store
+            .query_at_scoped("", 400, 10, &["global".to_owned(), "project:y".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert!(multi.iter().any(|f| f.object == "neovim"));
+        assert!(multi.iter().any(|f| f.object == "emacs"));
+        assert!(
+            store
+                .query_at_scoped("", 400, 10, &["missing".to_owned()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Re-asserting the same (subject, predicate, scope) supersedes only that scope.
+        let updated_x = store
+            .assert_fact_scoped(
+                "user",
+                "editor",
+                "kakoune",
+                0.95,
+                400,
+                400,
+                "test",
+                "project:x",
+                None,
+            )
+            .await
+            .unwrap();
+        let x_only_again = store
+            .query_at_scoped("editor", 450, 10, &["project:x".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(x_only_again.len(), 1);
+        assert_eq!(x_only_again[0].id, updated_x.id);
+
+        let full_history = store.all_history("user").await.unwrap();
+        let x_history: Vec<&KgFact> = full_history
+            .iter()
+            .filter(|f| f.scope == "project:x")
+            .collect();
+        assert_eq!(x_history.len(), 2);
+        assert_eq!(x_history[0].object, "helix");
+        assert_eq!(x_history[0].valid_to_ms, Some(400));
+        assert_eq!(x_history[1].object, "kakoune");
+        assert_eq!(x_history[1].valid_to_ms, None);
+
+        let global_history: Vec<&KgFact> = full_history
+            .iter()
+            .filter(|f| f.scope == "global")
+            .collect();
+        assert_eq!(global_history.len(), 1);
+        assert_eq!(global_history[0].valid_to_ms, None);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_at_hides_expired_facts_and_reassert_treats_expired_as_inactive() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+
+        let expiring = store
+            .assert_fact_scoped(
+                "svc",
+                "token",
+                "abc",
+                0.9,
+                100,
+                100,
+                "test",
+                "session:s1",
+                Some(500),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expiring.expires_at_ms, Some(500));
+        assert_eq!(expiring.scope, "session:s1");
+
+        // Visible before expiry in every query path.
+        assert_eq!(store.query_at("token", 400, 10).await.unwrap().len(), 1);
+        assert_eq!(store.query_at("toke", 400, 10).await.unwrap().len(), 1);
+        assert_eq!(store.query_at("", 400, 10).await.unwrap().len(), 1);
+
+        // Hidden at and after expiry in every query path.
+        assert!(store.query_at("token", 500, 10).await.unwrap().is_empty());
+        assert!(store.query_at("toke", 500, 10).await.unwrap().is_empty());
+        assert!(store.query_at("", 500, 10).await.unwrap().is_empty());
+        assert!(
+            store
+                .query_at_scoped("token", 500, 10, &["session:s1".to_owned()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Re-asserting after expiry inserts a fresh fact without superseding the expired row.
+        let fresh = store
+            .assert_fact_scoped(
+                "svc",
+                "token",
+                "xyz",
+                0.95,
+                600,
+                600,
+                "test",
+                "session:s1",
+                None,
+            )
+            .await
+            .unwrap();
+        let history = store.all_history("svc").await.unwrap();
+        assert_eq!(history.len(), 2);
+        let old = history.iter().find(|f| f.id == expiring.id).unwrap();
+        assert_eq!(old.valid_to_ms, None);
+        assert_eq!(old.tx_to_ms, None);
+        assert_eq!(old.expires_at_ms, Some(500));
+        let new = history.iter().find(|f| f.id == fresh.id).unwrap();
+        assert_eq!(new.valid_to_ms, None);
+        let current = store.query_at("token", 700, 10).await.unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].id, fresh.id);
+
+        // Legacy assert_fact keeps global scope and no expiry.
+        let legacy = store
+            .assert_fact("svc", "legacy_pred", "old", 0.9, 100, 100, "test")
+            .await
+            .unwrap();
+        assert_eq!(legacy.scope, "global");
+        assert_eq!(legacy.expires_at_ms, None);
+        let legacy_hits = store
+            .query_at_scoped("legacy_pred", 10_000, 10, &["global".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(legacy_hits.len(), 1);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forget_fact_scoped_only_tombstones_matching_scope() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+        let global = store
+            .assert_fact_scoped(
+                "user",
+                "pref",
+                "global_val",
+                0.9,
+                100,
+                100,
+                "test",
+                "global",
+                None,
+            )
+            .await
+            .unwrap();
+        let scoped = store
+            .assert_fact_scoped(
+                "user",
+                "pref",
+                "scoped_val",
+                0.9,
+                100,
+                100,
+                "test",
+                "scope:b",
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .forget_fact_scoped("user", "pref", None, 300, Some("scope:a"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .forget_fact_scoped("user", "pref", None, 300, Some("scope:b"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .forget_fact_scoped("user", "pref", None, 300, Some("scope:b"))
+                .await
+                .unwrap(),
+            0
+        );
+
+        let history = store.all_history("user").await.unwrap();
+        let scoped_row = history.iter().find(|f| f.id == scoped.id).unwrap();
+        assert_eq!(scoped_row.valid_to_ms, Some(300));
+        assert_eq!(scoped_row.tx_to_ms, Some(300));
+        let global_row = history.iter().find(|f| f.id == global.id).unwrap();
+        assert_eq!(global_row.valid_to_ms, None);
+        assert_eq!(global_row.tx_to_ms, None);
+
+        // Unscoped legacy forget still tombstones remaining active rows.
+        assert_eq!(
+            store.forget_fact("user", "pref", None, 400).await.unwrap(),
+            1
+        );
+        assert!(store.query_at("pref", 500, 10).await.unwrap().is_empty());
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn purge_expired_soft_then_hard_is_idempotent_and_cleans_fts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("kg.db");
+        let store = BiTemporalStore::open(&db_path).await.unwrap();
+
+        let expired_scoped = store
+            .assert_fact_scoped(
+                "svc",
+                "secret_a",
+                "alpha",
+                0.9,
+                100,
+                100,
+                "test",
+                "session:s1",
+                Some(350),
+            )
+            .await
+            .unwrap();
+        let expired_global = store
+            .assert_fact_scoped(
+                "svc",
+                "secret_b",
+                "beta",
+                0.9,
+                100,
+                100,
+                "test",
+                "global",
+                Some(300),
+            )
+            .await
+            .unwrap();
+        let live_scoped = store
+            .assert_fact_scoped(
+                "svc",
+                "live_c",
+                "gamma",
+                0.9,
+                100,
+                100,
+                "test",
+                "session:s1",
+                Some(5_000),
+            )
+            .await
+            .unwrap();
+        let eternal = store
+            .assert_fact_scoped(
+                "svc", "keep_d", "delta", 0.9, 100, 100, "test", "global", None,
+            )
+            .await
+            .unwrap();
+
+        // Soft sweep scoped to session:s1 at now=400: only alpha is tombstoned.
+        let r1 = store
+            .purge_expired(400, Some("session:s1"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            r1,
+            PurgeReport {
+                tombstoned: 1,
+                purged: 0
+            }
+        );
+        let history = store.all_history("svc").await.unwrap();
+        let alpha = history.iter().find(|f| f.id == expired_scoped.id).unwrap();
+        assert_eq!(alpha.valid_to_ms, Some(350));
+        assert_eq!(alpha.tx_to_ms, Some(400));
+        let beta = history.iter().find(|f| f.id == expired_global.id).unwrap();
+        assert_eq!(beta.valid_to_ms, None);
+        assert_eq!(beta.tx_to_ms, None);
+
+        // Repeating the same sweep is a no-op.
+        assert_eq!(
+            store
+                .purge_expired(400, Some("session:s1"), false)
+                .await
+                .unwrap(),
+            PurgeReport::default()
+        );
+
+        // Global soft sweep tombstones beta only.
+        let r2 = store.purge_expired(400, None, false).await.unwrap();
+        assert_eq!(
+            r2,
+            PurgeReport {
+                tombstoned: 1,
+                purged: 0
+            }
+        );
+        assert_eq!(
+            store.purge_expired(400, None, false).await.unwrap(),
+            PurgeReport::default()
+        );
+
+        // Live gamma and non-expiring delta remain active.
+        let active = store.query_at_scoped("", 400, 10, &[]).await.unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|f| f.id == live_scoped.id));
+        assert!(active.iter().any(|f| f.id == eternal.id));
+
+        // Hard sweep at 6000: gamma expires at 5000 (tombstoned), all three tombstones purged.
+        let r3 = store.purge_expired(6_000, None, true).await.unwrap();
+        assert_eq!(
+            r3,
+            PurgeReport {
+                tombstoned: 1,
+                purged: 3
+            }
+        );
+        assert_eq!(
+            store.purge_expired(6_000, None, true).await.unwrap(),
+            PurgeReport::default()
+        );
+
+        // Only the non-expiring fact survives in history and queries.
+        let remaining = store.all_history("svc").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, eternal.id);
+        let after = store.query_at("", 10_000, 10).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, eternal.id);
+
+        // Hard purge left no FTS/LIKE ghost matches for deleted terms.
+        assert!(store.query_at("alpha", 200, 10).await.unwrap().is_empty());
+        assert!(store.query_at("beta", 200, 10).await.unwrap().is_empty());
+        assert!(store.query_at("gamma", 200, 10).await.unwrap().is_empty());
+
+        store.shutdown().await.unwrap();
+
+        // Inspect the database directly: FTS holds exactly the one surviving fact.
+        let conn = Connection::open(&db_path).unwrap();
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kg_facts_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_count, 1);
+        let expired_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kg_facts WHERE expires_at_ms IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn open_migrates_legacy_kg_facts_schema_idempotently() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE kg_facts (
+                    id TEXT PRIMARY KEY,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    valid_from_ms INTEGER NOT NULL,
+                    valid_to_ms INTEGER,
+                    tx_from_ms INTEGER NOT NULL,
+                    tx_to_ms INTEGER,
+                    source_uri TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE kg_facts_fts USING fts5(
+                    id UNINDEXED,
+                    subject,
+                    predicate,
+                    object
+                );
+                "#,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO kg_facts (
+                    id, subject, predicate, object, confidence,
+                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, ?8)",
+                params![
+                    "legacy-1",
+                    "legacy_user",
+                    "legacy_pref",
+                    "legacy_obj",
+                    0.9,
+                    100i64,
+                    100i64,
+                    "legacy-source"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO kg_facts_fts (id, subject, predicate, object) VALUES (?1, ?2, ?3, ?4)",
+                params!["legacy-1", "legacy_user", "legacy_pref", "legacy_obj"],
+            )
+            .unwrap();
+        }
+
+        let store = BiTemporalStore::open(&db_path).await.unwrap();
+        let hits = store.query_at("legacy_pref", 500, 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "legacy-1");
+        assert_eq!(hits[0].scope, "global");
+        assert_eq!(hits[0].expires_at_ms, None);
+
+        let history = store.all_history("legacy_user").await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].scope, "global");
+        assert_eq!(history[0].expires_at_ms, None);
+        assert_eq!(
+            store
+                .forget_fact("legacy_user", "legacy_pref", None, 600)
+                .await
+                .unwrap(),
+            1
+        );
+        store.shutdown().await.unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(column_exists(&conn, "kg_facts", "scope").unwrap());
+        assert!(column_exists(&conn, "kg_facts", "expires_at_ms").unwrap());
+        drop(conn);
+
+        // Re-opening runs the migration checks again without error.
+        let reopened = BiTemporalStore::open(&db_path).await.unwrap();
+        let history = reopened.all_history("legacy_user").await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].scope, "global");
+        assert_eq!(history[0].valid_to_ms, Some(600));
+        reopened.shutdown().await.unwrap();
     }
 }
