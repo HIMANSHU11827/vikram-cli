@@ -108,7 +108,12 @@ pub struct PlanStepInput {
 
 #[derive(Debug, Deserialize)]
 struct PlanUpdateInput {
-    steps: Vec<PlanStepInput>,
+    /// Checklist steps. Absent means "leave the checklist tuple untouched"; an empty array clears it.
+    #[serde(default)]
+    steps: Option<Vec<PlanStepInput>>,
+    /// Optional markdown plan document stored alongside the checklist.
+    #[serde(default)]
+    document: Option<String>,
 }
 
 const VALID_PLAN_STATUSES: &[&str] = &[
@@ -122,7 +127,11 @@ const VALID_PLAN_STATUSES: &[&str] = &[
 
 const PLAN_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// Validates and stores structured plan steps in `KernelStore` under the `"plans"` space.
+/// Maximum accepted length of the markdown plan document, in characters.
+const MAX_PLAN_DOCUMENT_CHARS: usize = 8_000;
+
+/// Validates and stores structured plan steps and/or a markdown plan document in `KernelStore`
+/// under the `"plans"` space (`plan` checklist tuple plus an optional `plan_doc` artifact tuple).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlanUpdateTool;
 
@@ -133,7 +142,7 @@ impl Tool for PlanUpdateTool {
     }
 
     fn description(&self) -> &str {
-        "Record or update the session task plan as a structured checklist (pending/in_progress/done). Use when the task needs 3+ steps, touches multiple files, has ambiguous requirements, or has multiple valid approaches; update step statuses as work starts and finishes. Skip for single-step or fully-specified tasks. The turn cannot end while any step is still pending or in_progress, so keep the checklist truthful."
+        "Record or update the session task plan: `steps` is the structured checklist (pending/in_progress/done) kept current as work starts and finishes, and `document` is an optional markdown plan artifact (summary, scope, steps, tests/acceptance, risks) for a complex task. Provide `steps` and/or `document`. Update step statuses as work starts and finishes. Use when the task needs 3+ steps, touches multiple files, has ambiguous requirements, or has multiple valid approaches; skip for trivial single-step or fully-specified tasks. The turn cannot end while any step is still pending or in_progress, so keep the checklist truthful."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -154,9 +163,16 @@ impl Tool for PlanUpdateTool {
                         },
                         "required": ["id", "title", "status"]
                     }
+                },
+                "document": {
+                    "type": "string",
+                    "description": "Markdown plan document (summary, scope, steps, tests/acceptance, risks)"
                 }
             },
-            "required": ["steps"]
+            "anyOf": [
+                { "required": ["steps"] },
+                { "required": ["document"] }
+            ]
         })
     }
 
@@ -180,65 +196,122 @@ impl Tool for PlanUpdateTool {
         let parsed: PlanUpdateInput = serde_json::from_value(input)
             .map_err(|e| ToolError::InvalidArguments(format!("invalid plan payload: {e}")))?;
 
-        let mut seen_ids = HashSet::with_capacity(parsed.steps.len());
-        for step in &parsed.steps {
-            if step.id.trim().is_empty() {
-                return Err(ToolError::InvalidArguments(
-                    "plan step `id` must not be empty".to_owned(),
-                ));
-            }
-            if step.title.trim().is_empty() {
-                return Err(ToolError::InvalidArguments(format!(
-                    "plan step `{}` `title` must not be empty",
-                    step.id
-                )));
-            }
-            if !VALID_PLAN_STATUSES.contains(&step.status.as_str()) {
-                return Err(ToolError::InvalidArguments(format!(
-                    "invalid status `{}` for step `{}`; expected one of: {}",
-                    step.status,
-                    step.id,
-                    VALID_PLAN_STATUSES.join(", ")
-                )));
-            }
-            if !seen_ids.insert(step.id.clone()) {
-                return Err(ToolError::InvalidArguments(format!(
-                    "duplicate plan step id `{}`",
-                    step.id
-                )));
+        if parsed.steps.is_none() && parsed.document.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "provide `steps` and/or `document`".to_owned(),
+            ));
+        }
+
+        if let Some(steps) = &parsed.steps {
+            let mut seen_ids = HashSet::with_capacity(steps.len());
+            for step in steps {
+                if step.id.trim().is_empty() {
+                    return Err(ToolError::InvalidArguments(
+                        "plan step `id` must not be empty".to_owned(),
+                    ));
+                }
+                if step.title.trim().is_empty() {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "plan step `{}` `title` must not be empty",
+                        step.id
+                    )));
+                }
+                if !VALID_PLAN_STATUSES.contains(&step.status.as_str()) {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "invalid status `{}` for step `{}`; expected one of: {}",
+                        step.status,
+                        step.id,
+                        VALID_PLAN_STATUSES.join(", ")
+                    )));
+                }
+                if !seen_ids.insert(step.id.clone()) {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "duplicate plan step id `{}`",
+                        step.id
+                    )));
+                }
             }
         }
 
+        let document = match parsed.document.as_deref() {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ToolError::InvalidArguments(
+                        "plan `document` must not be empty".to_owned(),
+                    ));
+                }
+                let char_count = trimmed.chars().count();
+                if char_count > MAX_PLAN_DOCUMENT_CHARS {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "plan `document` is too long ({char_count} chars); max {MAX_PLAN_DOCUMENT_CHARS} chars"
+                    )));
+                }
+                Some(trimmed.to_owned())
+            }
+        };
+
         let created_ms = now_ms();
-        let payload = serde_json::json!({
-            "session_id": ctx.session_id,
-            "step_seq": ctx.step_seq,
-            "steps": parsed.steps,
-        });
+        let expires_ms = created_ms.saturating_add(PLAN_TTL_MS);
+        let mut lines: Vec<String> = Vec::new();
 
-        ctx.store
-            .put_tuple(BlackboardTuple {
-                id: format!("plan-{}", ctx.session_id),
-                space: "plans".to_owned(),
-                kind: "plan".to_owned(),
-                payload,
-                owner: ctx.session_id.clone(),
-                expires_ms: created_ms.saturating_add(PLAN_TTL_MS),
-                created_ms,
-            })
-            .await?;
+        if let Some(steps) = &parsed.steps {
+            let payload = serde_json::json!({
+                "session_id": ctx.session_id,
+                "step_seq": ctx.step_seq,
+                "steps": steps,
+            });
 
-        let summary = parsed
-            .steps
-            .iter()
-            .map(|s| format!("[{}] {}: {}", s.status, s.id, s.title))
-            .collect::<Vec<_>>()
-            .join("\n");
+            ctx.store
+                .put_tuple(BlackboardTuple {
+                    id: format!("plan-{}", ctx.session_id),
+                    space: "plans".to_owned(),
+                    kind: "plan".to_owned(),
+                    payload,
+                    owner: ctx.session_id.clone(),
+                    expires_ms,
+                    created_ms,
+                })
+                .await?;
 
-        Ok(ToolOutput::ok(if summary.is_empty() {
-            "plan cleared (0 steps)".to_owned()
-        } else {
-            summary
-        }))
+            let summary = steps
+                .iter()
+                .map(|s| format!("[{}] {}: {}", s.status, s.id, s.title))
+                .collect::<Vec<_>>()
+                .join("\n");
+            lines.push(if summary.is_empty() {
+                "plan cleared (0 steps)".to_owned()
+            } else {
+                summary
+            });
+        }
+
+        if let Some(document) = &document {
+            let payload = serde_json::json!({
+                "session_id": ctx.session_id,
+                "step_seq": ctx.step_seq,
+                "document": document,
+            });
+
+            ctx.store
+                .put_tuple(BlackboardTuple {
+                    id: format!("plan-doc-{}", ctx.session_id),
+                    space: "plans".to_owned(),
+                    kind: "plan_doc".to_owned(),
+                    payload,
+                    owner: ctx.session_id.clone(),
+                    expires_ms,
+                    created_ms,
+                })
+                .await?;
+
+            lines.push(format!(
+                "plan document stored ({} chars)",
+                document.chars().count()
+            ));
+        }
+
+        Ok(ToolOutput::ok(lines.join("\n")))
     }
 }

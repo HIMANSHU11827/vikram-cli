@@ -625,7 +625,8 @@ impl VikramOsApp {
             stable_prefix.push(mcp_msg);
         }
 
-        let policy = attach_opt_in_critic(policy, self.sandbox_profile);
+        let mut policy = attach_opt_in_critic(policy, self.sandbox_profile);
+        policy.permissions = self.permission_posture();
         let policy = attach_goal_check_runner(policy, self.sandbox_profile);
         let mut hooks = policy.hooks.clone();
         hooks.push(Arc::clone(&self.plugin_host) as Arc<dyn LoopHook>);

@@ -4878,3 +4878,86 @@ async fn complex_turn_without_a_plan_is_vetoed_until_plan_update_records_steps()
         EventMsg::StopVetoed { gate, .. } if gate == "plan_required"
     )));
 }
+
+#[tokio::test]
+async fn plan_document_satisfies_plan_requirement_and_renders_in_context() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta("done".into()),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+    store
+        .put_tuple(BlackboardTuple {
+            id: "plan-doc-ses-plan-doc".into(),
+            space: "plans".into(),
+            kind: "plan_doc".into(),
+            payload: serde_json::json!({
+                "session_id": "ses-plan-doc",
+                "step_seq": 1,
+                "document": "# Plan\n- Scope: refactor sandbox gate"
+            }),
+            owner: "ses-plan-doc".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now_ms(),
+        })
+        .await
+        .unwrap();
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user(
+        "Refactor the sandbox gate across all crates",
+    )];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-plan-doc".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig {
+                proactive_compact_tokens: None,
+                ..Default::default()
+            },
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let suffix = requests[0]
+        .volatile_suffix
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(suffix.contains("[Plan Document]"), "{suffix}");
+    assert!(
+        suffix.contains("# Plan") && suffix.contains("refactor sandbox gate"),
+        "{suffix}"
+    );
+}

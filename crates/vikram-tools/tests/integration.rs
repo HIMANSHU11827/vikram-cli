@@ -477,6 +477,8 @@ async fn output_read_and_plan_update_persist_in_kernel_store() {
         .await
         .unwrap();
     assert!(!plan_out.is_error);
+    assert!(plan_out.text.contains("[done] s1: Read code"));
+    assert!(plan_out.text.contains("[in_progress] s2: Write tests"));
 
     let tuples = ctx
         .store
@@ -485,8 +487,269 @@ async fn output_read_and_plan_update_persist_in_kernel_store() {
         .unwrap();
     assert_eq!(tuples.len(), 1);
     assert_eq!(tuples[0].space, "plans");
+    assert_eq!(tuples[0].id, "plan-test-session");
     assert_eq!(tuples[0].payload["steps"][0]["id"], "s1");
     assert_eq!(tuples[0].payload["steps"][1]["status"], "in_progress");
+
+    // A steps-only update must not create the plan document tuple.
+    let docs = ctx
+        .store
+        .query_tuples("plans", Some("plan_doc"), now_ms())
+        .await
+        .unwrap();
+    assert!(docs.is_empty());
+}
+
+const PLAN_TTL_MS_FOR_TEST: u64 = 24 * 60 * 60 * 1_000;
+
+#[tokio::test]
+async fn plan_update_document_only_stores_plan_doc_without_touching_checklist() {
+    let ws = TempDir::new().unwrap();
+    let registry = ToolRegistry::with_builtins();
+    register_core_tools(&registry, false, SandboxProfile::Off);
+    let ctx = make_ctx(&ws, default_lease(&ws)).await;
+    let plan_update = registry.get("plan.update").unwrap();
+
+    let document = "# Plan\n\n## Scope\n- output.rs";
+    let doc_out = plan_update
+        .execute(
+            serde_json::json!({ "document": format!("  {document}\n\n") }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!doc_out.is_error);
+    assert_eq!(
+        doc_out.text,
+        format!("plan document stored ({} chars)", document.chars().count())
+    );
+
+    // The checklist tuple is neither created nor required.
+    let checklist = ctx
+        .store
+        .query_tuples("plans", Some("plan"), now_ms())
+        .await
+        .unwrap();
+    assert!(checklist.is_empty());
+
+    let docs = ctx
+        .store
+        .query_tuples("plans", Some("plan_doc"), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(docs.len(), 1);
+    let doc_tuple = &docs[0];
+    assert_eq!(doc_tuple.id, "plan-doc-test-session");
+    assert_eq!(doc_tuple.space, "plans");
+    assert_eq!(doc_tuple.kind, "plan_doc");
+    assert_eq!(doc_tuple.owner, "test-session");
+    assert_eq!(doc_tuple.payload["session_id"], "test-session");
+    assert_eq!(doc_tuple.payload["step_seq"], 1);
+    assert_eq!(doc_tuple.payload["document"], document);
+    assert!(doc_tuple.payload.get("steps").is_none());
+    assert!(doc_tuple.created_ms > 0);
+    assert_eq!(
+        doc_tuple.expires_ms,
+        doc_tuple.created_ms.saturating_add(PLAN_TTL_MS_FOR_TEST)
+    );
+    assert!(doc_tuple.expires_ms > now_ms());
+    assert!(doc_tuple.expires_ms < u64::MAX);
+
+    // Only the document tuple lives in the plans space so far.
+    let all = ctx
+        .store
+        .query_tuples("plans", None, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1);
+
+    // Seed a checklist, then send another document-only update.
+    let steps_out = plan_update
+        .execute(
+            serde_json::json!({
+                "steps": [
+                    { "id": "s1", "title": "Read code", "status": "in_progress" }
+                ]
+            }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(steps_out.text.contains("[in_progress] s1: Read code"));
+    let checklist_before = ctx
+        .store
+        .query_tuples("plans", Some("plan"), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(checklist_before.len(), 1);
+    assert_eq!(checklist_before[0].id, "plan-test-session");
+
+    let doc_out2 = plan_update
+        .execute(serde_json::json!({ "document": "# Plan v2" }), ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        doc_out2.text,
+        format!(
+            "plan document stored ({} chars)",
+            "# Plan v2".chars().count()
+        )
+    );
+
+    // The checklist tuple is untouched; the document tuple is overwritten in place.
+    let checklist_after = ctx
+        .store
+        .query_tuples("plans", Some("plan"), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(checklist_after.len(), checklist_before.len());
+    assert_eq!(checklist_after[0].id, checklist_before[0].id);
+    assert_eq!(checklist_after[0].payload, checklist_before[0].payload);
+    assert_eq!(checklist_after[0].owner, checklist_before[0].owner);
+    assert_eq!(
+        checklist_after[0].created_ms,
+        checklist_before[0].created_ms
+    );
+    assert_eq!(
+        checklist_after[0].expires_ms,
+        checklist_before[0].expires_ms
+    );
+
+    let docs_after = ctx
+        .store
+        .query_tuples("plans", Some("plan_doc"), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(docs_after.len(), 1);
+    assert_eq!(docs_after[0].payload["document"], "# Plan v2");
+}
+
+#[tokio::test]
+async fn plan_update_steps_and_document_stores_both_tuples() {
+    let ws = TempDir::new().unwrap();
+    let registry = ToolRegistry::with_builtins();
+    register_core_tools(&registry, false, SandboxProfile::Off);
+    let ctx = make_ctx(&ws, default_lease(&ws)).await;
+    let plan_update = registry.get("plan.update").unwrap();
+
+    let document = "# Plan\n\n1. Read code\n2. Write tests";
+    let out = plan_update
+        .execute(
+            serde_json::json!({
+                "steps": [
+                    { "id": "s1", "title": "Read code", "status": "done" },
+                    { "id": "s2", "title": "Write tests", "status": "in_progress" }
+                ],
+                "document": format!("{document}\n")
+            }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error);
+    assert!(out.text.contains("[done] s1: Read code"));
+    assert!(out.text.contains("[in_progress] s2: Write tests"));
+    assert!(out.text.contains("plan document stored ("));
+    assert!(
+        out.text
+            .contains(&format!("({} chars)", document.chars().count()))
+    );
+
+    let checklist = ctx
+        .store
+        .query_tuples("plans", Some("plan"), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(checklist.len(), 1);
+    assert_eq!(checklist[0].id, "plan-test-session");
+    assert_eq!(checklist[0].kind, "plan");
+    assert_eq!(checklist[0].payload["steps"][0]["status"], "done");
+
+    let docs = ctx
+        .store
+        .query_tuples("plans", Some("plan_doc"), now_ms())
+        .await
+        .unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].id, "plan-doc-test-session");
+    assert_eq!(docs[0].kind, "plan_doc");
+    assert_eq!(docs[0].owner, "test-session");
+    assert_eq!(docs[0].payload["document"], document);
+
+    let all = ctx
+        .store
+        .query_tuples("plans", None, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+}
+
+#[tokio::test]
+async fn plan_update_rejects_missing_fields_empty_and_oversized_document() {
+    let ws = TempDir::new().unwrap();
+    let registry = ToolRegistry::with_builtins();
+    register_core_tools(&registry, false, SandboxProfile::Off);
+    let ctx = make_ctx(&ws, default_lease(&ws)).await;
+    let plan_update = registry.get("plan.update").unwrap();
+
+    // Neither `steps` nor `document`.
+    let missing_err = plan_update
+        .execute(serde_json::json!({}), ctx.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &missing_err,
+            ToolError::InvalidArguments(msg) if msg.contains("provide `steps` and/or `document`")
+        ),
+        "unexpected error: {missing_err:?}"
+    );
+
+    // Blank document.
+    let empty_err = plan_update
+        .execute(serde_json::json!({ "document": "   \n\t  " }), ctx.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &empty_err,
+            ToolError::InvalidArguments(msg) if msg.contains("document") && msg.contains("empty")
+        ),
+        "unexpected error: {empty_err:?}"
+    );
+
+    // Document over the 8000 char cap.
+    let oversized = "x".repeat(8_001);
+    let long_err = plan_update
+        .execute(serde_json::json!({ "document": oversized }), ctx.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &long_err,
+            ToolError::InvalidArguments(msg) if msg.contains("8000") && msg.contains("8001")
+        ),
+        "unexpected error: {long_err:?}"
+    );
+
+    // No tuple may be written by a rejected call.
+    let nothing = ctx
+        .store
+        .query_tuples("plans", None, now_ms())
+        .await
+        .unwrap();
+    assert!(nothing.is_empty());
+
+    // Exactly at the cap is accepted.
+    let boundary = plan_update
+        .execute(
+            serde_json::json!({ "document": "y".repeat(8_000) }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!boundary.is_error);
+    assert_eq!(boundary.text, "plan document stored (8000 chars)");
 }
 
 #[tokio::test]

@@ -861,7 +861,8 @@ fn goal_gate_veto(goal: Option<&crate::goal::GoalState>) -> Option<String> {
 }
 
 fn plan_required_reason() -> String {
-    "complex task requires a plan: call plan.update with steps before completing".to_owned()
+    "complex task requires a plan: call plan.update with steps or a document before completing"
+        .to_owned()
 }
 
 fn plan_required_missing(state: &TurnPolicyState) -> bool {
@@ -870,6 +871,10 @@ fn plan_required_missing(state: &TurnPolicyState) -> bool {
             .active_plan
             .as_deref()
             .is_none_or(|plan| plan.trim().is_empty())
+        && state
+            .plan_document
+            .as_deref()
+            .is_none_or(|document| document.trim().is_empty())
 }
 
 /// Bounded admission policy for volatile reminder notes (A24).
@@ -984,6 +989,7 @@ pub struct TurnPolicyState {
     pub task_class: crate::intent::TaskClass,
     pub intent: crate::intent::IntentAssessment,
     pub active_plan: Option<String>,
+    pub plan_document: Option<String>,
     pub plan_incomplete: bool,
     pub active_goal: Option<crate::goal::GoalState>,
     pub goal_check_attempt: Option<(String, usize)>,
@@ -1008,6 +1014,7 @@ impl TurnPolicyState {
             task_class: crate::intent::TaskClass::Standard,
             intent: crate::intent::IntentAssessment::default(),
             active_plan: None,
+            plan_document: None,
             plan_incomplete: false,
             active_goal: None,
             goal_check_attempt: None,
@@ -1108,6 +1115,11 @@ impl TurnPolicyState {
                 None
             } else {
                 self.active_plan.clone()
+            },
+            plan_document: if has_resume {
+                None
+            } else {
+                self.plan_document.clone()
             },
             active_goal: if has_resume {
                 None

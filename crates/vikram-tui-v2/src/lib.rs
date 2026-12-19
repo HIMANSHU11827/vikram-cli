@@ -6148,6 +6148,33 @@ mod tests {
                 .any(|t| t.message == "Permissions: Auto")
         );
 
+        // `/approve-plan` in Plan posture queues AcceptEdits; outside Plan warns.
+        state.permission_posture = TuiPermissionPosture::Plan;
+        type_cmd(&mut state, "/approve-plan");
+        assert_eq!(
+            state.pending_permission_switch,
+            Some(TuiPermissionPosture::AcceptEdits)
+        );
+        let posture = state.pending_permission_switch.take().unwrap();
+        state.apply_permission_switch_result(posture, Ok(()));
+        assert_eq!(state.permission_posture, TuiPermissionPosture::AcceptEdits);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Permissions: Accept edit")
+        );
+        type_cmd(&mut state, "/approve-plan");
+        assert!(state.pending_permission_switch.is_none());
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message.contains("not Plan"))
+        );
+
         // `/thinking` opens the reasoning picker; selecting Off queues a switch.
         type_cmd(&mut state, "/thinking");
         let rendered = buffer_text(&render_to_buffer(&state, 120, 32));

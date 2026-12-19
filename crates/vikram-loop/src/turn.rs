@@ -860,6 +860,48 @@ async fn sync_plan_from_store(
 ) -> Result<(), LoopError> {
     policy.active_plan = None;
     policy.plan_incomplete = false;
+    policy.plan_document = None;
+
+    let doc_tuples = store
+        .query_tuples("plans", Some("plan_doc"), now_ms())
+        .await?;
+    let expected_doc_id = format!("plan-doc-{session_id}");
+    let latest_doc = doc_tuples
+        .into_iter()
+        .filter(|t| {
+            t.owner == session_id
+                || t.id == expected_doc_id
+                || t.payload.get("session_id").and_then(|v| v.as_str()) == Some(session_id)
+        })
+        .filter(|t| {
+            t.payload
+                .get("step_seq")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|seq| seq > turn_start_step_seq)
+        })
+        .max_by_key(|t| {
+            let seq = t
+                .payload
+                .get("step_seq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            (t.created_ms, seq)
+        });
+    if let Some(tuple) = latest_doc
+        && let Some(document) = tuple
+            .payload
+            .get("document")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|document| !document.is_empty())
+    {
+        let mut document = document.to_owned();
+        if document.chars().count() > MAX_PLAN_DOCUMENT_CHARS {
+            document = document.chars().take(MAX_PLAN_DOCUMENT_CHARS).collect();
+            document.push_str("\n... [truncated]");
+        }
+        policy.plan_document = Some(document);
+    }
 
     let tuples = store.query_tuples("plans", Some("plan"), now_ms()).await?;
     let expected_id = format!("plan-{session_id}");
@@ -919,6 +961,7 @@ async fn sync_plan_from_store(
 }
 
 const MAX_RESUME_CHARS: usize = 1400;
+const MAX_PLAN_DOCUMENT_CHARS: usize = 8000;
 
 async fn collect_open_tickets(store: &KernelStore) -> Result<Vec<String>, LoopError> {
     let tuples = store
@@ -987,6 +1030,11 @@ async fn build_session_resume_note(
         && !plan.trim().is_empty()
     {
         sections.push(format!("[Active Plan]\n{plan}"));
+    }
+    if let Some(document) = policy.plan_document.as_deref()
+        && !document.trim().is_empty()
+    {
+        sections.push(format!("[Plan Document]\n{document}"));
     }
     if sections.is_empty() {
         return Ok(None);

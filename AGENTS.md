@@ -225,6 +225,17 @@ These rules persist. The user must never have to repeat them.
   Tests: `cargo test -p vikram-tools --lib` (104), `cargo test -p vikram-memory --lib`
   (11), `cargo test -p vikram-os --lib` (97), clippy `-D warnings` all-targets clean.
   Docs 35 updated.
+- Plan document + approve bridge (2026-12-18): `plan.update` accepts optional `document`
+  (<=8000 chars) stored as a `plans`/`plan_doc` tuple (24h TTL) alongside the checklist;
+  `turn.rs::sync_plan_from_store` loads the turn-scoped doc into
+  `TurnPolicyState.plan_document`, render `[Plan Document]` (inside the step-1 resume note,
+  or as its own volatile line), and `PlanRequired` is satisfied by steps or a document.
+  TUI `/approve-plan` (`/approve_plan`) queues `AcceptEdits` when current posture is `Plan`
+  (warns otherwise); `VikramOsApp::coordinator_with` now applies `permission_posture()` to
+  new coordinators. Tests: `cargo test -p vikram-loop` (107 lib + 37 integration),
+  `cargo test -p vikram-tools` (104 lib + 20 integration), `cargo test -p vikram-tui-v2 --lib`
+  (90), `cargo test -p vikram-os --lib` (97), clippy `-D warnings` loop/tools/tui-v2/os
+  all-targets clean. Docs 35 updated.
 
 ### Refine/improve plan on this branch (Phases 1–4)
 

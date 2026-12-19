@@ -502,6 +502,10 @@ to merge to `master`.
   * `f3e796f` — harness-attested goal checks (`goal.set check`, provenance, OS runner).
   * `740b30a` — permission postures judge access only (Read/Write/Shell); Meta + Delegate
     allowed everywhere; delegate child lease narrowed to parent posture's access.
+  * Plan document + approve bridge (2026-12-18): `plan.update` optional `document`
+    (`plan_doc` tuple), turn-scoped loading + `[Plan Document]` rendering, `PlanRequired`
+    satisfied by checklist or document; TUI `/approve-plan` queues AcceptEdits in Plan
+    posture; `coordinator_with` applies the app's current permission posture.
 * **Wave C partial** (2026-12-18): lifecycle CRUD pieces landed — `ticket.delete`,
   `skill.delete` (+ live skill rediscovery for `skills.list`/`skills.read`/resume),
   `memory.forget` (bi-temporal KG tombstone), `cron.update` (edit schedule/prompt/enabled/
@@ -509,5 +513,5 @@ to merge to `master`.
   (age buckets) and skill activation policy (`auto`/`suggested`/`manual`), live skill
   rediscovery, manual-skill auto-match exclusion, and auto-loading of matched `auto` skill
   bodies in the resume block.
-* Remaining: plan artifact + plan-mode approve bridge; full Wave C (MCP/plugin/cron daemon
-  catch-up, memory scopes/decay, background/session/custom-command polish); Waves D–E.
+* Remaining: skill eval-gate/Compiler wiring, full Wave C (MCP/plugin/cron daemon
+  catch-up, memory scopes, background/session/custom-command polish); Waves D–E.

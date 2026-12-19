@@ -512,6 +512,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Select permission posture (ask, accept edit, plan, auto, unattended, bypass, allow list)",
     },
     SlashCommandSpec {
+        name: "/approve-plan",
+        aliases: &["/approve_plan"],
+        detail: "Approve the plan and switch to accept-edit mode",
+    },
+    SlashCommandSpec {
         name: "/sidebar",
         aliases: &[],
         detail: "Toggle right sidebar",
@@ -5365,6 +5370,18 @@ impl TuiState {
                 }
                 Some(vec![])
             }
+            "/approve-plan" => {
+                if self.permission_posture != TuiPermissionPosture::Plan {
+                    self.toasts.push(
+                        ToastLevel::Warning,
+                        "No active plan to approve: posture is not Plan".to_owned(),
+                        now,
+                    );
+                } else {
+                    self.pending_permission_switch = Some(TuiPermissionPosture::AcceptEdits);
+                }
+                Some(vec![])
+            }
             "/thinking" => {
                 if arg.trim().is_empty() {
                     let idx = TuiReasoningMode::ALL
@@ -6001,6 +6018,18 @@ impl TuiState {
                     .position(|p| *p == self.permission_posture)
                     .unwrap_or(0);
                 self.dialog = Some(DialogState::PermissionPicker { selected: idx });
+                vec![]
+            }
+            "/approve-plan" => {
+                if self.permission_posture == TuiPermissionPosture::Plan {
+                    self.pending_permission_switch = Some(TuiPermissionPosture::AcceptEdits);
+                } else {
+                    self.toasts.push(
+                        ToastLevel::Warning,
+                        "No active plan to approve: posture is not Plan".to_owned(),
+                        now,
+                    );
+                }
                 vec![]
             }
             "/sidebar" => {

@@ -327,6 +327,7 @@ pub struct VolatileContext {
     pub plan_requirement: bool,
     pub goal_expected: bool,
     pub active_plan: Option<String>,
+    pub plan_document: Option<String>,
     pub active_goal: Option<String>,
     pub veto_nudges: Vec<String>,
     pub stuck_guidance: Vec<String>,
@@ -505,6 +506,10 @@ impl ContextAssembler {
 
         if let Some(plan) = &volatile.active_plan {
             volatile_suffix.push(ChatMessage::user(format!("[Active Plan]\n{plan}")));
+        }
+
+        if let Some(document) = &volatile.plan_document {
+            volatile_suffix.push(ChatMessage::user(format!("[Plan Document]\n{document}")));
         }
 
         if let Some(goal) = &volatile.active_goal {
