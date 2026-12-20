@@ -1,22 +1,31 @@
-# VIKRAM
+# VIKRAM — Your AI Engineering Assistant
 
-<p align="center">
-  <b>A durable, local-first AI engineering &amp; computer-use runtime in Rust.</b><br/>
-  One binary (`vikram`) — interactive TUI, full Web App (`vikram web`), headless CLI, Gateway v2, and multi-agent Hives.
-</p>
+VIKRAM is an autonomous AI assistant designed to help you think, build, code, debug, research, and automate work.
 
-<p align="center">
-  <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust&style=flat-square"></a>
-  <a href="#"><img alt="Edition" src="https://img.shields.io/badge/edition-2024-blue?style=flat-square"></a>
-  <a href="docs/v3/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-v3-7aa2f7?style=flat-square"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square"></a>
-</p>
+VIKRAM is more than a chatbot. It is an AI-powered assistant that can understand your instructions, explore your project, create and modify files, execute commands, debug problems, run tests, and work toward completing complex tasks.
+
+## What can VIKRAM do?
+
+- **AI Chat:** Understand instructions and have natural conversations.
+- **Coding:** Write, understand, refactor, and debug code.
+- **Research:** Explore documentation, files, and technical information.
+- **Problem Solving:** Analyze problems, plan solutions, and execute tasks.
+- **Computer & Tool Use:** Interact with supported tools and environments.
+- **Memory:** Retain useful project context and execution history.
+- **Agents & Subagents:** Delegate work to specialized workers.
+- **Automation:** Execute multi-step workflows.
+- **Project Management:** Track tasks, plans, progress, and results.
+- **Safety:** Apply permissions, approvals, and execution safeguards.
+
+## One assistant. Multiple interfaces.
+
+VIKRAM is powered by a unified Rust runtime and can be accessed through its terminal interface, web application, CLI, and desktop interface.
 
 ---
 
 ## Install
 
-Requires **Rust 1.89+**. SQLite is bundled (`rusqlite/bundled`).
+Requires **Rust 1.89+**.
 
 ```sh
 git clone https://github.com/HIMANSHU11827/vikram-cli.git
@@ -25,45 +34,29 @@ cargo build --release -p vikram-os
 ln -sf "$(pwd)/target/release/vikram" ~/.local/bin/vikram
 ```
 
----
-
 ## Quick Start
 
 ```sh
 vikram                               # Interactive terminal UI (TUI)
-vikram web                           # Default V3 Web App in your browser
-vikram serve                         # Headless Gateway v2 server
-vikram --attach http://127.0.0.1:4096  # Attach CLI to a running Gateway v2
+vikram web                           # Web application in your browser
+vikram serve                         # Headless Gateway server
+vikram --attach http://127.0.0.1:4096  # Attach CLI to a running Gateway
 vikram run "explain this repo"       # Single non-interactive turn
-vikram rewind --list                 # Inspect / restore workspace Git snapshots
+vikram rewind --list                 # Inspect or restore workspace snapshots
 vikram doctor                        # Check runtime, sandbox, providers & tools
 vikram desktop --build               # Optional: compile & launch native desktop app
 ```
 
-First run walks through interactive **Confinement** (`sandbox` / `docker` / `none`) and **Permission Posture** (`ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list`) setup, storing config in `~/.vikram/`.
-
----
-
 ## Future Roadmap
 
-- **Full Legacy v1 Retirement** — Remove remaining v1 compatibility crates (`vikram-runtime`, `vikram-daemon`, `vikram-store`, `vikram-tui`, `vikram-cli`) once all callers migrate to `vikram-kernel` and `vikram-gateway-v2`.
-- **Cross-Device Sync & Mobile Companion** — Encrypted peer-to-peer session, memory, and approval handoff across workstations and mobile nodes.
-- **Skill & Plugin Registry** — Signed remote catalog for discovering, verifying, and installing `SKILL.md` bundles and `wasmi` plugins.
-- **Always-On Voice & Multimodal Audio** — Low-latency wake-word trigger and continuous voice conversation loop over local ASR/TTS.
-- **Session Replay & Visual Audit** — Timeline playback for multi-turn tool traces, Git snapshots, and live desktop/browser perception streams.
-
----
+- **Cross-Device Sync & Mobile Companion** — Encrypted session, memory, and approval handoff across devices.
+- **Skill & Plugin Registry** — Signed catalog for discovering, verifying, and installing skills and plugins.
+- **Always-On Voice & Multimodal Audio** — Low-latency wake-word trigger and continuous voice conversation loop.
+- **Session Replay & Visual Audit** — Timeline playback for multi-turn tool traces, snapshots, and live computer-use streams.
 
 ## Documentation
 
-Full A-to-Z architecture, loop diagrams, tool/skill/MCP specs, and reference guides live in [`docs/v3/README.md`](docs/v3/README.md) and [`docs/`](docs/):
-
-- **V3 Architecture:** [`docs/v3/README.md`](docs/v3/README.md)
-- **CLI & Providers:** [`docs/cli.md`](docs/cli.md) · [`docs/providers.md`](docs/providers.md)
-- **Security & Permissions:** [`docs/security.md`](docs/security.md) · [`docs/permissions.md`](docs/permissions.md)
-- **TUI & Web App:** [`docs/tui.md`](docs/tui.md) · [`docs/web.md`](docs/web.md)
-
----
+Full guides, CLI reference, and architecture documentation live in [`docs/`](docs/) and [`docs/v3/README.md`](docs/v3/README.md).
 
 ## License
 
