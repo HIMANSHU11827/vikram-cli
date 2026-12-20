@@ -4,6 +4,7 @@
 //! `commands`) so integration tests can drive the same wiring the binary uses.
 
 pub mod app;
+pub mod attach;
 pub mod commands;
 pub mod cron;
 pub mod custom_commands;

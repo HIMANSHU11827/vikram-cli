@@ -1,6 +1,6 @@
 //! Embedded zero-dependency dark Web UI served at `GET /` and `GET /web`.
 
-/// Self-contained single-page dark Web UI matching VIKRAM-OS's OpenCode-inspired theme.
+/// Self-contained single-page dark V3 Web App matching VIKRAM-OS's OpenCode-inspired theme.
 pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -62,6 +62,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 10px;
+    min-width: 0;
   }
   .brand {
     font-family: var(--font-mono);
@@ -69,6 +70,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     letter-spacing: 0.12em;
     font-size: 14px;
     color: var(--text);
+    white-space: nowrap;
   }
   .conn-badge {
     display: inline-flex;
@@ -81,6 +83,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--text-muted);
+    white-space: nowrap;
   }
   .conn-dot {
     width: 7px;
@@ -94,6 +97,19 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   .conn-badge.error { color: var(--error); }
   .conn-badge.warn .conn-dot { background: var(--warning); }
   .conn-badge.warn { color: var(--warning); }
+
+  .status-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 8px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   .session-controls, .auth-controls {
     display: flex;
@@ -110,8 +126,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     transition: border-color 0.15s, background 0.15s;
   }
   select {
-    min-width: 220px;
-    max-width: 340px;
+    min-width: 200px;
+    max-width: 320px;
     font-family: var(--font-mono);
     font-size: 12px;
   }
@@ -120,6 +136,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     border-color: var(--border-active);
   }
   .btn:hover { background: var(--bg-raised); }
+  .btn-sm {
+    padding: 3px 8px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+  }
   .btn-primary {
     background: var(--focused-bg);
     border-color: var(--primary);
@@ -146,6 +167,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     padding: 8px 16px;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
   }
   .token-popover.open { display: flex; }
   .token-popover input {
@@ -163,6 +185,38 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     color: var(--text-muted);
   }
 
+  .nav-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 16px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+  .nav-tab {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 11px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .nav-tab:hover {
+    background: var(--bg-element);
+    color: var(--text);
+  }
+  .nav-tab.active {
+    background: var(--focused-bg);
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
   .workspace {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 300px;
@@ -176,6 +230,16 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     min-height: 0;
     border-right: 1px solid var(--border);
   }
+  .tab-view {
+    display: none;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+  .tab-view.active {
+    display: flex;
+  }
+
   .transcript {
     flex: 1;
     overflow-y: auto;
@@ -220,7 +284,6 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     border-left: 3px solid var(--primary);
     border-radius: 0 8px 8px 0;
     padding: 10px 14px;
-    white-space: pre-wrap;
     word-break: break-word;
   }
   .msg-meta {
@@ -247,6 +310,95 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     color: var(--text-muted);
     font-family: var(--font-mono);
     font-size: 11px;
+  }
+
+  /* Markdown rendering in chat */
+  .md-body > *:first-child { margin-top: 0; }
+  .md-body > *:last-child { margin-bottom: 0; }
+  .md-body p { margin: 0 0 8px; }
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+    margin: 12px 0 6px;
+    font-family: var(--font-mono);
+    color: var(--text);
+    line-height: 1.3;
+  }
+  .md-body h1 { font-size: 17px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  .md-body h2 { font-size: 15px; }
+  .md-body h3 { font-size: 14px; color: var(--primary); }
+  .md-body h4 { font-size: 13px; color: var(--secondary); }
+  .md-body ul, .md-body ol {
+    margin: 4px 0 8px;
+    padding-left: 22px;
+  }
+  .md-body li { margin: 2px 0; }
+  .md-body blockquote {
+    margin: 6px 0;
+    padding: 4px 10px;
+    border-left: 3px solid var(--secondary);
+    background: var(--bg-element);
+    color: var(--text-muted);
+    border-radius: 0 4px 4px 0;
+  }
+  .md-body hr {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 10px 0;
+  }
+  .md-body a {
+    color: var(--primary);
+    text-decoration: underline;
+  }
+  .md-inline-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: var(--accent);
+  }
+  .md-code-wrap {
+    margin: 8px 0;
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .md-code-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 10px;
+    background: var(--bg-element);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .md-code {
+    margin: 0;
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-x: auto;
+    white-space: pre;
+    color: var(--text);
+  }
+  .md-table {
+    border-collapse: collapse;
+    margin: 8px 0;
+    font-size: 12px;
+    width: 100%;
+  }
+  .md-table th, .md-table td {
+    border: 1px solid var(--border);
+    padding: 5px 8px;
+    text-align: left;
+  }
+  .md-table th {
+    background: var(--bg-element);
+    font-family: var(--font-mono);
   }
 
   details.thinking-block {
@@ -414,6 +566,172 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     color: var(--text-muted);
   }
 
+  /* Dashboard / V3 Tab Views */
+  .panel-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 15px;
+    letter-spacing: 0.06em;
+  }
+  .panel-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .search-input {
+    background: var(--bg-base);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    min-width: 200px;
+  }
+  .section-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .section-title {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+    text-transform: uppercase;
+  }
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 10px;
+  }
+  .data-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .data-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .data-card-title {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-element);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .badge.ok { border-color: var(--accent); color: var(--accent); }
+  .badge.warn { border-color: var(--warning); color: var(--warning); }
+  .badge.err { border-color: var(--error); color: var(--error); }
+  .badge.primary { border-color: var(--primary); color: var(--primary); }
+  .data-card-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    word-break: break-word;
+  }
+  .data-card-body {
+    font-size: 12px;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 10px;
+  }
+  .stat-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .stat-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+  }
+  .stat-value {
+    font-family: var(--font-mono);
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--primary);
+    margin-top: 4px;
+  }
+  .progress-track {
+    width: 100%;
+    height: 10px;
+    background: var(--bg-element);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--primary), var(--accent));
+    transition: width 0.25s ease;
+  }
+  .panel-empty {
+    background: var(--bg-panel);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .panel-error {
+    background: #271515;
+    border: 1px solid var(--error);
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--error);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  /* Right-side live activity sidebar */
   .sidebar {
     background: var(--bg-panel);
     display: flex;
@@ -429,6 +747,9 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     border-radius: 8px;
     padding: 10px 12px;
   }
+  .side-section.hidden {
+    display: none;
+  }
   .side-heading {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -441,11 +762,6 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     gap: 6px;
-  }
-  .entity-empty {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
   }
   .entity-row {
     display: flex;
@@ -538,6 +854,9 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     .topbar {
       flex-wrap: wrap;
     }
+    .status-pill {
+      display: none;
+    }
   }
 </style>
 </head>
@@ -547,11 +866,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div class="brand-group">
       <span class="brand">VIKRAM-OS</span>
       <span id="conn-badge" class="conn-badge"><span class="conn-dot"></span><span id="conn-text">connecting</span></span>
+      <span id="status-pill" class="status-pill">status: -</span>
     </div>
     <div class="session-controls">
       <select id="session-select" aria-label="Session"></select>
       <button id="new-session-btn" class="btn btn-primary" type="button">+ New Session</button>
-      <button id="refresh-sessions-btn" class="btn" type="button" title="Refresh sessions">↻</button>
+      <button id="refresh-sessions-btn" class="btn" type="button" title="Refresh sessions">&#x21bb;</button>
     </div>
     <div class="auth-controls">
       <button id="token-toggle-btn" class="btn" type="button">Bearer Token</button>
@@ -565,62 +885,111 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <span class="token-hint">Sent via Authorization header only (never URL query).</span>
   </div>
 
+  <nav class="nav-tabs" aria-label="Primary navigation">
+    <button class="nav-tab active" type="button" data-tab="chat">Chat</button>
+    <button class="nav-tab" type="button" data-tab="agents-bots">Agents &amp; Bots</button>
+    <button class="nav-tab" type="button" data-tab="hives">Hives</button>
+    <button class="nav-tab" type="button" data-tab="cron">Cron</button>
+    <button class="nav-tab" type="button" data-tab="memory-tasks">Memory &amp; Tasks</button>
+    <button class="nav-tab" type="button" data-tab="dreamer">Dreamer</button>
+    <button class="nav-tab" type="button" data-tab="skills-tools">Skills &amp; Tools</button>
+    <button class="nav-tab" type="button" data-tab="mcp-pool">MCP Pool</button>
+  </nav>
+
   <div class="workspace">
     <main class="main-pane">
-      <div id="transcript" class="transcript">
-        <div class="empty-state">
-          <h2>VIKRAM-OS</h2>
-          <p>Select a session or send a prompt below to stream live kernel events.</p>
+      <!-- Chat View -->
+      <section id="view-chat" class="tab-view active">
+        <div id="transcript" class="transcript">
+          <div class="empty-state">
+            <h2>VIKRAM-OS</h2>
+            <p>Select a session or send a prompt below to stream live kernel events.</p>
+          </div>
         </div>
-      </div>
 
-      <div id="approval-bar" class="interactive-bar" role="region" aria-label="Approval requested">
-        <div class="interactive-title" id="approval-title">Tool Approval Requested</div>
-        <div class="interactive-preview" id="approval-preview"></div>
-        <div class="interactive-actions">
-          <button class="btn btn-accent" type="button" data-decision="allow_once">Allow once</button>
-          <button class="btn btn-primary" type="button" data-decision="allow_session">Allow session</button>
-          <button class="btn btn-warn" type="button" data-decision="allow_always">Always allow</button>
-          <button class="btn btn-danger" type="button" data-decision="deny">Deny</button>
+        <div id="approval-bar" class="interactive-bar" role="region" aria-label="Approval requested">
+          <div class="interactive-title" id="approval-title">Tool Approval Requested</div>
+          <div class="interactive-preview" id="approval-preview"></div>
+          <div class="interactive-actions">
+            <button class="btn btn-accent" type="button" data-decision="allow_once">Allow once</button>
+            <button class="btn btn-primary" type="button" data-decision="allow_session">Allow session</button>
+            <button class="btn btn-warn" type="button" data-decision="allow_always">Always allow</button>
+            <button class="btn btn-danger" type="button" data-decision="deny">Deny</button>
+          </div>
         </div>
-      </div>
 
-      <div id="ask-user-box" class="interactive-bar ask-box" role="region" aria-label="Question from agent">
-        <div class="interactive-title" id="ask-question">Input Requested</div>
-        <div class="interactive-actions" id="ask-choices"></div>
-        <div class="ask-input-row">
-          <input id="ask-answer-input" type="text" placeholder="Type an answer...">
-          <button id="ask-send-btn" class="btn btn-primary" type="button">Send Answer</button>
+        <div id="ask-user-box" class="interactive-bar ask-box" role="region" aria-label="Question from agent">
+          <div class="interactive-title" id="ask-question">Input Requested</div>
+          <div class="interactive-actions" id="ask-choices"></div>
+          <div class="ask-input-row">
+            <input id="ask-answer-input" type="text" placeholder="Type an answer...">
+            <button id="ask-send-btn" class="btn btn-primary" type="button">Send Answer</button>
+          </div>
         </div>
-      </div>
 
-      <div class="composer">
-        <div class="composer-row">
-          <textarea id="prompt-input" placeholder="Ask VIKRAM-OS... (Enter to send, Shift+Enter for newline)"></textarea>
-          <button id="send-btn" class="btn btn-primary" type="button">Send</button>
-          <button id="stop-btn" class="btn btn-danger" type="button">Stop</button>
+        <div class="composer">
+          <div class="composer-row">
+            <textarea id="prompt-input" placeholder="Ask VIKRAM-OS... (Enter to send, Shift+Enter for newline)"></textarea>
+            <button id="send-btn" class="btn btn-primary" type="button">Send</button>
+            <button id="stop-btn" class="btn btn-danger" type="button">Stop</button>
+          </div>
+          <div class="composer-footer">
+            <span id="session-label">session: -</span>
+            <span id="turn-status">idle</span>
+          </div>
         </div>
-        <div class="composer-footer">
-          <span id="session-label">session: -</span>
-          <span id="turn-status">idle</span>
-        </div>
-      </div>
+      </section>
+
+      <!-- Agents & Bots View -->
+      <section id="view-agents-bots" class="tab-view">
+        <div id="agents-bots-content" class="panel-scroll"></div>
+      </section>
+
+      <!-- Hives View -->
+      <section id="view-hives" class="tab-view">
+        <div id="hives-content" class="panel-scroll"></div>
+      </section>
+
+      <!-- Cron View -->
+      <section id="view-cron" class="tab-view">
+        <div id="cron-content" class="panel-scroll"></div>
+      </section>
+
+      <!-- Memory & Tasks View -->
+      <section id="view-memory-tasks" class="tab-view">
+        <div id="memory-tasks-content" class="panel-scroll"></div>
+      </section>
+
+      <!-- Dreamer View -->
+      <section id="view-dreamer" class="tab-view">
+        <div id="dreamer-content" class="panel-scroll"></div>
+      </section>
+
+      <!-- Skills & Tools View -->
+      <section id="view-skills-tools" class="tab-view">
+        <div id="skills-tools-content" class="panel-scroll"></div>
+      </section>
+
+      <!-- MCP Pool View -->
+      <section id="view-mcp-pool" class="tab-view">
+        <div id="mcp-pool-content" class="panel-scroll"></div>
+      </section>
     </main>
 
     <aside class="sidebar">
-      <section class="side-section">
+      <section id="agents-section" class="side-section hidden">
         <h3 class="side-heading">AGENTS</h3>
-        <div id="agents-list" class="entity-list"><div class="entity-empty">No active agents</div></div>
+        <div id="agents-list" class="entity-list"></div>
       </section>
 
-      <section class="side-section">
+      <section id="bots-section" class="side-section hidden">
         <h3 class="side-heading">BOTS</h3>
-        <div id="bots-list" class="entity-list"><div class="entity-empty">No bots</div></div>
+        <div id="bots-list" class="entity-list"></div>
       </section>
 
-      <section class="side-section">
+      <section id="hives-section" class="side-section hidden">
         <h3 class="side-heading">HIVES</h3>
-        <div id="hives-list" class="entity-list"><div class="entity-empty">No hives</div></div>
+        <div id="hives-list" class="entity-list"></div>
       </section>
 
       <section class="side-section">
@@ -684,6 +1053,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   };
 
   const state = {
+    activeTab: 'chat',
     sessionId: sessionStorage.getItem(SESSION_STORAGE_KEY) || ('ses-' + randomId(8)),
     epoch: 0,
     sessions: [],
@@ -694,18 +1064,21 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     plasmaTick: 0,
     currentThinkingEl: null,
     currentAssistantEl: null,
+    currentAssistantRaw: '',
     toolCards: new Map(),
     approvalQueue: [],
     askQueue: [],
     agents: new Map(),
     bots: new Map(),
     hives: new Map(),
+    skillsToolsFilter: '',
     turnActive: false
   };
 
   const el = {
     connBadge: document.getElementById('conn-badge'),
     connText: document.getElementById('conn-text'),
+    statusPill: document.getElementById('status-pill'),
     sessionSelect: document.getElementById('session-select'),
     newSessionBtn: document.getElementById('new-session-btn'),
     refreshSessionsBtn: document.getElementById('refresh-sessions-btn'),
@@ -728,12 +1101,22 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     stopBtn: document.getElementById('stop-btn'),
     sessionLabel: document.getElementById('session-label'),
     turnStatus: document.getElementById('turn-status'),
+    agentsSection: document.getElementById('agents-section'),
+    botsSection: document.getElementById('bots-section'),
+    hivesSection: document.getElementById('hives-section'),
     agentsList: document.getElementById('agents-list'),
     botsList: document.getElementById('bots-list'),
     hivesList: document.getElementById('hives-list'),
     viewportTitle: document.getElementById('viewport-title'),
     viewportMeta: document.getElementById('viewport-meta'),
-    viewportCanvas: document.getElementById('viewport-canvas')
+    viewportCanvas: document.getElementById('viewport-canvas'),
+    agentsBotsContent: document.getElementById('agents-bots-content'),
+    hivesContent: document.getElementById('hives-content'),
+    cronContent: document.getElementById('cron-content'),
+    memoryTasksContent: document.getElementById('memory-tasks-content'),
+    dreamerContent: document.getElementById('dreamer-content'),
+    skillsToolsContent: document.getElementById('skills-tools-content'),
+    mcpPoolContent: document.getElementById('mcp-pool-content')
   };
 
   function randomId(len) {
@@ -745,12 +1128,217 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     return out;
   }
 
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeUrl(url) {
+    const trimmed = String(url || '').trim();
+    if (/^(https?:\/\/|\/)/i.test(trimmed)) return trimmed;
+    return null;
+  }
+
+  function renderInlineMarkdown(text) {
+    const codeSpans = [];
+    let safe = String(text || '').replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = codeSpans.length;
+      codeSpans.push('<code class="md-inline-code">' + escapeHtml(code) + '</code>');
+      return '\x00CODE' + idx + '\x00';
+    });
+
+    safe = escapeHtml(safe);
+
+    safe = safe.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, rawUrl) => {
+      const href = sanitizeUrl(rawUrl.replace(/&amp;/g, '&'));
+      if (!href) return label;
+      return '<a href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    });
+
+    safe = safe.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    safe = safe.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    safe = safe.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    safe = safe.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+
+    safe = safe.replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)] || '');
+    return safe;
+  }
+
+  function renderMarkdownBlocks(text) {
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    let html = '';
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (/^\s*$/.test(line)) {
+        i++;
+        continue;
+      }
+
+      if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(line)) {
+        html += '<hr>';
+        i++;
+        continue;
+      }
+
+      const heading = line.match(/^(#{1,4})\s+(.*)$/);
+      if (heading) {
+        const lvl = heading[1].length;
+        html += '<h' + lvl + '>' + renderInlineMarkdown(heading[2]) + '</h' + lvl + '>';
+        i++;
+        continue;
+      }
+
+      if (line.startsWith('>')) {
+        const quoteLines = [];
+        while (i < lines.length && lines[i].startsWith('>')) {
+          quoteLines.push(lines[i].replace(/^>\s?/, ''));
+          i++;
+        }
+        html += '<blockquote>' + quoteLines.map(renderInlineMarkdown).join('<br>') + '</blockquote>';
+        continue;
+      }
+
+      if (/^\s*[-*+]\s+/.test(line)) {
+        html += '<ul>';
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          html += '<li>' + renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, '')) + '</li>';
+          i++;
+        }
+        html += '</ul>';
+        continue;
+      }
+
+      if (/^\s*\d+\.\s+/.test(line)) {
+        html += '<ol>';
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          html += '<li>' + renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>';
+          i++;
+        }
+        html += '</ol>';
+        continue;
+      }
+
+      if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        const parseRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+        const headers = parseRow(line);
+        i += 2;
+        html += '<table class="md-table"><thead><tr>';
+        for (const h of headers) html += '<th>' + renderInlineMarkdown(h) + '</th>';
+        html += '</tr></thead><tbody>';
+        while (i < lines.length && lines[i].includes('|') && !/^\s*$/.test(lines[i])) {
+          const cells = parseRow(lines[i]);
+          html += '<tr>';
+          for (let c = 0; c < headers.length; c++) {
+            html += '<td>' + renderInlineMarkdown(cells[c] || '') + '</td>';
+          }
+          html += '</tr>';
+          i++;
+        }
+        html += '</tbody></table>';
+        continue;
+      }
+
+      const para = [];
+      while (
+        i < lines.length &&
+        !/^\s*$/.test(lines[i]) &&
+        !/^(#{1,4})\s+/.test(lines[i]) &&
+        !lines[i].startsWith('>') &&
+        !/^\s*[-*+]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(lines[i])
+      ) {
+        para.push(lines[i]);
+        i++;
+      }
+      html += '<p>' + para.map(renderInlineMarkdown).join('<br>') + '</p>';
+    }
+
+    return html;
+  }
+
+  function renderMarkdown(rawText) {
+    const src = String(rawText || '').replace(/\r\n/g, '\n');
+    const lines = src.split('\n');
+    let out = '';
+    let textBuf = [];
+    let inFence = false;
+    let fenceLang = '';
+    let fenceBuf = [];
+
+    const flushText = () => {
+      if (textBuf.length > 0) {
+        out += renderMarkdownBlocks(textBuf.join('\n'));
+        textBuf = [];
+      }
+    };
+
+    const flushFence = () => {
+      const langLabel = fenceLang ? escapeHtml(fenceLang) : 'code';
+      const codeEsc = escapeHtml(fenceBuf.join('\n'));
+      out += '<div class="md-code-wrap">' +
+        '<div class="md-code-header"><span>' + langLabel + '</span>' +
+        '<button type="button" class="btn btn-sm md-copy-btn">Copy</button></div>' +
+        '<pre class="md-code"><code>' + codeEsc + '</code></pre></div>';
+      fenceBuf = [];
+      fenceLang = '';
+    };
+
+    for (const line of lines) {
+      const fenceMatch = line.match(/^```(.*)$/);
+      if (fenceMatch) {
+        if (!inFence) {
+          flushText();
+          inFence = true;
+          fenceLang = (fenceMatch[1] || '').trim();
+        } else {
+          flushFence();
+          inFence = false;
+        }
+      } else if (inFence) {
+        fenceBuf.push(line);
+      } else {
+        textBuf.push(line);
+      }
+    }
+
+    if (inFence) {
+      flushFence();
+    } else {
+      flushText();
+    }
+    return out;
+  }
+
   function authHeaders(extra = {}) {
     const headers = Object.assign({}, extra);
     if (state.token) {
       headers['Authorization'] = 'Bearer ' + state.token;
     }
     return headers;
+  }
+
+  async function apiGet(path) {
+    const resp = await fetch(path, { headers: authHeaders() });
+    if (resp.status === 401) {
+      setConnectionStatus('error', 'unauthorized');
+      el.tokenPopover.classList.add('open');
+      const err = new Error('Unauthorized: Bearer token required');
+      err.status = 401;
+      throw err;
+    }
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(txt || ('HTTP ' + resp.status));
+    }
+    return resp.json();
   }
 
   function setConnectionStatus(kind, label) {
@@ -802,25 +1390,23 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   }
 
   function renderSidebar() {
-    renderSpinnerList(el.agentsList, state.agents, 'No active agents', true);
-    renderSpinnerList(el.botsList, state.bots, 'No bots', false);
+    renderSpinnerList(el.agentsSection, el.agentsList, state.agents, true);
+    renderSpinnerList(el.botsSection, el.botsList, state.bots, false);
     renderHivesList();
   }
 
-  function renderSpinnerList(container, map, emptyLabel, excludeMain) {
+  function renderSpinnerList(sectionEl, container, map, excludeMain) {
     const rows = [];
     for (const item of map.values()) {
       if (excludeMain && isExcludedAgent(item.entity_id, item.display_name)) continue;
       rows.push(item);
     }
     if (rows.length === 0) {
+      sectionEl.classList.add('hidden');
       container.innerHTML = '';
-      const empty = document.createElement('div');
-      empty.className = 'entity-empty';
-      empty.textContent = emptyLabel;
-      container.appendChild(empty);
       return;
     }
+    sectionEl.classList.remove('hidden');
     container.innerHTML = '';
     for (const item of rows) {
       const row = document.createElement('div');
@@ -856,13 +1442,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   function renderHivesList() {
     const rows = Array.from(state.hives.values());
     if (rows.length === 0) {
+      el.hivesSection.classList.add('hidden');
       el.hivesList.innerHTML = '';
-      const empty = document.createElement('div');
-      empty.className = 'entity-empty';
-      empty.textContent = 'No hives';
-      el.hivesList.appendChild(empty);
       return;
     }
+    el.hivesSection.classList.remove('hidden');
     el.hivesList.innerHTML = '';
     for (const hive of rows) {
       const row = document.createElement('div');
@@ -922,7 +1506,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     el.askUserBox.classList.add('open');
   }
 
-  function appendMessage(cls, text, meta) {
+  function appendMessage(cls, text, meta, asMarkdown = false) {
     clearEmptyState();
     const div = document.createElement('div');
     div.className = cls;
@@ -933,12 +1517,32 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       div.appendChild(m);
     }
     const body = document.createElement('div');
-    body.textContent = text;
+    if (asMarkdown) {
+      body.className = 'md-body';
+      body.innerHTML = renderMarkdown(text);
+    } else {
+      body.textContent = text;
+    }
     div.appendChild(body);
     el.transcript.appendChild(div);
     scrollTranscript();
     return body;
   }
+
+  el.transcript.addEventListener('click', (e) => {
+    const btn = e.target.closest('.md-copy-btn');
+    if (!btn) return;
+    const wrap = btn.closest('.md-code-wrap');
+    const code = wrap ? wrap.querySelector('code') : null;
+    if (!code) return;
+    const text = code.textContent || '';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      }).catch(() => {});
+    }
+  });
 
   function handleEvent(evt) {
     if (!evt || !evt.msg) return;
@@ -951,6 +1555,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         state.turnActive = true;
         state.currentThinkingEl = null;
         state.currentAssistantEl = null;
+        state.currentAssistantRaw = '';
         el.turnStatus.textContent = 'running';
         break;
       }
@@ -979,15 +1584,18 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       case 'text_delta': {
         clearEmptyState();
         if (!state.currentAssistantEl) {
-          state.currentAssistantEl = appendMessage('msg-assistant', '', 'VIKRAM');
+          state.currentAssistantRaw = '';
+          state.currentAssistantEl = appendMessage('msg-assistant', '', 'VIKRAM', true);
         }
-        state.currentAssistantEl.textContent += msg.text || '';
+        state.currentAssistantRaw += msg.text || '';
+        state.currentAssistantEl.innerHTML = renderMarkdown(state.currentAssistantRaw);
         scrollTranscript();
         break;
       }
       case 'tool_call_started': {
         clearEmptyState();
         state.currentAssistantEl = null;
+        state.currentAssistantRaw = '';
         const card = document.createElement('div');
         card.className = 'tool-card running';
 
@@ -1082,12 +1690,14 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         state.turnActive = false;
         state.currentThinkingEl = null;
         state.currentAssistantEl = null;
+        state.currentAssistantRaw = '';
         const outcomeName = (msg.outcome && msg.outcome.outcome) ? msg.outcome.outcome : 'completed';
         const usage = msg.usage || {};
         const tokInfo = (usage.input_tokens || usage.output_tokens)
           ? ` (${usage.input_tokens || 0} in / ${usage.output_tokens || 0} out)`
           : '';
         el.turnStatus.textContent = outcomeName + tokInfo;
+        loadStatus();
         break;
       }
       case 'entity_activity': {
@@ -1271,18 +1881,506 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
   async function loadSessions() {
     try {
-      const resp = await fetch('/v2/sessions', { headers: authHeaders() });
-      if (resp.status === 401) {
-        setConnectionStatus('error', 'unauthorized');
-        el.tokenPopover.classList.add('open');
-        return;
-      }
-      if (!resp.ok) return;
-      const data = await resp.json();
+      const data = await apiGet('/v2/sessions');
       state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
       renderSessionSelect();
+    } catch (_) {}
+  }
+
+  async function loadStatus() {
+    try {
+      const st = await apiGet('/v2/status');
+      const parts = [
+        'v' + (st.version || '?'),
+        'belief v' + (st.belief_version != null ? st.belief_version : '?'),
+        (st.active_session_count || 0) + ' sessions',
+        (st.bot_count || 0) + ' bots',
+        (st.hive_count || 0) + ' hives'
+      ];
+      el.statusPill.textContent = parts.join(' · ');
     } catch (_) {
-      // Ignore transient refresh failure
+      el.statusPill.textContent = 'status: unavailable';
+    }
+  }
+
+  function renderPanelError(container, err, retryFn) {
+    container.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'panel-error';
+    const msg = document.createElement('span');
+    msg.textContent = String(err && err.message ? err.message : err || 'Request failed');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-sm';
+    btn.textContent = 'Retry';
+    btn.addEventListener('click', retryFn);
+    box.appendChild(msg);
+    box.appendChild(btn);
+    container.appendChild(box);
+  }
+
+  function makeCard(title, badgeText, badgeCls, metaLines, bodyText, extraObj) {
+    const card = document.createElement('div');
+    card.className = 'data-card';
+
+    const head = document.createElement('div');
+    head.className = 'data-card-head';
+    const titleEl = document.createElement('div');
+    titleEl.className = 'data-card-title';
+    titleEl.textContent = title || '(unnamed)';
+    titleEl.title = title || '';
+    head.appendChild(titleEl);
+
+    if (badgeText) {
+      const b = document.createElement('span');
+      b.className = 'badge' + (badgeCls ? ' ' + badgeCls : '');
+      b.textContent = badgeText;
+      head.appendChild(b);
+    }
+    card.appendChild(head);
+
+    for (const m of metaLines) {
+      if (!m) continue;
+      const metaEl = document.createElement('div');
+      metaEl.className = 'data-card-meta';
+      metaEl.textContent = m;
+      card.appendChild(metaEl);
+    }
+
+    if (bodyText) {
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'data-card-body';
+      bodyEl.textContent = bodyText;
+      card.appendChild(bodyEl);
+    }
+
+    if (extraObj) {
+      const details = document.createElement('details');
+      details.className = 'tool-details';
+      const sum = document.createElement('summary');
+      sum.textContent = 'Payload';
+      const pre = document.createElement('pre');
+      pre.className = 'tool-pre';
+      pre.textContent = JSON.stringify(extraObj, null, 2);
+      details.appendChild(sum);
+      details.appendChild(pre);
+      card.appendChild(details);
+    }
+    return card;
+  }
+
+  function makePanelHeader(titleText, onRefresh, extraControl) {
+    const header = document.createElement('div');
+    header.className = 'panel-header';
+    const h = document.createElement('h2');
+    h.className = 'panel-title';
+    h.textContent = titleText;
+    header.appendChild(h);
+
+    const ctrls = document.createElement('div');
+    ctrls.className = 'panel-controls';
+    if (extraControl) ctrls.appendChild(extraControl);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-sm';
+    btn.textContent = 'Refresh';
+    btn.addEventListener('click', onRefresh);
+    ctrls.appendChild(btn);
+    header.appendChild(ctrls);
+    return header;
+  }
+
+  function badgeClassForStatus(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'active' || s === 'running' || s === 'online' || s === 'ok' || s === 'completed' || s === 'done' || s === 'enabled' || s === 'connected') return 'ok';
+    if (s === 'pending' || s === 'in_progress' || s === 'queued' || s === 'degraded') return 'warn';
+    if (s === 'error' || s === 'failed' || s === 'disabled' || s === 'disconnected') return 'err';
+    return 'primary';
+  }
+
+  async function loadAgentsBotsView() {
+    const c = el.agentsBotsContent;
+    c.innerHTML = '<div class="panel-empty">Loading agents and bots...</div>';
+    try {
+      const [agentsRes, botsRes] = await Promise.all([apiGet('/v2/agents'), apiGet('/v2/bots')]);
+      const agents = Array.isArray(agentsRes.agents) ? agentsRes.agents : [];
+      const bots = Array.isArray(botsRes.bots) ? botsRes.bots : [];
+
+      for (const b of bots) {
+        const id = b.id || b.bot_id || b.name;
+        if (id && !state.bots.has(id)) {
+          state.bots.set(id, {
+            entity_id: id,
+            display_name: b.name || id,
+            active: ACTIVE_STATES.has(b.activity || b.status),
+            task: b.task || ''
+          });
+        }
+      }
+      renderSidebar();
+
+      c.innerHTML = '';
+      c.appendChild(makePanelHeader('AGENTS & BOTS', loadAgentsBotsView));
+
+      const agentsSec = document.createElement('div');
+      agentsSec.className = 'section-block';
+      agentsSec.innerHTML = '<h3 class="section-title">Agents (' + agents.length + ')</h3>';
+      if (agents.length === 0) {
+        agentsSec.innerHTML += '<div class="panel-empty">No registered or subagent sessions found.</div>';
+      } else {
+        const grid = document.createElement('div');
+        grid.className = 'card-grid';
+        for (const a of agents) {
+          const title = a.name || a.display_name || a.id || a.session_id || 'agent';
+          const status = a.status || a.activity || (a.event_count != null ? a.event_count + ' events' : 'registered');
+          const meta = [
+            a.session_id ? 'session: ' + a.session_id : (a.id ? 'id: ' + a.id : ''),
+            a.role ? 'role: ' + a.role : '',
+            a.model ? 'model: ' + a.model : ''
+          ];
+          grid.appendChild(makeCard(title, status, badgeClassForStatus(a.status || a.activity), meta, a.preview || a.task || '', a));
+        }
+        agentsSec.appendChild(grid);
+      }
+      c.appendChild(agentsSec);
+
+      const botsSec = document.createElement('div');
+      botsSec.className = 'section-block';
+      botsSec.innerHTML = '<h3 class="section-title">Bots (' + bots.length + ')</h3>';
+      if (bots.length === 0) {
+        botsSec.innerHTML += '<div class="panel-empty">No bots registered.</div>';
+      } else {
+        const grid = document.createElement('div');
+        grid.className = 'card-grid';
+        for (const b of bots) {
+          const title = b.name || b.id || b.bot_id || 'bot';
+          const status = b.status || b.activity || (b.enabled === false ? 'disabled' : 'ready');
+          const meta = [
+            b.id ? 'id: ' + b.id : '',
+            b.schedule ? 'schedule: ' + b.schedule : '',
+            b.channel ? 'channel: ' + b.channel : ''
+          ];
+          grid.appendChild(makeCard(title, status, badgeClassForStatus(status), meta, b.description || b.task || '', b));
+        }
+        botsSec.appendChild(grid);
+      }
+      c.appendChild(botsSec);
+    } catch (err) {
+      renderPanelError(c, err, loadAgentsBotsView);
+    }
+  }
+
+  async function loadHivesView() {
+    const c = el.hivesContent;
+    c.innerHTML = '<div class="panel-empty">Loading hives...</div>';
+    try {
+      const data = await apiGet('/v2/hives');
+      const hives = Array.isArray(data.hives) ? data.hives : [];
+
+      for (const h of hives) {
+        const id = h.id || h.hive_id || h.name;
+        if (id && !state.hives.has(id)) {
+          state.hives.set(id, {
+            entity_id: id,
+            display_name: h.name || id,
+            active: ACTIVE_STATES.has(h.activity || h.status) || h.active === true,
+            task: ''
+          });
+        }
+      }
+      renderSidebar();
+
+      c.innerHTML = '';
+      c.appendChild(makePanelHeader('HIVES (' + hives.length + ')', loadHivesView));
+      if (hives.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'panel-empty';
+        empty.textContent = 'No hives active or registered.';
+        c.appendChild(empty);
+        return;
+      }
+      const grid = document.createElement('div');
+      grid.className = 'card-grid';
+      for (const h of hives) {
+        const title = h.name || h.id || h.hive_id || 'hive';
+        const status = h.status || h.activity || (h.active ? 'active' : 'idle');
+        const members = Array.isArray(h.members) ? 'members: ' + h.members.length : (h.member_count != null ? 'members: ' + h.member_count : '');
+        const meta = [h.id ? 'id: ' + h.id : '', members, h.topology ? 'topology: ' + h.topology : ''];
+        grid.appendChild(makeCard(title, status, badgeClassForStatus(status), meta, h.description || h.goal || '', h));
+      }
+      c.appendChild(grid);
+    } catch (err) {
+      renderPanelError(c, err, loadHivesView);
+    }
+  }
+
+  async function loadCronView() {
+    const c = el.cronContent;
+    c.innerHTML = '<div class="panel-empty">Loading cron jobs...</div>';
+    try {
+      const data = await apiGet('/v2/cron');
+      const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      c.innerHTML = '';
+      c.appendChild(makePanelHeader('CRON JOBS (' + jobs.length + ')', loadCronView));
+      if (jobs.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'panel-empty';
+        empty.textContent = 'No cron jobs scheduled.';
+        c.appendChild(empty);
+        return;
+      }
+      const grid = document.createElement('div');
+      grid.className = 'card-grid';
+      for (const j of jobs) {
+        const title = j.name || j.id || j.job_id || 'cron-job';
+        const enabled = j.enabled === false ? 'disabled' : (j.status || 'enabled');
+        const meta = [
+          j.schedule || j.cron ? 'schedule: ' + (j.schedule || j.cron) : '',
+          j.next_run_ms ? 'next: ' + new Date(j.next_run_ms).toISOString() : '',
+          j.last_run_ms ? 'last: ' + new Date(j.last_run_ms).toISOString() : ''
+        ];
+        grid.appendChild(makeCard(title, enabled, badgeClassForStatus(enabled), meta, j.prompt || j.command || j.description || '', j));
+      }
+      c.appendChild(grid);
+    } catch (err) {
+      renderPanelError(c, err, loadCronView);
+    }
+  }
+
+  async function loadMemoryTasksView() {
+    const c = el.memoryTasksContent;
+    c.innerHTML = '<div class="panel-empty">Loading memory and tasks...</div>';
+    try {
+      const [memRes, tasksRes] = await Promise.all([apiGet('/v2/memory'), apiGet('/v2/tasks')]);
+      const memory = Array.isArray(memRes.memory) ? memRes.memory : [];
+      const tasks = Array.isArray(tasksRes.tasks) ? tasksRes.tasks : [];
+
+      c.innerHTML = '';
+      c.appendChild(makePanelHeader('MEMORY & TASKS', loadMemoryTasksView));
+
+      const tasksSec = document.createElement('div');
+      tasksSec.className = 'section-block';
+      tasksSec.innerHTML = '<h3 class="section-title">Tasks (' + tasks.length + ')</h3>';
+      if (tasks.length === 0) {
+        tasksSec.innerHTML += '<div class="panel-empty">No tasks recorded.</div>';
+      } else {
+        const grid = document.createElement('div');
+        grid.className = 'card-grid';
+        for (const t of tasks) {
+          const title = t.title || t.name || t.id || 'task';
+          const status = t.status || 'pending';
+          const meta = [
+            t.id ? 'id: ' + t.id : '',
+            t.priority ? 'priority: ' + t.priority : '',
+            t.assignee ? 'assignee: ' + t.assignee : ''
+          ];
+          grid.appendChild(makeCard(title, status, badgeClassForStatus(status), meta, t.description || t.notes || '', t));
+        }
+        tasksSec.appendChild(grid);
+      }
+      c.appendChild(tasksSec);
+
+      const memSec = document.createElement('div');
+      memSec.className = 'section-block';
+      memSec.innerHTML = '<h3 class="section-title">Memory (' + memory.length + ')</h3>';
+      if (memory.length === 0) {
+        memSec.innerHTML += '<div class="panel-empty">No memory entries found.</div>';
+      } else {
+        const grid = document.createElement('div');
+        grid.className = 'card-grid';
+        for (const m of memory) {
+          const title = m.key || m.topic || m.title || m.id || 'memory';
+          const kind = m.kind || m.scope || 'fact';
+          const meta = [
+            m.source ? 'source: ' + m.source : '',
+            m.ts_ms ? 'ts: ' + new Date(m.ts_ms).toISOString() : ''
+          ];
+          grid.appendChild(makeCard(title, kind, 'primary', meta, m.content || m.value || m.summary || '', m));
+        }
+        memSec.appendChild(grid);
+      }
+      c.appendChild(memSec);
+    } catch (err) {
+      renderPanelError(c, err, loadMemoryTasksView);
+    }
+  }
+
+  async function loadDreamerView() {
+    const c = el.dreamerContent;
+    c.innerHTML = '<div class="panel-empty">Loading dreamer status...</div>';
+    try {
+      const d = await apiGet('/v2/dreamer');
+      const total = Number(d.total_episodes) || 0;
+      const pending = Number(d.pending_count) || 0;
+      const consolidated = Number(d.consolidated_count) || 0;
+      const compiled = Number(d.compiled_skills) || 0;
+      const pct = total > 0 ? Math.min(100, Math.round((consolidated / total) * 100)) : 0;
+
+      c.innerHTML = '';
+      c.appendChild(makePanelHeader('DREAMER CONSOLIDATION', loadDreamerView));
+
+      const stats = document.createElement('div');
+      stats.className = 'stat-grid';
+      const items = [
+        ['Total Episodes', total],
+        ['Pending', pending],
+        ['Consolidated', consolidated],
+        ['Compiled Skills', compiled]
+      ];
+      for (const [label, val] of items) {
+        const card = document.createElement('div');
+        card.className = 'stat-card';
+        card.innerHTML = '<div class="stat-label">' + escapeHtml(label) + '</div>' +
+          '<div class="stat-value">' + escapeHtml(val) + '</div>';
+        stats.appendChild(card);
+      }
+      c.appendChild(stats);
+
+      const progCard = document.createElement('div');
+      progCard.className = 'data-card';
+      progCard.innerHTML =
+        '<div class="data-card-head"><div class="data-card-title">Episode Consolidation Progress</div>' +
+        '<span class="badge ok">' + pct + '%</span></div>' +
+        '<div class="progress-track"><div class="progress-fill" style="width:' + pct + '%"></div></div>' +
+        '<div class="data-card-meta">' + consolidated + ' of ' + total + ' episodes consolidated</div>';
+      c.appendChild(progCard);
+    } catch (err) {
+      renderPanelError(c, err, loadDreamerView);
+    }
+  }
+
+  async function loadSkillsToolsView() {
+    const c = el.skillsToolsContent;
+    c.innerHTML = '<div class="panel-empty">Loading skills and tools...</div>';
+    try {
+      const [skillsRes, toolsRes] = await Promise.all([apiGet('/v2/skills'), apiGet('/v2/tools')]);
+      const allSkills = Array.isArray(skillsRes.skills) ? skillsRes.skills : [];
+      const allTools = Array.isArray(toolsRes.tools) ? toolsRes.tools : [];
+
+      const renderFiltered = () => {
+        const q = state.skillsToolsFilter.trim().toLowerCase();
+        const match = (item) => !q || JSON.stringify(item).toLowerCase().includes(q);
+        const skills = allSkills.filter(match);
+        const tools = allTools.filter(match);
+
+        const filterInput = document.createElement('input');
+        filterInput.type = 'text';
+        filterInput.className = 'search-input';
+        filterInput.placeholder = 'Filter skills & tools...';
+        filterInput.value = state.skillsToolsFilter;
+        filterInput.addEventListener('input', (e) => {
+          state.skillsToolsFilter = e.target.value;
+          renderFiltered();
+        });
+
+        c.innerHTML = '';
+        c.appendChild(makePanelHeader('SKILLS & TOOLS', loadSkillsToolsView, filterInput));
+
+        const skillsSec = document.createElement('div');
+        skillsSec.className = 'section-block';
+        skillsSec.innerHTML = '<h3 class="section-title">Skills (' + skills.length + ')</h3>';
+        if (skills.length === 0) {
+          skillsSec.innerHTML += '<div class="panel-empty">No matching skills.</div>';
+        } else {
+          const grid = document.createElement('div');
+          grid.className = 'card-grid';
+          for (const s of skills) {
+            const title = s.name || s.id || 'skill';
+            const badge = s.source || s.scope || 'skill';
+            grid.appendChild(makeCard(title, badge, 'primary', [s.path ? 'path: ' + s.path : ''], s.description || s.summary || '', s));
+          }
+          skillsSec.appendChild(grid);
+        }
+        c.appendChild(skillsSec);
+
+        const toolsSec = document.createElement('div');
+        toolsSec.className = 'section-block';
+        toolsSec.innerHTML = '<h3 class="section-title">Tools (' + tools.length + ')</h3>';
+        if (tools.length === 0) {
+          toolsSec.innerHTML += '<div class="panel-empty">No matching tools.</div>';
+        } else {
+          const grid = document.createElement('div');
+          grid.className = 'card-grid';
+          for (const t of tools) {
+            const title = t.name || t.tool || t.id || 'tool';
+            const badge = t.effect_class || t.category || 'tool';
+            grid.appendChild(makeCard(title, badge, 'ok', [t.server ? 'server: ' + t.server : ''], t.description || '', t));
+          }
+          toolsSec.appendChild(grid);
+        }
+        c.appendChild(toolsSec);
+
+        const activeFilter = c.querySelector('.search-input');
+        if (activeFilter && document.activeElement !== activeFilter && state.skillsToolsFilter) {
+          activeFilter.focus();
+          activeFilter.setSelectionRange(activeFilter.value.length, activeFilter.value.length);
+        }
+      };
+
+      renderFiltered();
+    } catch (err) {
+      renderPanelError(c, err, loadSkillsToolsView);
+    }
+  }
+
+  async function loadMcpPoolView() {
+    const c = el.mcpPoolContent;
+    c.innerHTML = '<div class="panel-empty">Loading MCP pool...</div>';
+    try {
+      const data = await apiGet('/v2/mcp/pool');
+      const servers = Array.isArray(data.servers) ? data.servers : [];
+      c.innerHTML = '';
+      c.appendChild(makePanelHeader('MCP POOL (' + servers.length + ')', loadMcpPoolView));
+      if (servers.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'panel-empty';
+        empty.textContent = 'No MCP servers configured in pool.';
+        c.appendChild(empty);
+        return;
+      }
+      const grid = document.createElement('div');
+      grid.className = 'card-grid';
+      for (const s of servers) {
+        const title = s.name || s.id || s.server_id || 'mcp-server';
+        const status = s.status || (s.connected ? 'connected' : 'configured');
+        const meta = [
+          s.transport ? 'transport: ' + s.transport : '',
+          s.command ? 'cmd: ' + s.command : '',
+          s.url ? 'url: ' + s.url : '',
+          Array.isArray(s.tools) ? 'tools: ' + s.tools.length : ''
+        ];
+        grid.appendChild(makeCard(title, status, badgeClassForStatus(status), meta, s.description || '', s));
+      }
+      c.appendChild(grid);
+    } catch (err) {
+      renderPanelError(c, err, loadMcpPoolView);
+    }
+  }
+
+  function refreshActiveTab() {
+    loadStatus();
+    switch (state.activeTab) {
+      case 'agents-bots': loadAgentsBotsView(); break;
+      case 'hives': loadHivesView(); break;
+      case 'cron': loadCronView(); break;
+      case 'memory-tasks': loadMemoryTasksView(); break;
+      case 'dreamer': loadDreamerView(); break;
+      case 'skills-tools': loadSkillsToolsView(); break;
+      case 'mcp-pool': loadMcpPoolView(); break;
+      default: break;
+    }
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll('.nav-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-tab') === tabName);
+    });
+    document.querySelectorAll('.tab-view').forEach((view) => {
+      view.classList.toggle('active', view.id === 'view-' + tabName);
+    });
+    if (tabName !== 'chat') {
+      refreshActiveTab();
     }
   }
 
@@ -1360,6 +2458,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     state.epoch = 0;
     state.currentThinkingEl = null;
     state.currentAssistantEl = null;
+    state.currentAssistantRaw = '';
     state.toolCards.clear();
     state.approvalQueue = [];
     state.askQueue = [];
@@ -1367,10 +2466,17 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     renderApprovalBar();
     renderAskBox();
     el.transcript.innerHTML = '<div class="empty-state"><h2>VIKRAM-OS</h2><p>Session: ' +
-      nextId.replace(/[<>&"]/g, '') + '</p></div>';
+      escapeHtml(nextId) + '</p></div>';
     renderSessionSelect();
     connectSse();
   }
+
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.getAttribute('data-tab');
+      if (tab) switchTab(tab);
+    });
+  });
 
   el.sessionSelect.addEventListener('change', (e) => {
     if (e.target.value) switchSession(e.target.value);
@@ -1380,7 +2486,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     switchSession('ses-' + randomId(8));
   });
 
-  el.refreshSessionsBtn.addEventListener('click', loadSessions);
+  el.refreshSessionsBtn.addEventListener('click', () => {
+    loadSessions();
+    loadStatus();
+  });
 
   el.tokenToggleBtn.addEventListener('click', () => {
     el.tokenInput.value = state.token;
@@ -1397,6 +2506,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     updateTokenButton();
     el.tokenPopover.classList.remove('open');
     loadSessions();
+    loadStatus();
+    refreshActiveTab();
     connectSse();
   });
 
@@ -1406,6 +2517,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     updateTokenButton();
     loadSessions();
+    loadStatus();
+    refreshActiveTab();
     connectSse();
   });
 
@@ -1449,6 +2562,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   renderSessionSelect();
   renderSidebar();
   loadSessions();
+  loadStatus();
   connectSse();
 })();
 </script>

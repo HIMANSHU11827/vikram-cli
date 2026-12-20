@@ -70,6 +70,10 @@ struct Cli {
     #[arg(long, global = true)]
     base_url: Option<String>,
 
+    /// Attach to a running Gateway v2 instance by URL (e.g. http://127.0.0.1:7720).
+    #[arg(long, value_name = "URL")]
+    attach: Option<String>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -858,6 +862,20 @@ fn main() {
 }
 
 async fn async_main(cli: Cli) {
+    if let Some(attach_url) = cli.attach.as_deref() {
+        if let Some(cmd) = &cli.command
+            && !matches!(cmd, Command::Tui)
+        {
+            exit_with(vikram_os::OsError::Config(
+                "--attach cannot be combined with subcommands".to_owned(),
+            ));
+        }
+        if let Err(err) = vikram_os::attach::attach_and_report(attach_url).await {
+            exit_with(err);
+        }
+        return;
+    }
+
     let data_dir = cli
         .data_dir
         .clone()
