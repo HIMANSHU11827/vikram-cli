@@ -4912,6 +4912,128 @@ pub async fn undo(runtime: &VikramOsApp, id: Option<&str>, list: bool, limit: us
     Ok(())
 }
 
+/// Persisted record of a captured whole-turn workspace Git tree snapshot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSnapshotRecord {
+    pub tree_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_ms: u64,
+}
+
+fn snapshots_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("snapshots.json")
+}
+
+fn load_snapshot_records(path: &Path) -> Result<Vec<WorkspaceSnapshotRecord>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw)
+        .map_err(|e| OsError::Config(format!("failed to parse {}: {e}", path.display())))
+}
+
+fn append_snapshot_record(path: &Path, record: WorkspaceSnapshotRecord) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut records = load_snapshot_records(path)?;
+    records.push(record);
+    let json = serde_json::to_string_pretty(&records)
+        .map_err(|e| OsError::Config(format!("failed to serialize snapshots: {e}")))?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+/// Lists, captures, diffs, or restores whole-turn workspace Git tree snapshots.
+pub async fn rewind(
+    runtime: &VikramOsApp,
+    list: bool,
+    capture: Option<&str>,
+    restore: Option<&str>,
+    diff: Option<(&str, &str)>,
+) -> Result<()> {
+    let index_path = snapshots_path(&runtime.data_dir);
+
+    if list {
+        let records = load_snapshot_records(&index_path)?;
+        if records.is_empty() {
+            println!("no workspace snapshots recorded yet.");
+            return Ok(());
+        }
+        for rec in records {
+            let label = rec.label.as_deref().unwrap_or("-");
+            println!("{}  {}  {}", rec.tree_sha, rec.created_ms, label);
+        }
+        return Ok(());
+    }
+
+    if let Some(raw_label) = capture {
+        let tree_sha = vikram_tools::git_snapshot::capture_workspace_tree(&runtime.workspace_root)
+            .await
+            .map_err(OsError::Config)?;
+        let trimmed = raw_label.trim();
+        let label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let record = WorkspaceSnapshotRecord {
+            tree_sha: tree_sha.clone(),
+            label: label.clone(),
+            created_ms: now_ms(),
+        };
+        append_snapshot_record(&index_path, record)?;
+        match label {
+            Some(l) => println!("captured workspace snapshot {tree_sha} ({l})"),
+            None => println!("captured workspace snapshot {tree_sha}"),
+        }
+        return Ok(());
+    }
+
+    if let Some(tree_sha) = restore {
+        let trimmed = tree_sha.trim();
+        if trimmed.is_empty() {
+            return Err(OsError::Config(
+                "`--restore` tree sha must not be empty".to_owned(),
+            ));
+        }
+        vikram_tools::git_snapshot::restore_workspace_tree(&runtime.workspace_root, trimmed)
+            .await
+            .map_err(OsError::Config)?;
+        println!("restored workspace to snapshot {trimmed}");
+        return Ok(());
+    }
+
+    if let Some((from_sha, to_sha)) = diff {
+        let from_trimmed = from_sha.trim();
+        let to_trimmed = to_sha.trim();
+        if from_trimmed.is_empty() || to_trimmed.is_empty() {
+            return Err(OsError::Config(
+                "`--diff` requires non-empty <from_sha> and <to_sha>".to_owned(),
+            ));
+        }
+        let stat = vikram_tools::git_snapshot::diff_workspace_trees(
+            &runtime.workspace_root,
+            from_trimmed,
+            to_trimmed,
+        )
+        .await
+        .map_err(OsError::Config)?;
+        if stat.is_empty() {
+            println!("no changes between {from_trimmed} and {to_trimmed}");
+        } else {
+            println!("{stat}");
+        }
+        return Ok(());
+    }
+
+    Err(OsError::Config(
+        "specify one of --list, --capture [label], --restore <tree_sha>, or --diff <from_sha> <to_sha>"
+            .to_owned(),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // init / completions / memory / approvals
 // ---------------------------------------------------------------------------
@@ -6250,5 +6372,29 @@ mod tests {
         assert_eq!(expanded, "Review src/main.rs carefully.");
         assert!(expand_chat_custom_command("/unknown hi", &cmds).is_none());
         assert!(expand_chat_custom_command("/reviewing hi", &cmds).is_none());
+    }
+
+    #[test]
+    fn snapshot_records_persist_and_reload_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = snapshots_path(dir.path());
+        assert!(load_snapshot_records(&path).unwrap().is_empty());
+
+        let first = WorkspaceSnapshotRecord {
+            tree_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            label: Some("before-refactor".to_owned()),
+            created_ms: 1_700_000_000_001,
+        };
+        let second = WorkspaceSnapshotRecord {
+            tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+            label: None,
+            created_ms: 1_700_000_000_002,
+        };
+
+        append_snapshot_record(&path, first.clone()).unwrap();
+        append_snapshot_record(&path, second.clone()).unwrap();
+
+        let loaded = load_snapshot_records(&path).unwrap();
+        assert_eq!(loaded, vec![first, second]);
     }
 }

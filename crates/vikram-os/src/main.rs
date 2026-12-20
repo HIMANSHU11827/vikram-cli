@@ -278,6 +278,27 @@ enum Command {
         limit: usize,
     },
 
+    /// List, capture, diff, or restore whole-turn workspace Git tree snapshots.
+    #[command(group(
+        clap::ArgGroup::new("rewind_action")
+            .args(["list", "capture", "restore", "diff"])
+            .required(true)
+    ))]
+    Rewind {
+        /// List captured workspace Git tree snapshots from snapshots.json.
+        #[arg(long)]
+        list: bool,
+        /// Capture a new workspace Git tree snapshot with an optional label.
+        #[arg(long, value_name = "LABEL", num_args = 0..=1, default_missing_value = "")]
+        capture: Option<String>,
+        /// Restore the workspace to a captured Git tree SHA.
+        #[arg(long, value_name = "TREE_SHA")]
+        restore: Option<String>,
+        /// Print changed files between two captured Git tree SHAs.
+        #[arg(long, num_args = 2, value_names = ["FROM_SHA", "TO_SHA"])]
+        diff: Option<Vec<String>>,
+    },
+
     /// Run first-time setup: choose the confinement mode and permission posture (asked once,
     /// saved to config.json; change either later with `config set`).
     Setup,
@@ -1616,6 +1637,25 @@ async fn async_main(cli: Cli) {
                     Command::Undo { id, list, limit } => {
                         commands::undo(&app, id.as_deref(), list, limit).await
                     }
+                    Command::Rewind {
+                        list,
+                        capture,
+                        restore,
+                        diff,
+                    } => {
+                        let diff_pair = diff.as_deref().and_then(|v| match v {
+                            [from, to] => Some((from.as_str(), to.as_str())),
+                            _ => None,
+                        });
+                        commands::rewind(
+                            &app,
+                            list,
+                            capture.as_deref(),
+                            restore.as_deref(),
+                            diff_pair,
+                        )
+                        .await
+                    }
                     Command::Subagent { .. }
                     | Command::Provider { .. }
                     | Command::Init { .. }
@@ -2007,5 +2047,89 @@ mod tests {
     fn desktop_subcommand_parses() {
         let parsed = Cli::try_parse_from(["vikram", "desktop"]).expect("desktop should parse");
         assert!(matches!(parsed.command, Some(Command::Desktop)));
+    }
+
+    #[test]
+    fn rewind_list_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--list"])
+            .expect("rewind --list should parse");
+        match parsed.command {
+            Some(Command::Rewind {
+                list,
+                capture,
+                restore,
+                diff,
+            }) => {
+                assert!(list);
+                assert!(capture.is_none());
+                assert!(restore.is_none());
+                assert!(diff.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewind_capture_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--capture"])
+            .expect("rewind --capture should parse");
+        match parsed.command {
+            Some(Command::Rewind {
+                list,
+                capture,
+                restore,
+                diff,
+            }) => {
+                assert!(!list);
+                assert_eq!(capture.as_deref(), Some(""));
+                assert!(restore.is_none());
+                assert!(diff.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let labeled = Cli::try_parse_from(["vikram", "rewind", "--capture", "before-refactor"])
+            .expect("rewind --capture with label should parse");
+        match labeled.command {
+            Some(Command::Rewind { capture, .. }) => {
+                assert_eq!(capture.as_deref(), Some("before-refactor"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewind_restore_subcommand_parses() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--restore", sha])
+            .expect("rewind --restore should parse");
+        match parsed.command {
+            Some(Command::Rewind {
+                list,
+                capture,
+                restore,
+                diff,
+            }) => {
+                assert!(!list);
+                assert!(capture.is_none());
+                assert_eq!(restore.as_deref(), Some(sha));
+                assert!(diff.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewind_diff_subcommand_parses() {
+        let from = "0123456789abcdef0123456789abcdef01234567";
+        let to = "fedcba9876543210fedcba9876543210fedcba98";
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--diff", from, to])
+            .expect("rewind --diff should parse");
+        match parsed.command {
+            Some(Command::Rewind { diff, .. }) => {
+                assert_eq!(diff, Some(vec![from.to_owned(), to.to_owned()]));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -93,6 +93,7 @@
       appVersion: "",
       appUpdate: "",
       backend: "Connecting",
+      v3Connected: false,
       workspace: "",
       profileInitial: "",
       model: "",
@@ -1248,7 +1249,18 @@
   }
 
   function renderStatus() {
-    el.stBackend.textContent = state.backend || "";
+    if (el.stBackend) {
+      if (state.v3Connected) {
+        const baseBackend = state.backend && state.backend !== "Connecting" ? state.backend + " · V3" : "V3 Gateway";
+        el.stBackend.textContent = baseBackend;
+        el.stBackend.classList.add("is-v3");
+        el.stBackend.title = "Connected to V3 Gateway (/v2/*)";
+      } else {
+        el.stBackend.textContent = state.backend || "";
+        el.stBackend.classList.remove("is-v3");
+        el.stBackend.title = "";
+      }
+    }
     el.stWorkspace.textContent = state.workspace || "";
     el.stMode.textContent = modeLabel(state.mode) || "";
     if (el.stWorkspace) {
@@ -2821,12 +2833,20 @@
     closePopovers();
     const session = activeSession();
     const sessionId = session ? session.id : "";
-    if (session && session.loaded) {
+    const activeTab = (state.openTabs || []).find(function (t) { return t.key === state.activeTabKey; }) || null;
+    const isV3EntityTab = !!(
+      state.v3Connected &&
+      activeTab &&
+      (activeTab.kind === "agent" || activeTab.kind === "bot" || activeTab.kind === "hive") &&
+      activeTab.id
+    );
+    if (session && (session.loaded || isV3EntityTab)) {
       ensureUserRow(session, text);
       session.messageCount = session.messages.length;
     } else if (!session) {
       state.pendingNew = true;
       state.pendingText = text;
+      if (isV3EntityTab) adoptPendingSession(activeTab.id);
     }
     state.busy = true;
     state.sending = true;
@@ -2838,6 +2858,34 @@
     renderAttachments();
     renderAll();
     scrollToBottom();
+    function submitViaV3(targetId, outgoing) {
+      return invokeCore("v3_submit_message", {
+        sessionId: targetId,
+        text: outgoing
+      }).then(
+        function () {
+          state.sending = false;
+          loadV3Snapshot();
+          renderAll();
+        },
+        function (err) {
+          state.sending = false;
+          state.busy = false;
+          state.streaming = null;
+          state.toolStatus = "";
+          if (state.pendingNew) {
+            state.pendingNew = false;
+            state.pendingText = "";
+          }
+          showError("Send failed", err);
+          renderAll();
+        }
+      );
+    }
+    if (isV3EntityTab) {
+      submitViaV3(sessionId || activeTab.id, text);
+      return;
+    }
     invokeCore("send_message", {
       sessionId: sessionId,
       text: text,
@@ -2853,6 +2901,14 @@
         refreshSessions();
       },
       function (err) {
+        if (state.v3Connected && state.activeSessionId) {
+          if (session && !session.loaded) {
+            ensureUserRow(session, text);
+            session.messageCount = session.messages.length;
+          }
+          submitViaV3(state.activeSessionId, text);
+          return;
+        }
         state.sending = false;
         state.busy = false;
         state.streaming = null;
@@ -3240,6 +3296,7 @@
     invokeCore("v3_snapshot").then(
       function (snap) {
         if (!snap) return;
+        state.v3Connected = !!snap.connected;
         if (Array.isArray(snap.agents)) state.agents = snap.agents;
         if (Array.isArray(snap.bots)) state.bots = snap.bots;
         if (Array.isArray(snap.hives)) state.hives = snap.hives;
@@ -3247,7 +3304,10 @@
         renderRightPanel();
         renderStatus();
       },
-      function () { /* optional v3 gateway */ }
+      function () {
+        state.v3Connected = false;
+        renderStatus();
+      }
     );
   }
 
