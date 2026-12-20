@@ -168,6 +168,39 @@ impl HookPoint27 {
             _ => None,
         }
     }
+
+    /// Numeric hook code for Wasm plugin dispatch (`100..=126`, disjoint from `HookPoint6` `0..=5`).
+    pub fn as_code(self) -> i32 {
+        match self {
+            Self::PreTurn => 100,
+            Self::PostTurn => 101,
+            Self::PreModel => 102,
+            Self::PostModel => 103,
+            Self::PreTool => 104,
+            Self::PostTool => 105,
+            Self::PreShell => 106,
+            Self::PostShell => 107,
+            Self::PreFileRead => 108,
+            Self::PostFileRead => 109,
+            Self::PreFileWrite => 110,
+            Self::PostFileWrite => 111,
+            Self::PrePlan => 112,
+            Self::PostPlan => 113,
+            Self::PreDelegate => 114,
+            Self::PostDelegate => 115,
+            Self::PreCompact => 116,
+            Self::PostCompact => 117,
+            Self::PreDream => 118,
+            Self::PostDream => 119,
+            Self::PreSkillCompile => 120,
+            Self::PostSkillCompile => 121,
+            Self::PreApproval => 122,
+            Self::PostApproval => 123,
+            Self::PreRewind => 124,
+            Self::PostRewind => 125,
+            Self::OnStall => 126,
+        }
+    }
 }
 
 impl From<HookPoint6> for HookPoint27 {
@@ -218,6 +251,8 @@ pub struct PluginManifest {
     pub name: String,
     pub version: String,
     pub hooks: Vec<HookPoint6>,
+    #[serde(default)]
+    pub hooks_27: Vec<HookPoint27>,
     pub fuel_limit: u64,
     pub sha256: String,
     pub signature_hex: String,
@@ -236,13 +271,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Canonical byte sequence covered by `PluginManifest::signature_hex`.
 pub fn canonical_signing_bytes(manifest: &PluginManifest) -> Vec<u8> {
     let hooks_str: Vec<&str> = manifest.hooks.iter().map(|h| h.as_str()).collect();
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "name": manifest.name,
         "version": manifest.version,
         "hooks": hooks_str,
         "fuel_limit": manifest.fuel_limit,
         "sha256": manifest.sha256.to_ascii_lowercase(),
     });
+    if !manifest.hooks_27.is_empty()
+        && let Some(obj) = canonical.as_object_mut()
+    {
+        let hooks_27_str: Vec<&str> = manifest.hooks_27.iter().map(|h| h.as_str()).collect();
+        obj.insert("hooks_27".to_owned(), serde_json::json!(hooks_27_str));
+    }
     serde_json::to_vec(&canonical).unwrap_or_default()
 }
 
@@ -427,19 +468,54 @@ impl WasmPluginHost {
         }
     }
 
-    /// Dispatches a 27-point lifecycle hook to any matching legacy 6-hook Wasm plugins.
-    ///
-    /// Hook points without a legacy 6-hook equivalent return `Ok(vikram_loop::HookDecision::Continue)`.
+    /// Dispatches a 27-point lifecycle hook to matching `hooks_27` Wasm plugins and,
+    /// when a legacy 6-hook mapping exists, also to matching legacy `HookPoint6` plugins.
     pub fn dispatch_hook_27(
         &self,
         hook: HookPoint27,
         payload: &serde_json::Value,
     ) -> Result<vikram_loop::HookDecision, LoopError> {
-        let Some(legacy) = hook.to_legacy_6() else {
-            return Ok(vikram_loop::HookDecision::Continue);
-        };
         let payload_str = payload.to_string();
-        self.run_hook(legacy, &payload_str)
+        let mut annotations = Vec::new();
+        for plugin in self.catalog.plugins_for_hook_27(hook) {
+            let result = self
+                .execute_hook_27(&plugin, hook, &payload_str)
+                .map_err(|err| {
+                    LoopError::InvalidState(format!(
+                        "wasm plugin `{}` failed on hook_27 `{}`: {err}",
+                        plugin.manifest.name,
+                        hook.as_str()
+                    ))
+                })?;
+            match result.decision {
+                HookDecision::Allow => {}
+                HookDecision::Deny { reason } => {
+                    return Ok(vikram_loop::HookDecision::Deny(reason));
+                }
+                HookDecision::Annotate => {
+                    if !result.logs.is_empty() {
+                        annotations.extend(result.logs);
+                    }
+                }
+            }
+        }
+
+        if let Some(legacy) = hook.to_legacy_6() {
+            match self.run_hook(legacy, &payload_str)? {
+                vikram_loop::HookDecision::Continue => {}
+                vikram_loop::HookDecision::ModifyText(text) => annotations.push(text),
+                deny @ vikram_loop::HookDecision::Deny(_) => return Ok(deny),
+                other => return Ok(other),
+            }
+        }
+
+        if annotations.is_empty() {
+            Ok(vikram_loop::HookDecision::Continue)
+        } else {
+            Ok(vikram_loop::HookDecision::ModifyText(
+                annotations.join("\n"),
+            ))
+        }
     }
 
     pub fn compile_verified(
@@ -465,7 +541,39 @@ impl WasmPluginHost {
         if !plugin.manifest.hooks.contains(&hook) {
             return Err(PluginError::HookNotDeclared(hook.as_str().to_owned()));
         }
+        self.execute_hook_code(
+            plugin,
+            hook.as_code(),
+            payload,
+            &["on_hook", "hook_decision"],
+        )
+    }
 
+    /// Executes a 27-point hook directly against a plugin declaring it in `manifest.hooks_27`.
+    pub fn execute_hook_27(
+        &self,
+        plugin: &LoadedPlugin,
+        hook: HookPoint27,
+        payload: &str,
+    ) -> Result<HookExecutionResult, PluginError> {
+        if !plugin.manifest.hooks_27.contains(&hook) {
+            return Err(PluginError::HookNotDeclared(hook.as_str().to_owned()));
+        }
+        self.execute_hook_code(
+            plugin,
+            hook.as_code(),
+            payload,
+            &["on_hook_27", "on_hook", "hook_decision"],
+        )
+    }
+
+    fn execute_hook_code(
+        &self,
+        plugin: &LoadedPlugin,
+        hook_code: i32,
+        payload: &str,
+        export_names: &[&str],
+    ) -> Result<HookExecutionResult, PluginError> {
         let mut store = Store::new(&self.engine, PluginHostState::default());
         store.set_fuel(plugin.manifest.fuel_limit)?;
 
@@ -495,17 +603,19 @@ impl WasmPluginHost {
 
         let instance = linker.instantiate_and_start(&mut store, &plugin.module)?;
 
-        let code: i32 =
-            if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), i32>(&store, "on_hook") {
+        let mut decision_code: Option<i32> = None;
+        for export_name in export_names {
+            if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), i32>(&store, export_name) {
                 let (ptr, len) = write_payload_if_supported(&instance, &mut store, payload);
-                func.call(&mut store, (hook.as_code(), ptr, len))?
-            } else if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "on_hook") {
-                func.call(&mut store, hook.as_code())?
-            } else if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "hook_decision") {
-                func.call(&mut store, hook.as_code())?
-            } else {
-                return Err(PluginError::MissingHookExport);
-            };
+                decision_code = Some(func.call(&mut store, (hook_code, ptr, len))?);
+                break;
+            }
+            if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, export_name) {
+                decision_code = Some(func.call(&mut store, hook_code)?);
+                break;
+            }
+        }
+        let code = decision_code.ok_or(PluginError::MissingHookExport)?;
 
         let fuel_remaining = store.get_fuel().unwrap_or(0);
         let fuel_consumed = plugin.manifest.fuel_limit.saturating_sub(fuel_remaining);
@@ -709,6 +819,15 @@ impl PluginCatalog {
             .load()
             .iter()
             .filter(|p| p.manifest.hooks.contains(&hook))
+            .cloned()
+            .collect()
+    }
+
+    pub fn plugins_for_hook_27(&self, hook: HookPoint27) -> Vec<LoadedPlugin> {
+        self.plugins
+            .load()
+            .iter()
+            .filter(|p| p.manifest.hooks_27.contains(&hook))
             .cloned()
             .collect()
     }
@@ -1090,6 +1209,7 @@ mod tests {
             name: "hook27-test".to_owned(),
             version: "0.1.0".to_owned(),
             hooks: vec![HookPoint6::PreToolUse, HookPoint6::Stop],
+            hooks_27: Vec::new(),
             fuel_limit: 10_000,
             sha256: String::new(),
             signature_hex: String::new(),
@@ -1107,10 +1227,53 @@ mod tests {
             .unwrap();
         assert!(matches!(post_turn, vikram_loop::HookDecision::Deny(_)));
 
-        // Non-legacy hook points have no legacy 6-hook mapping and continue cleanly.
+        // Non-legacy hook points with no registered hooks_27 plugin continue cleanly.
         let pre_shell = host
             .dispatch_hook_27(HookPoint27::PreShell, &serde_json::json!({"cmd": "ls"}))
             .unwrap();
         assert_eq!(pre_shell, vikram_loop::HookDecision::Continue);
+    }
+
+    #[test]
+    fn dispatch_hook_27_executes_native_27_point_wasm_exports() {
+        let signing_key = SigningKey::from_bytes(&[12u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let host = WasmPluginHost::new();
+
+        // Returns Deny (1) for PreShell (code 106) and Allow (0) for OnStall (code 126).
+        let wat = br#"
+            (module
+                (func (export "on_hook_27") (param $hook i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $hook) (i32.const 106))
+                        (then (i32.const 1))
+                        (else (i32.const 0))
+                    )
+                )
+            )
+        "#;
+        let mut manifest = PluginManifest {
+            name: "native-hook27".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: Vec::new(),
+            hooks_27: vec![HookPoint27::PreShell, HookPoint27::OnStall],
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        host.load_and_verify(manifest, wat, &verifying_key).unwrap();
+
+        let pre_shell = host
+            .dispatch_hook_27(
+                HookPoint27::PreShell,
+                &serde_json::json!({"cmd": "rm -rf /"}),
+            )
+            .unwrap();
+        assert!(matches!(pre_shell, vikram_loop::HookDecision::Deny(_)));
+
+        let on_stall = host
+            .dispatch_hook_27(HookPoint27::OnStall, &serde_json::json!({"stalls": 2}))
+            .unwrap();
+        assert_eq!(on_stall, vikram_loop::HookDecision::Continue);
     }
 }

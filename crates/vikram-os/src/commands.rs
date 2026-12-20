@@ -4329,6 +4329,7 @@ pub fn plugins_init(rt: &VikramOsApp, name: &str, hooks: &str, global: bool) -> 
         name: safe_name.clone(),
         version: "0.1.0".to_owned(),
         hooks: parsed_hooks,
+        hooks_27: Vec::new(),
         fuel_limit: 50_000,
         sha256: digest,
         signature_hex: String::new(),

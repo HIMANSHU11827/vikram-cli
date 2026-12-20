@@ -548,6 +548,7 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
             name: name.to_owned(),
             version: "0.1.0".to_owned(),
             hooks,
+            hooks_27: Vec::new(),
             fuel_limit: 50_000,
             sha256: sha256_hex(bytes),
             signature_hex: String::new(),
