@@ -116,6 +116,7 @@
       rightPanelOpen: false,
       streaming: null,
       busy: false,
+      busySessionId: null,
       sending: false,
       pendingNew: false,
       pendingText: "",
@@ -2358,29 +2359,33 @@
       showError("Cannot open session", "desktop backend bridge is unavailable");
       return;
     }
-    if (state.loadingId === id) return;
-    state.loadingId = id;
-    invokeCore("open_session", { sessionId: id }).then(
+    const target = String(id);
+    if (state.loadingId === target) return;
+    state.loadingId = target;
+    invokeCore("open_session", { sessionId: target }).then(
       function (reply) {
+        const replyId = String((reply && (reply.sessionId || reply.session_id)) || target);
+        // Ignore stale responses if user selected another session.
+        if (state.loadingId !== target) return;
         state.loadingId = null;
-        let session = findSessionById(reply.sessionId) || findSessionById(id);
+        let session = findSessionById(replyId) || findSessionById(target);
         if (!session) {
           session = normalizeSession({
-            id: reply.sessionId || id,
-            title: reply.title || "Session",
+            id: replyId,
+            title: (reply && reply.title) || "Session",
             group: "today",
             age: "now",
             status: "idle"
           });
           state.sessions.unshift(session);
         }
-        session.id = reply.sessionId || session.id;
-        if (reply.title) session.title = reply.title;
-        if (reply.model) {
+        session.id = replyId;
+        if (reply && reply.title) session.title = reply.title;
+        if (reply && reply.model) {
           session.model = reply.model;
           state.model = reply.model;
         }
-        session.messages = normalizeRows(reply.rows);
+        session.messages = normalizeRows(reply && reply.rows);
         session.loaded = true;
         session.messageCount = session.messages.length;
         const prev = state.view;
@@ -2388,15 +2393,18 @@
         state.activeSessionId = session.id;
         state.view = "chat";
         state.tab = "sessions";
-        state.streaming = null;
-        state.busy = false;
-        state.toolStatus = "";
+        // Preserve busy/streaming only if they belong to this session.
+        if (state.busySessionId !== session.id) {
+          state.streaming = null;
+          state.busy = false;
+          state.toolStatus = "";
+          state.sending = false;
+        }
         renderAll();
         scrollToBottom();
-        loadPendingItems();
       },
       function (err) {
-        state.loadingId = null;
+        if (state.loadingId === target) state.loadingId = null;
         showError("Could not open session", err);
       }
     );
@@ -2850,6 +2858,7 @@
     }
     state.busy = true;
     state.sending = true;
+    state.busySessionId = sessionId || state.activeSessionId || null;
     state.streaming = { assistant: "", reasoning: "" };
     state.toolStatus = "Working…";
     el.msgInput.value = "";
@@ -2895,6 +2904,7 @@
       function (ack) {
         state.sending = false;
         if (ack && ack.sessionId) {
+          state.busySessionId = ack.sessionId;
           if (state.pendingNew) adoptPendingSession(ack.sessionId);
           else if (!state.activeSessionId) state.activeSessionId = ack.sessionId;
         }
@@ -2911,6 +2921,7 @@
         }
         state.sending = false;
         state.busy = false;
+        state.busySessionId = null;
         state.streaming = null;
         state.toolStatus = "";
         if (state.pendingNew) {
@@ -2929,8 +2940,10 @@
     invokeCore("cancel_turn", { sessionId: session.id }).then(
       function () {
         state.busy = false;
+        state.busySessionId = null;
         state.streaming = null;
         state.toolStatus = "";
+        state.sending = false;
         renderAll();
       },
       function (err) {
@@ -3076,6 +3089,7 @@
       if (state.pendingNew) adoptPendingSession(id);
       if (id && state.activeSessionId === id) {
         state.busy = true;
+        state.busySessionId = id;
         state.streaming = { assistant: "", reasoning: "" };
         state.toolStatus = "Working…";
         renderAll();
@@ -3088,6 +3102,7 @@
       if (id && state.activeSessionId === id && state.streaming) {
         state.streaming.reasoning += String(payload.text || "");
         state.busy = true;
+        state.busySessionId = id;
         renderChat();
         scrollToBottom();
       }
@@ -3098,6 +3113,7 @@
       if (id && state.activeSessionId === id && state.streaming) {
         state.streaming.assistant += String(payload.text || "");
         state.busy = true;
+        state.busySessionId = id;
         renderChat();
         scrollToBottom();
       }
@@ -3136,6 +3152,7 @@
       if (id && state.activeSessionId === id) {
         state.toolStatus = "Running " + String(payload.name || "tool") + "…";
         state.busy = true;
+        state.busySessionId = id;
         renderAll();
       }
       return;
@@ -3152,8 +3169,10 @@
     if (kind === "turn_finished") {
       if (id && state.activeSessionId === id) {
         state.busy = false;
+        state.busySessionId = null;
         state.streaming = null;
         state.toolStatus = "";
+        state.sending = false;
         renderAll();
       }
       refreshSessions();
@@ -3192,8 +3211,10 @@
       showError("Runtime", payload.message || payload.detail || payload.text || "unknown error");
       if (id && state.activeSessionId === id) {
         state.busy = false;
+        state.busySessionId = null;
         state.streaming = null;
         state.toolStatus = "";
+        state.sending = false;
         renderAll();
       }
       return;
