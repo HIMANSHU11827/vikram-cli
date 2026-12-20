@@ -3579,7 +3579,24 @@ async fn ensure_clean_git_worktree(root: &Path, sandbox_profile: SandboxProfile)
 
 /// Runs one 4-phase sleep-time consolidation cycle over Plane 3 memory.
 pub async fn dream(app: &VikramOsApp, session: &str) -> Result<()> {
+    let pre_payload = serde_json::json!({ "session_id": session });
+    if let Ok(vikram_loop::HookDecision::Deny(reason)) = app
+        .plugin_host
+        .dispatch_hook_27(vikram_tools::HookPoint27::PreDream, &pre_payload)
+    {
+        return Err(OsError::Config(format!(
+            "dream blocked by plugin: {reason}"
+        )));
+    }
     let report = app.memory.dream(&app.store, session, now_ms()).await?;
+    let post_payload = serde_json::json!({
+        "session_id": session,
+        "facts_consolidated": report.facts_consolidated,
+        "gathered_events": report.gathered_events,
+    });
+    let _ = app
+        .plugin_host
+        .dispatch_hook_27(vikram_tools::HookPoint27::PostDream, &post_payload);
     println!("dream cycle for session `{session}`");
     println!("  oriented files      : {}", report.oriented_files);
     println!("  gathered events     : {}", report.gathered_events);
@@ -5215,9 +5232,21 @@ pub async fn rewind(
                 "`--restore` tree sha must not be empty".to_owned(),
             ));
         }
+        let pre_payload = serde_json::json!({ "tree_sha": trimmed });
+        if let Ok(vikram_loop::HookDecision::Deny(reason)) = runtime
+            .plugin_host
+            .dispatch_hook_27(vikram_tools::HookPoint27::PreRewind, &pre_payload)
+        {
+            return Err(OsError::Config(format!(
+                "rewind blocked by plugin: {reason}"
+            )));
+        }
         vikram_tools::git_snapshot::restore_workspace_tree(&runtime.workspace_root, trimmed)
             .await
             .map_err(OsError::Config)?;
+        let _ = runtime
+            .plugin_host
+            .dispatch_hook_27(vikram_tools::HookPoint27::PostRewind, &pre_payload);
         println!("restored workspace to snapshot {trimmed}");
         return Ok(());
     }

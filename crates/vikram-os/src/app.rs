@@ -531,6 +531,7 @@ impl VikramOsApp {
             Arc::clone(&dream_scheduler),
             store.clone(),
             memory.clone(),
+            Arc::clone(&plugin_host),
             bus.clone(),
             forwarder_cancel.clone(),
         );
@@ -737,6 +738,7 @@ fn spawn_dream_listener(
     scheduler: Arc<DreamScheduler>,
     store: KernelStore,
     memory: MemoryFabric,
+    plugin_host: Arc<WasmPluginHost>,
     bus: EventBus,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -766,13 +768,31 @@ fn spawn_dream_listener(
             let session_id = event.session_id.clone();
             let store = store.clone();
             let memory = memory.clone();
+            let plugin_host = Arc::clone(&plugin_host);
             DreamScheduler::schedule(&scheduler, session_id.clone(), move |sid: String| {
                 let store = store.clone();
                 let memory = memory.clone();
+                let plugin_host = Arc::clone(&plugin_host);
                 async move {
+                    let pre_payload = serde_json::json!({ "session_id": sid });
+                    if let Ok(vikram_loop::HookDecision::Deny(reason)) = plugin_host
+                        .dispatch_hook_27(vikram_tools::HookPoint27::PreDream, &pre_payload)
+                    {
+                        tracing::debug!(session_id = %sid, %reason, "dream skipped by plugin");
+                        return;
+                    }
                     let now = vikram_kernel::now_ms();
                     match memory.dream(&store, &sid, now).await {
                         Ok(report) => {
+                            let post_payload = serde_json::json!({
+                                "session_id": sid,
+                                "facts_consolidated": report.facts_consolidated,
+                                "gathered_events": report.gathered_events,
+                            });
+                            let _ = plugin_host.dispatch_hook_27(
+                                vikram_tools::HookPoint27::PostDream,
+                                &post_payload,
+                            );
                             tracing::debug!(
                                 session_id = %sid,
                                 facts_consolidated = report.facts_consolidated,
