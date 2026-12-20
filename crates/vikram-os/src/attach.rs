@@ -1,9 +1,12 @@
 //! Gateway v2 attach client: URL normalization, optional Bearer auth, and health/status probe.
 
+use std::io::Write;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio_util::sync::CancellationToken;
 use vikram_kernel::protocol::{DeliveryMode, Op, Submission};
 
 use crate::runtime::{OsError, Result};
@@ -212,6 +215,102 @@ pub fn parse_sse_data_line(line: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(payload).ok()
 }
 
+/// Formats a Gateway v2 SSE `Event` (or inner `EventMsg`) JSON payload into a
+/// clean terminal display string, returning `None` for events that should not be printed.
+pub fn format_sse_event_for_terminal(val: &serde_json::Value) -> Option<String> {
+    let msg = val.get("msg").unwrap_or(val);
+    let kind = msg.get("kind").and_then(|k| k.as_str())?;
+
+    match kind {
+        "text_delta" => {
+            let text = msg.get("text").and_then(|t| t.as_str())?;
+            (!text.is_empty()).then(|| text.to_owned())
+        }
+        "tool_call_started" => {
+            let tool = msg
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let summary = msg
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match summary {
+                Some(s) => Some(format!("[tool:start] {tool}: {s}")),
+                None => Some(format!("[tool:start] {tool}")),
+            }
+        }
+        "tool_call_completed" => {
+            let tool = msg
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let duration_ms = msg.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let status = if ok { "ok" } else { "failed" };
+            Some(format!("[tool:done] {tool} ({status}, {duration_ms}ms)"))
+        }
+        "tool_call_aborted" => {
+            let tool = msg
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let reason = msg
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("aborted");
+            Some(format!("[tool:aborted] {tool}: {reason}"))
+        }
+        "approval_requested" => {
+            let request_id = msg
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let tool = msg
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let preview = msg.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+            if preview.is_empty() {
+                Some(format!("[approval] {tool} (id={request_id})"))
+            } else {
+                Some(format!("[approval] {tool} (id={request_id}): {preview}"))
+            }
+        }
+        "ask_user_requested" => {
+            let question = msg.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("[question] {question}"))
+        }
+        "error" => {
+            let message = msg
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            Some(format!("[error] {message}"))
+        }
+        "turn_finished" => {
+            let outcome_obj = msg.get("outcome");
+            let outcome = outcome_obj
+                .and_then(|o| {
+                    o.as_str()
+                        .or_else(|| o.get("outcome").and_then(|v| v.as_str()))
+                })
+                .unwrap_or("unknown");
+            let detail = outcome_obj.and_then(|o| {
+                o.get("error")
+                    .or_else(|| o.get("reason"))
+                    .and_then(|v| v.as_str())
+            });
+            match detail {
+                Some(d) if !d.is_empty() => Some(format!("[turn:finished] {outcome}: {d}")),
+                _ => Some(format!("[turn:finished] {outcome}")),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Submits a user text prompt to a running Gateway v2 instance via `POST /v2/submit`.
 pub async fn submit_text_to_gateway(
     target: &GatewayAttachTarget,
@@ -268,6 +367,124 @@ pub async fn submit_text_to_gateway(
     })
 }
 
+/// Runs an interactive attach REPL: streams `GET /v2/events` SSE in a
+/// background task and submits stdin lines via `POST /v2/submit`, exiting on
+/// `/quit`, `/exit`, or EOF.
+pub async fn run_attach_repl(target: &GatewayAttachTarget, session_id: &str) -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let sse_client = Client::builder()
+        .connect_timeout(ATTACH_PROBE_TIMEOUT)
+        .build()
+        .map_err(|err| OsError::Config(format!("failed to build SSE HTTP client: {err}")))?;
+
+    let events_url = build_gateway_events_url(&target.base_url, Some(session_id));
+    let auth_header = target.auth_header.clone();
+    let cancel = CancellationToken::new();
+    let sse_cancel = cancel.clone();
+
+    let sse_task = tokio::spawn(async move {
+        let mut req = sse_client.get(&events_url);
+        if let Some(auth) = auth_header.as_deref() {
+            req = req.header(AUTHORIZATION, auth);
+        }
+
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("sse connection error: {err}");
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            eprintln!("sse stream returned HTTP {}", resp.status());
+            return;
+        }
+
+        let mut buf = String::new();
+        let mut needs_newline = false;
+        loop {
+            let chunk = tokio::select! {
+                _ = sse_cancel.cancelled() => break,
+                res = resp.chunk() => res,
+            };
+
+            match chunk {
+                Ok(Some(bytes)) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = buf.find('\n') {
+                        let line = buf[..pos].trim_end_matches('\r').to_owned();
+                        buf.drain(..=pos);
+
+                        let Some(val) = parse_sse_data_line(&line) else {
+                            continue;
+                        };
+                        let Some(formatted) = format_sse_event_for_terminal(&val) else {
+                            continue;
+                        };
+                        let is_delta = val
+                            .get("msg")
+                            .unwrap_or(&val)
+                            .get("kind")
+                            .and_then(|k| k.as_str())
+                            == Some("text_delta");
+
+                        if is_delta {
+                            print!("{formatted}");
+                            let _ = std::io::stdout().flush();
+                            needs_newline = true;
+                        } else {
+                            if needs_newline {
+                                println!();
+                                needs_newline = false;
+                            }
+                            println!("{formatted}");
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if !sse_cancel.is_cancelled() {
+                        eprintln!("sse read error: {err}");
+                    }
+                    break;
+                }
+            }
+        }
+        if needs_newline {
+            println!();
+        }
+    });
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if matches!(trimmed, "/quit" | "/exit") {
+                    break;
+                }
+                if let Err(err) = submit_text_to_gateway(target, session_id, trimmed).await {
+                    eprintln!("submit error: {err}");
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                cancel.cancel();
+                let _ = sse_task.await;
+                return Err(OsError::Config(format!("failed reading stdin: {err}")));
+            }
+        }
+    }
+
+    cancel.cancel();
+    let _ = sse_task.await;
+    Ok(())
+}
+
 /// Attaches to a running Gateway v2 instance, verifies reachability/auth, and prints status.
 pub async fn attach_and_report(raw_url: &str) -> Result<()> {
     let token = gateway_token_from_env();
@@ -277,6 +494,9 @@ pub async fn attach_and_report(raw_url: &str) -> Result<()> {
         "attached to gateway at {} ({}, HTTP {})",
         report.base_url, report.endpoint, report.status_code
     );
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !cfg!(test) {
+        run_attach_repl(&target, "attach-cli").await?;
+    }
     Ok(())
 }
 
@@ -452,6 +672,91 @@ mod tests {
         assert_eq!(parse_sse_data_line(""), None);
         assert_eq!(parse_sse_data_line("data:   "), None);
         assert_eq!(parse_sse_data_line("data: [DONE]"), None);
+    }
+
+    #[test]
+    fn format_sse_event_for_terminal_formats_known_and_ignores_unknown() {
+        let delta = serde_json::json!({
+            "seq": 1,
+            "session_id": "attach-cli",
+            "epoch": 0,
+            "ts_ms": 100,
+            "msg": { "kind": "text_delta", "text": "hello " }
+        });
+        assert_eq!(
+            format_sse_event_for_terminal(&delta).as_deref(),
+            Some("hello ")
+        );
+
+        let tool_start = serde_json::json!({
+            "seq": 2,
+            "msg": {
+                "kind": "tool_call_started",
+                "call_id": "c1",
+                "tool": "shell",
+                "effect_class": "read_only",
+                "summary": "ls -la"
+            }
+        });
+        assert_eq!(
+            format_sse_event_for_terminal(&tool_start).as_deref(),
+            Some("[tool:start] shell: ls -la")
+        );
+
+        let tool_done = serde_json::json!({
+            "msg": {
+                "kind": "tool_call_completed",
+                "call_id": "c1",
+                "tool": "shell",
+                "ok": true,
+                "duration_ms": 42
+            }
+        });
+        assert_eq!(
+            format_sse_event_for_terminal(&tool_done).as_deref(),
+            Some("[tool:done] shell (ok, 42ms)")
+        );
+
+        let approval = serde_json::json!({
+            "msg": {
+                "kind": "approval_requested",
+                "request_id": "req-7",
+                "tool": "write_file",
+                "preview": "overwrite foo.txt"
+            }
+        });
+        assert_eq!(
+            format_sse_event_for_terminal(&approval).as_deref(),
+            Some("[approval] write_file (id=req-7): overwrite foo.txt")
+        );
+
+        let err = serde_json::json!({
+            "msg": { "kind": "error", "message": "provider timeout" }
+        });
+        assert_eq!(
+            format_sse_event_for_terminal(&err).as_deref(),
+            Some("[error] provider timeout")
+        );
+
+        let finished = serde_json::json!({
+            "msg": {
+                "kind": "turn_finished",
+                "outcome": { "outcome": "completed" },
+                "usage": { "input_tokens": 10, "output_tokens": 5 }
+            }
+        });
+        assert_eq!(
+            format_sse_event_for_terminal(&finished).as_deref(),
+            Some("[turn:finished] completed")
+        );
+
+        let unknown = serde_json::json!({
+            "msg": { "kind": "some_future_event", "data": 123 }
+        });
+        assert_eq!(format_sse_event_for_terminal(&unknown), None);
+
+        let missing_kind = serde_json::json!({ "seq": 99 });
+        assert_eq!(format_sse_event_for_terminal(&missing_kind), None);
     }
 
     #[tokio::test]
