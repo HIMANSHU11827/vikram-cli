@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -26,6 +26,92 @@ const MAX_HELPER_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCREENSHOT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DESKTOP_STREAM_FPS: u32 = 4;
 const DESKTOP_STREAM_IDLE_SECS: u64 = 20;
+const DEFAULT_POINTER_PREEMPT_THRESHOLD_PX: i32 = 48;
+
+/// Thread-safe guard that pauses autonomous computer-use when human preemption
+/// is detected (unexpected pointer jump or `Esc` preemption) until resumed.
+#[derive(Debug, Default)]
+pub struct TakeControlGuard {
+    paused: AtomicBool,
+    last_cursor: std::sync::Mutex<Option<(i32, i32)>>,
+}
+
+impl TakeControlGuard {
+    /// Creates a new unpaused [`TakeControlGuard`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when autonomous computer-use is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Manually triggers take-control preemption (e.g. on `Esc`), pausing
+    /// autonomous computer-use until [`Self::resume_control`] is called.
+    pub fn trigger_take_control(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears the paused state and resets the last observed cursor baseline so
+    /// autonomous computer-use can resume cleanly.
+    pub fn resume_control(&self) {
+        let mut last = self
+            .last_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last = None;
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// Observes a cursor position update and pauses autonomous control if a
+    /// non-agent-driven movement exceeds `threshold_px` on either axis.
+    /// Returns `true` if the guard is paused after this observation.
+    pub fn observe_cursor_delta(
+        &self,
+        pos: (i32, i32),
+        agent_driven: bool,
+        threshold_px: i32,
+    ) -> bool {
+        if self.is_paused() {
+            return true;
+        }
+
+        let mut last = self
+            .last_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = *last;
+        *last = Some(pos);
+
+        if agent_driven {
+            return false;
+        }
+
+        if let Some((prev_x, prev_y)) = prev {
+            let dx = (pos.0 as i64 - prev_x as i64).abs();
+            let dy = (pos.1 as i64 - prev_y as i64).abs();
+            let limit = threshold_px.max(0) as i64;
+            if dx.max(dy) > limit {
+                self.paused.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Triggers take-control pause if `key` represents an `Esc` preemption key.
+    /// Returns `true` if preemption was triggered.
+    pub fn observe_key_preempt(&self, key: &str) -> bool {
+        let norm = key.trim();
+        if norm.eq_ignore_ascii_case("esc") || norm.eq_ignore_ascii_case("escape") {
+            self.trigger_take_control();
+            return true;
+        }
+        false
+    }
+}
 
 const SENSITIVE_WINDOW_PATTERNS: &[&str] = &[
     "1password",
@@ -421,6 +507,14 @@ fn is_desktop_idle_expired(last_activity_ms: u64, now_ms: u64, idle_secs: u64) -
     now_ms.saturating_sub(last_activity_ms) > idle_secs.saturating_mul(1000)
 }
 
+fn grim_stdout_args() -> &'static [&'static str] {
+    &["-c", "-l", "0", "-t", "png", "-"]
+}
+
+fn grim_file_args(path: &str) -> [&str; 4] {
+    ["-c", "-l", "0", path]
+}
+
 async fn capture_screen_png_for(
     backend: DisplayBackend,
     cancel: &CancellationToken,
@@ -435,7 +529,7 @@ async fn capture_screen_png_for(
             }
             match run_helper_with_limit(
                 "grim",
-                &["-c", "-l", "0", "-t", "png", "-"],
+                grim_stdout_args(),
                 cancel,
                 MAX_SCREENSHOT_OUTPUT_BYTES,
             )
@@ -446,7 +540,8 @@ async fn capture_screen_png_for(
                 Ok(_) | Err(_) => {
                     let shot = TempShotFile::new();
                     let shot_str = shot.path().to_string_lossy().into_owned();
-                    let _ = run_helper("grim", &["-c", &shot_str], cancel).await?;
+                    let args = grim_file_args(&shot_str);
+                    let _ = run_helper("grim", &args, cancel).await?;
                     std::fs::read(shot.path()).map_err(|err| {
                         ToolError::ExecutionFailed(format!(
                             "failed reading `grim` screenshot `{}`: {err}",
@@ -492,6 +587,7 @@ pub struct ComputerController {
     stream: Arc<Mutex<Option<DesktopStreamHandle>>>,
     last_activity: Arc<AtomicU64>,
     current_action: Arc<std::sync::Mutex<String>>,
+    take_control: Arc<TakeControlGuard>,
     #[cfg(test)]
     forced_headless: bool,
 }
@@ -510,6 +606,7 @@ impl ComputerController {
             stream: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicU64::new(0)),
             current_action: Arc::new(std::sync::Mutex::new(String::new())),
+            take_control: Arc::new(TakeControlGuard::new()),
             #[cfg(test)]
             forced_headless: false,
         }
@@ -522,8 +619,39 @@ impl ComputerController {
             stream: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicU64::new(0)),
             current_action: Arc::new(std::sync::Mutex::new(String::new())),
+            take_control: Arc::new(TakeControlGuard::new()),
             forced_headless: true,
         }
+    }
+
+    /// Returns the shared [`TakeControlGuard`] for human-preemption tracking.
+    pub fn take_control_guard(&self) -> &TakeControlGuard {
+        &self.take_control
+    }
+
+    /// Manually pauses autonomous computer-use (e.g. on `Esc` preemption).
+    pub fn trigger_take_control(&self) {
+        self.take_control.trigger_take_control();
+    }
+
+    /// Resumes autonomous computer-use after a human-preemption pause.
+    pub fn resume_control(&self) {
+        self.take_control.resume_control();
+    }
+
+    /// Returns `true` when autonomous computer-use is currently paused.
+    pub fn is_control_paused(&self) -> bool {
+        self.take_control.is_paused()
+    }
+
+    fn ensure_control_active(&self) -> Result<(), ToolError> {
+        if self.take_control.is_paused() {
+            return Err(ToolError::ExecutionFailed(
+                "autonomous computer-use paused by TakeControlGuard (human preemption); resume control before continuing"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the optional kernel event bus associated with this controller.
@@ -1072,6 +1200,7 @@ impl Tool for ComputerClickTool {
             });
         }
 
+        self.controller.ensure_control_active()?;
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -1081,6 +1210,14 @@ impl Tool for ComputerClickTool {
             Some(button),
         )
         .map_err(ToolError::ExecutionFailed)?;
+
+        if let (Ok(xi), Ok(yi)) = (i32::try_from(x), i32::try_from(y)) {
+            self.controller.take_control.observe_cursor_delta(
+                (xi, yi),
+                true,
+                DEFAULT_POINTER_PREEMPT_THRESHOLD_PX,
+            );
+        }
 
         let x_str = x.to_string();
         let y_str = y.to_string();
@@ -1254,6 +1391,7 @@ impl Tool for ComputerTypeTool {
             });
         }
 
+        self.controller.ensure_control_active()?;
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -1509,6 +1647,7 @@ impl Tool for ComputerKeyTool {
             });
         }
 
+        self.controller.ensure_control_active()?;
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -1650,6 +1789,7 @@ impl Tool for ComputerScrollTool {
             });
         }
 
+        self.controller.ensure_control_active()?;
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -1828,6 +1968,7 @@ impl Tool for ComputerFocusTool {
             });
         }
 
+        self.controller.ensure_control_active()?;
         let backend = self.controller.detect_backend()?;
         match backend {
             DisplayBackend::Wayland { has_hyprctl, .. } => {
@@ -2442,5 +2583,92 @@ mod tests {
             controller.probe_active_window(wayland_no_hypr).await,
             (None, None)
         );
+    }
+
+    #[test]
+    fn grim_args_helpers_include_uncompressed_level_zero() {
+        let stdout_args = grim_stdout_args();
+        assert!(
+            stdout_args.windows(2).any(|pair| pair == ["-l", "0"]),
+            "expected `-l 0` in grim stdout args: {stdout_args:?}"
+        );
+
+        let file_args = grim_file_args("/tmp/shot.png");
+        assert!(
+            file_args.windows(2).any(|pair| pair == ["-l", "0"]),
+            "expected `-l 0` in grim file args: {file_args:?}"
+        );
+        assert_eq!(file_args.last().copied(), Some("/tmp/shot.png"));
+    }
+
+    #[test]
+    fn take_control_guard_pauses_on_unexpected_jump_and_clears_on_resume() {
+        let guard = TakeControlGuard::new();
+        assert!(!guard.is_paused());
+
+        // Initial cursor observation sets baseline without pausing.
+        assert!(!guard.observe_cursor_delta((100, 100), false, 48));
+        assert!(!guard.is_paused());
+
+        // Small human jitter within threshold does not pause.
+        assert!(!guard.observe_cursor_delta((120, 130), false, 48));
+        assert!(!guard.is_paused());
+
+        // Large jump driven by an active agent click does not pause.
+        assert!(!guard.observe_cursor_delta((800, 600), true, 48));
+        assert!(!guard.is_paused());
+
+        // Unexpected human pointer jump > threshold pauses autonomous control.
+        assert!(guard.observe_cursor_delta((950, 600), false, 48));
+        assert!(guard.is_paused());
+
+        // Resume clears paused state and resets baseline so new position is accepted.
+        guard.resume_control();
+        assert!(!guard.is_paused());
+        assert!(!guard.observe_cursor_delta((10, 10), false, 48));
+        assert!(!guard.is_paused());
+    }
+
+    #[test]
+    fn take_control_guard_pauses_on_manual_and_esc_preemption() {
+        let guard = TakeControlGuard::new();
+        assert!(!guard.is_paused());
+
+        // Non-Esc key does not preempt.
+        assert!(!guard.observe_key_preempt("Return"));
+        assert!(!guard.is_paused());
+
+        // Esc key preempts and pauses.
+        assert!(guard.observe_key_preempt("Esc"));
+        assert!(guard.is_paused());
+
+        guard.resume_control();
+        assert!(!guard.is_paused());
+
+        // Manual trigger also pauses until resumed.
+        guard.trigger_take_control();
+        assert!(guard.is_paused());
+
+        guard.resume_control();
+        assert!(!guard.is_paused());
+    }
+
+    #[test]
+    fn computer_controller_blocks_mutating_tools_when_take_control_paused() {
+        let controller = ComputerController::headless_for_test(None);
+        assert!(controller.ensure_control_active().is_ok());
+
+        controller.trigger_take_control();
+        assert!(controller.is_control_paused());
+
+        let err = controller.ensure_control_active().unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("TakeControlGuard")),
+            "expected TakeControlGuard pause error, got: {err:?}"
+        );
+
+        controller.resume_control();
+        assert!(!controller.is_control_paused());
+        assert!(controller.ensure_control_active().is_ok());
     }
 }

@@ -8,6 +8,7 @@ pub mod coordinator;
 pub mod goal;
 pub mod intent;
 pub mod locks;
+pub mod lookahead;
 pub mod permissions;
 pub use permissions::PermissionPosture;
 pub mod policy;
@@ -55,6 +56,10 @@ pub use context::{
 pub use coordinator::{CoordinatorConfig, SessionCoordinator};
 pub use intent::{IntentAssessment, TaskClass, classify_intent, classify_task};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
+pub use lookahead::{
+    AnomalyKind, LookaheadStep, LookaheadVerdict, OutputAnomaly, classify_output_anomalies,
+    evaluate_two_step_branch,
+};
 pub use policy::{
     CompletionCritic, CriticRequest, CriticVerdict, GoalCheckRunner, HookDecision, LoopHook,
     StopChain, StopDecision, StopGate, StuckDetector, StuckShape, StuckSignal, TurnPolicyConfig,

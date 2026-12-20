@@ -325,6 +325,15 @@ enum DbCommand {
         session_id: String,
         reply: oneshot::Sender<Result<bool, KernelError>>,
     },
+    SuspendSessionClaim {
+        session_id: String,
+        now_ms: u64,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    SweepExpiredSessionClaims {
+        now_ms: u64,
+        reply: oneshot::Sender<Result<usize, KernelError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -973,6 +982,25 @@ impl KernelStore {
             .await
     }
 
+    pub async fn suspend_session_claim(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::SuspendSessionClaim {
+            session_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn sweep_expired_session_claims(&self, now_ms: u64) -> Result<usize, KernelError> {
+        self.call(|reply| DbCommand::SweepExpiredSessionClaims { now_ms, reply })
+            .await
+    }
+
     pub async fn shutdown(&self) -> Result<(), KernelError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -1124,23 +1152,38 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
         CREATE TABLE IF NOT EXISTS session_claims (
             session_id TEXT PRIMARY KEY,
             run_id TEXT NOT NULL,
-            claimed_ms INTEGER NOT NULL
+            claimed_ms INTEGER NOT NULL,
+            time_suspended INTEGER,
+            lease_expiry INTEGER
         );
         "#,
     )?;
 
-    ensure_effect_column(&conn, "state", "TEXT NOT NULL DEFAULT 'settled'")?;
-    ensure_effect_column(&conn, "intent_json", "TEXT NOT NULL DEFAULT '{}'")?;
+    ensure_table_column(
+        &conn,
+        "effect_log",
+        "state",
+        "TEXT NOT NULL DEFAULT 'settled'",
+    )?;
+    ensure_table_column(
+        &conn,
+        "effect_log",
+        "intent_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )?;
+    ensure_table_column(&conn, "session_claims", "time_suspended", "INTEGER")?;
+    ensure_table_column(&conn, "session_claims", "lease_expiry", "INTEGER")?;
 
     Ok(conn)
 }
 
-fn ensure_effect_column(
+fn ensure_table_column(
     conn: &Connection,
+    table: &str,
     column: &str,
     definition: &str,
 ) -> Result<(), KernelError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(effect_log)")?;
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let name: String = row.get(1)?;
@@ -1151,7 +1194,7 @@ fn ensure_effect_column(
     drop(rows);
     drop(stmt);
     conn.execute(
-        &format!("ALTER TABLE effect_log ADD COLUMN {column} {definition}"),
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
         [],
     )?;
     Ok(())
@@ -2476,6 +2519,33 @@ fn handle_command(
                     params![session_id],
                 )?;
                 Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SuspendSessionClaim {
+            session_id,
+            now_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "UPDATE session_claims SET time_suspended = ?1 WHERE session_id = ?2",
+                    params![now_ms as i64, session_id],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SweepExpiredSessionClaims { now_ms, reply } => {
+            let res = (|| -> Result<usize, KernelError> {
+                let deleted = conn.execute(
+                    "DELETE FROM session_claims
+                     WHERE lease_expiry IS NOT NULL AND lease_expiry <= ?1",
+                    params![now_ms as i64],
+                )?;
+                Ok(deleted)
             })();
             let _ = reply.send(res);
         }
@@ -4159,6 +4229,184 @@ mod tests {
                 .await
                 .unwrap()
         );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_claims_migration_adds_suspend_and_lease_columns_idempotently() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy-claims.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_claims (
+                    session_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    claimed_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_claims (session_id, run_id, claimed_ms) VALUES (?1, ?2, ?3)",
+                params!["ses-legacy", "run-legacy", 5_000i64],
+            )
+            .unwrap();
+        }
+
+        // First open runs the ALTER TABLE migrations; second open verifies idempotency.
+        for _ in 0..2 {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            assert_eq!(
+                store.list_suspended_sessions().await.unwrap(),
+                vec![("ses-legacy".to_string(), "run-legacy".to_string(), 5_000)]
+            );
+            store.shutdown().await.unwrap();
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(session_claims)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "time_suspended"));
+        assert!(cols.iter().any(|c| c == "lease_expiry"));
+
+        let (time_suspended, lease_expiry): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT time_suspended, lease_expiry FROM session_claims WHERE session_id = ?1",
+                params!["ses-legacy"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(time_suspended, None);
+        assert_eq!(lease_expiry, None);
+    }
+
+    #[tokio::test]
+    async fn suspend_session_claim_sets_time_suspended_when_claimed() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("suspend-claims.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        assert!(
+            !store
+                .suspend_session_claim("missing-ses", 1_500)
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            store
+                .claim_session_execution("ses-suspend", "run-1", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .suspend_session_claim("ses-suspend", 1_500)
+                .await
+                .unwrap()
+        );
+        store.shutdown().await.unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let time_suspended: Option<i64> = conn
+            .query_row(
+                "SELECT time_suspended FROM session_claims WHERE session_id = ?1",
+                params!["ses-suspend"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(time_suspended, Some(1_500));
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_session_claims_only_deletes_expired_leases() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("sweep-claims.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        assert!(
+            store
+                .claim_session_execution("ses-no-lease", "run-1", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-active", "run-2", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-boundary", "run-3", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-expired", "run-4", 1_000)
+                .await
+                .unwrap()
+        );
+        store.shutdown().await.unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE session_claims SET lease_expiry = 3_000 WHERE session_id = 'ses-active'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE session_claims SET lease_expiry = 2_000 WHERE session_id = 'ses-boundary'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE session_claims SET lease_expiry = 1_500 WHERE session_id = 'ses-expired'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let swept = store.sweep_expired_session_claims(2_000).await.unwrap();
+        assert_eq!(swept, 2);
+
+        // Swept sessions can be reclaimed; non-expired and null-lease sessions remain claimed.
+        assert!(
+            store
+                .claim_session_execution("ses-boundary", "run-3b", 2_100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-expired", "run-4b", 2_100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_session_execution("ses-no-lease", "run-1b", 2_100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_session_execution("ses-active", "run-2b", 2_100)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(store.sweep_expired_session_claims(2_500).await.unwrap(), 0);
+        assert_eq!(store.sweep_expired_session_claims(3_000).await.unwrap(), 1);
 
         store.shutdown().await.unwrap();
     }
