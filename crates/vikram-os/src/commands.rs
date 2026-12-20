@@ -3744,8 +3744,8 @@ pub async fn web(
     Ok(())
 }
 
-fn find_desktop_binary() -> Option<PathBuf> {
-    let bin_name = format!("vikram-desktop{}", std::env::consts::EXE_SUFFIX);
+fn find_binary(base_name: &str) -> Option<PathBuf> {
+    let bin_name = format!("{base_name}{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -3755,6 +3755,10 @@ fn find_desktop_binary() -> Option<PathBuf> {
         }
     }
     which(&bin_name)
+}
+
+fn find_desktop_binary() -> Option<PathBuf> {
+    find_binary("vikram-desktop")
 }
 
 /// Locates `vikram-desktop` next to the current executable or on `PATH` and spawns it detached.
@@ -3844,6 +3848,42 @@ pub fn desktop(workspace_root: &Path, build: bool) -> Result<()> {
         "vikram-desktop launched (pid {}) from {}",
         child.id(),
         bin.display()
+    );
+    Ok(())
+}
+
+/// Locates `vikram-companion-overlay` next to the current executable or on `PATH` and spawns it
+/// connected to V3 Gateway v2.
+pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str) -> Result<()> {
+    let bin = find_binary("vikram-companion-overlay").ok_or_else(|| {
+        OsError::Config(
+            "vikram-companion-overlay binary is not built yet; build it with `cargo build --release -p vikram-companion-overlay`"
+                .to_owned(),
+        )
+    })?;
+
+    let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(["--gateway-v2", gateway, "--mode", mode]);
+    sandbox
+        .wrap_command_enforced(&mut cmd, &app.workspace_root)
+        .map_err(|err| {
+            OsError::Config(format!(
+                "failed to prepare vikram-companion-overlay launch: {err}"
+            ))
+        })?;
+    // Configure stdio after wrap_command_enforced so wrapping does not drop detached handles.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let child = cmd.spawn()?;
+    println!(
+        "vikram-companion-overlay launched (pid {}) from {} (gateway: {}, mode: {})",
+        child.id(),
+        bin.display(),
+        gateway,
+        mode
     );
     Ok(())
 }

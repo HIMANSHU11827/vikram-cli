@@ -31,6 +31,8 @@ const DEFAULT_CHANGE_GATE_THRESHOLD: f32 = 1.5;
 const CHANGE_GATE_WIDTH: usize = 96;
 const CHANGE_GATE_HEIGHT: usize = 60;
 const DEFAULT_POINTER_PREEMPT_THRESHOLD_PX: i32 = 48;
+/// Default pre-click pointer settle window (in milliseconds) for [`CalmClickGuard`].
+pub const DEFAULT_CALM_PRE_CLICK_MS: u64 = 300;
 
 /// Verdict returned by [`ChangeGate::check`] indicating whether a frame should
 /// be published downstream.
@@ -266,6 +268,7 @@ pub struct GuideOverlayState {
 pub struct TakeControlGuard {
     paused: AtomicBool,
     last_cursor: std::sync::Mutex<Option<(i32, i32)>>,
+    last_preempt_reason: std::sync::Mutex<Option<String>>,
 }
 
 impl TakeControlGuard {
@@ -279,9 +282,22 @@ impl TakeControlGuard {
         self.paused.load(Ordering::SeqCst)
     }
 
+    /// Returns the reason for the most recent preemption, if any.
+    pub fn last_preempt_reason(&self) -> Option<String> {
+        self.last_preempt_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Manually triggers take-control preemption (e.g. on `Esc`), pausing
     /// autonomous computer-use until [`Self::resume_control`] is called.
     pub fn trigger_take_control(&self) {
+        let mut reason = self
+            .last_preempt_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *reason = Some("esc_or_manual".to_owned());
         self.paused.store(true, Ordering::SeqCst);
     }
 
@@ -293,6 +309,11 @@ impl TakeControlGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *last = None;
+        let mut reason = self
+            .last_preempt_reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *reason = None;
         self.paused.store(false, Ordering::SeqCst);
     }
 
@@ -325,6 +346,11 @@ impl TakeControlGuard {
             let dy = (pos.1 as i64 - prev_y as i64).abs();
             let limit = threshold_px.max(0) as i64;
             if dx.max(dy) > limit {
+                let mut reason = self
+                    .last_preempt_reason
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *reason = Some("pointer_jump".to_owned());
                 self.paused.store(true, Ordering::SeqCst);
                 return true;
             }
@@ -342,6 +368,52 @@ impl TakeControlGuard {
             return true;
         }
         false
+    }
+}
+
+/// Pre-click pointer settle guard inspired by DeskDive: tracks recent pointer
+/// activity so autonomous clicks can wait until the pointer has been calm for
+/// `calm_window_ms` (default [`DEFAULT_CALM_PRE_CLICK_MS`]).
+#[derive(Debug)]
+pub struct CalmClickGuard {
+    last_pointer_activity_ms: AtomicU64,
+    calm_window_ms: u64,
+}
+
+impl Default for CalmClickGuard {
+    fn default() -> Self {
+        Self::new(DEFAULT_CALM_PRE_CLICK_MS)
+    }
+}
+
+impl CalmClickGuard {
+    /// Creates a new [`CalmClickGuard`] with the given `calm_window_ms`.
+    pub fn new(calm_window_ms: u64) -> Self {
+        Self {
+            last_pointer_activity_ms: AtomicU64::new(0),
+            calm_window_ms,
+        }
+    }
+
+    /// Records pointer activity at `now_ms`.
+    pub fn record_pointer_activity(&self, now_ms: u64) {
+        self.last_pointer_activity_ms
+            .store(now_ms, Ordering::SeqCst);
+    }
+
+    /// Returns how many milliseconds remain until the pointer is considered calm at `now_ms`.
+    pub fn remaining_calm_ms(&self, now_ms: u64) -> u64 {
+        let last = self.last_pointer_activity_ms.load(Ordering::SeqCst);
+        if last == 0 {
+            return 0;
+        }
+        let elapsed = now_ms.saturating_sub(last);
+        self.calm_window_ms.saturating_sub(elapsed)
+    }
+
+    /// Returns `true` when the pointer has been calm for at least `calm_window_ms` at `now_ms`.
+    pub fn is_calm(&self, now_ms: u64) -> bool {
+        self.remaining_calm_ms(now_ms) == 0
     }
 }
 
@@ -820,6 +892,8 @@ pub struct ComputerController {
     last_activity: Arc<AtomicU64>,
     current_action: Arc<std::sync::Mutex<String>>,
     take_control: Arc<TakeControlGuard>,
+    calm_guard: Arc<CalmClickGuard>,
+    hud_excluded: Arc<AtomicBool>,
     mode: Arc<std::sync::Mutex<ComputerControlMode>>,
     guide_overlays: Arc<std::sync::Mutex<GuideOverlayState>>,
     #[cfg(test)]
@@ -841,6 +915,8 @@ impl ComputerController {
             last_activity: Arc::new(AtomicU64::new(0)),
             current_action: Arc::new(std::sync::Mutex::new(String::new())),
             take_control: Arc::new(TakeControlGuard::new()),
+            calm_guard: Arc::new(CalmClickGuard::default()),
+            hud_excluded: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
             guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
             #[cfg(test)]
@@ -856,6 +932,8 @@ impl ComputerController {
             last_activity: Arc::new(AtomicU64::new(0)),
             current_action: Arc::new(std::sync::Mutex::new(String::new())),
             take_control: Arc::new(TakeControlGuard::new()),
+            calm_guard: Arc::new(CalmClickGuard::default()),
+            hud_excluded: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
             guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
             forced_headless: true,
@@ -904,6 +982,21 @@ impl ComputerController {
     /// Returns the shared [`TakeControlGuard`] for human-preemption tracking.
     pub fn take_control_guard(&self) -> &TakeControlGuard {
         &self.take_control
+    }
+
+    /// Returns the shared [`CalmClickGuard`] tracking pre-click pointer settle timing.
+    pub fn calm_guard(&self) -> &Arc<CalmClickGuard> {
+        &self.calm_guard
+    }
+
+    /// Sets whether `vikram-companion` HUD overlay exclusion is active for screenshots.
+    pub fn set_hud_excluded(&self, excluded: bool) {
+        self.hud_excluded.store(excluded, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when `vikram-companion` HUD overlay exclusion is active.
+    pub fn is_hud_excluded(&self) -> bool {
+        self.hud_excluded.load(Ordering::SeqCst)
     }
 
     /// Manually pauses autonomous computer-use (e.g. on `Esc` preemption).
@@ -1292,7 +1385,12 @@ impl Tool for ComputerScreenshotTool {
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
-            "properties": {}
+            "properties": {
+                "exclude_hud": {
+                    "type": "boolean",
+                    "description": "Whether to exclude the vikram-companion HUD overlay from the screenshot metadata/capture"
+                }
+            }
         })
     }
 
@@ -1304,10 +1402,14 @@ impl Tool for ComputerScreenshotTool {
         None
     }
 
-    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        let hud_excluded = input
+            .get("exclude_hud")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| self.controller.is_hud_excluded());
         let backend = self.controller.detect_backend()?;
         let png = self
             .controller
@@ -1325,11 +1427,16 @@ impl Tool for ComputerScreenshotTool {
         )
         .await;
 
-        Ok(json_output(json!({
+        let mut payload = json!({
             "backend": backend.name(),
             "artifact_uri": artifact_uri,
             "size_bytes": png.len(),
-        })))
+        });
+        if hud_excluded {
+            payload["hud_excluded"] = json!(true);
+        }
+
+        Ok(json_output(payload))
     }
 }
 
@@ -1601,6 +1708,10 @@ impl Tool for ComputerClickTool {
                 .await?;
             }
         }
+
+        self.controller
+            .calm_guard
+            .record_pointer_activity(vikram_kernel::now_ms());
 
         let action = format!("click {button} ({x}, {y})");
         let artifact_uri = self
@@ -2145,6 +2256,10 @@ impl Tool for ComputerScrollTool {
                 .await?;
             }
         }
+
+        self.controller
+            .calm_guard
+            .record_pointer_activity(vikram_kernel::now_ms());
 
         let action = format!("scroll {direction} {clicks}");
         let artifact_uri = self
@@ -3067,10 +3182,12 @@ mod tests {
         // Unexpected human pointer jump > threshold pauses autonomous control.
         assert!(guard.observe_cursor_delta((950, 600), false, 48));
         assert!(guard.is_paused());
+        assert_eq!(guard.last_preempt_reason().as_deref(), Some("pointer_jump"));
 
         // Resume clears paused state and resets baseline so new position is accepted.
         guard.resume_control();
         assert!(!guard.is_paused());
+        assert_eq!(guard.last_preempt_reason(), None);
         assert!(!guard.observe_cursor_delta((10, 10), false, 48));
         assert!(!guard.is_paused());
     }
@@ -3079,24 +3196,62 @@ mod tests {
     fn take_control_guard_pauses_on_manual_and_esc_preemption() {
         let guard = TakeControlGuard::new();
         assert!(!guard.is_paused());
+        assert_eq!(guard.last_preempt_reason(), None);
 
         // Non-Esc key does not preempt.
         assert!(!guard.observe_key_preempt("Return"));
         assert!(!guard.is_paused());
+        assert_eq!(guard.last_preempt_reason(), None);
 
         // Esc key preempts and pauses.
         assert!(guard.observe_key_preempt("Esc"));
         assert!(guard.is_paused());
+        assert_eq!(
+            guard.last_preempt_reason().as_deref(),
+            Some("esc_or_manual")
+        );
 
         guard.resume_control();
         assert!(!guard.is_paused());
+        assert_eq!(guard.last_preempt_reason(), None);
 
         // Manual trigger also pauses until resumed.
         guard.trigger_take_control();
         assert!(guard.is_paused());
+        assert_eq!(
+            guard.last_preempt_reason().as_deref(),
+            Some("esc_or_manual")
+        );
 
         guard.resume_control();
         assert!(!guard.is_paused());
+        assert_eq!(guard.last_preempt_reason(), None);
+    }
+
+    #[test]
+    fn calm_click_guard_tracks_pre_click_settle_window() {
+        assert_eq!(DEFAULT_CALM_PRE_CLICK_MS, 300);
+
+        let guard = CalmClickGuard::default();
+        assert!(guard.is_calm(1_000));
+        assert_eq!(guard.remaining_calm_ms(1_000), 0);
+
+        guard.record_pointer_activity(1_000);
+        assert!(!guard.is_calm(1_000));
+        assert_eq!(guard.remaining_calm_ms(1_000), 300);
+
+        assert!(!guard.is_calm(1_250));
+        assert_eq!(guard.remaining_calm_ms(1_250), 50);
+
+        assert!(guard.is_calm(1_300));
+        assert_eq!(guard.remaining_calm_ms(1_300), 0);
+
+        let controller = ComputerController::headless_for_test(None);
+        assert!(controller.calm_guard().is_calm(500));
+        controller.calm_guard().record_pointer_activity(500);
+        assert!(!controller.calm_guard().is_calm(600));
+        assert_eq!(controller.calm_guard().remaining_calm_ms(600), 200);
+        assert!(controller.calm_guard().is_calm(800));
     }
 
     #[test]

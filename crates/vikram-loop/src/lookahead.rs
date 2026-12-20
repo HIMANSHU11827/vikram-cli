@@ -159,6 +159,10 @@ fn scan_tokens(line: &str, line_num: usize, out: &mut Vec<OutputAnomaly>) {
     let mut i = 0;
 
     while i < bytes.len() {
+        if !line.is_char_boundary(i) || !bytes[i].is_ascii() {
+            i += 1;
+            continue;
+        }
         let at_boundary = i == 0 || !is_token_char(bytes[i - 1]);
         if !at_boundary {
             i += 1;
@@ -235,7 +239,10 @@ fn take_token_len(s: &str, pred: impl Fn(u8) -> bool) -> usize {
 }
 
 fn redact_prefix(token: &str, visible_prefix: usize) -> String {
-    let keep = visible_prefix.min(token.len());
+    let mut keep = visible_prefix.min(token.len());
+    while keep > 0 && !token.is_char_boundary(keep) {
+        keep -= 1;
+    }
     format!("{}***", &token[..keep])
 }
 
@@ -358,5 +365,13 @@ normal log line: build succeeded\n\
 ";
         let anomalies = classify_output_anomalies(output);
         assert!(anomalies.is_empty());
+    }
+
+    #[test]
+    fn layer4_classifier_handles_multibyte_utf8_punctuation_without_panicking() {
+        let text = "Is there something specific you'd like me to work on – a project to inspect, a bug to fix, — or 🚀 token sk-abcdefghijklmnopqrstuvwxyz1234!";
+        let anomalies = classify_output_anomalies(text);
+        assert_eq!(anomalies.len(), 1);
+        assert_eq!(anomalies[0].kind, AnomalyKind::SecretKey);
     }
 }

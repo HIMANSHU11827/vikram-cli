@@ -234,6 +234,16 @@ enum Command {
         web: bool,
     },
 
+    /// Launch the Vikram Companion Overlay connected to V3 Gateway v2.
+    Companion {
+        /// V3 Gateway v2 SSE events URL.
+        #[arg(long, default_value = "http://127.0.0.1:4096/v2/events")]
+        gateway: String,
+        /// Companion overlay mode (e.g. `cursor`, `dock`, `pet`).
+        #[arg(long, default_value = "cursor")]
+        mode: String,
+    },
+
     /// Serve the Agent Client Protocol over stdio (for IDEs).
     Acp,
 
@@ -1710,6 +1720,9 @@ async fn async_main(cli: Cli) {
                         )
                         .await
                     }
+                    Command::Companion { gateway, mode } => {
+                        commands::companion(&app, &gateway, &mode).await
+                    }
                     Command::Subagent { .. }
                     | Command::Provider { .. }
                     | Command::Init { .. }
@@ -2125,6 +2138,34 @@ mod tests {
                 web: true
             })
         ));
+    }
+
+    #[test]
+    fn companion_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "companion"]).expect("companion should parse");
+        match parsed.command {
+            Some(Command::Companion { gateway, mode }) => {
+                assert_eq!(gateway, "http://127.0.0.1:4096/v2/events");
+                assert_eq!(mode, "cursor");
+            }
+            other => panic!("expected Companion, got {other:?}"),
+        }
+        let custom = Cli::try_parse_from([
+            "vikram",
+            "companion",
+            "--gateway",
+            "http://127.0.0.1:7890/v2/events",
+            "--mode",
+            "dock",
+        ])
+        .expect("companion with flags should parse");
+        match custom.command {
+            Some(Command::Companion { gateway, mode }) => {
+                assert_eq!(gateway, "http://127.0.0.1:7890/v2/events");
+                assert_eq!(mode, "dock");
+            }
+            other => panic!("expected Companion, got {other:?}"),
+        }
     }
 
     #[test]

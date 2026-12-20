@@ -49,9 +49,10 @@ pub use checkpoint::{
 pub use codeindex::{CodeOutlineTool, CodeReferencesTool, CodeRepoMapTool, CodeSymbolsTool};
 pub use codemode::{CodeCallSpec, CodeExecuteTool, TransformSpec};
 pub use computer::{
-    ChangeGate, ComputerClickTool, ComputerControlMode, ComputerController, ComputerFocusTool,
-    ComputerGuideTool, ComputerKeyTool, ComputerScreenshotTool, ComputerScrollTool,
-    ComputerTypeTool, ComputerWindowsTool, FrameGateVerdict, GuideOverlayShape, GuideOverlayState,
+    CalmClickGuard, ChangeGate, ComputerClickTool, ComputerControlMode, ComputerController,
+    ComputerFocusTool, ComputerGuideTool, ComputerKeyTool, ComputerScreenshotTool,
+    ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool, DEFAULT_CALM_PRE_CLICK_MS,
+    FrameGateVerdict, GuideOverlayShape, GuideOverlayState,
 };
 pub use db::{DbQueryTool, DbTablesTool};
 pub use doc::DocReadTool;

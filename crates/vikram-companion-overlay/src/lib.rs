@@ -102,6 +102,7 @@ pub mod args;
 pub mod bridge;
 pub mod buffer;
 pub mod drag;
+pub mod gateway_v2;
 pub mod hypr;
 pub mod instance;
 pub mod layout;

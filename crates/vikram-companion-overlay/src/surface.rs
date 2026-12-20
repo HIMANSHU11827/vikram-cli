@@ -219,6 +219,8 @@ pub enum Source {
     /// A link server's `/events` stream, followed by [`bridge::Link`]: backoff, redaction, and the
     /// `VIKRAM_LINK_TOKEN` query the server authenticates.
     Link(String),
+    /// A V3 Gateway v2 `/v2/events` SSE stream, followed by [`crate::gateway_v2::GatewayV2`].
+    GatewayV2(String),
     /// The same [`WireEvent`]s from this process's own runtime bus, already projected: no port, no
     /// token, no URL parsing, and no reconnect.
     Channel(Receiver<WireEvent>),
@@ -520,6 +522,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         window: Rect::default(),
         degraded_logged: false,
         link: None,
+        gateway_v2: None,
         bus: None,
         cmds: None,
         link_state: None,
@@ -630,6 +633,13 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
             // that is printed later can carry the token in the query.
             overlay.link_url = Some(bridge::redact_url(&url));
             overlay.link = Some(bridge::Link::spawn(url, sender));
+        }
+        Source::GatewayV2(url) => {
+            let token = std::env::var("VIKRAM_GATEWAY_TOKEN")
+                .ok()
+                .or_else(|| std::env::var("VIKRAM_LINK_TOKEN").ok());
+            overlay.link_url = Some(bridge::redact_url(&url));
+            overlay.gateway_v2 = Some(crate::gateway_v2::GatewayV2::spawn(url, token, sender));
         }
         Source::Channel(receiver) => {
             // In process: the bus is already live, and there is no address to name or reconnect
@@ -982,6 +992,8 @@ struct Overlay {
     degraded_logged: bool,
     /// The bridge's thread, when the feed is a followed link server.
     link: Option<bridge::Link>,
+    /// The Gateway v2 SSE reader's thread, when the feed is `/v2/events`.
+    gateway_v2: Option<crate::gateway_v2::GatewayV2>,
     /// The forwarder's thread, when the feed is this process's own bus.
     bus: Option<Bus>,
     /// The forwarder's thread, when the host gave this run a tray command channel.

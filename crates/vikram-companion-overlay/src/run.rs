@@ -69,12 +69,20 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> ExitCode {
         };
     }
 
+    let gateway_v2_env = std::env::var(args::GATEWAY_URL_ENV).ok();
+    let gateway_v2 = args::gateway_v2_url(parsed.gateway_v2.as_deref(), gateway_v2_env.as_deref());
+
     let (panel_width, panel_height) =
         crate::panel::panel_size(window_side(parsed.unit, parsed.size));
     // The endpoint, never its query: the URL may carry the link token.
-    let feed = match parsed.connect.as_deref() {
-        Some(url) => crate::bridge::redact_url(url),
-        None => "idle".to_string(),
+    let feed = if let Some(url) = parsed.gateway_v2.as_deref() {
+        crate::bridge::redact_url(url)
+    } else if let Some(url) = parsed.connect.as_deref() {
+        crate::bridge::redact_url(url)
+    } else if let Some(url) = gateway_v2.as_deref() {
+        crate::bridge::redact_url(url)
+    } else {
+        "idle".to_string()
     };
     eprintln!(
         "vikram-companion-overlay: mode={} entrance={} form={:?} body={:?} sphere={}x{} panel={}x{} unit={} radius={:.1} feed={} output={}",
@@ -92,15 +100,17 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> ExitCode {
         parsed.output.as_deref().unwrap_or("-"),
     );
 
-    // This command has no runtime of its own, so a bus to forward is not something it can offer:
-    // `--connect` is the only feed it can follow. Without one the channel's sender is already
-    // gone, which is the honest "no feed" and says so once.
-    let source = match parsed.connect.as_deref() {
-        Some(url) => crate::surface::Source::Link(url.to_owned()),
-        None => {
-            let (_no_producer, receiver) = std::sync::mpsc::channel();
-            crate::surface::Source::Channel(receiver)
-        }
+    // `--gateway-v2` (or `VIKRAM_GATEWAY_URL` when `--connect` is not set) launches the V3 SSE
+    // reader; `--connect` keeps the legacy v1 WebSocket bridge intact.
+    let source = if let Some(url) = parsed.gateway_v2.as_deref() {
+        crate::surface::Source::GatewayV2(url.to_owned())
+    } else if let Some(url) = parsed.connect.as_deref() {
+        crate::surface::Source::Link(url.to_owned())
+    } else if let Some(url) = gateway_v2 {
+        crate::surface::Source::GatewayV2(url)
+    } else {
+        let (_no_producer, receiver) = std::sync::mpsc::channel();
+        crate::surface::Source::Channel(receiver)
     };
     let spec = crate::surface::Spec {
         mode: parsed.mode,

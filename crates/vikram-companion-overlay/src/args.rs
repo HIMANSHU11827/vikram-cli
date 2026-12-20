@@ -9,6 +9,7 @@ use std::time::Duration;
 use vikram_companion::{Form, Size};
 
 use crate::bridge;
+use crate::gateway_v2;
 use crate::mode::{Mode, UnknownMode};
 use crate::presence::Entrance;
 
@@ -40,7 +41,8 @@ const FORM_NAMES: [&str; 2] = ["sphere", "cursor"];
 pub const USAGE: &str = "\
 vikram-companion-overlay — the Vikram companion as a click-through desktop sphere
 
-usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit-after-secs N]
+usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--gateway-v2 [URL]]
+                             [--exit-after-secs N]
                              [--entrance materialize|crt|drop|none] [--form sphere|cursor]
                              [--output NAME|INDEX] [--small] [--size PX] [--unit U]
                              [--dump-frame PATH.ppm] [--reset-pin] [--reduce-motion]
@@ -56,6 +58,9 @@ usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit
   --connect [URL]        follow the event stream of a running `vikram link serve`
                          (default: ws://127.0.0.1:7717/events; VIKRAM_LINK_TOKEN is sent as
                          the token when it is set). Without it, the sphere just idles.
+  --gateway-v2 [URL]     follow the V3 Gateway v2 SSE stream of `vikram serve` / `vikram web`
+                         (default: http://127.0.0.1:4096/v2/events, or VIKRAM_GATEWAY_URL when set;
+                         VIKRAM_GATEWAY_TOKEN is sent as Bearer auth when set)
   --exit-after-secs N    stop after N seconds; useful for a smoke run
   --entrance KIND        the entrance played on the first frame and on every wake
                          (default: materialize; none is the static start)
@@ -80,6 +85,8 @@ pub struct Args {
     pub mode: Mode,
     /// The link server's event stream to follow, when one was asked for.
     pub connect: Option<String>,
+    /// The V3 Gateway v2 SSE stream to follow, when `--gateway-v2` was passed.
+    pub gateway_v2: Option<String>,
     /// Stop after this many seconds, when given.
     pub exit_after: Option<Duration>,
     /// The entrance played once on the first frame.
@@ -126,6 +133,7 @@ impl Default for Args {
         Self {
             mode: Mode::DEFAULT,
             connect: None,
+            gateway_v2: None,
             exit_after: None,
             entrance: Entrance::default(),
             size: None,
@@ -149,6 +157,7 @@ pub enum ArgError {
     MissingValue(&'static str),
     BadNumber { flag: &'static str, value: String },
     BadUrl(String),
+    BadGatewayUrl(String),
     UnknownMode(UnknownMode),
     UnknownEntrance(String),
     UnknownForm(String),
@@ -171,6 +180,11 @@ impl fmt::Display for ArgError {
                 f,
                 "--connect expects a ws:// URL, got {:?}: the link server prints \
                  http://host:port, and its event stream is ws://host:port/events",
+                bridge::redact_url(url)
+            ),
+            ArgError::BadGatewayUrl(url) => write!(
+                f,
+                "--gateway-v2 expects an http:// URL, got {:?}",
                 bridge::redact_url(url)
             ),
             ArgError::UnknownMode(error) => write!(f, "{error}"),
@@ -259,6 +273,23 @@ where
                 }
                 parsed.connect = Some(url);
             }
+            "--gateway-v2" => {
+                let next = args
+                    .get(index)
+                    .filter(|value| !value.starts_with('-'))
+                    .cloned();
+                let url = match next {
+                    Some(url) => {
+                        index += 1;
+                        url
+                    }
+                    None => gateway_v2::DEFAULT_GATEWAY_V2_URL.to_string(),
+                };
+                if !url.starts_with("http://") {
+                    return Err(ArgError::BadGatewayUrl(url));
+                }
+                parsed.gateway_v2 = Some(url);
+            }
             "--exit-after-secs" => {
                 let value = value(&args, &mut index, "--exit-after-secs")?;
                 let seconds: f64 = value.parse().map_err(|_| ArgError::BadNumber {
@@ -338,6 +369,20 @@ where
 /// The environment variable that asks for reduced motion when the flag is absent.
 pub const REDUCED_MOTION_ENV: &str = "VIKRAM_REDUCED_MOTION";
 
+/// The environment variable that configures the V3 Gateway v2 SSE endpoint.
+pub const GATEWAY_URL_ENV: &str = "VIKRAM_GATEWAY_URL";
+
+/// Resolve the Gateway v2 SSE endpoint from `--gateway-v2` and `VIKRAM_GATEWAY_URL`.
+/// Explicit `--gateway-v2 <url>` wins; otherwise a non-empty `VIKRAM_GATEWAY_URL` is used.
+pub fn gateway_v2_url(flag: Option<&str>, env: Option<&str>) -> Option<String> {
+    if let Some(url) = flag {
+        return Some(url.to_owned());
+    }
+    env.map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+}
+
 /// Whether reduced motion was asked for: the flag wins, and `VIKRAM_REDUCED_MOTION=1` enables it
 /// when no flag was given. Any other environment value, or no value, leaves full motion on.
 pub fn reduced_motion_enabled(flag: bool, env: Option<&str>) -> bool {
@@ -404,6 +449,7 @@ mod tests {
         let args = parse(Vec::<String>::new()).unwrap();
         assert_eq!(args.mode, Mode::Cursor);
         assert_eq!(args.connect, None, "no feed is followed unless asked");
+        assert_eq!(args.gateway_v2, None, "no gateway v2 feed unless asked");
         assert_eq!(args.exit_after, None);
         assert_eq!(args.entrance, Entrance::Materialize, "the default entrance");
         assert_eq!(args.size, None);
@@ -738,5 +784,45 @@ mod tests {
             parse(["--form"]).unwrap_err(),
             ArgError::MissingValue("--form")
         );
+    }
+
+    #[test]
+    fn gateway_v2_flag_and_env_are_parsed() {
+        let bare = parse(["--gateway-v2"]).unwrap();
+        assert_eq!(
+            bare.gateway_v2.as_deref(),
+            Some(gateway_v2::DEFAULT_GATEWAY_V2_URL)
+        );
+
+        let custom = parse(["--gateway-v2", "http://127.0.0.1:5050/v2/events"]).unwrap();
+        assert_eq!(
+            custom.gateway_v2.as_deref(),
+            Some("http://127.0.0.1:5050/v2/events")
+        );
+
+        let next_flag = parse(["--gateway-v2", "--mode", "docked"]).unwrap();
+        assert_eq!(
+            next_flag.gateway_v2.as_deref(),
+            Some(gateway_v2::DEFAULT_GATEWAY_V2_URL)
+        );
+        assert_eq!(next_flag.mode, Mode::Docked);
+
+        assert!(matches!(
+            parse(["--gateway-v2", "ws://127.0.0.1:4096/v2/events"]).unwrap_err(),
+            ArgError::BadGatewayUrl(_)
+        ));
+
+        assert_eq!(
+            gateway_v2_url(None, Some(" http://127.0.0.1:4096/v2/events ")),
+            Some("http://127.0.0.1:4096/v2/events".to_owned())
+        );
+        assert_eq!(
+            gateway_v2_url(
+                Some("http://localhost:9000/v2/events"),
+                Some("http://other")
+            ),
+            Some("http://localhost:9000/v2/events".to_owned())
+        );
+        assert_eq!(gateway_v2_url(None, Some("   ")), None);
     }
 }
