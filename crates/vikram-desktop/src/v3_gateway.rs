@@ -244,16 +244,27 @@ pub async fn v3_snapshot() -> Result<V3Snapshot, String> {
         .build()
         .map_err(|e| e.to_string())?;
 
+    let agents_url = format!("{base}/v2/agents");
     let bots_url = format!("{base}/v2/bots");
     let hives_url = format!("{base}/v2/hives");
     let sessions_url = format!("{base}/v2/sessions");
-    let (bots_val, hives_val, sessions_val) = tokio::join!(
+    let (agents_val, bots_val, hives_val, sessions_val) = tokio::join!(
+        fetch_json(&client, &agents_url, token.as_deref()),
         fetch_json(&client, &bots_url, token.as_deref()),
         fetch_json(&client, &hives_url, token.as_deref()),
         fetch_json(&client, &sessions_url, token.as_deref()),
     );
 
-    let connected = bots_val.is_some() || hives_val.is_some() || sessions_val.is_some();
+    let connected =
+        agents_val.is_some() || bots_val.is_some() || hives_val.is_some() || sessions_val.is_some();
+    let agents = agents_val
+        .as_ref()
+        .and_then(|v| v.get("agents").or(Some(v)))
+        .map(|v| {
+            let wrapped = json!({ "bots": v });
+            parse_bots(&wrapped)
+        })
+        .unwrap_or_default();
     let bots = bots_val.as_ref().map(parse_bots).unwrap_or_default();
     let hives = hives_val.as_ref().map(parse_hives).unwrap_or_default();
 
@@ -261,7 +272,7 @@ pub async fn v3_snapshot() -> Result<V3Snapshot, String> {
         connected,
         gateway_url: base,
         cache_warm: connected,
-        agents: Vec::new(),
+        agents,
         bots,
         hives,
     })

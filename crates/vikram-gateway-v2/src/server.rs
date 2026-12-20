@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 use vikram_kernel::{
     CapabilityLease, DeliveryMode, Event, EventBus, EventMsg, KernelError, KernelStore, Op,
-    SharedBeliefStore, Submission, TurnOutcome, now_ms,
+    SharedBeliefStore, Submission, TurnOutcome, classify_session_entity, now_ms,
 };
 use vikram_loop::{
     FileStampTracker, PathLockTable, ToolContext, ToolEffectClass, ToolError, ToolRegistry,
@@ -387,6 +387,8 @@ async fn handle_http_request(
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
         (Method::GET, "/v2/sessions") => handle_sessions(&ctx, is_owner).await,
+        (Method::GET, "/v2/agents") => handle_agents(&ctx, is_owner).await,
+        (Method::GET, "/v2/status") => handle_status(&ctx, is_owner).await,
         (Method::GET, "/v2/bots") => {
             handle_tuple_space(&ctx, is_owner, "bots", "bots", false).await
         }
@@ -599,6 +601,97 @@ async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<Gatewa
             &json!({ "error": err.to_string() }),
         ),
     }
+}
+
+async fn handle_agents(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let (sessions, tuples) = match tokio::try_join!(
+        ctx.state.store.list_sessions(200),
+        ctx.state.store.query_tuples("agents", None, now_ms()),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    let mut seen_ids = HashSet::new();
+    let mut agents = Vec::new();
+
+    for s in sessions {
+        if s.session_id.starts_with("subagent-") || s.session_id.starts_with("verifier-") {
+            let (_, _, display_name) = classify_session_entity(&s.session_id);
+            seen_ids.insert(s.session_id.clone());
+            agents.push(json!({
+                "id": s.session_id,
+                "name": display_name,
+                "session_id": s.session_id,
+                "event_count": s.event_count,
+                "last_ts_ms": s.last_ts_ms,
+                "preview": s.preview,
+            }));
+        }
+    }
+
+    for tuple in tuples {
+        if tuple.payload.get("deleted").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let key = tuple
+            .payload
+            .get("session_id")
+            .or_else(|| tuple.payload.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or(&tuple.id);
+        if seen_ids.insert(key.to_owned()) {
+            agents.push(tuple.payload);
+        }
+    }
+
+    json_response(StatusCode::OK, &json!({ "agents": agents }))
+}
+
+async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let belief_version = ctx.state.belief.load().version;
+    let (sessions, bots, hives) = match tokio::try_join!(
+        ctx.state.store.list_sessions(1000),
+        ctx.state.store.query_tuples("bots", None, now_ms()),
+        ctx.state.store.query_tuples("hives", None, now_ms()),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "belief_version": belief_version,
+            "active_session_count": sessions.len(),
+            "bot_count": bots.len(),
+            "hive_count": hives.len(),
+        }),
+    )
 }
 
 async fn handle_tuple_space(

@@ -6,6 +6,7 @@ mod import_sessions;
 mod inbox;
 mod usage_api;
 mod v3_gateway;
+mod workspace_api;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -53,7 +54,7 @@ struct BootHold {
     _tokio: Option<tokio::runtime::Runtime>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     client: Client,
     models: Mutex<Vec<String>>,
     preferred_model: Mutex<Option<String>>,
@@ -62,13 +63,13 @@ struct Shared {
     questions: Mutex<Vec<QuestionItem>>,
 }
 
-struct DesktopState {
+pub(crate) struct DesktopState {
     backend: Result<Arc<Shared>, String>,
     _hold: Mutex<Option<BootHold>>,
 }
 
 impl DesktopState {
-    fn shared(&self) -> Result<Arc<Shared>, String> {
+    pub(crate) fn shared(&self) -> Result<Arc<Shared>, String> {
         self.backend.as_ref().map(Arc::clone).map_err(Clone::clone)
     }
 }
@@ -2279,7 +2280,10 @@ fn main() {
             trigger_fire,
             v3_gateway::v3_snapshot,
             v3_gateway::v3_submit_message,
-            v3_gateway::v3_resolve_approval
+            v3_gateway::v3_resolve_approval,
+            workspace_api::workspace_files,
+            workspace_api::workspace_git_review,
+            workspace_api::workspace_read_file
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Vikram desktop");

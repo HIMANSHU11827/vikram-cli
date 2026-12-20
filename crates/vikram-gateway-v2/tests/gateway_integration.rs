@@ -2767,3 +2767,179 @@ async fn live_state_endpoints_return_blackboard_tuples_and_enforce_bearer_auth()
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn gateway_agents_and_status_endpoints_require_auth_and_return_expected_shapes() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/agents", "/v2/status"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("agents-status-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/agents", "/v2/status"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // Empty store -> clean empty list for /v2/agents and zero counts for /v2/status.
+    let agents_empty: Value = client
+        .get(format!("{base}/v2/agents"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agents_empty, json!({ "agents": [] }));
+
+    let status_empty: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_empty["ok"], Value::Bool(true));
+    assert!(
+        status_empty["version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "expected non-empty version: {status_empty}"
+    );
+    assert!(status_empty["belief_version"].is_u64());
+    assert_eq!(status_empty["active_session_count"], json!(0));
+    assert_eq!(status_empty["bot_count"], json!(0));
+    assert_eq!(status_empty["hive_count"], json!(0));
+
+    // Seed a normal session, a subagent session, a bot tuple, and a hive tuple.
+    state
+        .bus
+        .publish(
+            "ses-main-1",
+            1,
+            EventMsg::TextDelta {
+                text: "main session".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .bus
+        .publish(
+            "subagent-researcher-deadbeef",
+            1,
+            EventMsg::TextDelta {
+                text: "subagent working".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let now = now_ms();
+    let expires_ms = now + 60_000;
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "bot-status-1".to_owned(),
+            space: "bots".to_owned(),
+            kind: "bot_definition".to_owned(),
+            payload: json!({ "id": "bot-status-1", "name": "reviewer" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "hive-status-1".to_owned(),
+            space: "hives".to_owned(),
+            kind: "hive_definition".to_owned(),
+            payload: json!({ "id": "hive-status-1", "goal": "audit" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let agents_populated: Value = client
+        .get(format!("{base}/v2/agents"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agents = agents_populated["agents"].as_array().unwrap();
+    assert_eq!(
+        agents.len(),
+        1,
+        "expected only subagent session: {agents_populated}"
+    );
+    assert_eq!(agents[0]["id"], json!("subagent-researcher-deadbeef"));
+    assert_eq!(
+        agents[0]["session_id"],
+        json!("subagent-researcher-deadbeef")
+    );
+    assert_eq!(agents[0]["name"], json!("researcher"));
+
+    let status_populated: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_populated["ok"], Value::Bool(true));
+    assert_eq!(status_populated["active_session_count"], json!(2));
+    assert_eq!(status_populated["bot_count"], json!(1));
+    assert_eq!(status_populated["hive_count"], json!(1));
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}

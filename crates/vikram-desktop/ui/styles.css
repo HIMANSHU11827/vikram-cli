@@ -3870,3 +3870,204 @@ textarea.c-input {
 .ctx-item.is-danger:hover {
   background: rgba(224, 122, 136, 0.12);
 }
+
+/* Right panel sub-tabs (LIVE / FILES / REVIEW) */
+.rp-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid #262a3e;
+}
+
+.rp-tab {
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+.rp-tab:hover {
+  color: var(--text-assistant);
+}
+
+.rp-tab.is-active {
+  background: rgba(157, 192, 250, 0.14);
+  color: #9dc0fa;
+}
+
+.rp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rp-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.rp-crumb {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.rp-mini-btn {
+  border: 1px solid #2b2f44;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  line-height: 1;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+
+.rp-mini-btn:hover {
+  color: var(--text-assistant);
+  border-color: #3d4361;
+}
+
+.rp-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rp-file-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rp-file-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-assistant);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-file-main:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.rp-file-kind {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.rp-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-file-name.is-dir {
+  color: #9dc0fa;
+}
+
+.rp-file-size {
+  flex: 0 0 auto;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.rp-at-btn {
+  flex: 0 0 auto;
+  opacity: 0.72;
+}
+
+.rp-file-row:hover .rp-at-btn {
+  opacity: 1;
+}
+
+.rp-branch-pill,
+.rp-dirty-pill {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid #2b2f44;
+}
+
+.rp-branch-pill {
+  color: #9dc0fa;
+  background: rgba(157, 192, 250, 0.09);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-dirty-pill.is-dirty {
+  color: #e5c07b;
+  border-color: rgba(229, 192, 123, 0.35);
+}
+
+.rp-dirty-pill.is-clean {
+  color: #98c379;
+  border-color: rgba(152, 195, 121, 0.35);
+}
+
+.rp-git-status {
+  flex: 0 0 18px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: #e5c07b;
+}
+
+.rp-diff-stat {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid #232532;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rp-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 8px 2px;
+}
+
+.rp-empty.rp-error {
+  color: #e07a88;
+}

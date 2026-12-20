@@ -132,7 +132,17 @@
       pendingQuestions: {},
       attachments: [],
       notice: null,
-      settingsTab: "about"
+      settingsTab: "about",
+      rightTab: "live",
+      rpFilesDir: "",
+      rpFilesEntries: [],
+      rpFilesLoading: false,
+      rpFilesError: "",
+      rpFilesLoadedDir: null,
+      rpReview: null,
+      rpReviewLoading: false,
+      rpReviewError: "",
+      rpReviewLoaded: false
     };
   }
 
@@ -1516,10 +1526,265 @@
     el.notice.classList.remove("hidden");
   }
 
+  function insertAtPath(relPath) {
+    if (!el.msgInput || !relPath) return;
+    const mention = "@" + relPath;
+    const cur = String(el.msgInput.value || "");
+    const sep = cur && !/\s$/.test(cur) ? " " : "";
+    el.msgInput.value = cur + sep + mention + " ";
+    el.msgInput.dispatchEvent(new Event("input", { bubbles: true }));
+    el.msgInput.focus();
+    if (KIT.toast) KIT.toast("Inserted " + mention, { kind: "info" });
+  }
+
+  function openWorkspaceFileModal(relPath) {
+    if (!relPath) return;
+    invokeCore("workspace_read_file", { relPath: relPath }).then(function (text) {
+      if (KIT.openModal) {
+        KIT.openModal({
+          title: relPath,
+          sub: "Workspace file preview (max 64 KB)",
+          wide: true,
+          render: function (node) {
+            node.appendChild(KIT.codeBlock(String(text || "")));
+          },
+          actions: [
+            { label: "+ @path", onClick: function (close) { insertAtPath(relPath); close(); } },
+            { label: "Copy", primary: true, onClick: function (close) { KIT.copyText(String(text || "")); close(); } },
+            { label: "Close", onClick: function (close) { close(); } }
+          ]
+        });
+      }
+    }, function (err) {
+      showError("Cannot read file", err);
+    });
+  }
+
+  function loadRightPanelFiles(subdir, force) {
+    const target = subdir || "";
+    if (state.rpFilesLoading && !force) return;
+    if (!force && state.rpFilesLoadedDir === target) return;
+    state.rpFilesDir = target;
+    state.rpFilesLoading = true;
+    state.rpFilesError = "";
+    renderRightPanel();
+    invokeCore("workspace_files", { subdir: target || null }).then(function (entries) {
+      state.rpFilesLoading = false;
+      state.rpFilesLoadedDir = target;
+      state.rpFilesEntries = Array.isArray(entries) ? entries : [];
+      renderRightPanel();
+    }, function (err) {
+      state.rpFilesLoading = false;
+      state.rpFilesLoadedDir = target;
+      state.rpFilesEntries = [];
+      state.rpFilesError = errorText(err);
+      renderRightPanel();
+    });
+  }
+
+  function loadRightPanelReview(force) {
+    if (state.rpReviewLoading && !force) return;
+    if (!force && state.rpReviewLoaded) return;
+    state.rpReviewLoading = true;
+    state.rpReviewError = "";
+    renderRightPanel();
+    invokeCore("workspace_git_review").then(function (review) {
+      state.rpReviewLoading = false;
+      state.rpReviewLoaded = true;
+      state.rpReview = review || null;
+      renderRightPanel();
+    }, function (err) {
+      state.rpReviewLoading = false;
+      state.rpReviewLoaded = true;
+      state.rpReview = null;
+      state.rpReviewError = errorText(err);
+      renderRightPanel();
+    });
+  }
+
+  function formatFileSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
   function renderRightPanel() {
     el.rightPanel.hidden = !state.rightPanelOpen;
     if (el.sideRail) el.sideRail.hidden = !!state.rightPanelOpen;
     el.rpBody.textContent = "";
+
+    const tabBar = makeNode("div", "rp-tabs");
+    const tabs = [
+      { id: "live", label: "LIVE" },
+      { id: "files", label: "FILES" },
+      { id: "review", label: "REVIEW" }
+    ];
+    for (let t = 0; t < tabs.length; t += 1) {
+      const def = tabs[t];
+      const btn = makeNode("button", "rp-tab" + (state.rightTab === def.id ? " is-active" : ""), def.label);
+      btn.type = "button";
+      btn.addEventListener("click", function () {
+        state.rightTab = def.id;
+        if (def.id === "files" && state.rpFilesLoadedDir === null) {
+          loadRightPanelFiles(state.rpFilesDir, false);
+        } else if (def.id === "review" && !state.rpReviewLoaded) {
+          loadRightPanelReview(false);
+        } else {
+          renderRightPanel();
+        }
+      });
+      tabBar.appendChild(btn);
+    }
+    el.rpBody.appendChild(tabBar);
+
+    if (state.rightTab === "files") {
+      syncSpinnerTimer();
+      const bar = makeNode("div", "rp-toolbar");
+      const crumbs = makeNode("span", "rp-crumb", state.rpFilesDir ? state.rpFilesDir : "/");
+      crumbs.title = state.rpFilesDir || "/";
+      bar.appendChild(crumbs);
+      const actions = makeNode("div", "rp-toolbar-actions");
+      if (state.rpFilesDir) {
+        const upBtn = makeNode("button", "rp-mini-btn", "..");
+        upBtn.type = "button";
+        upBtn.title = "Parent directory";
+        upBtn.addEventListener("click", function () {
+          const parts = state.rpFilesDir.split("/").filter(Boolean);
+          parts.pop();
+          loadRightPanelFiles(parts.join("/"), true);
+        });
+        actions.appendChild(upBtn);
+      }
+      const refBtn = makeNode("button", "rp-mini-btn", "↻");
+      refBtn.type = "button";
+      refBtn.title = "Refresh files";
+      refBtn.addEventListener("click", function () {
+        loadRightPanelFiles(state.rpFilesDir, true);
+      });
+      actions.appendChild(refBtn);
+      bar.appendChild(actions);
+      el.rpBody.appendChild(bar);
+
+      if (state.rpFilesLoading) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty", "Loading files…"));
+        return;
+      }
+      if (state.rpFilesError) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty rp-error", state.rpFilesError));
+        return;
+      }
+      if (!state.rpFilesEntries.length) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty", "Empty directory"));
+        return;
+      }
+
+      const list = makeNode("div", "rp-file-list");
+      for (let i = 0; i < state.rpFilesEntries.length; i += 1) {
+        const entry = state.rpFilesEntries[i];
+        const row = makeNode("div", "rp-file-row");
+        const mainBtn = makeNode("button", "rp-file-main");
+        mainBtn.type = "button";
+        mainBtn.title = entry.path;
+        mainBtn.appendChild(makeNode("span", "rp-file-kind", entry.isDir ? "▸" : "•"));
+        mainBtn.appendChild(makeNode("span", "rp-file-name" + (entry.isDir ? " is-dir" : ""), entry.name));
+        if (!entry.isDir) {
+          mainBtn.appendChild(makeNode("span", "rp-file-size", formatFileSize(entry.size)));
+        }
+        mainBtn.addEventListener("click", function () {
+          if (entry.isDir) {
+            loadRightPanelFiles(entry.path, true);
+          } else {
+            openWorkspaceFileModal(entry.path);
+          }
+        });
+        row.appendChild(mainBtn);
+
+        const atBtn = makeNode("button", "rp-mini-btn rp-at-btn", "+@");
+        atBtn.type = "button";
+        atBtn.title = "Insert @" + entry.path + " into prompt";
+        atBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          insertAtPath(entry.path);
+        });
+        row.appendChild(atBtn);
+        list.appendChild(row);
+      }
+      el.rpBody.appendChild(list);
+      return;
+    }
+
+    if (state.rightTab === "review") {
+      syncSpinnerTimer();
+      const bar = makeNode("div", "rp-toolbar");
+      const rev = state.rpReview;
+      const branchLabel = rev && rev.branch ? rev.branch : "git";
+      bar.appendChild(makeNode("span", "rp-branch-pill", branchLabel));
+      const actions = makeNode("div", "rp-toolbar-actions");
+      if (rev) {
+        actions.appendChild(makeNode("span", "rp-dirty-pill " + (rev.dirty ? "is-dirty" : "is-clean"), rev.dirty ? "dirty" : "clean"));
+      }
+      const refBtn = makeNode("button", "rp-mini-btn", "↻");
+      refBtn.type = "button";
+      refBtn.title = "Refresh git review";
+      refBtn.addEventListener("click", function () {
+        loadRightPanelReview(true);
+      });
+      actions.appendChild(refBtn);
+      bar.appendChild(actions);
+      el.rpBody.appendChild(bar);
+
+      if (state.rpReviewLoading) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty", "Checking git status…"));
+        return;
+      }
+      if (state.rpReviewError) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty rp-error", state.rpReviewError));
+        return;
+      }
+      if (!rev) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty", "No git status loaded"));
+        return;
+      }
+      if (!rev.entries || !rev.entries.length) {
+        el.rpBody.appendChild(makeNode("div", "rp-empty", "Working tree clean"));
+      } else {
+        const list = makeNode("div", "rp-file-list");
+        for (let i = 0; i < rev.entries.length; i += 1) {
+          const item = rev.entries[i];
+          const row = makeNode("div", "rp-file-row");
+          const mainBtn = makeNode("button", "rp-file-main");
+          mainBtn.type = "button";
+          mainBtn.title = item.path;
+          mainBtn.appendChild(makeNode("span", "rp-git-status", item.status || "?"));
+          mainBtn.appendChild(makeNode("span", "rp-file-name", item.path));
+          mainBtn.addEventListener("click", function () {
+            if (String(item.status || "").indexOf("D") === -1) {
+              openWorkspaceFileModal(item.path);
+            }
+          });
+          row.appendChild(mainBtn);
+
+          const atBtn = makeNode("button", "rp-mini-btn rp-at-btn", "+@");
+          atBtn.type = "button";
+          atBtn.title = "Insert @" + item.path + " into prompt";
+          atBtn.addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            insertAtPath(item.path);
+          });
+          row.appendChild(atBtn);
+          list.appendChild(row);
+        }
+        el.rpBody.appendChild(list);
+      }
+      if (rev.diffStat) {
+        const sec = makeNode("div", "rp-section");
+        sec.appendChild(makeNode("div", "rp-section-head", "DIFF STAT"));
+        sec.appendChild(makeNode("pre", "rp-diff-stat", rev.diffStat));
+        el.rpBody.appendChild(sec);
+      }
+      return;
+    }
 
     const agents = Array.isArray(state.agents) ? state.agents : [];
     const bots = Array.isArray(state.bots) ? state.bots : [];
