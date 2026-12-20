@@ -49,6 +49,7 @@
     add('Actions','Refresh sessions','Reload session list', ()=>vk.refreshSessions(),'refresh-cw');
     add('Actions','Toggle sidebar','Show/hide sidebar', ()=>vk.toggleSidebar(),'panel-left');
     add('Actions','Toggle right panel','Show/hide details', ()=>vk.toggleRightPanel(),'panel-right');
+    add('Actions','Keyboard Shortcuts','Show keyboard shortcut reference', ()=>openShortcutsHelp(),'keyboard');
     (vk.state.sessions||[]).slice(0,30).forEach(function(s){ add('Sessions', s.title||'Session', s.id, ()=>vk.openSession(s.id), 'message-square'); });
     return items;
   }
@@ -58,11 +59,64 @@
     panel.appendChild(input);
     const list=K.makeNode('div','palette-list'); S.items=filtered(vk); if(!S.items.length) list.appendChild(K.makeNode('div','palette-empty','No matches.'));
     S.items.slice(0,60).forEach(function(it,i){ const row=K.makeNode('button','palette-item'+(i===S.idx?' is-active':'')); row.type='button'; row.appendChild(K.icon(it.icon||'dot-grid',14)); const text=K.makeNode('div','palette-item-text'); text.appendChild(K.makeNode('div','palette-item-label',it.label)); text.appendChild(K.makeNode('div','palette-item-desc',it.group + (it.desc?' · '+it.desc:''))); row.appendChild(text); row.addEventListener('mouseenter', function(){ S.idx=i; Array.prototype.forEach.call(list.querySelectorAll('.palette-item'), function(n,ni){ n.classList.toggle('is-active', ni===i); }); }); row.addEventListener('click', function(){ close(); it.run(); }); list.appendChild(row); }); panel.appendChild(list); root.appendChild(panel); root.onclick=function(e){ if(e.target===root) close(); }; setTimeout(function(){ input.focus(); },0); }
+  const SHORTCUTS=[
+    {group:'Sessions & Tabs', keys:'Ctrl+N', label:'New session'},
+    {group:'Sessions & Tabs', keys:'Ctrl+T', label:'New tab'},
+    {group:'Sessions & Tabs', keys:'Ctrl+W', label:'Close tab'},
+    {group:'Sessions & Tabs', keys:'Alt+1..9', label:'Switch tab'},
+    {group:'Navigation & Panels', keys:'Ctrl+K / Ctrl+P', label:'Command palette'},
+    {group:'Navigation & Panels', keys:'Ctrl+B', label:'Toggle left sidebar'},
+    {group:'Navigation & Panels', keys:'Ctrl+J', label:'Toggle right workspace panel'},
+    {group:'Navigation & Panels', keys:'Ctrl+,', label:'Open Settings'},
+    {group:'Navigation & Panels', keys:'Ctrl+.', label:'Command Center'},
+    {group:'Composer & Modal', keys:'Enter', label:'Send / Steer'},
+    {group:'Composer & Modal', keys:'Shift+Enter', label:'Newline'},
+    {group:'Composer & Modal', keys:'Esc', label:'Cancel active turn / Close modal'}
+  ];
+  function isEditableTarget(target){
+    if(!target || !target.tagName) return false;
+    const tag=target.tagName.toLowerCase();
+    if(tag==='input' || tag==='textarea' || tag==='select') return true;
+    if(target.isContentEditable) return true;
+    if(typeof target.closest==='function' && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return true;
+    return false;
+  }
+  function openShortcutsHelp(){
+    if(!K || typeof K.modal!=='function') return null;
+    return K.modal({
+      title:'Keyboard Shortcuts',
+      sub:'Built-in desktop shortcuts (press F1 or ? anytime)',
+      render:function(body){
+        let lastGroup='';
+        let grid=null;
+        SHORTCUTS.forEach(function(item){
+          if(item.group!==lastGroup){
+            lastGroup=item.group;
+            body.appendChild(K.makeNode('div','view-section-title',item.group));
+            grid=K.makeNode('div','meta-grid');
+            body.appendChild(grid);
+          }
+          const row=K.makeNode('div','kv-row');
+          row.appendChild(K.makeNode('span','kv-val',item.label));
+          row.appendChild(K.makeNode('kbd','vk-settings-kbd',item.keys));
+          grid.appendChild(row);
+        });
+      },
+      actions:[{label:'Close', primary:true}]
+    });
+  }
   function open(vk){ S.open=true; S.q=''; S.idx=0; render(vk||window.VK); }
   function close(){ S.open=false; render(window.VK); }
   function toggle(vk){ if(S.open) close(); else open(vk); }
-  window.VKPalette={open:open, close:close, toggle:toggle};
-  window.addEventListener('keydown', function(e){ const mod=e.ctrlKey||e.metaKey; const key=String(e.key||'').toLowerCase(); if(!mod) return;
+  window.VKPalette={open:open, close:close, toggle:toggle, openShortcutsHelp:openShortcutsHelp};
+  window.addEventListener('keydown', function(e){ const mod=e.ctrlKey||e.metaKey; const key=String(e.key||'').toLowerCase();
+    if(!mod && !e.altKey && (e.key==='F1' || e.key==='?') && !isEditableTarget(e.target)){
+      e.preventDefault();
+      if(S.open) close();
+      openShortcutsHelp();
+      return;
+    }
+    if(!mod) return;
     if(key==='k' || key==='p'){ e.preventDefault(); toggle(window.VK); }
     else if(key===','){ e.preventDefault(); window.VK && window.VK.openSettings('about'); }
     else if(key==='.'){ e.preventDefault(); window.VK && window.VK.setView('command-center'); }

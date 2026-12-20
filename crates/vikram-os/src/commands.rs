@@ -257,6 +257,16 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
     );
     fabric.shutdown().await?;
 
+    // Desktop binary & workspace Git snapshot store
+    println!(
+        "desktop       : {}",
+        format_desktop_binary_diagnostic(find_desktop_binary().as_deref())
+    );
+    println!(
+        "snapshots     : {}",
+        snapshot_store_diagnostic(&app.data_dir)
+    );
+
     println!("────────────────────────────────────────────────────────────");
 
     if !openai && !anthropic && !nvidia && !active_home {
@@ -267,6 +277,24 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
     }
     println!("status        : OK");
     Ok(())
+}
+
+fn format_desktop_binary_diagnostic(bin: Option<&Path>) -> String {
+    match bin {
+        Some(path) => format!("available ({})", path.display()),
+        None => "missing (build with `cargo build -p vikram-desktop`)".to_owned(),
+    }
+}
+
+fn snapshot_store_diagnostic(data_dir: &Path) -> String {
+    let path = snapshots_path(data_dir);
+    if !path.exists() {
+        return format!("0 snapshot(s) ({} not present)", path.display());
+    }
+    match load_snapshot_records(&path) {
+        Ok(records) => format!("{} snapshot(s) ({})", records.len(), path.display()),
+        Err(err) => format!("error ({err})"),
+    }
 }
 
 fn on(flag: bool) -> &'static str {
@@ -6396,5 +6424,46 @@ mod tests {
 
         let loaded = load_snapshot_records(&path).unwrap();
         assert_eq!(loaded, vec![first, second]);
+    }
+
+    #[test]
+    fn doctor_diagnostics_report_desktop_binary_and_snapshot_count() {
+        let missing = format_desktop_binary_diagnostic(None);
+        assert!(missing.contains("missing"), "{missing}");
+        assert!(missing.contains("vikram-desktop"), "{missing}");
+
+        let bin_path = PathBuf::from("/usr/local/bin/vikram-desktop");
+        let available = format_desktop_binary_diagnostic(Some(&bin_path));
+        assert!(available.contains("available"), "{available}");
+        assert!(available.contains("vikram-desktop"), "{available}");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let absent = snapshot_store_diagnostic(dir.path());
+        assert!(absent.starts_with("0 snapshot(s)"), "{absent}");
+        assert!(absent.contains("not present"), "{absent}");
+
+        let path = snapshots_path(dir.path());
+        append_snapshot_record(
+            &path,
+            WorkspaceSnapshotRecord {
+                tree_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                label: Some("snap-1".to_owned()),
+                created_ms: 1_700_000_000_001,
+            },
+        )
+        .unwrap();
+        append_snapshot_record(
+            &path,
+            WorkspaceSnapshotRecord {
+                tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                label: None,
+                created_ms: 1_700_000_000_002,
+            },
+        )
+        .unwrap();
+
+        let present = snapshot_store_diagnostic(dir.path());
+        assert!(present.starts_with("2 snapshot(s)"), "{present}");
+        assert!(present.contains("snapshots.json"), "{present}");
     }
 }
