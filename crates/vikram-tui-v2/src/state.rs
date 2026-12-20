@@ -438,6 +438,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Restore a pre-mutation file checkpoint",
     },
     SlashCommandSpec {
+        name: "/rewind",
+        aliases: &[],
+        detail: "Browse and restore pre-turn workspace checkpoints",
+    },
+    SlashCommandSpec {
         name: "/usage",
         aliases: &[],
         detail: "Show token usage & cost summary",
@@ -5714,7 +5719,7 @@ impl TuiState {
                 self.pending_diff_refresh = true;
                 Some(vec![])
             }
-            "/undo" => {
+            "/undo" | "/rewind" => {
                 self.pending_checkpoints_refresh = true;
                 Some(vec![])
             }

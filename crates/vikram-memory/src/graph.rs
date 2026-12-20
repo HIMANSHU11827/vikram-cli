@@ -108,6 +108,9 @@ enum GraphCmd {
         updated_ms: u64,
         reply: oneshot::Sender<Result<()>>,
     },
+    LastDreamRunMs {
+        reply: oneshot::Sender<Result<Option<u64>>>,
+    },
     RecordSkillTelemetry {
         skill_name: String,
         ok: bool,
@@ -431,6 +434,11 @@ impl BiTemporalStore {
         .await
     }
 
+    /// Return the most recent consolidation timestamp across all sessions, if any.
+    pub async fn last_dream_run_ms(&self) -> Result<Option<u64>> {
+        self.call(|reply| GraphCmd::LastDreamRunMs { reply }).await
+    }
+
     /// Record a skill invocation outcome durably and auto-quarantine when
     /// `failures > successes` after at least `MIN_RUNS_FOR_QUARANTINE` runs.
     pub async fn record_skill_telemetry(
@@ -647,6 +655,10 @@ fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
             reply,
         } => {
             let res = set_dream_watermark_sync(conn, &session_id, last_seq, updated_ms);
+            let _ = reply.send(res);
+        }
+        GraphCmd::LastDreamRunMs { reply } => {
+            let res = last_dream_run_ms_sync(conn);
             let _ = reply.send(res);
         }
         GraphCmd::RecordSkillTelemetry {
@@ -1104,6 +1116,13 @@ fn set_dream_watermark_sync(
         params![session_id, last_seq as i64, updated_ms as i64],
     )?;
     Ok(())
+}
+
+fn last_dream_run_ms_sync(conn: &Connection) -> Result<Option<u64>> {
+    let ts = conn.query_row("SELECT MAX(updated_ms) FROM dream_watermarks", [], |row| {
+        row.get::<_, Option<i64>>(0)
+    })?;
+    Ok(ts.map(|v| v.max(0) as u64))
 }
 
 fn record_skill_telemetry_tx(

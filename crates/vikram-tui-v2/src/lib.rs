@@ -5899,6 +5899,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rewind_slash_command_autocompletes_and_opens_checkpoint_picker() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Typing `/rew` surfaces `/rewind` in prompt autocomplete.
+        for ch in "/rew".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        let ac = state.prompt.autocomplete.as_ref().expect("autocomplete");
+        assert!(
+            ac.items.iter().any(|item| item.label == "/rewind"
+                && item.detail == "Browse and restore pre-turn workspace checkpoints"),
+            "expected `/rewind` in autocomplete: {:?}",
+            ac.items
+        );
+
+        // Complete the command and submit when no checkpoints exist -> friendly notice.
+        for ch in "ind".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(state.dialog.is_none());
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::SystemNotice { text, .. } if text.contains("No file checkpoints recorded yet"))
+        }));
+
+        // Record a checkpoint and invoke `/rewind` -> opens `CheckpointPicker`.
+        let cas_uri = store.put_artifact(b"fn before() {}\n").await.unwrap();
+        let mut ckpt = BlackboardTuple {
+            id: "ckpt-rewind-1".into(),
+            space: "checkpoints".into(),
+            kind: "file_snapshot".into(),
+            payload: Default::default(),
+            owner: "ses-test".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 1000,
+        };
+        ckpt.payload["id"] = "ckpt-rewind-1".into();
+        ckpt.payload["action"] = "edit".into();
+        ckpt.payload["path"] = "src/lib.rs".into();
+        ckpt.payload["existed_before"] = true.into();
+        ckpt.payload["cas_uri"] = cas_uri.into();
+        ckpt.payload["byte_len"] = 15u64.into();
+        ckpt.payload["created_ms"] = 1000u64.into();
+        store.put_tuple(ckpt).await.unwrap();
+
+        for ch in "/rewind".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(matches!(
+            state.dialog,
+            Some(state::DialogState::CheckpointPicker { ref items, selected: 0 })
+                if items.len() == 1 && items[0].id == "ckpt-rewind-1"
+        ));
+    }
+
+    #[tokio::test]
     async fn usage_and_tickets_slash_commands_query_kernel_store() {
         let dir = TempDir::new().expect("tempdir");
         let store = KernelStore::open_in_memory().await.unwrap();

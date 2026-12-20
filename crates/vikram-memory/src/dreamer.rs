@@ -27,6 +27,52 @@ pub struct DreamReport {
     pub expired_purged: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamerHealthSummary {
+    pub total_episodes: usize,
+    pub consolidated_count: usize,
+    pub pending_count: usize,
+    pub compiled_skills: usize,
+    pub last_run_ms: Option<u64>,
+}
+
+/// Summarize dreamer consolidation health across `KernelStore`, `BiTemporalStore`, and `MemFs`.
+pub async fn summarize_health(
+    store: &KernelStore,
+    kg: &BiTemporalStore,
+    memfs: &MemFs,
+) -> Result<DreamerHealthSummary> {
+    let sessions = store.list_sessions(i64::MAX as usize).await?;
+    let total_episodes = sessions.len();
+    let mut consolidated_count = 0usize;
+    let mut pending_count = 0usize;
+
+    for session in &sessions {
+        let watermark = kg.get_dream_watermark(&session.session_id).await?;
+        let pending_events = store.list_events(&session.session_id, watermark).await?;
+        if pending_events.is_empty() && watermark > 0 {
+            consolidated_count += 1;
+        } else if !pending_events.is_empty() {
+            pending_count += 1;
+        }
+    }
+
+    let files = memfs.list_files().await?;
+    let compiled_skills = files
+        .iter()
+        .filter(|path| path.starts_with("skills/") && path.ends_with("/SKILL.md"))
+        .count();
+    let last_run_ms = kg.last_dream_run_ms().await?;
+
+    Ok(DreamerHealthSummary {
+        total_episodes,
+        consolidated_count,
+        pending_count,
+        compiled_skills,
+        last_run_ms,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct ExtractedSignal {
     predicate: String,
@@ -1055,6 +1101,129 @@ mod tests {
         assert_eq!(report2.expired_purged, 0);
         let history_after = kg.all_history("session:ses-ttl").await.unwrap();
         assert_eq!(history_after.len(), 2);
+
+        kg.shutdown().await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn summarize_health_reports_empty_and_populated_states() {
+        use crate::skill_compiler::{
+            CandidateSkill, HoldoutCase, ReplaySkillEvaluator, SkillCompiler, SkillDecision,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let kg = BiTemporalStore::open_in_memory().await.unwrap();
+        let memfs = MemFs::init(dir.path()).await.unwrap();
+
+        let empty = summarize_health(&store, &kg, &memfs).await.unwrap();
+        assert_eq!(
+            empty,
+            DreamerHealthSummary {
+                total_episodes: 0,
+                consolidated_count: 0,
+                pending_count: 0,
+                compiled_skills: 0,
+                last_run_ms: None,
+            }
+        );
+
+        // Two episodes in KernelStore, neither consolidated yet.
+        for ses in ["ses-a", "ses-b"] {
+            store
+                .append_event(
+                    ses,
+                    1,
+                    100,
+                    &EventMsg::TurnFinished {
+                        outcome: TurnOutcome::Completed,
+                        usage: TokenUsage::default(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let before_dream = summarize_health(&store, &kg, &memfs).await.unwrap();
+        assert_eq!(
+            before_dream,
+            DreamerHealthSummary {
+                total_episodes: 2,
+                consolidated_count: 0,
+                pending_count: 2,
+                compiled_skills: 0,
+                last_run_ms: None,
+            }
+        );
+
+        // Consolidate ses-a and admit one procedural skill.
+        let dreamer = Dreamer::new();
+        dreamer
+            .run_cycle(&store, "ses-a", &kg, &memfs, 5_000)
+            .await
+            .unwrap();
+
+        let compiler = SkillCompiler::default();
+        let decision = compiler
+            .compile_and_gate(
+                &CandidateSkill {
+                    name: "run-tests".to_owned(),
+                    trigger_globs: vec!["Cargo.toml".to_owned()],
+                    playbook_md: "Run `cargo test`.\n".to_owned(),
+                    holdout_cases: vec![HoldoutCase {
+                        id: "c1".to_owned(),
+                        input: "test".to_owned(),
+                        expected_contains: "cargo test".to_owned(),
+                    }],
+                },
+                &ReplaySkillEvaluator::new(),
+                &memfs,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(decision, SkillDecision::Admitted { .. }));
+
+        let partial = summarize_health(&store, &kg, &memfs).await.unwrap();
+        assert_eq!(
+            partial,
+            DreamerHealthSummary {
+                total_episodes: 2,
+                consolidated_count: 1,
+                pending_count: 1,
+                compiled_skills: 1,
+                last_run_ms: Some(5_000),
+            }
+        );
+
+        // Consolidate ses-b, then append a new event to ses-a so ses-a becomes pending again.
+        dreamer
+            .run_cycle(&store, "ses-b", &kg, &memfs, 6_000)
+            .await
+            .unwrap();
+        store
+            .append_event(
+                "ses-a",
+                2,
+                6_500,
+                &EventMsg::TextDelta {
+                    text: "follow-up".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let updated = summarize_health(&store, &kg, &memfs).await.unwrap();
+        assert_eq!(
+            updated,
+            DreamerHealthSummary {
+                total_episodes: 2,
+                consolidated_count: 1,
+                pending_count: 1,
+                compiled_skills: 1,
+                last_run_ms: Some(6_000),
+            }
+        );
 
         kg.shutdown().await.unwrap();
         store.shutdown().await.unwrap();
