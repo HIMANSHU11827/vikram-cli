@@ -4,6 +4,16 @@
   const K = window.VKKit;
   const S = { skills: null, tools: null, q: "", loading: false, error: "" };
 
+  function ensureStyles() {
+    if (document.getElementById("vk-library-style")) return;
+    const style = document.createElement("style");
+    style.id = "vk-library-style";
+    style.textContent =
+      ".vk-skill-md-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}" +
+      ".vk-skill-md-body{max-height:340px;overflow:auto;margin-top:8px}";
+    document.head.appendChild(style);
+  }
+
   async function load(vk, force) {
     if (S.loading) return;
     if (S.skills && S.tools && !force) { vk.refreshView(); return; }
@@ -40,7 +50,7 @@
           primary: true,
           onClick: async function () {
             try {
-              await vk.invoke("skill_create", { name: name.value.trim(), content: content.value });
+              await vk.invoke("skill_create", { name: name.value.trim(), description: "", body: content.value });
               close();
               K.toast("Skill created", { kind: "ok" });
               load(vk, true);
@@ -51,7 +61,33 @@
     });
   }
 
+  function renameSkill(vk, s, closeParent) {
+    K.openModal({
+      title: "Rename skill",
+      sub: s.name || "Skill",
+      render: function (body, close) {
+        const nextName = K.field({ label: "New skill name", value: s.name || "" });
+        body.appendChild(nextName.wrap);
+        body.appendChild(K.button("Save", {
+          primary: true,
+          onClick: async function () {
+            const val = nextName.value.trim();
+            if (!val) { K.toast("Enter a skill name", { kind: "warn" }); return; }
+            try {
+              await vk.invoke("skill_rename", { name: s.name, newName: val });
+              close();
+              closeParent();
+              K.toast("Skill renamed", { kind: "ok" });
+              load(vk, true);
+            } catch (e) { vk.showError("Rename failed", e); }
+          }
+        }));
+      }
+    });
+  }
+
   function openSkill(vk, s) {
+    ensureStyles();
     K.openModal({
       title: s.name || "Skill",
       sub: s.path || "",
@@ -59,7 +95,10 @@
       render: function (body, close) {
         const enabled = s.enabled !== false;
         body.appendChild(K.kvRow("Status", enabled ? "Enabled" : "Disabled"));
+        if (s.scope) body.appendChild(K.kvRow("Scope", s.scope));
+        if (s.trust) body.appendChild(K.kvRow("Trust", String(s.trust)));
         if (s.description) body.appendChild(K.kvRow("Description", s.description));
+
         body.appendChild(K.toolbar([
           K.button(enabled ? "Disable" : "Enable", {
             small: true,
@@ -71,6 +110,10 @@
                 load(vk, true);
               } catch (e) { vk.showError("Toggle failed", e); }
             }
+          }),
+          K.button("Rename", {
+            small: true,
+            onClick: function () { renameSkill(vk, s, close); }
           }),
           K.button("Delete", {
             danger: true, small: true,
@@ -86,11 +129,52 @@
             }
           })
         ]));
+
+        const mdHead = K.makeNode("div", "vk-skill-md-head");
+        mdHead.appendChild(K.makeNode("h3", "view-section-title", "SKILL.md"));
+        let currentMd = "";
+        const copyBtn = K.button("Copy SKILL.md", {
+          small: true,
+          icon: "copy",
+          disabled: true,
+          onClick: function () { K.copyText(currentMd); }
+        });
+        mdHead.appendChild(copyBtn);
+        body.appendChild(mdHead);
+
+        const mdBody = K.makeNode("div", "vk-skill-md-body");
+        mdBody.appendChild(K.loadingState("Loading SKILL.md…"));
+        body.appendChild(mdBody);
+
+        vk.invoke("skill_get", { name: s.name }).then(function (detail) {
+          if (!document.body.contains(mdBody)) return;
+          K.clear(mdBody);
+          if (!detail) {
+            mdBody.appendChild(K.emptyState("book-open", "SKILL.md unavailable", "Skill details were not returned by the runtime."));
+            return;
+          }
+          if (Array.isArray(detail.allowed_tools) && detail.allowed_tools.length) {
+            mdBody.appendChild(K.kvRow("Allowed tools", detail.allowed_tools.join(", "), { mono: true }));
+          }
+          const md = detail.instructions || detail.content || detail.body || detail.markdown || "";
+          currentMd = String(md);
+          if (currentMd) {
+            copyBtn.disabled = false;
+            mdBody.appendChild(K.codeBlock(currentMd, { mono: true }));
+          } else {
+            mdBody.appendChild(K.makeNode("p", "view-section-empty", "SKILL.md body is empty."));
+          }
+        }).catch(function (e) {
+          if (!document.body.contains(mdBody)) return;
+          K.clear(mdBody);
+          mdBody.appendChild(K.errorState(vk.errorText(e)));
+        });
       }
     });
   }
 
   function build(vk) {
+    ensureStyles();
     const root = K.makeNode("div", "view-body");
     if (S.loading && !S.skills) { root.appendChild(K.loadingState("Loading library…")); return root; }
     if (S.error) root.appendChild(K.banner("warn", "Library load issue", S.error));

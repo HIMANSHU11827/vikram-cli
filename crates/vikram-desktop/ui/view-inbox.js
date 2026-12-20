@@ -4,6 +4,47 @@
   window.VK_MODULES = window.VK_MODULES || {};
   const K = window.VKKit;
 
+  const STYLE_ID = "vk-inbox-style";
+  const CSS = [
+    ".vk-inbox-page { max-width: 740px; margin: 0 auto; width: 100%; display: flex; flex-direction: column; gap: 16px; }",
+    ".vk-inbox-bar { display: flex; align-items: center; justify-content: center; gap: 12px; position: relative; padding: 6px 0 10px; border-bottom: 1px solid var(--border-side, #242636); }",
+    ".vk-inbox-heading { display: inline-flex; align-items: center; gap: 8px; }",
+    ".vk-inbox-heading-title { font-size: 15px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-inbox-heading-count { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--surface-border, #34384e); background: rgba(122, 162, 247, 0.1); color: var(--accent, #7aa2f7); }",
+    ".vk-inbox-tools { position: absolute; right: 0; top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: 8px; }",
+    ".vk-iconbtn { width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--surface-border, #34384e); background: #171926; color: var(--text-row, #858ba9); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }",
+    ".vk-iconbtn:hover { color: var(--text-primary, #a1a8cb); border-color: var(--accent, #7aa2f7); }",
+    ".vk-inbox-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; min-height: 360px; padding: 32px 20px; gap: 10px; border: 1px solid var(--border-side, #242636); border-radius: 12px; background: rgba(20, 22, 32, 0.55); }",
+    ".vk-inbox-empty-icon { color: var(--muted, #686e87); opacity: 0.75; margin-bottom: 4px; }",
+    ".vk-inbox-empty-title { font-size: 15px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-inbox-empty-desc { font-size: 12px; color: var(--muted, #686e87); max-width: 360px; line-height: 1.5; }",
+    ".vk-inbox-empty-actions { margin-top: 6px; }",
+    ".vk-inbox-list { display: flex; flex-direction: column; gap: 10px; }",
+    ".vk-inbox-row { display: flex; align-items: flex-start; gap: 12px; padding: 13px 15px; border-radius: 11px; border: 1px solid var(--border-side, #242636); background: rgba(22, 24, 34, 0.85); }",
+    ".vk-inbox-row:hover { border-color: var(--surface-border, #34384e); background: rgba(26, 28, 40, 0.95); }",
+    ".vk-inbox-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: 0 0 auto; }",
+    ".vk-inbox-dot.is-on { background: #6fd395; box-shadow: 0 0 0 2px rgba(111, 211, 149, 0.16); }",
+    ".vk-inbox-dot.is-err { background: #f07b7b; box-shadow: 0 0 0 2px rgba(240, 123, 123, 0.16); }",
+    ".vk-inbox-dot.is-warn { background: #f3c677; box-shadow: 0 0 0 2px rgba(243, 198, 119, 0.16); }",
+    ".vk-inbox-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 auto; }",
+    ".vk-inbox-topline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }",
+    ".vk-inbox-title { font-size: 13px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-inbox-stamp { margin-left: auto; font-size: 11px; color: var(--muted, #686e87); }",
+    ".vk-inbox-summary { font-size: 12px; color: var(--text-row, #858ba9); line-height: 1.5; white-space: pre-wrap; word-break: break-word; }",
+    ".vk-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 10px; border: 1px solid var(--surface-border, #34384e); color: var(--muted, #686e87); }",
+    ".vk-badge.is-on { color: #b9e7c4; border-color: #2e5a3a; background: #132219; }",
+    ".vk-badge.is-err { color: #f0b4b4; border-color: #5a2f36; background: #2a171a; }",
+    ".vk-badge.is-warn { color: #f3d299; border-color: #5e4a24; background: #282012; }"
+  ].join("\n");
+
+  function ensureStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = CSS;
+    document.head.appendChild(style);
+  }
+
   const S = {
     data: null,
     loading: false,
@@ -98,6 +139,7 @@
   }
 
   function build(vk) {
+    ensureStyle();
     const root = K.makeNode("div", "view-body vk-page vk-inbox-page");
     if (S.loading && !S.data) {
       root.appendChild(K.loadingState("Loading inbox…"));
@@ -133,8 +175,11 @@
 
     if (!items.length) {
       const empty = K.makeNode("div", "vk-inbox-empty");
+      const ic = K.icon("inbox", 26);
+      ic.classList.add("vk-inbox-empty-icon");
+      empty.appendChild(ic);
       empty.appendChild(K.makeNode("div", "vk-inbox-empty-title", "No results yet"));
-      empty.appendChild(K.makeNode("div", "vk-inbox-empty-desc", "This Inbox shows results that this profile's scheduled jobs send here. Check a job's delivery settings and recent runs in Scheduled jobs."));
+      empty.appendChild(K.makeNode("div", "vk-inbox-empty-desc", "This Inbox shows results that scheduled jobs send here."));
       const actionsRow = K.makeNode("div", "vk-inbox-empty-actions");
       actionsRow.appendChild(K.button("Scheduled jobs", { small: true, onClick: function () { vk.setView("cron"); } }));
       empty.appendChild(actionsRow);

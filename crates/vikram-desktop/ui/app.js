@@ -110,6 +110,7 @@
       viewDirty: true,
       tab: "sessions",
       search: "",
+      sessionFilter: "all",
       sidebarOpen: true,
       rightPanelOpen: false,
       streaming: null,
@@ -176,6 +177,14 @@
 
   const state = initialState();
   const expandedReasoning = Object.create(null);
+  const expandedTools = Object.create(null);
+  const promptHistory = [];
+  let promptHistoryIndex = -1;
+  let promptDraft = "";
+  let activeCtxMenu = null;
+  let slashMenuEl = null;
+  let slashActiveIndex = 0;
+  let slashMatches = [];
 
   const el = {
     app: document.getElementById("app"),
@@ -185,6 +194,7 @@
     sbBots: document.getElementById("sb-bots"),
     sbBotsList: document.getElementById("sb-bots-list"),
     btnBotAdd: document.getElementById("btn-bot-add"),
+    btnSessionFilter: document.getElementById("btn-session-filter"),
     sideRail: document.getElementById("side-rail"),
     nav: document.getElementById("sb-nav"),
     searchInput: document.getElementById("search-input"),
@@ -499,6 +509,138 @@
     return out;
   }
 
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderInlineMarkdown(raw) {
+    const codeTokens = [];
+    const withTokens = String(raw || "").replace(/`([^`\n]+)`/g, function (_m, code) {
+      const idx = codeTokens.length;
+      codeTokens.push('<code class="md-inline-code">' + escapeHtml(code) + "</code>");
+      return "\u0000CODE" + idx + "\u0000";
+    });
+    let html = escapeHtml(withTokens);
+    html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_m, label, url) {
+      const decodedUrl = String(url || "").replace(/&amp;/g, "&");
+      if (/^(https?:\/\/|mailto:)/i.test(decodedUrl)) {
+        return '<a class="md-link" href="' + escapeHtml(decodedUrl) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+      }
+      return label;
+    });
+    html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    html = html.replace(/\u0000CODE(\d+)\u0000/g, function (_m, idx) {
+      return codeTokens[Number(idx)] || "";
+    });
+    return html;
+  }
+
+  function renderMarkdownBlock(container, text) {
+    const lines = String(text || "").split("\n");
+    let i = 0;
+    let paraLines = [];
+
+    function flushPara() {
+      if (!paraLines.length) return;
+      const p = document.createElement("p");
+      p.className = "md-p";
+      p.innerHTML = paraLines.map(renderInlineMarkdown).join("<br>");
+      container.appendChild(p);
+      paraLines = [];
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushPara();
+        i += 1;
+        continue;
+      }
+      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+      if (headingMatch) {
+        flushPara();
+        const level = Math.min(6, headingMatch[1].length);
+        const h = document.createElement("h" + level);
+        h.className = "md-h md-h" + level;
+        h.innerHTML = renderInlineMarkdown(headingMatch[2]);
+        container.appendChild(h);
+        i += 1;
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        flushPara();
+        const ul = document.createElement("ul");
+        ul.className = "md-list";
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          li.innerHTML = renderInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, ""));
+          ul.appendChild(li);
+          i += 1;
+        }
+        container.appendChild(ul);
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        flushPara();
+        const ol = document.createElement("ol");
+        ol.className = "md-list";
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          li.innerHTML = renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ""));
+          ol.appendChild(li);
+          i += 1;
+        }
+        container.appendChild(ol);
+        continue;
+      }
+      paraLines.push(line);
+      i += 1;
+    }
+    flushPara();
+  }
+
+  function renderAssistantMarkdown(container, rawText) {
+    const src = String(rawText || "");
+    const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = fenceRe.exec(src)) !== null) {
+      if (match.index > lastIndex) {
+        renderMarkdownBlock(container, src.slice(lastIndex, match.index));
+      }
+      const lang = String(match[1] || "").trim();
+      const code = String(match[2] || "").replace(/\n$/, "");
+      const wrap = makeNode("div", "md-code-wrap");
+      const head = makeNode("div", "md-code-head");
+      head.appendChild(makeNode("span", "md-code-lang", lang || "code"));
+      const copyBtn = makeNode("button", "md-code-copy", "Copy");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        KIT.copyText(code);
+        copyBtn.textContent = "Copied";
+        window.setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
+      });
+      head.appendChild(copyBtn);
+      wrap.appendChild(head);
+      const pre = makeNode("pre", "md-code");
+      const codeEl = makeNode("code", null, code);
+      pre.appendChild(codeEl);
+      wrap.appendChild(pre);
+      container.appendChild(wrap);
+      lastIndex = fenceRe.lastIndex;
+    }
+    if (lastIndex < src.length) {
+      renderMarkdownBlock(container, src.slice(lastIndex));
+    }
+  }
+
   function messageNode(session, message, index) {
     const kind = message.kind || "assistant";
 
@@ -532,23 +674,69 @@
     }
 
     if (kind === "tool") {
-      const row = makeNode(
-        "div",
-        "msg-tool" + (message.ok === true ? " is-ok" : message.ok === false ? " is-fail" : "")
-      );
-      row.appendChild(icon("terminal", 12));
-      if (message.title) {
-        row.appendChild(makeNode("span", "msg-tool-name", message.title));
-      }
+      const key = message.streamKey || String(session.id || "") + ":tool:" + String(index);
+      const open = !!expandedTools[key];
+      const statusCls = message.ok === true ? " is-ok" : message.ok === false ? " is-fail" : "";
+      const card = makeNode("div", "msg-tool-card" + statusCls + (open ? " is-open" : ""));
+
+      const head = makeNode("button", "msg-tool-head");
+      head.type = "button";
+      const status = makeNode("span", "msg-tool-status");
+      if (message.ok === true) status.appendChild(icon("check", 11));
+      else if (message.ok === false) status.appendChild(icon("x", 11));
+      else status.appendChild(makeNode("span", "msg-tool-dot"));
+      head.appendChild(status);
+
+      head.appendChild(makeNode("span", "msg-tool-name", message.title || "Tool"));
+
       const text = String(message.text || "");
-      const preview = text.length > 240 ? text.slice(0, 240) + "…" : text;
-      const body = makeNode("span", "msg-tool-text", preview);
-      if (text.length > 240) body.title = text;
-      row.appendChild(body);
-      return row;
+      const previewText = text.replace(/\s+/g, " ").trim();
+      const preview = makeNode("span", "msg-tool-preview", previewText);
+      head.appendChild(preview);
+
+      const chev = makeNode("span", "msg-tool-chev");
+      chev.appendChild(icon("chevron-right", 11));
+      head.appendChild(chev);
+
+      const body = makeNode("div", "msg-tool-body");
+      body.hidden = !open;
+      body.appendChild(makeNode("pre", "msg-tool-pre", text));
+
+      head.addEventListener("click", function () {
+        const next = !expandedTools[key];
+        if (next) expandedTools[key] = true;
+        else delete expandedTools[key];
+        card.classList.toggle("is-open", next);
+        body.hidden = !next;
+      });
+
+      card.appendChild(head);
+      card.appendChild(body);
+      return card;
     }
 
-    return makeNode("div", "msg-assistant", message.text || "");
+    const wrap = makeNode("div", "msg-assistant");
+    const body = makeNode("div", "msg-assistant-body");
+    const rawText = String(message.text || "");
+    renderAssistantMarkdown(body, rawText);
+    wrap.appendChild(body);
+
+    const actions = makeNode("div", "msg-actions");
+    const copyBtn = makeNode("button", "msg-action-btn");
+    copyBtn.type = "button";
+    copyBtn.title = "Copy message";
+    copyBtn.appendChild(icon("copy", 12));
+    const copyLabel = makeNode("span", null, "Copy");
+    copyBtn.appendChild(copyLabel);
+    copyBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      KIT.copyText(rawText);
+      copyLabel.textContent = "Copied";
+      window.setTimeout(function () { copyLabel.textContent = "Copy"; }, 1400);
+    });
+    actions.appendChild(copyBtn);
+    wrap.appendChild(actions);
+    return wrap;
   }
 
   function pendingForSession(sessionId) {
@@ -776,7 +964,12 @@
 
   function filteredSessions() {
     const query = String(state.search || "").trim().toLowerCase();
-    const list = state.sessions || [];
+    let list = state.sessions || [];
+    if (state.sessionFilter === "pinned") {
+      list = list.filter(function (s) { return isPinned(s.id); });
+    } else if (state.sessionFilter === "running") {
+      list = list.filter(function (s) { return String(s.status || "").toLowerCase() === "running"; });
+    }
     if (!query) return list;
     return list.filter(function (session) {
       return String(session.title || "").toLowerCase().indexOf(query) !== -1;
@@ -845,11 +1038,106 @@
   }
 
   function beginRename(sessionId) {
-    const session = activeSession();
+    const session = findSessionById(sessionId) || activeSession();
     if (!session || session.id !== sessionId) return;
     const row = findRow(sessionId);
     const titleNode = row ? row.querySelector(".session-title") : null;
     if (titleNode) startRename(session, titleNode);
+  }
+
+  function closeContextMenu() {
+    if (activeCtxMenu && activeCtxMenu.parentNode) {
+      activeCtxMenu.parentNode.removeChild(activeCtxMenu);
+    }
+    activeCtxMenu = null;
+  }
+
+  function exportSessionModal(session) {
+    if (!session) return;
+    invokeCore("export_session", { sessionId: session.id, format: "markdown" }).then(function (text) {
+      if (KIT.openModal) {
+        KIT.openModal({
+          title: "Session export",
+          sub: "Markdown export (copy it from here).",
+          wide: true,
+          render: function (node) { node.appendChild(KIT.codeBlock(String(text || ""))); },
+          actions: [{ label: "Copy", primary: true, onClick: function (close) { KIT.copyText(String(text || "")); close(); } }, { label: "Close", onClick: function (close) { close(); } }]
+        });
+      }
+    }, function (err) { showError("Export failed", err); });
+  }
+
+  function openSessionContextMenu(session, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeContextMenu();
+    closePopovers();
+
+    const menu = makeNode("div", "ctx-menu");
+    const add = function (label, iconName, fn, danger) {
+      const btn = makeNode("button", "ctx-item" + (danger ? " is-danger" : ""));
+      btn.type = "button";
+      btn.appendChild(icon(iconName, 13));
+      btn.appendChild(makeNode("span", null, label));
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        closeContextMenu();
+        fn();
+      });
+      menu.appendChild(btn);
+    };
+
+    add(isPinned(session.id) ? "Unpin" : "Pin", "pin", function () {
+      togglePin(session.id);
+    });
+    add("Rename", "pencil", function () {
+      beginRename(session.id);
+    });
+    add("Compact", "layers", function () {
+      invokeCore("compact_session", { sessionId: session.id }).then(function () {
+        showNotice("Session compacted", "Context was compacted.");
+        if (state.activeSessionId === session.id) reloadActiveTranscript();
+      }, function (err) { showError("Compact failed", err); });
+    });
+    add("Export", "file-text", function () {
+      exportSessionModal(session);
+    });
+    add("Archive", "archive", function () {
+      invokeCore("archive_session", { sessionId: session.id }).then(function () {
+        showNotice("Session archived", session.title || session.id);
+        if (state.activeSessionId === session.id) {
+          state.activeSessionId = null;
+          state.view = "landing";
+        }
+        refreshSessions();
+        renderAll();
+      }, function (err) { showError("Archive failed", err); });
+    });
+    add("Copy ID", "copy", function () {
+      KIT.copyText(session.id);
+      showNotice("Copied", session.id);
+    });
+    add("Delete", "trash", function () {
+      invokeCore("delete_session", { sessionId: session.id }).then(function () {
+        showNotice("Session deleted", session.title || session.id);
+        if (state.activeSessionId === session.id) {
+          state.activeSessionId = null;
+          state.view = "landing";
+        }
+        refreshSessions();
+        renderAll();
+      }, function (err) { showError("Delete failed", err); });
+    }, true);
+
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const x = Math.min(event.clientX, Math.max(8, window.innerWidth - rect.width - 8));
+    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - rect.height - 8));
+    menu.style.left = x + "px";
+    menu.style.top = y + "px";
+    activeCtxMenu = menu;
   }
 
   function sessionRow(session) {
@@ -872,6 +1160,10 @@
         return;
       }
       openSession(session.id);
+    });
+
+    row.addEventListener("contextmenu", function (event) {
+      openSessionContextMenu(session, event);
     });
 
     row.addEventListener("keydown", function (event) {
@@ -1520,8 +1812,29 @@
       card.title = titleBits.join(" — ");
 
       const open = function () {
-        if (bot.session) openSession(bot.session);
-        else showNotice("Bot", name + " has no chat session yet.");
+        if (bot.session) {
+          openSession(bot.session);
+          return;
+        }
+        if (!bot.id) {
+          showNotice("Bot", name + " has no chat session yet.");
+          return;
+        }
+        invokeCore("bot_chat", { botId: bot.id }).then(
+          function (sessionId) {
+            if (sessionId) {
+              bot.session = sessionId;
+              refreshSessions().then(function () {
+                openSession(sessionId);
+              });
+            } else {
+              showNotice("Bot", name + " has no chat session yet.");
+            }
+          },
+          function (err) {
+            showError("Bot chat failed", err);
+          }
+        );
       };
       card.addEventListener("click", open);
       card.addEventListener("keydown", function (event) {
@@ -1714,6 +2027,8 @@
       el.reasonBtn.setAttribute("aria-expanded", "false");
     }
     closeModeMenu();
+    closeContextMenu();
+    closeSlashMenu();
   }
 
   function togglePopover(which) {
@@ -1914,10 +2229,145 @@
     }).join("\n");
   }
 
+  function resizeComposerInput() {
+    if (!el.msgInput) return;
+    el.msgInput.style.height = "auto";
+    const h = el.msgInput.scrollHeight || 22;
+    el.msgInput.style.height = Math.min(h, 160) + "px";
+  }
+
+  function recordPromptHistory(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return;
+    if (!promptHistory.length || promptHistory[promptHistory.length - 1] !== trimmed) {
+      promptHistory.push(trimmed);
+      if (promptHistory.length > 100) promptHistory.shift();
+    }
+    promptHistoryIndex = -1;
+    promptDraft = "";
+  }
+
+  const SLASH_COMMANDS = [
+    { name: "/new", desc: "Start a new session" },
+    { name: "/compact", desc: "Compact active session" },
+    { name: "/export", desc: "Export active session as markdown" },
+    { name: "/settings", desc: "Open settings" },
+    { name: "/capabilities", desc: "Open capabilities" },
+    { name: "/cron", desc: "Open scheduled jobs" },
+    { name: "/agents", desc: "Open agents" },
+    { name: "/clear", desc: "Clear current chat view" }
+  ];
+
+  function closeSlashMenu() {
+    if (slashMenuEl && slashMenuEl.parentNode) {
+      slashMenuEl.parentNode.removeChild(slashMenuEl);
+    }
+    slashMenuEl = null;
+    slashMatches = [];
+    slashActiveIndex = 0;
+  }
+
+  function runSlashCommand(cmdName) {
+    closeSlashMenu();
+    el.msgInput.value = "";
+    resizeComposerInput();
+    const session = activeSession();
+    if (cmdName === "/new") {
+      newSession();
+    } else if (cmdName === "/compact") {
+      if (!session) { showNotice("Compact", "No active session."); return; }
+      invokeCore("compact_session", { sessionId: session.id }).then(function () {
+        showNotice("Session compacted", "Context was compacted.");
+        reloadActiveTranscript();
+      }, function (err) { showError("Compact failed", err); });
+    } else if (cmdName === "/export") {
+      if (!session) { showNotice("Export", "No active session."); return; }
+      exportSessionModal(session);
+    } else if (cmdName === "/settings") {
+      openSettings("about");
+    } else if (cmdName === "/capabilities") {
+      setView("capabilities");
+    } else if (cmdName === "/cron") {
+      setView("cron");
+    } else if (cmdName === "/agents") {
+      setView("agents");
+    } else if (cmdName === "/clear") {
+      if (session) {
+        session.messages = [];
+        renderStage();
+      } else {
+        newSession();
+      }
+    }
+  }
+
+  function renderSlashMenu() {
+    if (!slashMatches.length) {
+      closeSlashMenu();
+      return;
+    }
+    if (!slashMenuEl) {
+      slashMenuEl = makeNode("div", "slash-menu");
+      if (el.composerShell) el.composerShell.appendChild(slashMenuEl);
+    }
+    slashMenuEl.textContent = "";
+    if (slashActiveIndex >= slashMatches.length) slashActiveIndex = 0;
+    if (slashActiveIndex < 0) slashActiveIndex = slashMatches.length - 1;
+    slashMatches.forEach(function (item, idx) {
+      const btn = makeNode("button", "slash-item" + (idx === slashActiveIndex ? " is-active" : ""));
+      btn.type = "button";
+      btn.appendChild(makeNode("span", "slash-name", item.name));
+      btn.appendChild(makeNode("span", "slash-desc", item.desc));
+      btn.addEventListener("mousedown", function (e) {
+        e.preventDefault();
+        runSlashCommand(item.name);
+      });
+      slashMenuEl.appendChild(btn);
+    });
+  }
+
+  function updateSlashMenu() {
+    const val = String(el.msgInput.value || "");
+    if (!/^\/[a-z0-9-]*$/i.test(val)) {
+      closeSlashMenu();
+      return;
+    }
+    const q = val.toLowerCase();
+    slashMatches = SLASH_COMMANDS.filter(function (c) {
+      return c.name.indexOf(q) === 0;
+    });
+    slashActiveIndex = 0;
+    renderSlashMenu();
+  }
+
+  function steerMessage() {
+    const rawText = String(el.msgInput.value || "").trim();
+    if (!rawText) return;
+    const session = activeSession();
+    if (!session || !session.id) {
+      showNotice("Busy", "Wait for the current turn to finish.");
+      return;
+    }
+    recordPromptHistory(rawText);
+    closeSlashMenu();
+    el.msgInput.value = "";
+    resizeComposerInput();
+    invokeCore("steer_session", { sessionId: session.id, text: rawText }).then(
+      function () {
+        showNotice("Steered", rawText);
+      },
+      function (err) {
+        showError("Steer failed", err);
+      }
+    );
+  }
+
   function sendMessage() {
     const rawText = String(el.msgInput.value || "").trim();
     const attachments = state.attachments.slice();
     if (!rawText && !attachments.length) return;
+    if (rawText) recordPromptHistory(rawText);
+    closeSlashMenu();
     const attachmentMeta = attachments.length ? formatAttachmentMetadata(attachments) : "";
     const text = rawText && attachmentMeta ? rawText + "\n\n" + attachmentMeta : (rawText || attachmentMeta);
     closePopovers();
@@ -1935,6 +2385,7 @@
     state.streaming = { assistant: "", reasoning: "" };
     state.toolStatus = "Working…";
     el.msgInput.value = "";
+    resizeComposerInput();
     state.attachments = [];
     renderAttachments();
     renderAll();
@@ -2364,6 +2815,7 @@
 
   function prefillComposer(text) {
     el.msgInput.value = String(text || "");
+    resizeComposerInput();
     el.msgInput.focus();
   }
 
@@ -2456,6 +2908,39 @@
     }
   }
 
+  function openPagesMenu() {
+    const pages = [
+      ["command-center", "Command center", "activity"],
+      ["learning", "Learning & Memory", "brain"],
+      ["library", "Library", "book-open"],
+      ["routines", "Routines", "workflow"],
+      ["discovery", "Discovery", "compass"],
+      ["gateway", "Gateway", "radio"],
+      ["agents", "Agents & Hives", "users"],
+      ["profiles", "Profiles / Bots", "bot"],
+      ["starmap", "Starmap", "orbit"],
+      ["webhooks", "Webhooks", "webhook"],
+      ["design-system", "Design system", "shapes"],
+      ["settings", "Settings", "settings"]
+    ];
+    if (KIT.openModal) {
+      const grid = makeNode("div", "pages-launcher-grid");
+      pages.forEach(function (p) {
+        const btn = makeNode("button", "menu-item");
+        btn.type = "button";
+        btn.appendChild(icon(p[2], 14));
+        btn.appendChild(makeNode("span", null, p[1]));
+        btn.addEventListener("click", function () {
+          KIT.closeModal();
+          if (p[0] === "settings") openSettings("about");
+          else setView(p[0]);
+        });
+        grid.appendChild(btn);
+      });
+      KIT.openModal({ title: "Pages & Workspace", sub: "Jump to any Vikram Desktop page (Ctrl+K for full palette)", wide: true, render: function (node) { node.appendChild(grid); } });
+    }
+  }
+
   function wireEvents() {
     el.btnSidebar.addEventListener("click", toggleSidebar);
     el.btnNewTab.addEventListener("click", newSession);
@@ -2475,13 +2960,24 @@
     }
     if (el.sideRail) {
       el.sideRail.addEventListener("click", function () {
-        setView("cron");
+        toggleRightPanel();
       });
     }
-    el.footProfile.addEventListener("click", function () { openSettings("about"); });
+    if (el.btnSessionFilter) {
+      el.btnSessionFilter.addEventListener("click", function () {
+        const order = ["all", "pinned", "running"];
+        const idx = order.indexOf(state.sessionFilter || "all");
+        state.sessionFilter = order[(idx + 1) % order.length];
+        el.btnSessionFilter.classList.toggle("is-active", state.sessionFilter !== "all");
+        el.btnSessionFilter.title = "Filter sessions: " + state.sessionFilter;
+        renderSessions();
+        if (KIT.toast) KIT.toast("Sessions filter: " + state.sessionFilter, { kind: "info" });
+      });
+    }
+    el.footProfile.addEventListener("click", function () { setView("profiles"); });
     el.footImport.addEventListener("click", function () { setView("session-import"); });
     el.footPlug.addEventListener("click", function () { setView("connections"); });
-    el.footMore.addEventListener("click", openComposerActions);
+    el.footMore.addEventListener("click", openPagesMenu);
     el.btnEnd.addEventListener("click", openComposerActions);
     el.btnAttach.addEventListener("click", function () {
       if (el.attachInput) {
@@ -2497,7 +2993,31 @@
         event.target.value = "";
       });
     }
-    el.btnMic.addEventListener("click", function () { showNotice("Voice input", "Voice capture is not wired in the Tauri desktop yet."); });
+    el.btnMic.addEventListener("click", function () {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        openSettings("voice");
+        return;
+      }
+      try {
+        const rec = new SR();
+        rec.lang = "en-US";
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+        rec.onresult = function (e) {
+          const text = e.results && e.results[0] && e.results[0][0] ? e.results[0][0].transcript : "";
+          if (text) {
+            el.msgInput.value = (el.msgInput.value ? el.msgInput.value + " " : "") + text;
+            el.msgInput.focus();
+          }
+        };
+        rec.onerror = function () { openSettings("voice"); };
+        rec.start();
+        if (KIT.toast) KIT.toast("Listening…", { kind: "info" });
+      } catch (e) {
+        openSettings("voice");
+      }
+    });
 
     el.searchInput.addEventListener("input", function (event) {
       state.search = event.target.value || "";
@@ -2539,6 +3059,9 @@
       });
     }
     document.addEventListener("click", function (event) {
+      if (activeCtxMenu && !activeCtxMenu.contains(event.target)) {
+        closeContextMenu();
+      }
       const inMode = el.modeWrap && el.modeWrap.contains(event.target);
       if (!el.modelWrap.contains(event.target) && !el.reasonWrap.contains(event.target) && !inMode) {
         closePopovers();
@@ -2550,10 +3073,75 @@
       else sendMessage();
     });
 
+    el.msgInput.addEventListener("input", function () {
+      resizeComposerInput();
+      updateSlashMenu();
+    });
+
     el.msgInput.addEventListener("keydown", function (event) {
-      if (event.key === "Enter" && !event.shiftKey) {
+      if (slashMenuEl && slashMatches.length) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          slashActiveIndex = (slashActiveIndex + 1) % slashMatches.length;
+          renderSlashMenu();
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          slashActiveIndex = (slashActiveIndex - 1 + slashMatches.length) % slashMatches.length;
+          renderSlashMenu();
+          return;
+        }
+        if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.isComposing)) {
+          event.preventDefault();
+          const chosen = slashMatches[slashActiveIndex] || slashMatches[0];
+          if (chosen) runSlashCommand(chosen.name);
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closeSlashMenu();
+          return;
+        }
+      }
+
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
-        if (!state.busy) sendMessage();
+        if (state.busy) steerMessage();
+        else sendMessage();
+        return;
+      }
+
+      if (event.key === "Escape" && state.busy) {
+        event.preventDefault();
+        cancelTurn();
+        return;
+      }
+
+      const val = String(el.msgInput.value || "");
+      const isSingleLine = val.indexOf("\n") === -1;
+      if (event.key === "ArrowUp" && isSingleLine && promptHistory.length) {
+        event.preventDefault();
+        if (promptHistoryIndex === -1) {
+          promptDraft = val;
+          promptHistoryIndex = promptHistory.length - 1;
+        } else if (promptHistoryIndex > 0) {
+          promptHistoryIndex -= 1;
+        }
+        el.msgInput.value = promptHistory[promptHistoryIndex] || "";
+        resizeComposerInput();
+        return;
+      }
+      if (event.key === "ArrowDown" && isSingleLine && promptHistoryIndex !== -1) {
+        event.preventDefault();
+        if (promptHistoryIndex < promptHistory.length - 1) {
+          promptHistoryIndex += 1;
+          el.msgInput.value = promptHistory[promptHistoryIndex] || "";
+        } else {
+          promptHistoryIndex = -1;
+          el.msgInput.value = promptDraft;
+        }
+        resizeComposerInput();
       }
     });
 
@@ -2606,6 +3194,13 @@
         }
       }
       if (event.key === "Escape") {
+        if (slashMenuEl) {
+          closeSlashMenu();
+          return;
+        }
+        if (state.busy) {
+          cancelTurn();
+        }
         closePopovers();
       }
     });

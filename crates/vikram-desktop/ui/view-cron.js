@@ -4,6 +4,99 @@
   window.VK_MODULES = window.VK_MODULES || {};
   const K = window.VKKit;
 
+  const STYLE_ID = "vk-cron-style";
+  const CSS = [
+    ".vk-cron-root { max-width: none; height: 100%; }",
+    ".vk-cron-panel { display: flex; flex-direction: column; border: 1px solid var(--surface-border, #34384e); background: var(--bg-main, #171720); border-radius: 12px; overflow: hidden; min-height: 540px; }",
+    ".vk-cron-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border-side, #242636); background: rgba(29, 30, 42, 0.55); }",
+    ".vk-cron-head-titles { display: flex; align-items: baseline; gap: 10px; min-width: 0; }",
+    ".vk-cron-title { font-size: 13px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-count { font-size: 11px; color: var(--muted, #686e87); }",
+    ".vk-cron-head-actions { display: flex; align-items: center; gap: 8px; }",
+    ".vk-cron-cols { display: grid; grid-template-columns: 260px 1fr; flex: 1 1 auto; min-height: 480px; }",
+    ".vk-cron-side { display: flex; flex-direction: column; border-right: 1px solid var(--border-side, #242636); background: rgba(22, 23, 33, 0.7); padding: 10px; gap: 8px; overflow-y: auto; max-height: calc(100vh - 200px); }",
+    ".vk-cron-side-top { display: flex; align-items: center; gap: 6px; }",
+    ".vk-cron-search { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 6px 9px; border: 1px solid var(--surface-border, #34384e); border-radius: 8px; background: #12131c; color: var(--muted, #686e87); }",
+    ".vk-cron-search:focus-within { border-color: var(--accent, #7aa2f7); color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-search-input { width: 100%; min-width: 0; background: transparent; border: none; outline: none; color: var(--text-primary, #a1a8cb); font-size: 11.5px; }",
+    ".vk-cron-search-input::placeholder { color: var(--muted, #686e87); }",
+    ".vk-cron-add { width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--surface-border, #34384e); background: #1b1d2b; color: var(--text-primary, #a1a8cb); display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; cursor: pointer; }",
+    ".vk-cron-add:hover { border-color: var(--accent, #7aa2f7); background: #23273a; }",
+    ".vk-cron-joblist { display: flex; flex-direction: column; gap: 3px; }",
+    ".vk-cron-job { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 7px 9px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; }",
+    ".vk-cron-job:hover { background: rgba(255, 255, 255, 0.04); }",
+    ".vk-cron-job.is-selected { background: rgba(122, 162, 247, 0.12); border-color: rgba(122, 162, 247, 0.32); }",
+    ".vk-cron-job-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }",
+    ".vk-cron-job-dot.is-on { background: #6fd395; box-shadow: 0 0 0 2px rgba(111, 211, 149, 0.15); }",
+    ".vk-cron-job-dot.is-off { background: var(--muted, #686e87); }",
+    ".vk-cron-job-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; gap: 1px; }",
+    ".vk-cron-job-name { font-size: 12px; font-weight: 500; color: var(--text-primary, #a1a8cb); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+    ".vk-cron-job-sched { font-size: 10.5px; color: var(--muted, #686e87); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+    ".vk-cron-side-empty { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 6px; border: 1px dashed var(--surface-border, #34384e); border-radius: 8px; }",
+    ".vk-cron-side-empty-text { font-size: 11px; color: var(--muted, #686e87); padding: 4px 6px; }",
+    ".vk-cron-bp-head { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; color: var(--muted, #686e87); padding: 8px 6px 2px; border-top: 1px solid var(--border-side, #242636); margin-top: 4px; }",
+    ".vk-cron-bplist { display: flex; flex-direction: column; gap: 2px; }",
+    ".vk-cron-bp { display: flex; align-items: center; gap: 7px; width: 100%; text-align: left; padding: 6px 8px; border-radius: 7px; border: 1px solid transparent; color: var(--text-row, #858ba9); font-size: 11.5px; cursor: pointer; }",
+    ".vk-cron-bp:hover { background: rgba(255, 255, 255, 0.04); color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-bp.is-active { background: rgba(122, 162, 247, 0.12); border-color: rgba(122, 162, 247, 0.3); color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-bp-icon { color: var(--accent, #7aa2f7); opacity: 0.85; flex: 0 0 auto; }",
+    ".vk-cron-bp-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+    ".vk-cron-main { padding: 18px 20px; overflow-y: auto; max-height: calc(100vh - 200px); min-width: 0; }",
+    ".vk-cron-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; min-height: 360px; padding: 24px; gap: 10px; }",
+    ".vk-empty-icon { color: var(--muted, #686e87); opacity: 0.75; margin-bottom: 4px; }",
+    ".vk-empty-title { font-size: 14px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-empty-desc { font-size: 12px; color: var(--muted, #686e87); max-width: 380px; line-height: 1.5; }",
+    ".vk-empty-actions { margin-top: 6px; }",
+    ".vk-cron-detail { display: flex; flex-direction: column; gap: 14px; }",
+    ".vk-cron-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }",
+    ".vk-cron-detail-titles { display: flex; flex-direction: column; gap: 3px; min-width: 0; }",
+    ".vk-cron-detail-name { font-size: 16px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-detail-sched { font-size: 11.5px; color: var(--muted, #686e87); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }",
+    ".vk-cron-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }",
+    ".vk-detail-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }",
+    ".vk-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; border: 1px solid var(--surface-border, #34384e); color: var(--muted, #686e87); background: rgba(255, 255, 255, 0.03); }",
+    ".vk-badge.is-on { color: #b9e7c4; border-color: #2e5a3a; background: #132219; }",
+    ".vk-badge.is-off { color: var(--muted, #686e87); border-color: var(--surface-border, #34384e); }",
+    ".vk-badge.is-err { color: #f0b4b4; border-color: #5a2f36; background: #2a171a; }",
+    ".vk-badge.is-warn { color: #f3d299; border-color: #5e4a24; background: #282012; }",
+    ".vk-section { border: 1px solid var(--border-side, #242636); background: rgba(18, 20, 30, 0.65); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }",
+    ".vk-section-title { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; color: var(--muted, #686e87); }",
+    ".vk-section-note { font-size: 12px; color: var(--muted, #686e87); }",
+    ".vk-meta-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.04); font-size: 12px; }",
+    ".vk-meta-row:last-child { border-bottom: none; }",
+    ".vk-meta-key { color: var(--muted, #686e87); flex: 0 0 auto; }",
+    ".vk-meta-val { color: var(--text-primary, #a1a8cb); text-align: right; word-break: break-word; }",
+    ".vk-cron-history { display: flex; flex-direction: column; gap: 8px; }",
+    ".vk-cron-run { display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-side, #242636); background: rgba(14, 16, 24, 0.65); }",
+    ".vk-cron-run-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }",
+    ".vk-cron-run-time { font-size: 11px; color: var(--muted, #686e87); }",
+    ".vk-cron-run-text { font-size: 12px; color: var(--text-row, #858ba9); white-space: pre-wrap; word-break: break-word; }",
+    ".vk-cron-form { display: flex; flex-direction: column; gap: 12px; max-width: 640px; }",
+    ".vk-cron-form-head { display: flex; flex-direction: column; gap: 4px; }",
+    ".vk-cron-form-title { font-size: 15px; font-weight: 600; color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-form-desc { font-size: 12px; color: var(--muted, #686e87); line-height: 1.45; }",
+    ".vk-cron-form-note { font-size: 11.5px; color: var(--accent, #7aa2f7); background: rgba(122, 162, 247, 0.08); border: 1px solid rgba(122, 162, 247, 0.25); border-radius: 8px; padding: 7px 10px; }",
+    ".vk-cron-field { display: flex; flex-direction: column; gap: 5px; }",
+    ".vk-cron-field-label { font-size: 11px; font-weight: 500; color: var(--text-primary, #a1a8cb); }",
+    ".vk-cron-input { width: 100%; border: 1px solid var(--surface-border, #34384e); background: #10121b; color: var(--text-primary, #a1a8cb); border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 12px; outline: none; }",
+    ".vk-cron-input:focus { border-color: var(--accent, #7aa2f7); }",
+    ".vk-cron-textarea { min-height: 150px; resize: vertical; line-height: 1.5; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }",
+    ".vk-cron-field-hint { font-size: 11px; color: var(--muted, #686e87); }",
+    ".vk-cron-form-error { font-size: 12px; color: #f0b4b4; background: #2a171a; border: 1px solid #5a2f36; border-radius: 8px; padding: 8px 10px; }",
+    ".vk-cron-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 4px; }",
+    ".vk-iconbtn { width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--surface-border, #34384e); background: #171926; color: var(--text-row, #858ba9); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }",
+    ".vk-iconbtn:hover { color: var(--text-primary, #a1a8cb); border-color: var(--accent, #7aa2f7); }",
+    "@media (max-width: 780px) { .vk-cron-cols { grid-template-columns: 1fr; } .vk-cron-side { border-right: none; border-bottom: 1px solid var(--border-side, #242636); max-height: 240px; } }"
+  ].join("\n");
+
+  function ensureStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = CSS;
+    document.head.appendChild(style);
+  }
+
   const BLUEPRINTS = [
     {
       key: "morning-brief",
@@ -624,7 +717,8 @@
   }
 
   function build(vk) {
-    const root = K.makeNode("div", "view-body vk-page");
+    ensureStyle();
+    const root = K.makeNode("div", "view-body vk-page vk-cron-root");
     if (S.loading && !S.data) {
       root.appendChild(K.loadingState("Loading scheduled jobs…"));
       return root;
@@ -653,6 +747,7 @@
     const cols = K.makeNode("div", "vk-cron-cols");
     const side = K.makeNode("div", "vk-cron-side");
 
+    const sideTop = K.makeNode("div", "vk-cron-side-top");
     const searchWrap = K.makeNode("div", "vk-cron-search");
     searchWrap.appendChild(K.icon("search", 14));
     const searchInput = document.createElement("input");
@@ -667,7 +762,16 @@
       paintSide();
     });
     searchWrap.appendChild(searchInput);
-    side.appendChild(searchWrap);
+    sideTop.appendChild(searchWrap);
+
+    const addBtn = K.makeNode("button", "vk-cron-add");
+    addBtn.type = "button";
+    addBtn.title = "New cron";
+    addBtn.setAttribute("aria-label", "New cron");
+    addBtn.appendChild(K.icon("plus", 14));
+    addBtn.addEventListener("click", function () { openCreate(vk, null); });
+    sideTop.appendChild(addBtn);
+    side.appendChild(sideTop);
 
     const joblist = K.makeNode("div", "vk-cron-joblist");
     side.appendChild(joblist);
@@ -676,7 +780,8 @@
     side.appendChild(bpHead);
     const bpList = K.makeNode("div", "vk-cron-bplist");
     BLUEPRINTS.forEach(function (bp) {
-      const btn = K.makeNode("button", "vk-cron-bp");
+      const isSelectedBp = S.mode === "create" && S.blueprintKey === bp.key;
+      const btn = K.makeNode("button", "vk-cron-bp" + (isSelectedBp ? " is-active" : ""));
       btn.type = "button";
       btn.title = bp.description;
       const ic = K.icon("sparkles", 13);

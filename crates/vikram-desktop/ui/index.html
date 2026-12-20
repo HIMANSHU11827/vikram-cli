@@ -85,7 +85,7 @@
             <div class="section-head section-sessions">
               <span class="section-lead" data-icon="dot-grid" data-icon-size="8"></span>
               <span class="section-title">SESSIONS</span>
-              <span class="section-tail" data-icon="filter-lines" data-icon-size="12"></span>
+              <button type="button" class="section-tail section-filter-btn" id="btn-session-filter" data-icon="filter-lines" data-icon-size="12" title="Filter sessions" aria-label="Filter sessions"></button>
             </div>
             <div class="session-group" id="session-list"></div>
 
@@ -111,11 +111,11 @@
             <button type="button" class="foot-home" id="foot-home" title="Home" aria-label="Home">
               <img class="foot-home-robot" src="assets/figma-agent-robot.svg" alt="" draggable="false" />
             </button>
-            <button type="button" class="foot-profile" id="foot-profile" title="Profile" aria-label="Profile"><span id="profile-initial">P</span></button>
+            <button type="button" class="foot-profile" id="foot-profile" title="Profiles / Bots" aria-label="Profiles / Bots"><span id="profile-initial">P</span></button>
             <span class="foot-spacer"></span>
             <button type="button" class="foot-btn foot-dim" id="foot-new" data-icon="plus" data-icon-size="14" title="New session" aria-label="New session"></button>
             <button type="button" class="foot-btn foot-dim" id="foot-import" data-icon="cloud-download-badge" data-icon-size="12" title="Import session" aria-label="Import session"></button>
-            <button type="button" class="foot-btn" id="foot-more" data-icon="ellipsis" data-icon-size="11" title="More" aria-label="More"></button>
+            <button type="button" class="foot-btn" id="foot-more" data-icon="ellipsis" data-icon-size="11" title="All pages &amp; actions" aria-label="All pages and actions"></button>
             <button type="button" class="foot-btn" id="foot-plug" data-icon="plug" data-icon-size="13" title="Connections" aria-label="Connections"></button>
           </div>
         </aside>
@@ -150,7 +150,7 @@
 
             <div class="composer" id="composer">
               <button type="button" class="c-plus" id="btn-attach" data-icon="plus" data-icon-size="16" title="Attach" aria-label="Attach"></button>
-              <input id="msg-input" class="c-input" type="text" placeholder="What should we tackle?" autocomplete="off" spellcheck="false" />
+              <textarea id="msg-input" class="c-input" rows="1" placeholder="What should we tackle?" autocomplete="off" spellcheck="false"></textarea>
               <div class="model-wrap" id="model-wrap">
                 <button type="button" class="composer-select" id="model-btn" aria-haspopup="listbox" aria-expanded="false">
                   <span id="model-label"></span>
@@ -182,8 +182,8 @@
           <div class="rp-body" id="rp-body"></div>
         </aside>
 
-        <button type="button" class="side-rail" id="side-rail" title="Scheduled jobs" aria-label="Scheduled jobs">
-          <span class="side-rail-label">SCHEDULED JOBS</span>
+        <button type="button" class="side-rail" id="side-rail" title="Toggle workspace panel" aria-label="Toggle workspace panel">
+          <span class="side-rail-label">WORKSPACE</span>
           <span class="side-rail-chev" data-icon="chevron-left" data-icon-size="10"></span>
         </button>
       </div>
