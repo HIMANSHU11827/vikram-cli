@@ -53,10 +53,11 @@ use std::path::Path;
 
 pub use bubble::{
     BubbleActionRects, BubbleSize, BubbleState, TailSide, bubble_action_rects, bubble_size,
-    content_width_cells, fit_text, render_bubble, render_bubble_at_width, render_bubble_fitted,
-    text_columns,
+    content_width_cells, fit_text, render_bubble, render_bubble_at_width,
+    render_bubble_at_width_with, render_bubble_fitted, render_bubble_fitted_with,
+    render_bubble_with, text_columns,
 };
-pub use card::{CardBody, CardRects, CardState, Rect, card_rects, render_card};
+pub use card::{CardBody, CardRects, CardState, Rect, card_rects, render_card, render_card_with};
 pub use cursor::TIP as CURSOR_TIP;
 pub use look::Look;
 pub use mood::Mood;

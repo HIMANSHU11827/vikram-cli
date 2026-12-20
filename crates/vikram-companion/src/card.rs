@@ -10,7 +10,7 @@
 
 use crate::font::{self, ADVANCE, GLYPH_H};
 use crate::grid::{Grid, bayer_dot};
-use crate::{Frame, PANEL_CELL};
+use crate::{Frame, PALETTE, PANEL_CELL};
 
 /// One cell thick, inset one cell from the frame edge.
 const BORDER: i32 = 1;
@@ -171,6 +171,11 @@ pub fn card_rects(state: &CardState) -> CardRects {
 
 /// Render the card at its requested width.
 pub fn render_card(state: &CardState) -> Frame {
+    render_card_with(state, PALETTE)
+}
+
+/// Like [`render_card`], with an explicit five-level palette.
+pub fn render_card_with(state: &CardState, palette: [[u8; 3]; 5]) -> Frame {
     let layout = CardLayout::new(state);
     let cell = PANEL_CELL as u32;
     let mut grid = Grid::anchored(
@@ -196,7 +201,7 @@ pub fn render_card(state: &CardState) -> Frame {
         let eased = 1.0 - (1.0 - reveal).powi(3);
         grid.shift_y(((1.0 - eased) * SLIDE_CELLS as f32).round() as i32);
     }
-    grid.into_frame()
+    grid.into_frame_with(palette)
 }
 
 /// Everything the marks need, resolved once, so `card_rects` and `render_card` cannot disagree.

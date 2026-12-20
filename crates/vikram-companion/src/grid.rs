@@ -8,7 +8,7 @@
 //! Writes are brightest-wins: two dots that round to the same cell keep the brighter one, which
 //! is what lets 520 overlapping spiral points read as a globe.
 
-use crate::{Frame, PALETTE};
+use crate::Frame;
 
 /// A pixel no dot has touched. Kept out of the 0..=4 level range on purpose, so "darkest
 /// palette entry" and "nothing drawn here" stay different answers.
@@ -212,10 +212,6 @@ impl Grid {
                 }
             }
         }
-    }
-
-    pub(crate) fn into_frame(self) -> Frame {
-        self.into_frame_with(PALETTE)
     }
 
     pub(crate) fn into_frame_with(self, palette: [[u8; 3]; 5]) -> Frame {

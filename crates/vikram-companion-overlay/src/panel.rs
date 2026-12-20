@@ -32,10 +32,10 @@
 
 use vikram_companion::bubble::{
     BubbleSize, BubbleState, TailSide, bubble_action_rects, content_width_cells,
-    render_bubble_at_width, text_columns,
+    render_bubble_at_width_with, text_columns,
 };
-use vikram_companion::card::{CardBody, CardState, bullet_rects, card_rects, render_card};
-use vikram_companion::{Frame, PALETTE};
+use vikram_companion::card::{CardBody, CardState, bullet_rects, card_rects, render_card_with};
+use vikram_companion::{Frame, Look, PALETTE};
 
 use crate::layout::Rect;
 
@@ -419,6 +419,18 @@ pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
 /// Compose one panel: card, then bubble, then the sphere, then any draw-to-talk ink last so
 /// the freehand marks sit on top of everything.
 pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) -> Composed {
+    compose_with_look(panel, content, extra, Look::Vikram)
+}
+
+/// Compose one panel under an explicit look, recolouring the bubble, card and ink to match
+/// the sphere without moving any geometry.
+pub fn compose_with_look(
+    panel: (u32, u32),
+    content: &Content<'_>,
+    extra: Extra<'_>,
+    look: Look,
+) -> Composed {
+    let palette = look.palette();
     let (width, height) = panel;
     // A `--size` of 4096 is 64 MiB of pixels; the arithmetic is done in `usize` so the multiply
     // cannot wrap before the allocation sees it.
@@ -512,7 +524,8 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     pop_t: 1.0,
                     actions: extra.approval_buttons.then_some(("Yes", "No")),
                 };
-                let drawn = render_bubble_at_width(&state, bubble_width_cells, fitted.rows);
+                let drawn =
+                    render_bubble_at_width_with(&state, bubble_width_cells, fitted.rows, palette);
                 // The fitted render keeps the newest rows, so this is a backstop: a row's
                 // worth of characters comes off until the frame is inside the room, and a
                 // bubble that still does not fit is omitted rather than drawn clipped at
@@ -562,7 +575,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     done_mask: &[],
                     active_index: None,
                 };
-                let drawn = render_card(&state);
+                let drawn = render_card_with(&state, palette);
                 card = Some((drawn, top - tall - GAP, card_rects(&state)));
             }
         }
@@ -591,7 +604,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                 done_mask: done_slice,
                 active_index: plan.active_index.filter(|&idx| idx < shown_steps),
             };
-            let drawn = render_card(&state);
+            let drawn = render_card_with(&state, palette);
             card = Some((drawn, top - tall - GAP, card_rects(&state)));
             break;
         }
@@ -680,7 +693,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
     }
 
     blit(&mut frame, content.sphere, lifted_at.0, lifted_at.1);
-    draw_ink(&mut frame, content.ink);
+    draw_ink_with(&mut frame, content.ink, palette);
     Composed {
         frame,
         placement,
@@ -723,10 +736,15 @@ fn blit(frame: &mut Frame, source: &Frame, x: u32, y: u32) {
 /// stroke that leaves the panel paints only its on-frame part; a lone point paints its dot, and
 /// an empty stroke paints nothing.
 pub fn draw_ink(frame: &mut Frame, points: &[(f64, f64)]) {
+    draw_ink_with(frame, points, PALETTE);
+}
+
+/// Like [`draw_ink`], painting the stroke in the brightest level of `palette`.
+pub fn draw_ink_with(frame: &mut Frame, points: &[(f64, f64)], palette: [[u8; 3]; 5]) {
     if points.is_empty() || frame.width == 0 || frame.height == 0 {
         return;
     }
-    fn paint(frame: &mut Frame, x: f64, y: f64) {
+    fn paint(frame: &mut Frame, x: f64, y: f64, colour: [u8; 3]) {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
@@ -740,16 +758,17 @@ pub fn draw_ink(frame: &mut Frame, points: &[(f64, f64)]) {
                 }
                 let at = (y as usize * frame.width as usize + x as usize) * 4;
                 if let Some(pixel) = frame.pixels.get_mut(at..at + 4) {
-                    pixel[0] = PALETTE[4][0];
-                    pixel[1] = PALETTE[4][1];
-                    pixel[2] = PALETTE[4][2];
+                    pixel[0] = colour[0];
+                    pixel[1] = colour[1];
+                    pixel[2] = colour[2];
                     pixel[3] = 255;
                 }
             }
         }
     }
+    let colour = palette[4];
     if points.len() == 1 {
-        paint(frame, points[0].0, points[0].1);
+        paint(frame, points[0].0, points[0].1, colour);
         return;
     }
     for segment in points.windows(2) {
@@ -764,7 +783,7 @@ pub fn draw_ink(frame: &mut Frame, points: &[(f64, f64)]) {
         let steps = ((bx - ax).abs().max((by - ay).abs()).ceil() as u32).max(1);
         for step in 0..=steps {
             let t = f64::from(step) / f64::from(steps);
-            paint(frame, ax + (bx - ax) * t, ay + (by - ay) * t);
+            paint(frame, ax + (bx - ax) * t, ay + (by - ay) * t, colour);
         }
     }
 }
@@ -812,11 +831,16 @@ fn clip_segment(
 
 /// Whether every lit pixel of `frame` is one of the five palette colours.
 pub fn palette_only(frame: &Frame) -> bool {
+    palette_only_with(frame, PALETTE)
+}
+
+/// Like [`palette_only`], checking against an explicit five-level palette.
+pub fn palette_only_with(frame: &Frame, palette: [[u8; 3]; 5]) -> bool {
     frame.pixels.chunks(4).all(|pixel| {
         if pixel[3] == 0 {
             return true;
         }
-        PALETTE.iter().any(|entry| entry == &pixel[..3])
+        palette.iter().any(|entry| entry == &pixel[..3])
     })
 }
 
@@ -836,6 +860,19 @@ mod tests {
     fn sphere(unit: f32) -> Frame {
         let side = crate::window_side(unit, None);
         vikram_companion::render(&CompanionState::default(), side, side, unit)
+    }
+
+    fn sphere_with_look(look: Look, unit: f32) -> Frame {
+        let side = crate::window_side(unit, None);
+        vikram_companion::render(
+            &CompanionState {
+                look,
+                ..CompanionState::default()
+            },
+            side,
+            side,
+            unit,
+        )
     }
 
     fn plan(steps: &[&str]) -> Vec<String> {
@@ -1548,5 +1585,163 @@ mod tests {
         );
         assert_ne!(without_strike.frame.pixels, with_strike.frame.pixels);
         assert!(palette_only(&with_strike.frame));
+    }
+
+    #[test]
+    fn draw_ink_with_and_palette_only_with_use_the_given_palette() {
+        let palette = Look::Orchid.palette();
+        let mut frame = blank_frame(32);
+        draw_ink_with(&mut frame, &[(4.0, 4.0), (20.0, 4.0)], palette);
+        assert_eq!(
+            ink_pixel(&frame, 10, 4),
+            vec![palette[4][0], palette[4][1], palette[4][2], 255],
+            "ink takes the brightest level of the given palette"
+        );
+        assert!(palette_only_with(&frame, palette));
+        assert!(
+            !palette_only(&frame),
+            "another look's ink must not pass the default palette check"
+        );
+
+        let blank = blank_frame(8);
+        assert!(palette_only(&blank));
+        assert!(palette_only_with(&blank, Look::Cobalt.palette()));
+    }
+
+    #[test]
+    fn compose_with_look_matches_compose_for_the_default_look() {
+        let s = sphere(340.0);
+        let steps = plan(&["read wire", "write code"]);
+        let content = Content {
+            sphere: &s,
+            sphere_lift: 0,
+            text: "working on it",
+            visible_chars: 13,
+            level: 0.3,
+            plan: Some(Plan {
+                title: "PLAN 1/2",
+                steps: &steps,
+                done: &[true, false],
+                active_index: Some(1),
+            }),
+            ink: &[(4.0, 4.0), (40.0, 10.0)],
+        };
+        let extra = Extra {
+            approval_buttons: true,
+            ..Extra::default()
+        };
+        let base = compose_with(panel_size(s.width), &content, extra);
+        let same = compose_with_look(panel_size(s.width), &content, extra, Look::Vikram);
+        assert_eq!(same.frame.pixels, base.frame.pixels);
+        assert_eq!(same.placement, base.placement);
+        assert_eq!(same.hits, base.hits);
+    }
+
+    #[test]
+    fn every_look_recolours_a_composed_panel_without_moving_geometry() {
+        let unit = 340.0;
+        let steps = plan(&["read wire", "write code"]);
+        let done = [true, false];
+        let ink = [(4.0, 4.0), (40.0, 10.0)];
+        let panel = (PANEL_WIDTH, PANEL_HEIGHT * 2);
+        let extra = Extra {
+            approval_buttons: true,
+            ..Extra::default()
+        };
+        let base_sphere = sphere(unit);
+        let base = compose_with(
+            panel,
+            &Content {
+                sphere: &base_sphere,
+                sphere_lift: 0,
+                text: "working on it",
+                visible_chars: 13,
+                level: 0.3,
+                plan: Some(Plan {
+                    title: "PLAN 1/2",
+                    steps: &steps,
+                    done: &done,
+                    active_index: Some(1),
+                }),
+                ink: &ink,
+            },
+            extra,
+        );
+
+        let mut frames = Vec::new();
+        for look in Look::ALL {
+            let palette = look.palette();
+            let name = look.as_str();
+            let s = sphere_with_look(look, unit);
+            let drawn = compose_with_look(
+                panel,
+                &Content {
+                    sphere: &s,
+                    sphere_lift: 0,
+                    text: "working on it",
+                    visible_chars: 13,
+                    level: 0.3,
+                    plan: Some(Plan {
+                        title: "PLAN 1/2",
+                        steps: &steps,
+                        done: &done,
+                        active_index: Some(1),
+                    }),
+                    ink: &ink,
+                },
+                extra,
+                look,
+            );
+            assert_eq!(
+                drawn.placement, base.placement,
+                "{name}: layout must not move"
+            );
+            assert_eq!(drawn.hits, base.hits, "{name}: hit rects must not move");
+            assert_eq!(drawn.frame.width, base.frame.width, "{name}: width");
+            assert_eq!(drawn.frame.height, base.frame.height, "{name}: height");
+            for (base_pixel, pixel) in base
+                .frame
+                .pixels
+                .chunks(4)
+                .zip(drawn.frame.pixels.chunks(4))
+            {
+                assert_eq!(pixel[3], base_pixel[3], "{name}: alpha must not move");
+                if base_pixel[3] == 0 {
+                    assert_eq!(pixel, [0, 0, 0, 0], "{name}: unlit stays transparent");
+                    continue;
+                }
+                let level = PALETTE
+                    .iter()
+                    .position(|entry| entry[..] == base_pixel[..3])
+                    .expect("baseline composed pixels stay in the default palette");
+                assert_eq!(
+                    pixel,
+                    [palette[level][0], palette[level][1], palette[level][2], 255],
+                    "{name}: bubble, card, ink and sphere must all map level {level} to the look"
+                );
+            }
+            frames.push(drawn.frame.pixels);
+        }
+
+        for (index, left) in frames.iter().enumerate() {
+            for right in frames.iter().skip(index + 1) {
+                assert_ne!(
+                    left, right,
+                    "every look must draw a distinct composed panel"
+                );
+            }
+        }
+        for (look, frame) in Look::ALL.into_iter().zip(&frames) {
+            if look == Look::Vikram {
+                assert_eq!(frame, &base.frame.pixels, "vikram keeps the default frame");
+            } else {
+                assert_ne!(
+                    frame,
+                    &base.frame.pixels,
+                    "{} must visibly recolour the composed panel",
+                    look.as_str()
+                );
+            }
+        }
     }
 }

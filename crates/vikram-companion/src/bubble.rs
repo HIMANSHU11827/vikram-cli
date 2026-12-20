@@ -16,7 +16,7 @@
 
 use crate::font::{self, ADVANCE, GLYPH_H};
 use crate::grid::Grid;
-use crate::{Frame, PANEL_CELL, clamp01};
+use crate::{Frame, PALETTE, PANEL_CELL, clamp01};
 
 /// Device pixels per cell, the pitch the panel's LED marks use.
 const CELL: i32 = PANEL_CELL as i32;
@@ -215,17 +215,37 @@ pub fn fit_text(
 /// Render the bubble, capped at `max_width_cells`. A cap narrower than the size wraps the text
 /// into more rows, so the frame stays as wide as the caller allows and no wider.
 pub fn render_bubble(state: &BubbleState, max_width_cells: u16) -> Frame {
-    render_bubble_fitted(state, max_width_cells, usize::MAX)
+    render_bubble_with(state, max_width_cells, PALETTE)
+}
+
+/// Like [`render_bubble`], with an explicit five-level palette.
+pub fn render_bubble_with(
+    state: &BubbleState,
+    max_width_cells: u16,
+    palette: [[u8; 3]; 5],
+) -> Frame {
+    render_bubble_fitted_with(state, max_width_cells, usize::MAX, palette)
 }
 
 /// Render the bubble capped at `max_width_cells` wide and `max_rows` text rows. Rows past
 /// the cap are dropped from the top (the newest words stay), so the frame is never taller
 /// than the rows the caller budgeted for — the guarantee [`fit_text`] measures.
 pub fn render_bubble_fitted(state: &BubbleState, max_width_cells: u16, max_rows: usize) -> Frame {
+    render_bubble_fitted_with(state, max_width_cells, max_rows, PALETTE)
+}
+
+/// Like [`render_bubble_fitted`], with an explicit five-level palette.
+pub fn render_bubble_fitted_with(
+    state: &BubbleState,
+    max_width_cells: u16,
+    max_rows: usize,
+    palette: [[u8; 3]; 5],
+) -> Frame {
     render_bubble_with_width(
         state,
         state.size.cells().min(max_width_cells as i32),
         max_rows,
+        palette,
     )
 }
 
@@ -233,10 +253,25 @@ pub fn render_bubble_fitted(state: &BubbleState, max_width_cells: u16, max_rows:
 /// width first (a short line stays narrow; a long answer may use nearly the whole panel), then
 /// draws at exactly that width instead of letting [`BubbleSize`] cap it again.
 pub fn render_bubble_at_width(state: &BubbleState, width_cells: u16, max_rows: usize) -> Frame {
-    render_bubble_with_width(state, width_cells as i32, max_rows)
+    render_bubble_at_width_with(state, width_cells, max_rows, PALETTE)
 }
 
-fn render_bubble_with_width(state: &BubbleState, width_cells: i32, max_rows: usize) -> Frame {
+/// Like [`render_bubble_at_width`], with an explicit five-level palette.
+pub fn render_bubble_at_width_with(
+    state: &BubbleState,
+    width_cells: u16,
+    max_rows: usize,
+    palette: [[u8; 3]; 5],
+) -> Frame {
+    render_bubble_with_width(state, width_cells as i32, max_rows, palette)
+}
+
+fn render_bubble_with_width(
+    state: &BubbleState,
+    width_cells: i32,
+    max_rows: usize,
+    palette: [[u8; 3]; 5],
+) -> Frame {
     let layout = BubbleLayout::new(state, width_cells, max_rows);
     // The tail steps in whole cells, so it is laid out in cells and drawn as cell-sized pixels.
     let dots = wiggle(
@@ -277,7 +312,7 @@ fn render_bubble_with_width(state: &BubbleState, width_cells: i32, max_rows: usi
             scale,
         );
     }
-    grid.into_frame()
+    grid.into_frame_with(palette)
 }
 
 fn draw_actions(grid: &mut Grid, layout: &BubbleLayout, actions: &ActionLayout) {

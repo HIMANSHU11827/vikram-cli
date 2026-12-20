@@ -16,8 +16,10 @@ bloom are independent of the look; only the RGB values of the five levels change
 - Names parse case-insensitively with surrounding whitespace ignored.
 - Every frame produced under a look contains only that look's five opaque colours plus fully
   transparent pixels. A look never changes alpha, geometry or timing.
-- The renderer entry point reads the look from `CompanionState::look`. Panel renderers keep their
-  existing default-palette entry points and may accept a look where their callers provide one.
+- The renderer entry point reads the look from `CompanionState::look`. Bubble and card renderers
+  expose palette-aware `_with` entry points; the original entry points delegate with
+  `Look::Vikram`'s palette. Overlay panel composition takes the look explicitly, so bubble,
+  card, ink and sphere are recoloured together without moving layout or hit rects.
 
 Acceptance: default sphere and blob frames keep their recorded baseline digests; every look round
 trips through its name; every look produces a visually distinct frame against the default and

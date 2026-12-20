@@ -1648,11 +1648,12 @@ mod companion_panels {
     use crate::bubble::{
         BORDER, BubbleSize, BubbleState, EQ_BARS, EQ_MAX, LINE, PAD_X, PAD_Y, TailSide,
         bubble_action_rects, bubble_size, equalizer_column, equalizer_heights, render_bubble,
-        tail_dots,
+        render_bubble_at_width, render_bubble_at_width_with, render_bubble_fitted,
+        render_bubble_fitted_with, render_bubble_with, tail_dots,
     };
     use crate::card::{
         BODY_TOP, BULLET_TEXT_X, CardBody, CardState, ROW, TITLE_TEXT_X, TITLE_TOP, card_rects,
-        render_card, timeline_columns,
+        render_card, render_card_with, timeline_columns,
     };
     use crate::font::GLYPH_H;
 
@@ -2393,6 +2394,121 @@ mod companion_panels {
             Some(4),
             "active step has bright level-4 dot"
         );
+    }
+
+    /// Assert `frame` is `base` with every lit pixel's default palette level mapped through
+    /// `palette`, and that transparency, dimensions and alpha never move.
+    fn assert_recoloured(base: &Frame, frame: &Frame, palette: [[u8; 3]; 5], what: &str) {
+        assert_eq!(frame.width, base.width, "{what}: width must not move");
+        assert_eq!(frame.height, base.height, "{what}: height must not move");
+        assert_eq!(frame.pixels.len(), base.pixels.len(), "{what}: byte length");
+        for (base_pixel, pixel) in base.pixels.chunks(4).zip(frame.pixels.chunks(4)) {
+            assert_eq!(
+                pixel[3], base_pixel[3],
+                "{what}: alpha must not depend on the look"
+            );
+            if base_pixel[3] == 0 {
+                assert_eq!(pixel, [0, 0, 0, 0], "{what}: unlit pixels stay transparent");
+                continue;
+            }
+            let level = PALETTE
+                .iter()
+                .position(|entry| entry[..] == base_pixel[..3])
+                .expect("baseline panel pixels stay in the default palette");
+            assert_eq!(
+                pixel,
+                [palette[level][0], palette[level][1], palette[level][2], 255],
+                "{what}: level {level} must map to the look's own palette"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_renderers_match_their_palette_aware_forms_for_the_default_look() {
+        let b = bubble("hello **world**", 13, 0.5);
+        assert_eq!(
+            render_bubble(&b, 200).pixels,
+            render_bubble_with(&b, 200, PALETTE).pixels
+        );
+        assert_eq!(
+            render_bubble_fitted(&b, 60, 3).pixels,
+            render_bubble_fitted_with(&b, 60, 3, PALETTE).pixels
+        );
+        assert_eq!(
+            render_bubble_at_width(&b, 40, 3).pixels,
+            render_bubble_at_width_with(&b, 40, 3, PALETTE).pixels
+        );
+
+        let c = card(
+            "Plan",
+            CardBody::Bullets(&["first", "second"]),
+            Some("footer"),
+        );
+        assert_eq!(render_card(&c).pixels, render_card_with(&c, PALETTE).pixels);
+    }
+
+    #[test]
+    fn every_look_recolours_bubbles_and_cards_without_moving_geometry() {
+        let b = bubble("hello **world**", 13, 0.4);
+        let base_bubble = render_bubble(&b, 200);
+        let base_fitted = render_bubble_fitted(&b, 60, 3);
+        let base_at_width = render_bubble_at_width(&b, 40, 3);
+        let c = card(
+            "Plan",
+            CardBody::Bullets(&["first", "second"]),
+            Some("footer"),
+        );
+        let base_card = render_card(&c);
+
+        let mut bubble_frames = Vec::new();
+        let mut card_frames = Vec::new();
+        for look in Look::ALL {
+            let palette = look.palette();
+            let name = look.as_str();
+
+            let wide = render_bubble_with(&b, 200, palette);
+            assert_recoloured(&base_bubble, &wide, palette, name);
+            let fitted = render_bubble_fitted_with(&b, 60, 3, palette);
+            assert_recoloured(&base_fitted, &fitted, palette, name);
+            let at_width = render_bubble_at_width_with(&b, 40, 3, palette);
+            assert_recoloured(&base_at_width, &at_width, palette, name);
+            bubble_frames.push(wide.pixels);
+
+            let drawn_card = render_card_with(&c, palette);
+            assert_recoloured(&base_card, &drawn_card, palette, name);
+            card_frames.push(drawn_card.pixels);
+        }
+
+        for (index, left) in bubble_frames.iter().enumerate() {
+            for right in bubble_frames.iter().skip(index + 1) {
+                assert_ne!(left, right, "every look must draw a distinct bubble");
+            }
+        }
+        for (index, left) in card_frames.iter().enumerate() {
+            for right in card_frames.iter().skip(index + 1) {
+                assert_ne!(left, right, "every look must draw a distinct card");
+            }
+        }
+        for (look, frame) in Look::ALL.into_iter().zip(&bubble_frames) {
+            if look != Look::Vikram {
+                assert_ne!(
+                    frame,
+                    &base_bubble.pixels,
+                    "{} must visibly change the default bubble",
+                    look.as_str()
+                );
+            }
+        }
+        for (look, frame) in Look::ALL.into_iter().zip(&card_frames) {
+            if look != Look::Vikram {
+                assert_ne!(
+                    frame,
+                    &base_card.pixels,
+                    "{} must visibly change the default card",
+                    look.as_str()
+                );
+            }
+        }
     }
 }
 

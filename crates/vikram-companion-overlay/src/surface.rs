@@ -2472,7 +2472,7 @@ impl Overlay {
             composer: composer_display.as_deref(),
             approval_buttons,
         };
-        let composed = panel::compose_with(self.panel, &content, extra);
+        let composed = panel::compose_with_look(self.panel, &content, extra, self.look);
         self.hits = composed.hits;
         if let Err(error) = self.apply_input_region() {
             eprintln!("vikram-companion-overlay: {error}");
