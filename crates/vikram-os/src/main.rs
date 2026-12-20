@@ -220,6 +220,9 @@ enum Command {
         open: bool,
     },
 
+    /// Launch the Vikram Desktop GUI.
+    Desktop,
+
     /// Serve the Agent Client Protocol over stdio (for IDEs).
     Acp,
 
@@ -1265,6 +1268,11 @@ async fn async_main(cli: Cli) {
         Command::Completions { shell } => {
             commands::completions(shell, &mut Cli::command());
         }
+        Command::Desktop => {
+            if let Err(err) = commands::desktop(&cli.workspace) {
+                exit_with(err);
+            }
+        }
         Command::Memory { cmd } => {
             let res = match cmd {
                 MemoryCommand::List { json } => commands::memory_list(&data_dir, json).await,
@@ -1621,6 +1629,7 @@ async fn async_main(cli: Cli) {
                     | Command::Chat { .. }
                     | Command::Serve { .. }
                     | Command::Web { .. }
+                    | Command::Desktop
                     | Command::Acp => unreachable!(),
                 };
                 app.shutdown().await;
@@ -1992,5 +2001,11 @@ mod tests {
         ])
         .expect("profile after nested subcommand");
         assert_eq!(nested.profile.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn desktop_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "desktop"]).expect("desktop should parse");
+        assert!(matches!(parsed.command, Some(Command::Desktop)));
     }
 }

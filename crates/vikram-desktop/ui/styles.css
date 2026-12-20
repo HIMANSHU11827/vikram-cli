@@ -222,6 +222,20 @@ svg {
   bottom: 0;
   height: 2px;
   background: var(--accent);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.session-tab.is-active::after {
+  opacity: 1;
+}
+
+.session-tab:not(.is-active) {
+  color: var(--muted);
+}
+
+.session-tab:not(.is-active):hover {
+  color: var(--text-primary);
 }
 
 .session-tab-label {
@@ -1006,8 +1020,8 @@ svg {
 }
 
 .composer-shell {
-  flex: 0 0 68.67px;
-  height: 68.67px;
+  flex: 0 0 auto;
+  min-height: 68.67px;
   min-width: 0;
   padding: 0 14px 8.67px;
   display: flex;
@@ -1095,6 +1109,70 @@ svg {
 
 .notice-dim:hover {
   color: #7b8099;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 3px 6px;
+}
+
+.composer-attachments[hidden] {
+  display: none;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  padding: 3px 6px 3px 8px;
+  background: var(--bg-composer);
+  border: 1px solid var(--border-composer);
+  border-radius: 6px;
+  font-family: "Mona Sans", sans-serif;
+  font-size: 11px;
+  color: #b7bedb;
+  line-height: 1.2;
+}
+
+.attachment-chip-icon {
+  display: inline-flex;
+  align-items: center;
+  color: #757b95;
+  flex: 0 0 auto;
+}
+
+.attachment-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip-size {
+  color: #676c83;
+  font-size: 10px;
+  flex: 0 0 auto;
+}
+
+.attachment-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  color: #757b95;
+  font-size: 13px;
+  line-height: 1;
+  flex: 0 0 auto;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.attachment-chip-remove:hover {
+  color: #e4e7f2;
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .composer {
@@ -2698,4 +2776,181 @@ select.input { padding-right: 30px; }
 
 .status-backend-dim .status-lead {
   color: #4a4e63;
+}
+
+/* --- Multi-tab strip --- */
+.tab-strip {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-app-region: no-drag;
+}
+
+.tab-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  border-radius: 3px;
+  color: #686e87;
+  opacity: 0;
+  font-size: 11px;
+  line-height: 1;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.session-tab:hover .tab-close,
+.session-tab.is-active .tab-close {
+  opacity: 0.75;
+}
+
+.tab-close:hover {
+  opacity: 1 !important;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e6f5;
+}
+
+/* --- Status bar cache chip --- */
+.status-cache {
+  color: #f2c230;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+}
+
+.status-cache .status-cache-icon {
+  color: #f2c230;
+}
+
+.status-cache.is-warm,
+.status-cache.is-warm .status-cache-icon {
+  color: #3fd68a;
+}
+
+/* --- V3 Right Sidebar: AGENTS / BOTS / HIVES / DETAILS --- */
+.rp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+
+.rp-section-head {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.rp-entity-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 5px;
+  text-align: left;
+  color: var(--text-primary);
+  transition: background-color 0.12s ease;
+}
+
+.rp-entity-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.rp-entity-row.is-selected {
+  background: rgba(122, 162, 247, 0.12);
+}
+
+.rp-entity-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rp-entity-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.claude-spinner {
+  display: inline-block;
+  width: 10px;
+  text-align: center;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  color: var(--accent);
+  flex: 0 0 10px;
+}
+
+.rp-entity-name {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  color: var(--text-assistant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-entity-activity {
+  padding-left: 16px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- Plasma-style Hive indicator (orange/amber segmented bar on dark charcoal) --- */
+.hive-plasma {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: #14151c;
+  border: 1px solid #2b2620;
+  flex: 0 0 auto;
+}
+
+.hive-plasma-seg {
+  width: 4px;
+  height: 7px;
+  border-radius: 1px;
+  background: #d97706;
+  animation: hivePlasmaPulse 1.1s ease-in-out infinite;
+}
+
+.hive-plasma-seg:nth-child(1) { animation-delay: 0s; background: #b45309; }
+.hive-plasma-seg:nth-child(2) { animation-delay: 0.15s; background: #d97706; }
+.hive-plasma-seg:nth-child(3) { animation-delay: 0.3s; background: #f59e0b; }
+.hive-plasma-seg:nth-child(4) { animation-delay: 0.45s; background: #fbbf24; }
+.hive-plasma-seg:nth-child(5) { animation-delay: 0.6s; background: #f59e0b; }
+
+@keyframes hivePlasmaPulse {
+  0%, 100% { opacity: 0.35; transform: scaleY(0.75); }
+  50% { opacity: 1; transform: scaleY(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hive-plasma-seg {
+    animation: none;
+    opacity: 0.9;
+  }
 }

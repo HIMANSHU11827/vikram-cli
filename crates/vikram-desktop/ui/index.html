@@ -6,7 +6,6 @@
     <meta name="color-scheme" content="dark" />
     <title>Vikram</title>
     <link rel="stylesheet" href="styles.css" />
-    <link rel="stylesheet" href="pages.css" />
   </head>
   <body>
     <div class="app" id="app">
@@ -15,10 +14,12 @@
           <button type="button" class="tb-btn tb-left" id="btn-sidebar" data-icon="panel-left" data-icon-size="13" title="Toggle sidebar" aria-label="Toggle sidebar"></button>
         </div>
         <div class="titlebar-main" data-tauri-drag-region>
-          <button type="button" class="session-tab" id="session-tab" title="New session">
-            <span class="tab-dot" data-icon="circle" data-icon-size="6"></span>
-            <span class="session-tab-label" id="session-tab-label">NEW SESSION</span>
-          </button>
+          <div class="tab-strip" id="tab-strip">
+            <button type="button" class="session-tab is-active" id="session-tab" title="New session">
+              <span class="tab-dot" data-icon="circle" data-icon-size="6"></span>
+              <span class="session-tab-label" id="session-tab-label">NEW SESSION</span>
+            </button>
+          </div>
           <button type="button" class="tb-btn tb-new" id="btn-new-tab" data-icon="plus" data-icon-size="15" title="New session" aria-label="New session"></button>
         </div>
         <div class="titlebar-right">
@@ -144,9 +145,12 @@
               </div>
             </div>
 
+            <div class="composer-attachments" id="composer-attachments" hidden></div>
+            <input type="file" id="attach-input" multiple hidden />
+
             <div class="composer" id="composer">
               <button type="button" class="c-plus" id="btn-attach" data-icon="plus" data-icon-size="16" title="Attach" aria-label="Attach"></button>
-              <input id="msg-input" class="c-input" type="text" placeholder="What are we building?" autocomplete="off" spellcheck="false" />
+              <input id="msg-input" class="c-input" type="text" placeholder="What should we tackle?" autocomplete="off" spellcheck="false" />
               <div class="model-wrap" id="model-wrap">
                 <button type="button" class="composer-select" id="model-btn" aria-haspopup="listbox" aria-expanded="false">
                   <span id="model-label"></span>
@@ -174,7 +178,7 @@
         </main>
 
         <aside class="right-panel" id="right-panel" hidden>
-          <div class="rp-head">DETAILS</div>
+          <div class="rp-head">WORKSPACE</div>
           <div class="rp-body" id="rp-body"></div>
         </aside>
 
@@ -196,6 +200,10 @@
           </span>
         </div>
         <div class="status-right">
+          <span class="status-item status-cache" id="st-cache-item" title="Prompt cache status">
+            <span class="status-lead status-cache-icon" data-icon="sparkles" data-icon-size="12"></span>
+            <span id="st-cache">Cache cold</span>
+          </span>
           <div class="status-item status-smart mode-wrap" id="mode-wrap">
             <button type="button" class="status-mode-btn" id="st-mode-btn" aria-haspopup="listbox" aria-expanded="false" title="Permission mode">
               <span class="status-lead status-shield" data-icon="shield" data-icon-size="16"></span>
@@ -229,6 +237,11 @@
     <script src="view-connections.js"></script>
     <script src="view-webhooks.js"></script>
     <script src="view-command-center.js"></script>
+    <script src="view-learning.js"></script>
+    <script src="view-library.js"></script>
+    <script src="view-routines.js"></script>
+    <script src="view-discovery.js"></script>
+    <script src="view-gateway.js"></script>
     <script src="view-design-system.js"></script>
     <script src="settings.js"></script>
     <script src="palette.js"></script>

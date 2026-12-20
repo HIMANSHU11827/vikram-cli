@@ -5,6 +5,7 @@ mod gateway_config;
 mod import_sessions;
 mod inbox;
 mod usage_api;
+mod v3_gateway;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -2155,6 +2156,7 @@ fn main() {
                 backend,
                 _hold: Mutex::new(hold),
             });
+            v3_gateway::spawn_v3_sse_bridge(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2274,7 +2276,10 @@ fn main() {
             usage_overview,
             usage_session,
             triggers_list,
-            trigger_fire
+            trigger_fire,
+            v3_gateway::v3_snapshot,
+            v3_gateway::v3_submit_message,
+            v3_gateway::v3_resolve_approval
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Vikram desktop");

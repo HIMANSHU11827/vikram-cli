@@ -3623,6 +3623,49 @@ pub async fn web(
     Ok(())
 }
 
+fn find_desktop_binary() -> Option<PathBuf> {
+    let bin_name = format!("vikram-desktop{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(&bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    which(&bin_name)
+}
+
+/// Locates `vikram-desktop` next to the current executable or on `PATH` and spawns it detached.
+pub fn desktop(workspace_root: &Path) -> Result<()> {
+    let bin = find_desktop_binary().ok_or_else(|| {
+        OsError::Config(
+            "vikram-desktop binary not found next to `vikram` or on PATH; build it first with `cargo build -p vikram-desktop`"
+                .to_owned(),
+        )
+    })?;
+
+    let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
+    let mut cmd = std::process::Command::new(&bin);
+    sandbox
+        .wrap_command_enforced(&mut cmd, workspace_root)
+        .map_err(|err| {
+            OsError::Config(format!("failed to prepare vikram-desktop launch: {err}"))
+        })?;
+    // Configure stdio after wrap_command_enforced so wrapping does not drop detached handles.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let child = cmd.spawn()?;
+    println!(
+        "vikram-desktop launched (pid {}) from {}",
+        child.id(),
+        bin.display()
+    );
+    Ok(())
+}
+
 /// Serves the Agent Client Protocol over stdio with live EventBus streaming.
 pub async fn acp(app: &VikramOsApp) -> Result<()> {
     let handler = AcpHandler::new(app.sender()).with_goal_store(app.store.clone());

@@ -636,10 +636,29 @@ fn read_line(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
 ///
 /// Returns `Ok(None)` on end of input, so a pipe that closes early falls back to the
 /// default instead of hanging or looping forever.
+fn prompt_permissions_interactive_tui() -> std::io::Result<Option<PermissionPosture>> {
+    let Some(choice) = vikram_tui_v2::run_permissions_onboarding_tui()? else {
+        return Ok(None);
+    };
+    let posture = match choice {
+        vikram_tui_v2::PermissionOption::Ask => PermissionPosture::Ask,
+        vikram_tui_v2::PermissionOption::AcceptEdits => PermissionPosture::AcceptEdits,
+        vikram_tui_v2::PermissionOption::Plan => PermissionPosture::Plan,
+        vikram_tui_v2::PermissionOption::Auto => PermissionPosture::Auto,
+        vikram_tui_v2::PermissionOption::Unattended => PermissionPosture::Unattended,
+        vikram_tui_v2::PermissionOption::Bypass => PermissionPosture::Bypass,
+        vikram_tui_v2::PermissionOption::AllowList => PermissionPosture::AllowList,
+    };
+    Ok(Some(posture))
+}
+
 pub fn prompt_permissions(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> std::io::Result<Option<PermissionPosture>> {
+    if interactive() {
+        return prompt_permissions_interactive_tui();
+    }
     writeln!(
         out,
         "Vikram also asks before acting. Choose its permission posture — how often it must\n\

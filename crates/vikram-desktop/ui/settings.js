@@ -2,7 +2,7 @@
   "use strict";
   window.VK_MODULES = window.VK_MODULES || {};
   const K = window.VKKit;
-  const S = { tab: "about", loading: false, config: null, effective: null, env: [], error: "" };
+  const S = { tab: "about", tabFilter: "", loading: false, config: null, effective: null, env: [], error: "" };
 
   const TABS = [
     { id: "about", label: "About" },
@@ -75,7 +75,16 @@
     const root = K.makeNode("div", "view-body settings-view");
     S.tab = normalizeTab(S.tab || vk.state.settingsTab);
     vk.state.settingsTab = S.tab;
-    root.appendChild(K.tabs(TABS, S.tab, function (id) { S.tab = id; vk.state.settingsTab = id; vk.refreshView(); }));
+    const search = K.field({ label: "Filter settings", value: S.tabFilter, placeholder: "Search settings tabs (model, keys, voice, backup...)" });
+    search.input.addEventListener("input", function (e) { S.tabFilter = e.target.value || ""; vk.refreshView(); });
+    root.appendChild(search.wrap);
+    const q = S.tabFilter.trim().toLowerCase();
+    const visibleTabs = q ? TABS.filter(function (t) { return (t.label + " " + t.id).toLowerCase().indexOf(q) !== -1; }) : TABS;
+    if (visibleTabs.length && !visibleTabs.some(function (t) { return t.id === S.tab; })) {
+      S.tab = visibleTabs[0].id;
+      vk.state.settingsTab = S.tab;
+    }
+    root.appendChild(K.tabs(visibleTabs.length ? visibleTabs : TABS, S.tab, function (id) { S.tab = id; vk.state.settingsTab = id; vk.refreshView(); }));
     if (S.loading && !S.config && !S.effective) { root.appendChild(K.loadingState("Loading settings…")); return root; }
     if (S.error) root.appendChild(K.banner("warn", "Some settings data could not be loaded", S.error));
     const cfg = currentCfg();
@@ -99,11 +108,11 @@
     else if (S.tab === "notifications") root.appendChild(buildNotifications(vk));
     else if (S.tab === "keybinds") root.appendChild(buildKeybinds(vk));
     else if (S.tab === "system") root.appendChild(buildSystem(vk));
-    else if (S.tab === "backup") root.appendChild(buildHonest(vk, "database", "Backup", "Backups are not wired to the desktop backend yet.", "Use your normal Vikram home/config backup workflow for now. This page stays honest instead of pretending a backup was created."));
-    else if (S.tab === "billing") root.appendChild(buildHonest(vk, "credit-card", "Billing", "Billing is not available in local Vikram desktop.", "Vikram local runtime has no billing backend. Provider costs are shown in Usage when reported."));
-    else if (S.tab === "vault") root.appendChild(buildHonest(vk, "shield", "Vault", "No separate vault backend is exposed by the desktop runtime.", "Secrets are managed through environment/config keys and provider settings. This page does not invent a vault."));
+    else if (S.tab === "backup") root.appendChild(buildBackup(vk, cfg));
+    else if (S.tab === "billing") root.appendChild(buildBilling(vk));
+    else if (S.tab === "vault") root.appendChild(buildVault(vk));
     else if (S.tab === "web-access") root.appendChild(buildWebAccess(vk, cfg));
-    else if (S.tab === "voice") root.appendChild(buildHonest(vk, "mic", "Voice", "Voice is not wired to the Tauri desktop yet.", "Model/reasoning and chat work now. Voice capture/playback needs a desktop audio backend."));
+    else if (S.tab === "voice") root.appendChild(buildVoice(vk, cfg));
     else root.appendChild(K.emptyState("settings", "Unknown settings tab", S.tab));
     return root;
   }
@@ -575,10 +584,127 @@
     return box;
   }
 
-  function buildHonest(vk, iconName, title, sub, detail) {
+  function buildBackup(vk, cfg) {
     const box = K.makeNode("div", "settings-pane");
-    box.appendChild(K.emptyState(iconName, title, sub));
-    box.appendChild(K.banner("info", "Why this is unavailable", detail));
+    const sessions = Array.isArray(vk.state.sessions) ? vk.state.sessions : [];
+    box.appendChild(K.sectionBlock("Config & session export", [
+      K.listRow({ icon: "database", label: "Runtime config snapshot", desc: "Copy full runtime config JSON to clipboard", value: Object.keys(cfg || {}).length + " keys", onClick: function () { K.copyText(JSON.stringify(cfg, null, 2)); K.toast("Config copied to clipboard", { kind: "ok" }); } }),
+      K.listRow({ icon: "files", label: "Sessions available", desc: "Click any session below to export its transcript", value: String(sessions.length) })
+    ]));
+    if (sessions.length) {
+      box.appendChild(K.sectionBlock("Export session transcript", sessions.slice(0, 15).map(function (s) {
+        return K.listRow({
+          icon: "download",
+          label: s.title || s.id,
+          desc: s.id,
+          value: "Export",
+          onClick: async function () {
+            try {
+              const out = await vk.invoke("export_session", { sessionId: s.id });
+              K.copyText(typeof out === "string" ? out : JSON.stringify(out, null, 2));
+              K.toast("Session exported to clipboard", { kind: "ok" });
+            } catch (e) { vk.showError("Export failed", e); }
+          }
+        });
+      })));
+    }
+    return box;
+  }
+
+  function buildBilling(vk) {
+    const box = K.makeNode("div", "settings-pane");
+    const list = K.makeNode("div");
+    list.appendChild(K.loadingState("Loading spend overview…"));
+    box.appendChild(list);
+    vk.invoke("usage_overview").then(function (data) {
+      list.textContent = "";
+      const totals = (data && data.totals) || {};
+      const cards = K.makeNode("div", "card-grid");
+      cards.appendChild(K.card("Estimated spend", [
+        K.kvRow("Total requests", K.fmtNumber(totals.requests)),
+        K.kvRow("Total tokens", K.fmtNumber(totals.totalTokens)),
+        K.kvRow("Estimated USD", totals.estimatedCostUsd == null ? "—" : "$" + Number(totals.estimatedCostUsd).toFixed(4))
+      ]));
+      list.appendChild(cards);
+      const rows = (data && Array.isArray(data.sessions)) ? data.sessions : [];
+      list.appendChild(K.sectionBlock("Per-session usage (" + rows.length + ")", rows.length
+        ? rows.slice(0, 20).map(function (r) {
+            return K.listRow({
+              icon: "credit-card",
+              label: r.title || r.sessionId || "session",
+              desc: K.fmtNumber(r.totalTokens) + " tokens",
+              value: r.estimatedCostUsd == null ? "unpriced" : "$" + Number(r.estimatedCostUsd).toFixed(4)
+            });
+          })
+        : [K.emptyState("credit-card", "No usage recorded yet", "Session token and cost usage appears here.")]));
+    }, function (e) { list.textContent = ""; list.appendChild(K.errorState(vk.errorText(e))); });
+    return box;
+  }
+
+  function buildVault(vk) {
+    const box = K.makeNode("div", "settings-pane");
+    const env = Array.isArray(S.env) ? S.env : [];
+    box.appendChild(K.toolbar([
+      K.button("Add / update secret", {
+        primary: true, small: true, icon: "plus",
+        onClick: function () {
+          K.openModal({
+            title: "Set environment secret",
+            sub: "Persisted to Vikram's private .env store.",
+            render: function (body, close) {
+              const name = K.field({ label: "Variable name", placeholder: "OPENAI_API_KEY" });
+              const val = K.field({ label: "Secret value", kind: "password", placeholder: "sk-..." });
+              body.appendChild(name.wrap);
+              body.appendChild(val.wrap);
+              body.appendChild(K.button("Save secret", {
+                primary: true,
+                onClick: async function () {
+                  try {
+                    await vk.invoke("env_set", { key: name.value.trim(), value: val.value });
+                    close();
+                    K.toast("Secret saved", { kind: "ok" });
+                    loadCore(vk, true);
+                  } catch (e) { vk.showError("Save failed", e); }
+                }
+              }));
+            }
+          });
+        }
+      })
+    ]));
+    box.appendChild(K.sectionBlock("Stored keys & environment secrets (" + env.length + ")", env.length
+      ? env.map(function (item) {
+          const k = item.key || item.name || String(item);
+          const present = item.present !== false;
+          return K.listRow({
+            icon: "key",
+            label: k,
+            desc: item.source || "env",
+            pill: present ? "Set" : "Missing",
+            pillOn: present
+          });
+        })
+      : [K.emptyState("key", "No secrets configured", "Add API keys here or in Keys / Env.")]));
+    return box;
+  }
+
+  function buildVoice(vk, cfg) {
+    const box = K.makeNode("div", "settings-pane");
+    const voice = cfg.voice || {};
+    const mode = K.field({ label: "Dictation mode", value: voice.mode || "offline", placeholder: "offline | cloud | disabled" });
+    const lang = K.field({ label: "Language", value: voice.language || "en", placeholder: "en" });
+    const autoPaste = K.toggle({ label: "Auto-insert transcription into composer", checked: voice.auto_paste !== false });
+    box.appendChild(mode.wrap);
+    box.appendChild(lang.wrap);
+    box.appendChild(autoPaste.wrap);
+    box.appendChild(K.toolbar([
+      K.button("Save voice settings", {
+        primary: true, small: true,
+        onClick: function () {
+          saveConfig(vk, { voice: { mode: mode.value.trim() || "offline", language: lang.value.trim() || "en", auto_paste: autoPaste.checked } }, "Voice settings saved");
+        }
+      })
+    ]));
     return box;
   }
 

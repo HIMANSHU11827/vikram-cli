@@ -21,7 +21,9 @@ pub use inspector::{
 };
 pub use keymap::KeyAction;
 pub use onboarding::{
-    ConfinementOption, OnboardingState, render_onboarding, run_confinement_onboarding_tui,
+    ConfinementOption, OnboardingState, PermissionOption, PermissionsOnboardingState,
+    render_onboarding, render_permissions_onboarding, run_confinement_onboarding_tui,
+    run_permissions_onboarding_tui,
 };
 pub use plasma::PlasmaIndicator;
 pub use render::SidebarHitTarget;

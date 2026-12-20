@@ -121,11 +121,57 @@
       loadingId: null,
       bots: null,
       botsLoading: false,
+      agents: [],
+      hives: [],
+      openTabs: [],
+      activeTabKey: null,
+      cacheWarm: false,
+      spinnerFrame: 0,
       pendingApprovals: {},
       pendingQuestions: {},
+      attachments: [],
       notice: null,
       settingsTab: "about"
     };
+  }
+
+  const SPINNER_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽"];
+  let spinnerTimer = null;
+
+  function isActiveStateName(status) {
+    const s = String(status || "").toLowerCase();
+    return (
+      s === "thinking" ||
+      s === "planning" ||
+      s === "searching" ||
+      s === "reading" ||
+      s === "analyzing" ||
+      s === "coding" ||
+      s === "working" ||
+      s === "executing" ||
+      s === "delegating" ||
+      s === "deploying" ||
+      s === "running"
+    );
+  }
+
+  function syncSpinnerTimer() {
+    const hasActive =
+      (state.agents || []).some(function (a) { return isActiveStateName(a.activity || a.status); }) ||
+      (state.bots || []).some(function (b) { return isActiveStateName(b.activity || b.status); });
+    if (hasActive && !spinnerTimer) {
+      spinnerTimer = window.setInterval(function () {
+        state.spinnerFrame = (state.spinnerFrame + 1) % SPINNER_FRAMES.length;
+        const nodes = document.querySelectorAll(".claude-spinner[data-spinning='true']");
+        const sym = SPINNER_FRAMES[state.spinnerFrame];
+        for (let i = 0; i < nodes.length; i += 1) {
+          nodes[i].textContent = sym;
+        }
+      }, 120);
+    } else if (!hasActive && spinnerTimer) {
+      window.clearInterval(spinnerTimer);
+      spinnerTimer = null;
+    }
   }
 
   const state = initialState();
@@ -150,6 +196,8 @@
     chatScroll: document.getElementById("chat-scroll"),
     viewPanel: document.getElementById("view-panel"),
     composerShell: document.getElementById("composer-shell"),
+    composerAttachments: document.getElementById("composer-attachments"),
+    attachInput: document.getElementById("attach-input"),
     notice: document.getElementById("notice"),
     noticeTitle: document.getElementById("notice-title"),
     noticeText: document.getElementById("notice-text"),
@@ -165,8 +213,11 @@
     btnSend: document.getElementById("btn-send"),
     btnSidebar: document.getElementById("btn-sidebar"),
     btnNewTab: document.getElementById("btn-new-tab"),
+    tabStrip: document.getElementById("tab-strip"),
     sessionTab: document.getElementById("session-tab"),
     sessionTabLabel: document.getElementById("session-tab-label"),
+    stCacheItem: document.getElementById("st-cache-item"),
+    stCache: document.getElementById("st-cache"),
     btnSettings: document.getElementById("btn-settings"),
     btnCapabilities: document.getElementById("btn-capabilities"),
     btnMessaging: document.getElementById("btn-messaging"),
@@ -903,6 +954,10 @@
     el.stUpdate.textContent = update;
     el.stUpdate.hidden = !update;
     el.profileInitial.textContent = state.profileInitial || "V";
+    if (el.stCache && el.stCacheItem) {
+      el.stCache.textContent = state.cacheWarm ? "Cache warm" : "Cache cold";
+      el.stCacheItem.classList.toggle("is-warm", !!state.cacheWarm);
+    }
   }
 
   function renderModelMenu() {
@@ -986,11 +1041,129 @@
     renderModeMenu();
   }
 
+  function tabKeyFor(kind, id) {
+    return String(kind || "session") + ":" + String(id || "new");
+  }
+
+  function ensureTab(kind, id, title) {
+    const key = tabKeyFor(kind, id);
+    let existing = null;
+    for (let i = 0; i < state.openTabs.length; i += 1) {
+      if (state.openTabs[i].key === key) {
+        existing = state.openTabs[i];
+        break;
+      }
+    }
+    if (!existing) {
+      existing = { key: key, kind: kind, id: id, title: title || "New session" };
+      state.openTabs.push(existing);
+    } else if (title) {
+      existing.title = title;
+    }
+    state.activeTabKey = key;
+    return existing;
+  }
+
+  function closeTab(key) {
+    const idx = state.openTabs.findIndex(function (t) { return t.key === key; });
+    if (idx === -1) return;
+    state.openTabs.splice(idx, 1);
+    if (state.activeTabKey === key) {
+      const next = state.openTabs[Math.min(idx, state.openTabs.length - 1)] || null;
+      if (next) {
+        activateTab(next);
+      } else {
+        state.activeTabKey = null;
+        state.activeSessionId = null;
+        state.view = "landing";
+        renderAll();
+      }
+    } else {
+      renderTab();
+    }
+  }
+
+  function activateTab(tab) {
+    if (!tab) return;
+    state.activeTabKey = tab.key;
+    if (tab.kind === "session") {
+      if (tab.id && tab.id !== "new") {
+        openSession(tab.id);
+      } else {
+        newSession();
+      }
+      return;
+    }
+    openEntityTab(tab.kind, tab.id, tab.title);
+  }
+
+  function openEntityTab(kind, id, title) {
+    ensureTab(kind, id, title || id);
+    const key = tabKeyFor(kind, id);
+    state.activeTabKey = key;
+    if (kind === "bot" || kind === "hive" || kind === "agent") {
+      const sessionMatch = (state.sessions || []).find(function (s) {
+        return s.id === id || s.entityId === id;
+      });
+      if (sessionMatch) {
+        openSession(sessionMatch.id);
+        return;
+      }
+      if (!isChatView(state.view)) leaveView(state.view);
+      state.view = "chat";
+      state.activeSessionId = null;
+      state.pendingNew = true;
+      renderAll();
+    }
+  }
+
   function renderTab() {
     const session = activeSession();
-    const title = session ? session.title || "New session" : "New session";
-    el.sessionTabLabel.textContent = title.toUpperCase();
-    el.sessionTab.title = title;
+    if (session && state.view === "chat") {
+      ensureTab("session", session.id, session.title || "New session");
+    }
+    if (!el.tabStrip) return;
+    el.tabStrip.textContent = "";
+    const tabs = state.openTabs.length
+      ? state.openTabs
+      : [{ key: "session:new", kind: "session", id: "new", title: session ? (session.title || "New session") : "New session" }];
+
+    for (let i = 0; i < tabs.length; i += 1) {
+      const tab = tabs[i];
+      const isActive = state.activeTabKey ? tab.key === state.activeTabKey : i === 0;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "session-tab" + (isActive ? " is-active" : "");
+      btn.title = tab.title || "New session";
+
+      const dot = makeNode("span", "tab-dot");
+      dot.appendChild(icon("circle", 6));
+      btn.appendChild(dot);
+
+      const label = makeNode("span", "session-tab-label", String(tab.title || "New session").toUpperCase());
+      btn.appendChild(label);
+
+      if (tabs.length > 1 || tab.id !== "new") {
+        const closeBtn = makeNode("span", "tab-close", "×");
+        closeBtn.title = "Close tab";
+        closeBtn.addEventListener("click", function (event) {
+          event.stopPropagation();
+          closeTab(tab.key);
+        });
+        btn.appendChild(closeBtn);
+      }
+
+      btn.addEventListener("click", function () {
+        activateTab(tab);
+      });
+      btn.addEventListener("dblclick", function () {
+        if (tab.kind === "session" && tab.id && tab.id !== "new") {
+          beginRename(tab.id);
+        }
+      });
+
+      el.tabStrip.appendChild(btn);
+    }
   }
 
   function renderTabs() {
@@ -1054,6 +1227,96 @@
   function renderRightPanel() {
     el.rightPanel.hidden = !state.rightPanelOpen;
     if (el.sideRail) el.sideRail.hidden = !!state.rightPanelOpen;
+    el.rpBody.textContent = "";
+
+    const agents = Array.isArray(state.agents) ? state.agents : [];
+    const bots = Array.isArray(state.bots) ? state.bots : [];
+    const hives = Array.isArray(state.hives) ? state.hives : [];
+
+    if (agents.length) {
+      const sec = makeNode("div", "rp-section");
+      sec.appendChild(makeNode("div", "rp-section-head", "AGENTS"));
+      for (let i = 0; i < agents.length; i += 1) {
+        const ag = agents[i];
+        const act = ag.activity || ag.status || "standby";
+        const spinning = isActiveStateName(act);
+        const row = makeNode("button", "rp-entity-row" + (state.activeTabKey === tabKeyFor("agent", ag.id || ag.name) ? " is-selected" : ""));
+        row.type = "button";
+        const top = makeNode("div", "rp-entity-top");
+        const left = makeNode("div", "rp-entity-left");
+        const sp = makeNode("span", "claude-spinner", spinning ? SPINNER_FRAMES[state.spinnerFrame] : "");
+        if (spinning) sp.setAttribute("data-spinning", "true");
+        left.appendChild(sp);
+        left.appendChild(makeNode("span", "rp-entity-name", ag.name || ag.id || "agent"));
+        top.appendChild(left);
+        row.appendChild(top);
+        row.appendChild(makeNode("div", "rp-entity-activity", "-> " + act));
+        row.addEventListener("click", function () {
+          openEntityTab("agent", ag.id || ag.name, ag.name || ag.id);
+        });
+        sec.appendChild(row);
+      }
+      el.rpBody.appendChild(sec);
+    }
+
+    if (bots.length) {
+      const sec = makeNode("div", "rp-section");
+      sec.appendChild(makeNode("div", "rp-section-head", "BOTS"));
+      for (let i = 0; i < bots.length; i += 1) {
+        const bot = bots[i];
+        const act = bot.activity || bot.status || "standby";
+        const spinning = isActiveStateName(act);
+        const row = makeNode("button", "rp-entity-row" + (state.activeTabKey === tabKeyFor("bot", bot.id || bot.name) ? " is-selected" : ""));
+        row.type = "button";
+        const top = makeNode("div", "rp-entity-top");
+        const left = makeNode("div", "rp-entity-left");
+        const sp = makeNode("span", "claude-spinner", spinning ? SPINNER_FRAMES[state.spinnerFrame] : "");
+        if (spinning) sp.setAttribute("data-spinning", "true");
+        left.appendChild(sp);
+        left.appendChild(makeNode("span", "rp-entity-name", bot.name || bot.id || "bot"));
+        top.appendChild(left);
+        row.appendChild(top);
+        row.appendChild(makeNode("div", "rp-entity-activity", "-> " + act));
+        row.addEventListener("click", function () {
+          openEntityTab("bot", bot.id || bot.name, bot.name || bot.id);
+        });
+        sec.appendChild(row);
+      }
+      el.rpBody.appendChild(sec);
+    }
+
+    if (hives.length) {
+      const sec = makeNode("div", "rp-section");
+      sec.appendChild(makeNode("div", "rp-section-head", "HIVES"));
+      for (let i = 0; i < hives.length; i += 1) {
+        const hive = hives[i];
+        const row = makeNode("button", "rp-entity-row" + (state.activeTabKey === tabKeyFor("hive", hive.id || hive.name) ? " is-selected" : ""));
+        row.type = "button";
+        const top = makeNode("div", "rp-entity-top");
+        const left = makeNode("div", "rp-entity-left");
+        left.appendChild(makeNode("span", "rp-entity-name", hive.name || hive.id || "hive"));
+        top.appendChild(left);
+        if (hive.active) {
+          const plasma = makeNode("span", "hive-plasma");
+          plasma.setAttribute("aria-label", "Active hive");
+          for (let s = 0; s < 5; s += 1) {
+            plasma.appendChild(makeNode("span", "hive-plasma-seg"));
+          }
+          top.appendChild(plasma);
+        }
+        row.appendChild(top);
+        row.addEventListener("click", function () {
+          openEntityTab("hive", hive.id || hive.name, hive.name || hive.id);
+        });
+        sec.appendChild(row);
+      }
+      el.rpBody.appendChild(sec);
+    }
+
+    syncSpinnerTimer();
+
+    const detailsSec = makeNode("div", "rp-section");
+    detailsSec.appendChild(makeNode("div", "rp-section-head", "DETAILS"));
     const session = activeSession();
     const rows = [];
     if (session) {
@@ -1068,13 +1331,13 @@
     rows.push(["Workspace", state.workspace || ""]);
     rows.push(["Backend", state.backend || ""]);
     rows.push(["Version", state.appVersion || ""]);
-    el.rpBody.textContent = "";
     for (let i = 0; i < rows.length; i += 1) {
       const row = makeNode("div", "rp-row");
       row.appendChild(makeNode("span", "rp-key", rows[i][0]));
       row.appendChild(makeNode("span", "rp-val", rows[i][1]));
-      el.rpBody.appendChild(row);
+      detailsSec.appendChild(row);
     }
+    el.rpBody.appendChild(detailsSec);
   }
 
   function viewHeadDefault(iconName, title, sub) {
@@ -1541,6 +1804,7 @@
     state.streaming = null;
     state.busy = false;
     state.toolStatus = "";
+    ensureTab("session", "new", "New session");
     renderAll();
     el.msgInput.focus();
   }
@@ -1576,9 +1840,86 @@
     state.pendingText = "";
   }
 
+  function formatAttachmentSize(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  function renderAttachments() {
+    if (!el.composerAttachments) return;
+    el.composerAttachments.textContent = "";
+    if (!state.attachments.length) {
+      el.composerAttachments.hidden = true;
+      return;
+    }
+    el.composerAttachments.hidden = false;
+    state.attachments.forEach(function (att, idx) {
+      const chip = makeNode("div", "attachment-chip");
+      const iconWrap = makeNode("span", "attachment-chip-icon");
+      iconWrap.appendChild(icon(att.type && att.type.indexOf("image/") === 0 ? "image" : "paperclip", 12));
+      chip.appendChild(iconWrap);
+
+      const nameNode = makeNode("span", "attachment-chip-name", att.name);
+      nameNode.title = att.path || att.name;
+      chip.appendChild(nameNode);
+
+      const sizeText = formatAttachmentSize(att.size);
+      if (sizeText) {
+        chip.appendChild(makeNode("span", "attachment-chip-size", sizeText));
+      }
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "attachment-chip-remove";
+      removeBtn.textContent = "×";
+      removeBtn.title = "Remove attachment";
+      removeBtn.setAttribute("aria-label", "Remove attachment");
+      removeBtn.addEventListener("click", function () {
+        state.attachments.splice(idx, 1);
+        renderAttachments();
+      });
+      chip.appendChild(removeBtn);
+
+      el.composerAttachments.appendChild(chip);
+    });
+  }
+
+  function addAttachments(fileList) {
+    if (!fileList || !fileList.length) return;
+    for (let i = 0; i < fileList.length; i += 1) {
+      const file = fileList[i];
+      if (!file) continue;
+      const fallbackExt = file.type && file.type.indexOf("/") !== -1 ? "." + file.type.split("/")[1].replace(/[^a-z0-9]/gi, "") : "";
+      const name = file.name || ("pasted-file" + fallbackExt);
+      state.attachments.push({
+        name: name,
+        size: typeof file.size === "number" ? file.size : 0,
+        type: file.type || "",
+        path: file.path || ""
+      });
+    }
+    renderAttachments();
+  }
+
+  function formatAttachmentMetadata(attachments) {
+    return attachments.map(function (att) {
+      const parts = [];
+      if (att.type) parts.push(att.type);
+      const sizeText = formatAttachmentSize(att.size);
+      if (sizeText) parts.push(sizeText);
+      if (att.path) parts.push(att.path);
+      return "[Attached: " + att.name + (parts.length ? " (" + parts.join(", ") + ")" : "") + "]";
+    }).join("\n");
+  }
+
   function sendMessage() {
-    const text = String(el.msgInput.value || "").trim();
-    if (!text) return;
+    const rawText = String(el.msgInput.value || "").trim();
+    const attachments = state.attachments.slice();
+    if (!rawText && !attachments.length) return;
+    const attachmentMeta = attachments.length ? formatAttachmentMetadata(attachments) : "";
+    const text = rawText && attachmentMeta ? rawText + "\n\n" + attachmentMeta : (rawText || attachmentMeta);
     closePopovers();
     const session = activeSession();
     const sessionId = session ? session.id : "";
@@ -1594,12 +1935,15 @@
     state.streaming = { assistant: "", reasoning: "" };
     state.toolStatus = "Working…";
     el.msgInput.value = "";
+    state.attachments = [];
+    renderAttachments();
     renderAll();
     scrollToBottom();
     invokeCore("send_message", {
       sessionId: sessionId,
       text: text,
-      model: state.model || null
+      model: state.model || null,
+      attachments: attachments.length ? attachments : undefined
     }).then(
       function (ack) {
         state.sending = false;
@@ -1922,6 +2266,30 @@
         showError("Event bridge unavailable", err);
       }
     );
+
+    tauriEvent.listen("v3-activity", function (event) {
+      const p = event && event.payload ? event.payload : null;
+      if (!p || !p.entityId) return;
+      if (typeof p.cacheWarm === "boolean") {
+        state.cacheWarm = p.cacheWarm;
+        renderStatus();
+      }
+      const listKey = p.entityType === "bot" ? "bots" : (p.entityType === "hive" ? "hives" : "agents");
+      if (!Array.isArray(state[listKey])) state[listKey] = [];
+      const list = state[listKey];
+      const idx = list.findIndex(function (item) {
+        return (item.id || item.name) === p.entityId;
+      });
+      const entry = {
+        id: p.entityId,
+        name: p.name || p.entityId,
+        activity: p.entityType === "hive" ? "" : (p.activity || "standby"),
+        active: !!p.active
+      };
+      if (idx === -1) list.push(entry);
+      else list[idx] = Object.assign({}, list[idx], entry);
+      renderRightPanel();
+    }).then(function () {}, function () {});
   }
 
   function mergeBootstrap(data) {
@@ -1959,11 +2327,28 @@
         renderAll();
         refreshSessions();
         loadPendingItems();
+        loadV3Snapshot();
       },
       function (err) {
         showError("Bootstrap failed", err);
         renderAll();
       }
+    );
+  }
+
+  function loadV3Snapshot() {
+    if (!hasBackend()) return;
+    invokeCore("v3_snapshot").then(
+      function (snap) {
+        if (!snap) return;
+        if (Array.isArray(snap.agents)) state.agents = snap.agents;
+        if (Array.isArray(snap.bots)) state.bots = snap.bots;
+        if (Array.isArray(snap.hives)) state.hives = snap.hives;
+        if (typeof snap.cacheWarm === "boolean") state.cacheWarm = snap.cacheWarm;
+        renderRightPanel();
+        renderStatus();
+      },
+      function () { /* optional v3 gateway */ }
     );
   }
 
@@ -2098,17 +2483,25 @@
     el.footPlug.addEventListener("click", function () { setView("connections"); });
     el.footMore.addEventListener("click", openComposerActions);
     el.btnEnd.addEventListener("click", openComposerActions);
-    el.btnAttach.addEventListener("click", function () { showNotice("Attachments", "File attachments are not wired in the Tauri desktop yet. Use a file path in your message."); });
+    el.btnAttach.addEventListener("click", function () {
+      if (el.attachInput) {
+        el.attachInput.value = "";
+        el.attachInput.click();
+      }
+    });
+    if (el.attachInput) {
+      el.attachInput.addEventListener("change", function (event) {
+        if (event.target.files && event.target.files.length) {
+          addAttachments(event.target.files);
+        }
+        event.target.value = "";
+      });
+    }
     el.btnMic.addEventListener("click", function () { showNotice("Voice input", "Voice capture is not wired in the Tauri desktop yet."); });
 
     el.searchInput.addEventListener("input", function (event) {
       state.search = event.target.value || "";
       renderSessions();
-    });
-
-    el.sessionTab.addEventListener("dblclick", function () {
-      const session = activeSession();
-      if (session && state.view === "chat") beginRename(session.id);
     });
 
     el.tabs.addEventListener("click", function (event) {
@@ -2164,10 +2557,53 @@
       }
     });
 
+    el.msgInput.addEventListener("paste", function (event) {
+      const cd = event.clipboardData;
+      if (!cd) return;
+      const files = [];
+      if (cd.files && cd.files.length) {
+        for (let i = 0; i < cd.files.length; i += 1) {
+          files.push(cd.files[i]);
+        }
+      } else if (cd.items && cd.items.length) {
+        for (let i = 0; i < cd.items.length; i += 1) {
+          if (cd.items[i].kind === "file") {
+            const f = cd.items[i].getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+      if (files.length) {
+        event.preventDefault();
+        addAttachments(files);
+      }
+    });
+
     window.addEventListener("keydown", function (event) {
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && String(event.key).toLowerCase() === "n") {
+      const mod = event.ctrlKey || event.metaKey;
+      const key = String(event.key || "").toLowerCase();
+      if (mod && !event.shiftKey && !event.altKey && (key === "n" || key === "t")) {
         event.preventDefault();
         newSession();
+        return;
+      }
+      if (mod && !event.shiftKey && !event.altKey && key === "w") {
+        event.preventDefault();
+        const keyToClose = state.activeTabKey || (state.openTabs[0] && state.openTabs[0].key);
+        if (keyToClose) closeTab(keyToClose);
+        return;
+      }
+      if (event.altKey && !mod && !event.shiftKey) {
+        const digitMatch = /^Digit([1-9])$/.exec(event.code || "");
+        const tabNum = /^[1-9]$/.test(event.key) ? Number(event.key) : (digitMatch ? Number(digitMatch[1]) : 0);
+        if (tabNum >= 1 && tabNum <= 9) {
+          const targetTab = state.openTabs[tabNum - 1];
+          if (targetTab) {
+            event.preventDefault();
+            activateTab(targetTab);
+            return;
+          }
+        }
       }
       if (event.key === "Escape") {
         closePopovers();
@@ -2192,6 +2628,8 @@
   VK.refreshViewNow = refreshView;
   VK.openSession = openSession;
   VK.newSession = newSession;
+  VK.closeTab = closeTab;
+  VK.activateTab = activateTab;
   VK.refreshSessions = refreshSessions;
   VK.loadBots = loadBots;
   VK.refreshBots = loadBots;

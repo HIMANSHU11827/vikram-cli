@@ -384,6 +384,105 @@ impl Drop for OnboardingTerminalGuard {
     }
 }
 
+/// Permission posture selected during first-run onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionOption {
+    Ask,
+    AcceptEdits,
+    Plan,
+    Auto,
+    Unattended,
+    Bypass,
+    AllowList,
+}
+
+impl PermissionOption {
+    const ALL: [Self; 7] = [
+        Self::Ask,
+        Self::AcceptEdits,
+        Self::Plan,
+        Self::Auto,
+        Self::Unattended,
+        Self::Bypass,
+        Self::AllowList,
+    ];
+
+    fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::AcceptEdits)
+    }
+}
+
+/// Interactive state for the first-run permission posture onboarding screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionsOnboardingState {
+    pub selected: usize,
+    pub confirm_bypass: bool,
+}
+
+impl Default for PermissionsOnboardingState {
+    fn default() -> Self {
+        Self {
+            selected: 1, // accept edit (recommended)
+            confirm_bypass: false,
+        }
+    }
+}
+
+impl PermissionsOnboardingState {
+    /// Process a single key press and return:
+    /// - `None` if onboarding should continue,
+    /// - `Some(Some(option))` if the user confirmed a choice,
+    /// - `Some(None)` if the user cancelled (`Esc` / `q`).
+    pub fn handle_key(&mut self, code: KeyCode) -> Option<Option<PermissionOption>> {
+        if self.confirm_bypass {
+            return match code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    Some(Some(PermissionOption::Bypass))
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.confirm_bypass = false;
+                    None
+                }
+                _ => None,
+            };
+        }
+
+        let count = PermissionOption::ALL.len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.selected = (self.selected.min(count - 1) + count - 1) % count;
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Tab => {
+                self.selected = (self.selected.min(count - 1) + 1) % count;
+                None
+            }
+            KeyCode::Char(c @ '1'..='7') => {
+                let idx = (c as usize) - ('1' as usize);
+                self.selected = idx;
+                let opt = PermissionOption::from_index(idx);
+                if opt == PermissionOption::Bypass {
+                    self.confirm_bypass = true;
+                    None
+                } else {
+                    Some(Some(opt))
+                }
+            }
+            KeyCode::Enter => {
+                let opt = PermissionOption::from_index(self.selected);
+                if opt == PermissionOption::Bypass {
+                    self.confirm_bypass = true;
+                    None
+                } else {
+                    Some(Some(opt))
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => Some(None),
+            _ => None,
+        }
+    }
+}
+
 /// Run the interactive first-run confinement onboarding TUI and return the chosen mode,
 /// or `None` if the user cancelled (`Esc`, `q`, or `Ctrl+C`).
 pub fn run_confinement_onboarding_tui(
@@ -413,6 +512,277 @@ pub fn run_confinement_onboarding_tui(
                     return Ok(None);
                 }
                 if let Some(choice) = state.handle_onboarding_key(key.code) {
+                    return Ok(choice);
+                }
+            }
+            CrosstermEvent::Resize(_, _) => {}
+            _ => {}
+        }
+    }
+}
+
+/// Render the centered Ratatui permission posture onboarding screen.
+pub fn render_permissions_onboarding(
+    frame: &mut Frame,
+    area: Rect,
+    state: &PermissionsOnboardingState,
+) {
+    let theme = ThemePalette::for_theme(ThemeName::OpenCodeV2Dark);
+    fill_rect(frame, area, Style::default().bg(theme.bg_base));
+    if area.width < 20 || area.height < 12 {
+        return;
+    }
+
+    let specs: [(&str, &str, &str, Color, &str); 7] = [
+        (
+            "1",
+            "ask",
+            "",
+            theme.text_muted,
+            "Reads run freely. Everything else waits for your decision.",
+        ),
+        (
+            "2",
+            "accept edit",
+            "recommended",
+            theme.primary,
+            "File edits run without asking; commands & sub-agents still ask.",
+        ),
+        (
+            "3",
+            "plan",
+            "read-only",
+            theme.text_muted,
+            "Read-only: edits and commands are refused outright.",
+        ),
+        (
+            "4",
+            "auto",
+            "",
+            theme.text_muted,
+            "Nothing asks — except destructive commands (rm -rf, git push).",
+        ),
+        (
+            "5",
+            "unattended",
+            "cron / CI",
+            theme.text_muted,
+            "For cron and CI: anything needing a human is refused.",
+        ),
+        (
+            "6",
+            "bypass",
+            "throwaway",
+            theme.error,
+            "Never ask, destructive commands included. Hardline floor only.",
+        ),
+        (
+            "7",
+            "allow list",
+            "",
+            theme.text_muted,
+            "Ask for everything until a saved allow-rule covers it.",
+        ),
+    ];
+
+    let card_width = area.width.saturating_sub(4).clamp(24, CARD_MAX_WIDTH);
+    let inner_width = card_width.saturating_sub(4);
+    let logo_height = 4u16;
+
+    let mut row_heights = [2u16; 7];
+    let mut total_rows_h = 0u16;
+    for (i, (_, _, _, _, desc)) in specs.iter().enumerate() {
+        let wrapped = wrap_text(desc, inner_width.saturating_sub(5).max(12).into());
+        let h = 1 + wrapped.len().min(2) as u16;
+        row_heights[i] = h;
+        total_rows_h += h;
+    }
+    let confirm_h = if state.confirm_bypass { 2u16 } else { 0u16 };
+    let card_height =
+        (4 + total_rows_h + confirm_h).min(area.height.saturating_sub(logo_height + 4));
+    let total_h = logo_height + 1 + card_height + 3;
+    let start_y = area.y + area.height.saturating_sub(total_h) / 2;
+    let card_x = area.x + area.width.saturating_sub(card_width) / 2;
+
+    let logo_area = Rect {
+        x: area.x,
+        y: start_y,
+        width: area.width,
+        height: logo_height.min(area.height.saturating_sub(start_y - area.y)),
+    };
+    render_half_block_logo(frame, logo_area, &theme);
+
+    let card_y = (start_y + logo_height + 1).min(area.y + area.height.saturating_sub(card_height));
+    let card_area = Rect {
+        x: card_x,
+        y: card_y,
+        width: card_width,
+        height: card_height,
+    };
+    fill_rect(frame, card_area, Style::default().bg(theme.bg_panel));
+    let card_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(PANEL_BORDER).bg(theme.bg_panel))
+        .style(Style::default().bg(theme.bg_panel));
+    let inner = card_block.inner(card_area);
+    frame.render_widget(card_block, card_area);
+
+    if inner.height >= 2 && inner.width >= 10 {
+        let header_area = Rect {
+            x: inner.x + 1,
+            y: inner.y,
+            width: inner.width.saturating_sub(2),
+            height: 2,
+        };
+        let header = Paragraph::new(vec![
+            Line::from(Span::styled(
+                "Permission Posture",
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "Choose how often Vikram asks before edits, commands, or delegation:",
+                Style::default().fg(theme.text_muted),
+            )),
+        ])
+        .style(Style::default().bg(theme.bg_panel));
+        frame.render_widget(header, header_area);
+
+        let mut row_y = inner.y + 2;
+        let selected_idx = state.selected.min(specs.len() - 1);
+        for (i, (hint, title, pill, pill_color, desc)) in specs.iter().enumerate() {
+            let row_h = row_heights[i];
+            if row_y + row_h > inner.y + inner.height {
+                break;
+            }
+            let is_selected = i == selected_idx;
+            let row_bg = if is_selected {
+                theme.action_focused_bg
+            } else {
+                theme.bg_panel
+            };
+            let row_area = Rect {
+                x: inner.x + 1,
+                y: row_y,
+                width: inner.width.saturating_sub(2),
+                height: row_h,
+            };
+            fill_rect(frame, row_area, Style::default().bg(row_bg));
+
+            let gutter = if is_selected { "▎ " } else { "  " };
+            let accent_fg = if is_selected {
+                theme.primary
+            } else {
+                theme.text_muted
+            };
+            let title_style = if is_selected {
+                Style::default()
+                    .fg(theme.text)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text).bg(row_bg)
+            };
+
+            let mut title_spans = vec![
+                Span::styled(gutter, Style::default().fg(accent_fg).bg(row_bg)),
+                Span::styled(
+                    format!("[{hint}] "),
+                    Style::default().fg(accent_fg).bg(row_bg),
+                ),
+                Span::styled(*title, title_style),
+            ];
+            if !pill.is_empty() {
+                title_spans.push(Span::styled(
+                    format!("  [{pill}]"),
+                    Style::default().fg(*pill_color).bg(row_bg),
+                ));
+            }
+            let mut lines = vec![Line::from(title_spans)];
+            for desc_line in wrap_text(desc, row_area.width.saturating_sub(5).max(8).into())
+                .into_iter()
+                .take(2)
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(gutter, Style::default().fg(accent_fg).bg(row_bg)),
+                    Span::styled(
+                        format!("    {desc_line}"),
+                        Style::default().fg(theme.text_muted).bg(row_bg),
+                    ),
+                ]));
+            }
+            frame.render_widget(Paragraph::new(lines), row_area);
+            row_y += row_h;
+        }
+
+        if state.confirm_bypass && row_y + 1 < inner.y + inner.height {
+            let warn_area = Rect {
+                x: inner.x + 1,
+                y: row_y,
+                width: inner.width.saturating_sub(2),
+                height: 2,
+            };
+            frame.render_widget(
+                Paragraph::new(vec![Line::from(Span::styled(
+                    "Confirm `bypass`? Press Enter or `y` to confirm, Esc/`n` to go back.",
+                    Style::default()
+                        .fg(theme.error)
+                        .bg(theme.bg_panel)
+                        .add_modifier(Modifier::BOLD),
+                ))]),
+                warn_area,
+            );
+        }
+    }
+
+    let footer_y = card_area.y + card_area.height + 1;
+    if footer_y < area.y + area.height {
+        let footer_area = Rect {
+            x: card_x,
+            y: footer_y,
+            width: card_width,
+            height: (area.y + area.height - footer_y).min(2),
+        };
+        let footer = Paragraph::new(vec![
+            Line::from(Span::styled(
+                "↑/↓ select · 1-7 quick pick · Enter confirm · Esc cancel",
+                Style::default().fg(theme.text_muted),
+            )),
+            Line::from(Span::styled(
+                "Change anytime: vikram config set permissions <posture>",
+                Style::default().fg(theme.text_muted),
+            )),
+        ])
+        .alignment(Alignment::Center)
+        .style(Style::default().bg(theme.bg_base));
+        frame.render_widget(footer, footer_area);
+    }
+}
+
+/// Run the interactive first-run permission posture onboarding TUI and return the chosen posture,
+/// or `None` if the user cancelled (`Esc`, `q`, or `Ctrl+C`).
+pub fn run_permissions_onboarding_tui() -> io::Result<Option<PermissionOption>> {
+    let _guard = OnboardingTerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut state = PermissionsOnboardingState::default();
+
+    loop {
+        terminal.draw(|frame| render_permissions_onboarding(frame, frame.area(), &state))?;
+
+        match event::read()? {
+            CrosstermEvent::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                {
+                    return Ok(None);
+                }
+                if let Some(choice) = state.handle_key(key.code) {
                     return Ok(choice);
                 }
             }
@@ -527,5 +897,22 @@ mod tests {
         assert_eq!(state.selected, 2);
 
         assert_eq!(state.handle_onboarding_key(KeyCode::Esc), Some(None));
+    }
+
+    #[test]
+    fn permissions_onboarding_defaults_to_accept_edits_and_confirms_bypass() {
+        let mut state = PermissionsOnboardingState::default();
+        assert_eq!(state.selected, 1);
+
+        assert_eq!(state.handle_key(KeyCode::Char('6')), None);
+        assert!(state.confirm_bypass);
+        assert_eq!(state.handle_key(KeyCode::Char('n')), None);
+        assert!(!state.confirm_bypass);
+
+        assert_eq!(
+            state.handle_key(KeyCode::Char('2')),
+            Some(Some(PermissionOption::AcceptEdits))
+        );
+        assert_eq!(state.handle_key(KeyCode::Esc), Some(None));
     }
 }
