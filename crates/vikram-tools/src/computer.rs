@@ -26,7 +26,239 @@ const MAX_HELPER_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCREENSHOT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DESKTOP_STREAM_FPS: u32 = 4;
 const DESKTOP_STREAM_IDLE_SECS: u64 = 20;
+const DESKTOP_STREAM_HEARTBEAT_MS: u64 = 2000;
+const DEFAULT_CHANGE_GATE_THRESHOLD: f32 = 1.5;
+const CHANGE_GATE_WIDTH: usize = 96;
+const CHANGE_GATE_HEIGHT: usize = 60;
 const DEFAULT_POINTER_PREEMPT_THRESHOLD_PX: i32 = 48;
+
+/// Verdict returned by [`ChangeGate::check`] indicating whether a frame should
+/// be published downstream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameGateVerdict {
+    /// `true` when the frame should be published (either changed or heartbeat due).
+    pub keep: bool,
+    /// `true` when the frame difference met or exceeded the gate threshold.
+    pub changed: bool,
+    /// Mean absolute luma difference (`0.0..=255.0`) against the last kept frame.
+    pub score: f32,
+}
+
+/// Lightweight frame-difference gate that skips unchanged desktop frames until
+/// visual change exceeds `threshold` or `heartbeat_ms` elapses.
+#[derive(Debug, Clone)]
+pub struct ChangeGate {
+    threshold: f32,
+    heartbeat_ms: u64,
+    last_luma: Option<Vec<u8>>,
+    last_kept_ms: Option<u64>,
+}
+
+impl Default for ChangeGate {
+    fn default() -> Self {
+        Self::new(DEFAULT_CHANGE_GATE_THRESHOLD, DESKTOP_STREAM_HEARTBEAT_MS)
+    }
+}
+
+impl ChangeGate {
+    /// Creates a new [`ChangeGate`] with the given luma diff `threshold` and
+    /// periodic `heartbeat_ms` keepalive interval.
+    pub fn new(threshold: f32, heartbeat_ms: u64) -> Self {
+        Self {
+            threshold: threshold.max(0.0),
+            heartbeat_ms,
+            last_luma: None,
+            last_kept_ms: None,
+        }
+    }
+
+    /// Evaluates a `96x60` luma frame at `now_ms` and updates internal state if kept.
+    pub fn check(&mut self, luma_96x60: &[u8], now_ms: u64) -> FrameGateVerdict {
+        let score = diff_score_luma(self.last_luma.as_deref(), luma_96x60);
+        let changed = score >= self.threshold;
+        let heartbeat_due = self
+            .last_kept_ms
+            .is_none_or(|prev_ms| now_ms.saturating_sub(prev_ms) >= self.heartbeat_ms);
+        let keep = changed || heartbeat_due;
+        if keep {
+            self.last_luma = Some(luma_96x60.to_vec());
+            self.last_kept_ms = Some(now_ms);
+        }
+        FrameGateVerdict {
+            keep,
+            changed,
+            score,
+        }
+    }
+}
+
+/// Fast integer nearest-neighbor downsampler converting tightly-packed RGBA
+/// pixels into a `96x60` grayscale luma buffer (`5760` bytes).
+/// Returns an empty `Vec` if dimensions are zero or `rgba.len()` does not match.
+pub fn downsample_rgba_to_luma_96x60(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let Some(expected_len) = w.checked_mul(h).and_then(|pixels| pixels.checked_mul(4)) else {
+        return Vec::new();
+    };
+    if rgba.len() != expected_len {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(CHANGE_GATE_WIDTH * CHANGE_GATE_HEIGHT);
+    for dy in 0..CHANGE_GATE_HEIGHT {
+        let sy = (dy * h) / CHANGE_GATE_HEIGHT;
+        let row_offset = sy * w;
+        for dx in 0..CHANGE_GATE_WIDTH {
+            let sx = (dx * w) / CHANGE_GATE_WIDTH;
+            let idx = (row_offset + sx) * 4;
+            let r = u32::from(rgba[idx]);
+            let g = u32::from(rgba[idx + 1]);
+            let b = u32::from(rgba[idx + 2]);
+            let luma = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+            out.push(luma);
+        }
+    }
+    out
+}
+
+/// Computes mean absolute luma difference (`0.0..=255.0`) between `prev` and `curr`.
+/// Returns `255.0` if `prev` is `None`, `curr` is empty, or lengths differ.
+pub fn diff_score_luma(prev: Option<&[u8]>, curr: &[u8]) -> f32 {
+    let Some(prev) = prev else {
+        return 255.0;
+    };
+    if curr.is_empty() || prev.len() != curr.len() {
+        return 255.0;
+    }
+    let sum: u64 = prev
+        .iter()
+        .zip(curr.iter())
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+        .sum();
+    sum as f32 / curr.len() as f32
+}
+
+fn decode_png_to_luma_96x60(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    if png_bytes.is_empty() {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    if buf_size > MAX_SCREENSHOT_OUTPUT_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            let expected = w.checked_mul(h)?.checked_mul(4)?;
+            if info.line_size == w * 4 && buf.len() >= expected {
+                buf[..expected].to_vec()
+            } else {
+                let mut out = Vec::with_capacity(expected);
+                for y in 0..h {
+                    let row = &buf[y * info.line_size..y * info.line_size + w * 4];
+                    out.extend_from_slice(row);
+                }
+                out
+            }
+        }
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+            for y in 0..h {
+                let row = &buf[y * info.line_size..y * info.line_size + w * 3];
+                for px in row.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+            for y in 0..h {
+                let row = &buf[y * info.line_size..y * info.line_size + w];
+                for &g in row {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+            for y in 0..h {
+                let row = &buf[y * info.line_size..y * info.line_size + w * 2];
+                for px in row.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+
+    let luma = downsample_rgba_to_luma_96x60(&rgba, info.width, info.height);
+    if luma.is_empty() { None } else { Some(luma) }
+}
+
+/// Execution mode governing whether [`ComputerController`] allows mutating
+/// desktop input or restricts tools to read-only observation/guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerControlMode {
+    /// Read-only simulation mode; mutating desktop actions are rejected.
+    DryRun,
+    /// Read-only guidance mode; `computer.guide` overlays are allowed, mutating input is blocked.
+    Guide,
+    /// Background execution mode; mutating actions are permitted.
+    Background,
+    /// Full interactive drive mode (default).
+    #[default]
+    Drive,
+}
+
+/// Visual guidance overlay primitive drawn on the desktop guide layer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuideOverlayShape {
+    /// Circular highlight ring centered at `(x, y)`.
+    Ring {
+        x: i32,
+        y: i32,
+        radius: u32,
+        label: Option<String>,
+    },
+    /// Rectangular highlight box anchored at `(x, y)`.
+    Rect {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        label: Option<String>,
+    },
+    /// Text callout anchored at `(x, y)`.
+    Callout { x: i32, y: i32, text: String },
+    /// Clears all active guide overlays.
+    Clear,
+}
+
+/// Current set of active visual guidance overlays tracked by [`ComputerController`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GuideOverlayState {
+    pub shapes: Vec<GuideOverlayShape>,
+    pub updated_ms: u64,
+}
 
 /// Thread-safe guard that pauses autonomous computer-use when human preemption
 /// is detected (unexpected pointer jump or `Esc` preemption) until resumed.
@@ -588,6 +820,8 @@ pub struct ComputerController {
     last_activity: Arc<AtomicU64>,
     current_action: Arc<std::sync::Mutex<String>>,
     take_control: Arc<TakeControlGuard>,
+    mode: Arc<std::sync::Mutex<ComputerControlMode>>,
+    guide_overlays: Arc<std::sync::Mutex<GuideOverlayState>>,
     #[cfg(test)]
     forced_headless: bool,
 }
@@ -607,6 +841,8 @@ impl ComputerController {
             last_activity: Arc::new(AtomicU64::new(0)),
             current_action: Arc::new(std::sync::Mutex::new(String::new())),
             take_control: Arc::new(TakeControlGuard::new()),
+            mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
+            guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
             #[cfg(test)]
             forced_headless: false,
         }
@@ -620,8 +856,49 @@ impl ComputerController {
             last_activity: Arc::new(AtomicU64::new(0)),
             current_action: Arc::new(std::sync::Mutex::new(String::new())),
             take_control: Arc::new(TakeControlGuard::new()),
+            mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
+            guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
             forced_headless: true,
         }
+    }
+
+    /// Returns the current [`ComputerControlMode`].
+    pub fn mode(&self) -> ComputerControlMode {
+        *self
+            .mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets the active [`ComputerControlMode`].
+    pub fn set_mode(&self, mode: ComputerControlMode) {
+        let mut guard = self
+            .mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = mode;
+    }
+
+    /// Returns a snapshot of the current [`GuideOverlayState`].
+    pub fn guide_overlays(&self) -> GuideOverlayState {
+        self.guide_overlays
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Applies a [`GuideOverlayShape`] update (appending a shape or clearing all shapes).
+    pub fn apply_guide_action(&self, shape: GuideOverlayShape) -> GuideOverlayState {
+        let mut guard = self
+            .guide_overlays
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match shape {
+            GuideOverlayShape::Clear => guard.shapes.clear(),
+            other => guard.shapes.push(other),
+        }
+        guard.updated_ms = vikram_kernel::now_ms();
+        guard.clone()
     }
 
     /// Returns the shared [`TakeControlGuard`] for human-preemption tracking.
@@ -645,6 +922,20 @@ impl ComputerController {
     }
 
     fn ensure_control_active(&self) -> Result<(), ToolError> {
+        match self.mode() {
+            ComputerControlMode::Guide => {
+                return Err(ToolError::ExecutionFailed(
+                    "desktop mutating action blocked in `guide` mode (read-only); use `computer.guide` for overlays or switch to `drive` mode"
+                        .to_owned(),
+                ));
+            }
+            ComputerControlMode::DryRun => {
+                return Err(ToolError::ExecutionFailed(
+                    "desktop mutating action blocked in `dry_run` mode (read-only)".to_owned(),
+                ));
+            }
+            ComputerControlMode::Background | ComputerControlMode::Drive => {}
+        }
         if self.take_control.is_paused() {
             return Err(ToolError::ExecutionFailed(
                 "autonomous computer-use paused by TakeControlGuard (human preemption); resume control before continuing"
@@ -801,6 +1092,8 @@ impl ComputerController {
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut change_gate =
+                ChangeGate::new(DEFAULT_CHANGE_GATE_THRESHOLD, DESKTOP_STREAM_HEARTBEAT_MS);
 
             loop {
                 tokio::select! {
@@ -825,6 +1118,12 @@ impl ComputerController {
 
                 match capture_screen_png_for(backend, &task_cancel).await {
                     Ok(png) => {
+                        if let Some(luma) = decode_png_to_luma_96x60(&png) {
+                            let verdict = change_gate.check(&luma, vikram_kernel::now_ms());
+                            if !verdict.keep {
+                                continue;
+                            }
+                        }
                         let action_label = current_action
                             .lock()
                             .map(|g| g.clone())
@@ -2070,6 +2369,153 @@ impl Tool for ComputerFocusTool {
     }
 }
 
+/// Non-mutating tool that draws visual guidance overlays (`ring`, `rect`,
+/// `callout`, or `clear`) on the desktop guide layer without injecting input.
+#[derive(Debug, Clone)]
+pub struct ComputerGuideTool {
+    controller: Arc<ComputerController>,
+}
+
+impl ComputerGuideTool {
+    /// Creates a `computer.guide` tool backed by `controller`.
+    pub fn new(controller: Arc<ComputerController>) -> Self {
+        Self { controller }
+    }
+}
+
+fn parse_guide_i32(input: &Value, field: &str) -> Result<i32, ToolError> {
+    let raw = input
+        .get(field)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ToolError::InvalidArguments(format!("missing integer field `{field}`")))?;
+    i32::try_from(raw)
+        .map_err(|_| ToolError::InvalidArguments(format!("field `{field}` out of i32 range")))
+}
+
+fn parse_guide_pos_u32(input: &Value, field: &str) -> Result<u32, ToolError> {
+    let raw = input
+        .get(field)
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            ToolError::InvalidArguments(format!("missing positive integer field `{field}`"))
+        })?;
+    u32::try_from(raw)
+        .map_err(|_| ToolError::InvalidArguments(format!("field `{field}` out of u32 range")))
+}
+
+#[async_trait]
+impl Tool for ComputerGuideTool {
+    fn name(&self) -> &str {
+        "computer.guide"
+    }
+
+    fn description(&self) -> &str {
+        "Draw or clear non-mutating visual guidance overlays (ring, rect, callout, or clear) on the desktop guide layer without injecting mouse or keyboard input. Safe to use in Guide or DryRun mode."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["ring", "rect", "callout", "clear"],
+                    "description": "Overlay action to apply"
+                },
+                "x": { "type": "integer", "description": "Screen X coordinate in pixels" },
+                "y": { "type": "integer", "description": "Screen Y coordinate in pixels" },
+                "radius": { "type": "integer", "minimum": 1, "description": "Ring radius in pixels (for `ring`)" },
+                "width": { "type": "integer", "minimum": 1, "description": "Rectangle width in pixels (for `rect`)" },
+                "height": { "type": "integer", "minimum": 1, "description": "Rectangle height in pixels (for `rect`)" },
+                "label": { "type": "string", "description": "Optional label for `ring` or `rect`" },
+                "text": { "type": "string", "description": "Callout text (for `callout`)" }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("desktop".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("missing non-empty string field `action`".to_owned())
+            })?
+            .to_ascii_lowercase();
+
+        let optional_label = input
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let shape = match action.as_str() {
+            "ring" => GuideOverlayShape::Ring {
+                x: parse_guide_i32(&input, "x")?,
+                y: parse_guide_i32(&input, "y")?,
+                radius: parse_guide_pos_u32(&input, "radius")?,
+                label: optional_label,
+            },
+            "rect" => GuideOverlayShape::Rect {
+                x: parse_guide_i32(&input, "x")?,
+                y: parse_guide_i32(&input, "y")?,
+                width: parse_guide_pos_u32(&input, "width")?,
+                height: parse_guide_pos_u32(&input, "height")?,
+                label: optional_label,
+            },
+            "callout" => {
+                let text = input
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        ToolError::InvalidArguments(
+                            "missing non-empty string field `text` for `callout`".to_owned(),
+                        )
+                    })?;
+                GuideOverlayShape::Callout {
+                    x: parse_guide_i32(&input, "x")?,
+                    y: parse_guide_i32(&input, "y")?,
+                    text,
+                }
+            }
+            "clear" => GuideOverlayShape::Clear,
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "invalid `computer.guide` action `{other}`; expected `ring`, `rect`, `callout`, or `clear`"
+                )));
+            }
+        };
+
+        let state = self.controller.apply_guide_action(shape);
+        Ok(json_output(json!({
+            "action": action,
+            "mode": self.controller.mode(),
+            "overlay_count": state.shapes.len(),
+            "overlays": state.shapes,
+            "updated_ms": state.updated_ms,
+        })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2670,5 +3116,149 @@ mod tests {
         controller.resume_control();
         assert!(!controller.is_control_paused());
         assert!(controller.ensure_control_active().is_ok());
+    }
+
+    #[test]
+    fn change_gate_downsamples_and_gates_unchanged_frames_until_heartbeat() {
+        // Invalid dimensions or mismatched lengths return an empty buffer.
+        assert!(downsample_rgba_to_luma_96x60(&[0u8; 16], 0, 2).is_empty());
+        assert!(downsample_rgba_to_luma_96x60(&[0u8; 16], 2, 0).is_empty());
+        assert!(downsample_rgba_to_luma_96x60(&[0u8; 12], 2, 2).is_empty());
+
+        // Uniform 192x120 solid gray frame downsamples to 96x60 (5760 bytes).
+        let rgba_dark = vec![30u8; 192 * 120 * 4];
+        let luma_dark = downsample_rgba_to_luma_96x60(&rgba_dark, 192, 120);
+        assert_eq!(luma_dark.len(), 96 * 60);
+        assert_eq!(diff_score_luma(None, &luma_dark), 255.0);
+        assert_eq!(diff_score_luma(Some(&[1, 2]), &luma_dark), 255.0);
+
+        let mut gate = ChangeGate::new(2.0, 2000);
+
+        // First frame is always kept and marked changed.
+        let v1 = gate.check(&luma_dark, 1000);
+        assert!(v1.keep);
+        assert!(v1.changed);
+        assert_eq!(v1.score, 255.0);
+
+        // Identical frame within heartbeat is skipped.
+        let v2 = gate.check(&luma_dark, 1500);
+        assert!(!v2.keep);
+        assert!(!v2.changed);
+        assert_eq!(v2.score, 0.0);
+
+        // Identical frame at heartbeat boundary (1000 + 2000 = 3000) is kept as heartbeat.
+        let v3 = gate.check(&luma_dark, 3000);
+        assert!(v3.keep);
+        assert!(!v3.changed);
+        assert_eq!(v3.score, 0.0);
+
+        // Visually changed frame is kept immediately even within heartbeat.
+        let rgba_bright = vec![220u8; 192 * 120 * 4];
+        let luma_bright = downsample_rgba_to_luma_96x60(&rgba_bright, 192, 120);
+        let v4 = gate.check(&luma_bright, 3250);
+        assert!(v4.keep);
+        assert!(v4.changed);
+        assert!(v4.score >= 2.0);
+    }
+
+    #[tokio::test]
+    async fn computer_control_mode_defaults_to_drive_and_enforces_readonly_safety() {
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        assert_eq!(controller.mode(), ComputerControlMode::Drive);
+        assert!(controller.ensure_control_active().is_ok());
+
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws, true).await;
+        let click = ComputerClickTool::new(Arc::clone(&controller));
+        let focus = ComputerFocusTool::new(Arc::clone(&controller));
+
+        // Guide mode blocks mutating tools before spawning any display helper.
+        controller.set_mode(ComputerControlMode::Guide);
+        assert_eq!(controller.mode(), ComputerControlMode::Guide);
+        let click_err = click
+            .execute(json!({ "x": 10, "y": 20 }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(click_err, ToolError::ExecutionFailed(ref msg) if msg.contains("guide")),
+            "expected guide mode error, got: {click_err:?}"
+        );
+
+        // DryRun mode also blocks mutating tools.
+        controller.set_mode(ComputerControlMode::DryRun);
+        assert_eq!(controller.mode(), ComputerControlMode::DryRun);
+        let focus_err = focus
+            .execute(json!({ "title": "Terminal" }), ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(focus_err, ToolError::ExecutionFailed(ref msg) if msg.contains("dry_run")),
+            "expected dry_run mode error, got: {focus_err:?}"
+        );
+
+        // Background and Drive modes allow mutating control checks to pass.
+        controller.set_mode(ComputerControlMode::Background);
+        assert!(controller.ensure_control_active().is_ok());
+        controller.set_mode(ComputerControlMode::Drive);
+        assert!(controller.ensure_control_active().is_ok());
+    }
+
+    #[tokio::test]
+    async fn computer_guide_tool_applies_and_clears_overlays_as_read_only() {
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        controller.set_mode(ComputerControlMode::Guide);
+
+        let guide = ComputerGuideTool::new(Arc::clone(&controller));
+        assert_eq!(guide.name(), "computer.guide");
+        assert_eq!(guide.effect_class(&json!({})), ToolEffectClass::PureRead);
+
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws, false).await;
+
+        let res1 = guide
+            .execute(
+                json!({ "action": "ring", "x": 100, "y": 200, "radius": 24, "label": "Click here" }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        let v1: Value = serde_json::from_str(&res1.text).unwrap();
+        assert_eq!(v1["overlay_count"], 1);
+        assert_eq!(v1["mode"], "guide");
+
+        guide
+            .execute(
+                json!({ "action": "rect", "x": 10, "y": 20, "width": 300, "height": 120 }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        guide
+            .execute(
+                json!({ "action": "callout", "x": 400, "y": 50, "text": "Target window" }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+
+        let snapshot = controller.guide_overlays();
+        assert_eq!(snapshot.shapes.len(), 3);
+        assert_eq!(
+            snapshot.shapes[0],
+            GuideOverlayShape::Ring {
+                x: 100,
+                y: 200,
+                radius: 24,
+                label: Some("Click here".to_owned()),
+            }
+        );
+
+        let cleared = guide
+            .execute(json!({ "action": "clear" }), ctx)
+            .await
+            .unwrap();
+        let v_clear: Value = serde_json::from_str(&cleared.text).unwrap();
+        assert_eq!(v_clear["overlay_count"], 0);
+        assert!(controller.guide_overlays().shapes.is_empty());
     }
 }

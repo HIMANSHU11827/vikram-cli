@@ -3638,7 +3638,12 @@ fn gateway_state_with_token(
     let mcp_pool = Arc::new(tokio::sync::RwLock::new(build_pooled_mcp_servers(
         &app.mcp.statuses,
     )));
-    let state = app.gateway_state.clone().with_mcp_pool(mcp_pool);
+    let computer = Arc::new(vikram_tools::ComputerController::new(Some(app.bus.clone())));
+    let state = app
+        .gateway_state
+        .clone()
+        .with_mcp_pool(mcp_pool)
+        .with_computer(computer);
     match provided {
         Some(bearer) => (
             state.with_auth(GatewayAuth {

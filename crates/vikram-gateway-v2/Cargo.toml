@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 vikram-kernel.workspace = true
 vikram-loop.workspace = true
+vikram-tools.workspace = true
+vikram-hive.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 hyper.workspace = true

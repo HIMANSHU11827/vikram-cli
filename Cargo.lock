@@ -7273,8 +7273,10 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "vikram-hive",
  "vikram-kernel",
  "vikram-loop",
+ "vikram-tools",
 ]
 
 [[package]]

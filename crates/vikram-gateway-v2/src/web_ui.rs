@@ -843,7 +843,189 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     image-rendering: pixelated;
   }
 
+  /* Live Guide & Agent Inbox Strip */
+  .guide-inbox-panel {
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .guide-inbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 16px;
+    flex-wrap: wrap;
+  }
+  .guide-bar-left, .guide-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .guide-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .guide-teal-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #78ffe2;
+    box-shadow: 0 0 8px #78ffe2;
+    flex-shrink: 0;
+  }
+  .guide-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .guide-mode-select {
+    min-width: 118px;
+    max-width: 150px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+  }
+  .guide-inbox-body {
+    display: grid;
+    grid-template-columns: minmax(280px, 1.2fr) minmax(260px, 1fr);
+    gap: 12px;
+    padding: 10px 16px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-base);
+    max-height: 270px;
+  }
+  .guide-inbox-body.hidden {
+    display: none;
+  }
+  .guide-canvas-wrap, .inbox-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    max-height: 244px;
+  }
+  .guide-pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .guide-pane-title {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #78ffe2;
+  }
+  #guide-canvas {
+    width: 100%;
+    height: 210px;
+    border-radius: 6px;
+    border: 1px solid rgba(120, 255, 226, 0.35);
+    background: #060b0a;
+    box-shadow: inset 0 0 18px rgba(120, 255, 226, 0.06);
+    display: block;
+  }
+  .inbox-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-y: auto;
+    flex: 1;
+    padding-right: 2px;
+  }
+  .inbox-empty {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 14px 10px;
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    text-align: center;
+  }
+  .inbox-item {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .inbox-item.waiting_approval { border-left: 3px solid var(--warning); }
+  .inbox-item.done { border-left: 3px solid var(--accent); }
+  .inbox-item.failed { border-left: 3px solid var(--error); }
+  .inbox-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .inbox-item-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .inbox-item-title {
+    font-weight: 600;
+    font-size: 12px;
+    color: var(--text);
+  }
+  .inbox-kind-badge {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-element);
+    text-transform: uppercase;
+  }
+  .inbox-kind-badge.waiting_approval {
+    color: var(--warning);
+    border-color: var(--warning);
+  }
+  .inbox-kind-badge.done {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .inbox-kind-badge.failed {
+    color: var(--error);
+    border-color: var(--error);
+  }
+  .inbox-item-summary {
+    font-size: 12px;
+    color: var(--text);
+    opacity: 0.9;
+    word-break: break-word;
+  }
+  .inbox-item-question {
+    font-size: 11px;
+    color: var(--warning);
+    font-family: var(--font-mono);
+  }
+  .inbox-item-files {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    word-break: break-all;
+  }
+
   @media (max-width: 900px) {
+    .guide-inbox-body {
+      grid-template-columns: 1fr;
+      max-height: none;
+    }
     .workspace {
       grid-template-columns: 1fr;
     }
@@ -895,6 +1077,50 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <button class="nav-tab" type="button" data-tab="skills-tools">Skills &amp; Tools</button>
     <button class="nav-tab" type="button" data-tab="mcp-pool">MCP Pool</button>
   </nav>
+
+  <section id="guide-inbox-panel" class="guide-inbox-panel" aria-label="Live Guide and Agent Inbox">
+    <div class="guide-inbox-bar">
+      <div class="guide-bar-left">
+        <button id="guide-inbox-toggle" class="btn btn-sm guide-toggle-btn" type="button" aria-expanded="true">
+          <span class="guide-teal-dot"></span>
+          <span>Live Guide &amp; Inbox</span>
+          <span id="guide-inbox-chevron">&#x25be;</span>
+        </button>
+        <span id="guide-status-meta" class="guide-meta">0 overlays · 0 untold</span>
+      </div>
+      <div class="guide-bar-right">
+        <label for="guide-mode-select" class="guide-meta">Mode</label>
+        <select id="guide-mode-select" class="guide-mode-select" aria-label="Guide control mode">
+          <option value="drive">Drive</option>
+          <option value="guide">Guide</option>
+          <option value="background">Background</option>
+          <option value="dry_run">DryRun</option>
+        </select>
+        <button id="guide-clear-btn" class="btn btn-sm" type="button">Clear Overlays</button>
+      </div>
+    </div>
+    <div id="guide-inbox-body" class="guide-inbox-body">
+      <div class="guide-canvas-wrap">
+        <div class="guide-pane-header">
+          <span class="guide-pane-title">VISUAL OVERLAY CANVAS</span>
+          <span id="guide-canvas-meta" class="guide-meta">idle</span>
+        </div>
+        <canvas id="guide-canvas" width="640" height="360"></canvas>
+      </div>
+      <div class="inbox-drawer">
+        <div class="guide-pane-header">
+          <span class="guide-pane-title">AGENT INBOX</span>
+          <div class="guide-bar-right">
+            <span id="inbox-count-meta" class="guide-meta">0 untold</span>
+            <button id="inbox-ack-all-btn" class="btn btn-sm hidden" type="button">Ack All</button>
+          </div>
+        </div>
+        <div id="inbox-list" class="inbox-list">
+          <div class="inbox-empty">No untold agent updates.</div>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <div class="workspace">
     <main class="main-pane">
@@ -1072,7 +1298,13 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     bots: new Map(),
     hives: new Map(),
     skillsToolsFilter: '',
-    turnActive: false
+    turnActive: false,
+    guidePanelOpen: true,
+    guideMode: 'drive',
+    guideOverlays: [],
+    guideAvailable: true,
+    inboxItems: [],
+    inboxTotal: 0
   };
 
   const el = {
@@ -1116,7 +1348,18 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     memoryTasksContent: document.getElementById('memory-tasks-content'),
     dreamerContent: document.getElementById('dreamer-content'),
     skillsToolsContent: document.getElementById('skills-tools-content'),
-    mcpPoolContent: document.getElementById('mcp-pool-content')
+    mcpPoolContent: document.getElementById('mcp-pool-content'),
+    guideInboxToggle: document.getElementById('guide-inbox-toggle'),
+    guideInboxChevron: document.getElementById('guide-inbox-chevron'),
+    guideInboxBody: document.getElementById('guide-inbox-body'),
+    guideStatusMeta: document.getElementById('guide-status-meta'),
+    guideModeSelect: document.getElementById('guide-mode-select'),
+    guideClearBtn: document.getElementById('guide-clear-btn'),
+    guideCanvas: document.getElementById('guide-canvas'),
+    guideCanvasMeta: document.getElementById('guide-canvas-meta'),
+    inboxList: document.getElementById('inbox-list'),
+    inboxCountMeta: document.getElementById('inbox-count-meta'),
+    inboxAckAllBtn: document.getElementById('inbox-ack-all-btn')
   };
 
   function randomId(len) {
@@ -1327,6 +1570,26 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
   async function apiGet(path) {
     const resp = await fetch(path, { headers: authHeaders() });
+    if (resp.status === 401) {
+      setConnectionStatus('error', 'unauthorized');
+      el.tokenPopover.classList.add('open');
+      const err = new Error('Unauthorized: Bearer token required');
+      err.status = 401;
+      throw err;
+    }
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(txt || ('HTTP ' + resp.status));
+    }
+    return resp.json();
+  }
+
+  async function apiPost(path, body) {
+    const resp = await fetch(path, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body)
+    });
     if (resp.status === 401) {
       setConnectionStatus('error', 'unauthorized');
       el.tokenPopover.classList.add('open');
@@ -1710,6 +1973,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           task: msg.task || ''
         });
         renderSidebar();
+        refreshInbox();
         break;
       }
       case 'registry_changed': {
@@ -1749,12 +2013,14 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           ctx.putImageData(img, 0, 0);
           el.viewportCanvas.style.display = 'block';
         }
+        refreshGuide();
         break;
       }
       case 'live_viewport_closed': {
         el.viewportTitle.textContent = 'Viewport closed';
         el.viewportMeta.textContent = 'Idle';
         el.viewportCanvas.style.display = 'none';
+        refreshGuide();
         break;
       }
       case 'stop_vetoed': {
@@ -1897,9 +2163,379 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         (st.bot_count || 0) + ' bots',
         (st.hive_count || 0) + ' hives'
       ];
+      if (st.guide_overlays != null) {
+        parts.push(st.guide_overlays + ' overlays');
+      }
+      if (st.untold_inbox != null) {
+        parts.push(st.untold_inbox + ' inbox');
+      }
       el.statusPill.textContent = parts.join(' · ');
     } catch (_) {
       el.statusPill.textContent = 'status: unavailable';
+    }
+    refreshGuide();
+    refreshInbox();
+  }
+
+  function updateGuideStatusMeta() {
+    const ovCount = state.guideOverlays.filter((s) => s && s.kind !== 'clear').length;
+    const inboxCount = state.inboxItems.length;
+    el.guideStatusMeta.textContent = `${ovCount} overlays · ${inboxCount} untold`;
+    el.inboxCountMeta.textContent = `${inboxCount} untold` + (state.inboxTotal > inboxCount ? ` (${state.inboxTotal} total)` : '');
+  }
+
+  function wobbleNoise(seed, step) {
+    const x = Math.sin(seed * 12.9898 + step * 78.233) * 43758.5453;
+    return (x - Math.floor(x)) * 2 - 1;
+  }
+
+  function drawGuideLabelPill(ctx, x, y, text, maxW) {
+    if (!text) return;
+    ctx.save();
+    ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const padX = 6;
+    const metrics = ctx.measureText(text);
+    const pillW = Math.min(maxW - 8, Math.ceil(metrics.width) + padX * 2);
+    const pillH = 18;
+    const px = Math.max(4, Math.min(x, maxW - pillW - 4));
+    const py = Math.max(4, y - pillH - 4);
+    ctx.fillStyle = 'rgba(6, 16, 14, 0.92)';
+    ctx.strokeStyle = '#78ffe2';
+    ctx.lineWidth = 1.25;
+    ctx.shadowColor = 'rgba(120, 255, 226, 0.65)';
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.roundRect(px, py, pillW, pillH, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#78ffe2';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, px + padX, py + pillH / 2, pillW - padX * 2);
+    ctx.restore();
+  }
+
+  function drawWobblyRing(ctx, cx, cy, r, seed) {
+    const steps = 28;
+    for (let pass = 0; pass < 2; pass++) {
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const angle = (i / steps) * Math.PI * 2;
+        const wob = wobbleNoise(seed + pass * 19, i) * Math.max(1.2, r * 0.06);
+        const rr = Math.max(4, r + wob);
+        const px = cx + Math.cos(angle) * rr;
+        const py = cy + Math.sin(angle) * rr;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.globalAlpha = pass === 0 ? 0.95 : 0.45;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawWobblyRect(ctx, x, y, w, h, seed) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(120, 255, 226, 0.08)';
+    ctx.fillRect(x, y, w, h);
+    ctx.restore();
+    for (let pass = 0; pass < 2; pass++) {
+      const jit = (idx) => wobbleNoise(seed + pass * 31, idx) * 2.1;
+      ctx.beginPath();
+      ctx.moveTo(x + jit(1), y + jit(2));
+      ctx.lineTo(x + w * 0.5 + jit(3), y + jit(4));
+      ctx.lineTo(x + w + jit(5), y + jit(6));
+      ctx.lineTo(x + w + jit(7), y + h * 0.5 + jit(8));
+      ctx.lineTo(x + w + jit(9), y + h + jit(10));
+      ctx.lineTo(x + w * 0.5 + jit(11), y + h + jit(12));
+      ctx.lineTo(x + jit(13), y + h + jit(14));
+      ctx.lineTo(x + jit(15), y + h * 0.5 + jit(16));
+      ctx.closePath();
+      ctx.globalAlpha = pass === 0 ? 0.95 : 0.45;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawCalloutBubble(ctx, anchorX, anchorY, text, canvasW, canvasH, seed) {
+    ctx.save();
+    ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const content = String(text || '');
+    const padX = 9;
+    const bubbleW = Math.max(60, Math.min(canvasW - 16, Math.ceil(ctx.measureText(content).width) + padX * 2));
+    const bubbleH = 26;
+    const bx = Math.max(8, Math.min(anchorX + 10, canvasW - bubbleW - 8));
+    const by = Math.max(8, Math.min(anchorY - bubbleH - 12, canvasH - bubbleH - 8));
+    const wob = wobbleNoise(seed, 5) * 1.2;
+
+    ctx.fillStyle = 'rgba(7, 18, 16, 0.94)';
+    ctx.strokeStyle = '#78ffe2';
+    ctx.lineWidth = 1.75;
+    ctx.shadowColor = 'rgba(120, 255, 226, 0.75)';
+    ctx.shadowBlur = 10;
+
+    ctx.beginPath();
+    ctx.roundRect(bx + wob, by, bubbleW, bubbleH, 7);
+    ctx.fill();
+    ctx.stroke();
+
+    // Pointer stem toward anchor
+    ctx.beginPath();
+    ctx.moveTo(bx + 12, by + bubbleH);
+    ctx.lineTo(Math.max(4, Math.min(canvasW - 4, anchorX)), Math.max(4, Math.min(canvasH - 4, anchorY)));
+    ctx.lineTo(bx + 22, by + bubbleH);
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#e6fff9';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(content, bx + padX + wob, by + bubbleH / 2, bubbleW - padX * 2);
+    ctx.restore();
+  }
+
+  function renderGuideCanvas() {
+    const canvas = el.guideCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const cw = canvas.width;
+    const ch = canvas.height;
+
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = '#060b0a';
+    ctx.fillRect(0, 0, cw, ch);
+
+    // Subtle Roamies HUD grid
+    ctx.save();
+    ctx.strokeStyle = 'rgba(120, 255, 226, 0.07)';
+    ctx.lineWidth = 1;
+    for (let gx = 32; gx < cw; gx += 32) {
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, ch);
+      ctx.stroke();
+    }
+    for (let gy = 32; gy < ch; gy += 32) {
+      ctx.beginPath();
+      ctx.moveTo(0, gy);
+      ctx.lineTo(cw, gy);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    const shapes = state.guideOverlays.filter((s) => s && s.kind !== 'clear');
+    if (!state.guideAvailable) {
+      el.guideCanvasMeta.textContent = 'controller unavailable';
+      ctx.fillStyle = 'rgba(120, 255, 226, 0.55)';
+      ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Computer controller not configured', cw / 2, ch / 2);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    if (shapes.length === 0) {
+      el.guideCanvasMeta.textContent = `mode: ${state.guideMode} · 0 shapes`;
+      ctx.fillStyle = 'rgba(120, 255, 226, 0.45)';
+      ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('No active guide overlays', cw / 2, ch / 2);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    let maxX = 1280;
+    let maxY = 720;
+    for (const s of shapes) {
+      if (s.kind === 'ring') {
+        maxX = Math.max(maxX, (Number(s.x) || 0) + (Number(s.radius) || 0) + 40);
+        maxY = Math.max(maxY, (Number(s.y) || 0) + (Number(s.radius) || 0) + 40);
+      } else if (s.kind === 'rect') {
+        maxX = Math.max(maxX, (Number(s.x) || 0) + (Number(s.width) || 0) + 40);
+        maxY = Math.max(maxY, (Number(s.y) || 0) + (Number(s.height) || 0) + 40);
+      } else if (s.kind === 'callout') {
+        maxX = Math.max(maxX, (Number(s.x) || 0) + 180);
+        maxY = Math.max(maxY, (Number(s.y) || 0) + 60);
+      }
+    }
+    const sx = cw / maxX;
+    const sy = ch / maxY;
+
+    ctx.save();
+    ctx.strokeStyle = '#78ffe2';
+    ctx.lineWidth = 2;
+    ctx.shadowColor = 'rgba(120, 255, 226, 0.8)';
+    ctx.shadowBlur = 10;
+
+    shapes.forEach((s, idx) => {
+      const seed = idx * 37 + (Number(s.x) || 0) * 0.13 + (Number(s.y) || 0) * 0.07;
+      if (s.kind === 'ring') {
+        const cx = (Number(s.x) || 0) * sx;
+        const cy = (Number(s.y) || 0) * sy;
+        const r = Math.max(8, (Number(s.radius) || 24) * Math.min(sx, sy));
+        drawWobblyRing(ctx, cx, cy, r, seed);
+        if (s.label) drawGuideLabelPill(ctx, cx - r, cy - r, s.label, cw);
+      } else if (s.kind === 'rect') {
+        const rx = (Number(s.x) || 0) * sx;
+        const ry = (Number(s.y) || 0) * sy;
+        const rw = Math.max(12, (Number(s.width) || 40) * sx);
+        const rh = Math.max(12, (Number(s.height) || 30) * sy);
+        drawWobblyRect(ctx, rx, ry, rw, rh, seed);
+        if (s.label) drawGuideLabelPill(ctx, rx, ry, s.label, cw);
+      } else if (s.kind === 'callout') {
+        const ax = (Number(s.x) || 0) * sx;
+        const ay = (Number(s.y) || 0) * sy;
+        drawCalloutBubble(ctx, ax, ay, s.text || '', cw, ch, seed);
+      }
+    });
+    ctx.restore();
+    el.guideCanvasMeta.textContent = `mode: ${state.guideMode} · ${shapes.length} shapes`;
+  }
+
+  function formatInboxKindLabel(kind) {
+    if (kind === 'waiting_approval') return 'WaitingApproval';
+    if (kind === 'failed') return 'Failed';
+    return 'Done';
+  }
+
+  function renderInbox() {
+    const items = state.inboxItems;
+    el.inboxAckAllBtn.classList.toggle('hidden', items.length <= 1);
+    el.inboxList.innerHTML = '';
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'inbox-empty';
+      empty.textContent = 'No untold agent updates.';
+      el.inboxList.appendChild(empty);
+      updateGuideStatusMeta();
+      return;
+    }
+
+    for (const item of items) {
+      const kind = item.kind || 'done';
+      const card = document.createElement('div');
+      card.className = 'inbox-item ' + kind;
+
+      const top = document.createElement('div');
+      top.className = 'inbox-item-top';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'inbox-item-title-row';
+
+      const badge = document.createElement('span');
+      badge.className = 'inbox-kind-badge ' + kind;
+      badge.textContent = formatInboxKindLabel(kind);
+
+      const title = document.createElement('span');
+      title.className = 'inbox-item-title';
+      title.textContent = (item.title || item.id || 'Agent update') + (item.role ? ` (${item.role})` : '');
+
+      titleRow.appendChild(badge);
+      titleRow.appendChild(title);
+
+      const ackBtn = document.createElement('button');
+      ackBtn.type = 'button';
+      ackBtn.className = 'btn btn-sm btn-accent';
+      ackBtn.textContent = 'Ack';
+      ackBtn.addEventListener('click', () => ackInboxIds([item.id]));
+
+      top.appendChild(titleRow);
+      top.appendChild(ackBtn);
+      card.appendChild(top);
+
+      if (item.summary) {
+        const sum = document.createElement('div');
+        sum.className = 'inbox-item-summary';
+        sum.textContent = item.summary;
+        card.appendChild(sum);
+      }
+      if (item.question) {
+        const q = document.createElement('div');
+        q.className = 'inbox-item-question';
+        q.textContent = 'Question: ' + item.question;
+        card.appendChild(q);
+      }
+      if (Array.isArray(item.files) && item.files.length > 0) {
+        const files = document.createElement('div');
+        files.className = 'inbox-item-files';
+        files.textContent = 'Files: ' + item.files.join(', ');
+        card.appendChild(files);
+      }
+      el.inboxList.appendChild(card);
+    }
+    updateGuideStatusMeta();
+  }
+
+  async function refreshGuide() {
+    try {
+      const data = await apiGet('/v2/guide');
+      state.guideAvailable = true;
+      if (data.mode) {
+        state.guideMode = data.mode;
+        el.guideModeSelect.value = data.mode;
+      }
+      state.guideOverlays = Array.isArray(data.overlays) ? data.overlays : [];
+      el.guideModeSelect.disabled = false;
+      el.guideClearBtn.disabled = false;
+    } catch (err) {
+      state.guideAvailable = false;
+      state.guideOverlays = [];
+      el.guideModeSelect.disabled = true;
+      el.guideClearBtn.disabled = true;
+    }
+    updateGuideStatusMeta();
+    renderGuideCanvas();
+  }
+
+  async function refreshInbox() {
+    try {
+      const data = await apiGet('/v2/inbox');
+      state.inboxItems = Array.isArray(data.untold) ? data.untold : [];
+      state.inboxTotal = Number(data.total) || state.inboxItems.length;
+      renderInbox();
+    } catch (_) {}
+  }
+
+  async function setGuideMode(mode) {
+    try {
+      const data = await apiPost('/v2/guide', { mode });
+      state.guideAvailable = true;
+      if (data.mode) {
+        state.guideMode = data.mode;
+        el.guideModeSelect.value = data.mode;
+      }
+      if (Array.isArray(data.overlays)) {
+        state.guideOverlays = data.overlays;
+      }
+      updateGuideStatusMeta();
+      renderGuideCanvas();
+    } catch (err) {
+      appendMessage('msg-error', 'Guide mode update failed: ' + err.message, 'GUIDE');
+    }
+  }
+
+  async function clearGuideOverlays() {
+    try {
+      const data = await apiPost('/v2/guide', { action: 'clear' });
+      state.guideOverlays = Array.isArray(data.overlays) ? data.overlays : [];
+      updateGuideStatusMeta();
+      renderGuideCanvas();
+      loadStatus();
+    } catch (err) {
+      appendMessage('msg-error', 'Clear overlays failed: ' + err.message, 'GUIDE');
+    }
+  }
+
+  async function ackInboxIds(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    try {
+      await apiPost('/v2/inbox/ack', { ids });
+      await refreshInbox();
+      loadStatus();
+    } catch (err) {
+      appendMessage('msg-error', 'Inbox ack failed: ' + err.message, 'INBOX');
     }
   }
 
@@ -2524,6 +3160,24 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
   el.sendBtn.addEventListener('click', sendPrompt);
   el.stopBtn.addEventListener('click', stopTurn);
+
+  el.guideInboxToggle.addEventListener('click', () => {
+    state.guidePanelOpen = !state.guidePanelOpen;
+    el.guideInboxBody.classList.toggle('hidden', !state.guidePanelOpen);
+    el.guideInboxToggle.setAttribute('aria-expanded', state.guidePanelOpen ? 'true' : 'false');
+    el.guideInboxChevron.innerHTML = state.guidePanelOpen ? '&#x25be;' : '&#x25b8;';
+    if (state.guidePanelOpen) renderGuideCanvas();
+  });
+
+  el.guideModeSelect.addEventListener('change', () => {
+    setGuideMode(el.guideModeSelect.value);
+  });
+
+  el.guideClearBtn.addEventListener('click', clearGuideOverlays);
+
+  el.inboxAckAllBtn.addEventListener('click', () => {
+    ackInboxIds(state.inboxItems.map((item) => item.id));
+  });
 
   el.promptInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {

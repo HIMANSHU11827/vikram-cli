@@ -8,6 +8,7 @@
 pub mod bot;
 pub mod dag;
 pub mod hive;
+pub mod inbox;
 pub mod integrator;
 pub mod leases;
 pub mod process;
@@ -79,6 +80,7 @@ pub use hive::{
     HiveDefinition, HiveMember, HiveMemberKind, HiveMessage, HiveMessageTool, HiveMissionReport,
     HiveOrchestrator, HiveRegistry, HiveStatusTool, HiveTaskReport, SubagentSpawnTool,
 };
+pub use inbox::{AgentInbox, AgentNewsItem, AgentNewsKind};
 pub use integrator::{CommandWorkspaceCheck, MergeOutcome, SerialMergeIntegrator, WorkspaceCheck};
 pub use leases::{PathLease, PathLeaseRegistry};
 pub use process::{

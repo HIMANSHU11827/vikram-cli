@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+use vikram_hive::AgentInbox;
 use vikram_kernel::{
     CapabilityLease, DeliveryMode, Event, EventBus, EventMsg, KernelError, KernelStore, Op,
     SharedBeliefStore, Submission, TurnOutcome, classify_session_entity, now_ms,
@@ -38,6 +39,7 @@ use vikram_kernel::{
 use vikram_loop::{
     FileStampTracker, PathLockTable, ToolContext, ToolEffectClass, ToolError, ToolRegistry,
 };
+use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -118,6 +120,8 @@ pub struct GatewayState {
     pub mcp_lease: Option<CapabilityLease>,
     pub mcp_pool: McpPool,
     pub webhook_secrets: WebhookSecrets,
+    pub guide_computer: Option<Arc<ComputerController>>,
+    pub agent_inbox: Arc<RwLock<AgentInbox>>,
 }
 
 impl GatewayState {
@@ -145,6 +149,8 @@ impl GatewayState {
             mcp_lease: None,
             mcp_pool: Arc::new(RwLock::new(Vec::new())),
             webhook_secrets: WebhookSecrets::from_env(),
+            guide_computer: None,
+            agent_inbox: Arc::new(RwLock::new(AgentInbox::new(now_ms()))),
         }
     }
 
@@ -190,6 +196,16 @@ impl GatewayState {
 
     pub fn with_webhook_secrets(mut self, secrets: WebhookSecrets) -> Self {
         self.webhook_secrets = secrets;
+        self
+    }
+
+    pub fn with_computer(mut self, computer: Arc<ComputerController>) -> Self {
+        self.guide_computer = Some(computer);
+        self
+    }
+
+    pub fn with_agent_inbox(mut self, agent_inbox: Arc<RwLock<AgentInbox>>) -> Self {
+        self.agent_inbox = agent_inbox;
         self
     }
 }
@@ -433,6 +449,10 @@ async fn handle_http_request(
             handle_tuple_space(&ctx, is_owner, "tools", "tools", true).await
         }
         (Method::GET, "/v2/mcp/pool") => handle_mcp_pool(&ctx, is_owner).await,
+        (Method::GET, "/v2/guide") => handle_guide_get(&ctx, is_owner).await,
+        (Method::POST, "/v2/guide") => handle_guide_post(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/inbox") => handle_inbox_get(&ctx, is_owner).await,
+        (Method::POST, "/v2/inbox/ack") => handle_inbox_ack(req, &ctx, is_owner).await,
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
         (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
@@ -713,18 +733,20 @@ async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayB
         }
     };
 
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "version": env!("CARGO_PKG_VERSION"),
-            "belief_version": belief_version,
-            "active_session_count": sessions.len(),
-            "bot_count": bots.len(),
-            "hive_count": hives.len(),
-            "mcp_pool_count": ctx.state.mcp_pool.read().await.len(),
-        }),
-    )
+    let mut payload = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "belief_version": belief_version,
+        "active_session_count": sessions.len(),
+        "bot_count": bots.len(),
+        "hive_count": hives.len(),
+        "mcp_pool_count": ctx.state.mcp_pool.read().await.len(),
+        "untold_inbox": ctx.state.agent_inbox.read().await.untold_news().len(),
+    });
+    if let Some(computer) = &ctx.state.guide_computer {
+        payload["guide_overlays"] = json!(computer.guide_overlays().shapes.len());
+    }
+    json_response(StatusCode::OK, &payload)
 }
 
 async fn handle_dreamer(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
@@ -786,6 +808,142 @@ async fn handle_mcp_pool(ctx: &ServerContext, is_owner: bool) -> Response<Gatewa
     }
     let servers = ctx.state.mcp_pool.read().await.clone();
     json_response(StatusCode::OK, &json!({ "servers": servers }))
+}
+
+#[derive(Debug, Deserialize)]
+struct GuideUpdateRequest {
+    #[serde(default)]
+    mode: Option<ComputerControlMode>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn handle_guide_get(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let Some(computer) = &ctx.state.guide_computer else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "computer controller not configured" }),
+        );
+    };
+    let overlays = computer.guide_overlays();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "mode": computer.mode(),
+            "overlays": overlays.shapes,
+            "updated_ms": overlays.updated_ms,
+        }),
+    )
+}
+
+async fn handle_guide_post(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let Some(computer) = &ctx.state.guide_computer else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "computer controller not configured" }),
+        );
+    };
+    let body =
+        match read_json_body::<GuideUpdateRequest>(req, ctx.state.config.max_body_bytes).await {
+            Ok(body) => body,
+            Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+        };
+    if body.mode.is_none() && body.action.is_none() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "expected `mode` or `action` in request body" }),
+        );
+    }
+    if let Some(action) = body.action.as_deref() {
+        if action != "clear" {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("unsupported guide action `{action}`") }),
+            );
+        }
+        computer.apply_guide_action(GuideOverlayShape::Clear);
+    }
+    if let Some(mode) = body.mode {
+        computer.set_mode(mode);
+    }
+    let overlays = computer.guide_overlays();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "mode": computer.mode(),
+            "overlays": overlays.shapes,
+            "updated_ms": overlays.updated_ms,
+        }),
+    )
+}
+
+async fn handle_inbox_get(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let inbox = ctx.state.agent_inbox.read().await;
+    let untold = inbox.untold_news();
+    let total = inbox.items().len();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "untold": untold,
+            "total": total,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxAckRequest {
+    ids: Vec<String>,
+}
+
+async fn handle_inbox_ack(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let body = match read_json_body::<InboxAckRequest>(req, ctx.state.config.max_body_bytes).await {
+        Ok(body) => body,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+    let mut inbox = ctx.state.agent_inbox.write().await;
+    let id_refs: Vec<&str> = body.ids.iter().map(String::as_str).collect();
+    inbox.mark_told(&id_refs);
+    let remaining = inbox.untold_news().len();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "acked": body.ids.len(),
+            "untold_remaining": remaining,
+        }),
+    )
 }
 
 async fn handle_tuple_space(

@@ -49,8 +49,9 @@ pub use checkpoint::{
 pub use codeindex::{CodeOutlineTool, CodeReferencesTool, CodeRepoMapTool, CodeSymbolsTool};
 pub use codemode::{CodeCallSpec, CodeExecuteTool, TransformSpec};
 pub use computer::{
-    ComputerClickTool, ComputerController, ComputerFocusTool, ComputerKeyTool,
-    ComputerScreenshotTool, ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool,
+    ChangeGate, ComputerClickTool, ComputerControlMode, ComputerController, ComputerFocusTool,
+    ComputerGuideTool, ComputerKeyTool, ComputerScreenshotTool, ComputerScrollTool,
+    ComputerTypeTool, ComputerWindowsTool, FrameGateVerdict, GuideOverlayShape, GuideOverlayState,
 };
 pub use db::{DbQueryTool, DbTablesTool};
 pub use doc::DocReadTool;
@@ -198,6 +199,7 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(ComputerClickTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerTypeTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerKeyTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerGuideTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerScrollTool::new(computer_ctrl)));
 
     let lsp_mgr = Arc::new(LspManager::new(sandbox_profile));
@@ -240,13 +242,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_core_tools_registers_all_76_tools() {
+    fn register_core_tools_registers_all_77_tools() {
         let registry = ToolRegistry::new();
         let _proc_mgr =
             register_core_tools_with_handles(&registry, true, SandboxProfile::Off, None);
 
         let specs = registry.core_tool_specs();
-        assert_eq!(specs.len(), 76);
+        assert_eq!(specs.len(), 77);
 
         for name in [
             "browser.scroll",
@@ -257,6 +259,7 @@ mod tests {
             "browser.tabs",
             "browser.console",
             "computer.focus",
+            "computer.guide",
             "fs.copy",
             "fs.stat",
             "git.checkout",

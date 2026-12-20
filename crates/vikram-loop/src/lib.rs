@@ -5,6 +5,7 @@ pub(crate) mod approval_broker;
 pub mod ask_user;
 pub mod context;
 pub mod coordinator;
+pub mod decider;
 pub mod goal;
 pub mod intent;
 pub mod locks;
@@ -54,6 +55,10 @@ pub use context::{
     Summarizer, VolatileContext, load_instruction_ladder,
 };
 pub use coordinator::{CoordinatorConfig, SessionCoordinator};
+pub use decider::{
+    DecisionAnswer, DecisionContext, DecisionQuestion, DecisionQuestionKind, FastDecider,
+    LocalHeuristicDecider, ProviderBackedDecider,
+};
 pub use intent::{IntentAssessment, TaskClass, classify_intent, classify_task};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
 pub use lookahead::{

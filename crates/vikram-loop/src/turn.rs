@@ -3,6 +3,7 @@
 
 use crate::LoopError;
 use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
+use crate::decider::{DecisionContext, DecisionQuestion, FastDecider, LocalHeuristicDecider};
 use crate::intent::classify_intent;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::lookahead::{
@@ -102,6 +103,7 @@ pub struct TurnResult {
     pub telemetry: TurnTelemetry,
     pub output_anomalies: Vec<OutputAnomaly>,
     pub lookahead_warnings: Vec<String>,
+    pub needs_replan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -636,6 +638,23 @@ pub async fn run_turn_with_approvals(
         Vec::new()
     };
 
+    let decider = LocalHeuristicDecider;
+    let decision_ctx = DecisionContext {
+        recent_errors: telemetry.tool_failures,
+        consecutive_stalls: telemetry.stall_interventions,
+        unverified_edits: state.edited_paths.len(),
+        screen_changed: None,
+        action_destructive: false,
+        text: state.last_assistant_text.clone(),
+    };
+    let needs_replan = decider
+        .decide(&[DecisionQuestion::needs_replan()], &decision_ctx)
+        .await
+        .into_iter()
+        .next()
+        .and_then(|ans| ans.predicate)
+        .unwrap_or(false);
+
     Ok(TurnResult {
         outcome,
         usage: state.cumulative_usage,
@@ -648,6 +667,7 @@ pub async fn run_turn_with_approvals(
         telemetry,
         output_anomalies,
         lookahead_warnings,
+        needs_replan,
     })
 }
 

@@ -3441,3 +3441,254 @@ async fn gateway_mcp_pool_endpoint_requires_auth_and_returns_expected_shape() {
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn gateway_guide_endpoint_requires_auth_and_manages_mode_and_overlays() {
+    use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape};
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    let resp = client
+        .get(format!("{unauth_base}/v2/guide"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    // Without computer controller configured -> 503.
+    let no_comp_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("guide-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let no_comp_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), no_comp_state)
+        .await
+        .unwrap();
+    let no_comp_base = format!("http://{}", no_comp_handle.local_addr());
+    let resp = client
+        .get(format!("{no_comp_base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    no_comp_handle.shutdown().await;
+
+    // With computer controller wired.
+    let computer = Arc::new(ComputerController::new(None));
+    computer.apply_guide_action(GuideOverlayShape::Ring {
+        x: 100,
+        y: 200,
+        radius: 24,
+        label: Some("Click here".to_owned()),
+    });
+
+    let authed_state = state
+        .clone()
+        .with_computer(Arc::clone(&computer))
+        .with_auth(GatewayAuth {
+            bearer_token: Some("guide-secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    let body: Value = client
+        .get(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["mode"], json!("drive"));
+    assert_eq!(body["overlays"].as_array().unwrap().len(), 1);
+
+    // /v2/status includes guide_overlays count.
+    let status_body: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_body["guide_overlays"], json!(1));
+
+    // POST /v2/guide switches mode to guide.
+    let post_mode: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "mode": "guide" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_mode["mode"], json!("guide"));
+    assert_eq!(computer.mode(), ComputerControlMode::Guide);
+
+    // POST /v2/guide clears overlays.
+    let post_clear: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "clear" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_clear["overlays"], json!([]));
+    assert!(computer.guide_overlays().shapes.is_empty());
+
+    // Invalid action -> 400.
+    let bad_resp = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "unknown" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_inbox_endpoint_lists_untold_and_acknowledges_ids() {
+    use tokio::sync::RwLock;
+    use vikram_hive::{AgentInbox, AgentNewsItem, AgentNewsKind};
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    let resp = client
+        .get(format!("{unauth_base}/v2/inbox"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    let mut inbox = AgentInbox::new(1_000);
+    inbox.push(AgentNewsItem {
+        id: "n1".to_owned(),
+        title: "Build check".to_owned(),
+        role: "verifier".to_owned(),
+        kind: AgentNewsKind::Done,
+        summary: "All checks passed".to_owned(),
+        files: vec!["src/lib.rs".to_owned()],
+        question: None,
+        told: false,
+        timestamp_ms: 2_000,
+    });
+    inbox.push(AgentNewsItem {
+        id: "n2".to_owned(),
+        title: "Deploy gate".to_owned(),
+        role: "ops".to_owned(),
+        kind: AgentNewsKind::WaitingApproval,
+        summary: "Ready for approval".to_owned(),
+        files: vec![],
+        question: Some("Proceed?".to_owned()),
+        told: false,
+        timestamp_ms: 3_000,
+    });
+    let inbox = Arc::new(RwLock::new(inbox));
+
+    let authed_state = state
+        .clone()
+        .with_agent_inbox(Arc::clone(&inbox))
+        .with_auth(GatewayAuth {
+            bearer_token: Some("inbox-secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    let body: Value = client
+        .get(format!("{base}/v2/inbox"))
+        .bearer_auth("inbox-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["total"], json!(2));
+    let untold = body["untold"].as_array().unwrap();
+    assert_eq!(untold.len(), 2);
+    // WaitingApproval sorts first.
+    assert_eq!(untold[0]["id"], json!("n2"));
+    assert_eq!(untold[1]["id"], json!("n1"));
+
+    // /v2/status includes untold_inbox count.
+    let status_body: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("inbox-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_body["untold_inbox"], json!(2));
+
+    // POST /v2/inbox/ack marks n2 as told.
+    let ack_body: Value = client
+        .post(format!("{base}/v2/inbox/ack"))
+        .bearer_auth("inbox-secret")
+        .json(&json!({ "ids": ["n2"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack_body["ok"], json!(true));
+    assert_eq!(ack_body["acked"], json!(1));
+    assert_eq!(ack_body["untold_remaining"], json!(1));
+
+    let after_body: Value = client
+        .get(format!("{base}/v2/inbox"))
+        .bearer_auth("inbox-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_body["total"], json!(2));
+    assert_eq!(after_body["untold"].as_array().unwrap().len(), 1);
+    assert_eq!(after_body["untold"][0]["id"], json!("n1"));
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
