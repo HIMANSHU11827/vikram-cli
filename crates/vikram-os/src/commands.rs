@@ -3867,24 +3867,51 @@ fn parse_loopback_host_port(gateway: &str) -> Option<(String, u16)> {
     }
 }
 
+fn companion_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("companion").join("gateway.token")
+}
+
+fn load_or_create_companion_token(data_dir: &Path) -> String {
+    if let Ok(env_tok) = std::env::var("VIKRAM_GATEWAY_TOKEN")
+        && !env_tok.trim().is_empty()
+    {
+        return env_tok;
+    }
+    let path = companion_token_path(data_dir);
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && !existing.trim().is_empty()
+    {
+        return existing.trim().to_owned();
+    }
+    let token = format!("companion-{}", Uuid::new_v4().simple());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{token}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    token
+}
+
 fn ensure_gateway_running_for_companion(
     sandbox: &Sandbox,
     workspace_root: &Path,
+    data_dir: &Path,
     gateway: &str,
 ) -> Option<String> {
     let (host, port) = parse_loopback_host_port(gateway)?;
     let bind = format!("{host}:{port}");
+    let token = load_or_create_companion_token(data_dir);
     if let Ok(addr) = bind.parse::<std::net::SocketAddr>()
         && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150))
             .is_ok()
     {
-        return std::env::var("VIKRAM_GATEWAY_TOKEN").ok();
+        return Some(token);
     }
 
-    let token = std::env::var("VIKRAM_GATEWAY_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("companion-{}", Uuid::new_v4().simple()));
     let exe = std::env::current_exe().ok()?;
     let mut serve_cmd = std::process::Command::new(exe);
     serve_cmd.args(["serve", "--bind", &bind, "--token", &token]);
@@ -3913,9 +3940,9 @@ fn ensure_gateway_running_for_companion(
     Some(token)
 }
 
-/// Locates `vikram-companion-overlay` next to the current executable or on `PATH` and spawns it
+/// Locates `vikram-companion-overlay` next to the current executable or on `PATH` and runs it
 /// connected to V3 Gateway v2, auto-starting a local `vikram serve` if none is listening.
-pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str) -> Result<()> {
+pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str, form: &str) -> Result<()> {
     let bin = find_binary("vikram-companion-overlay").ok_or_else(|| {
         OsError::Config(
             "vikram-companion-overlay binary is not built yet; build it with `cargo build --release -p vikram-companion-overlay`"
@@ -3924,10 +3951,11 @@ pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str) -> Result<(
     })?;
 
     let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
-    let auto_token = ensure_gateway_running_for_companion(&sandbox, &app.workspace_root, gateway);
+    let auto_token =
+        ensure_gateway_running_for_companion(&sandbox, &app.workspace_root, &app.data_dir, gateway);
 
     let mut cmd = std::process::Command::new(&bin);
-    cmd.args(["--gateway-v2", gateway, "--mode", mode]);
+    cmd.args(["--gateway-v2", gateway, "--mode", mode, "--form", form]);
     if let Some(ref token) = auto_token {
         cmd.env("VIKRAM_GATEWAY_TOKEN", token);
     }
@@ -3938,19 +3966,26 @@ pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str) -> Result<(
                 "failed to prepare vikram-companion-overlay launch: {err}"
             ))
         })?;
-    // Configure stdio after wrap_command_enforced so wrapping does not drop detached handles.
+    // Configure stdio after wrap_command_enforced so wrapping does not drop handles.
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
 
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     println!(
-        "vikram-companion-overlay launched (pid {}) from {} (gateway: {}, mode: {})",
+        "vikram-companion-overlay running (pid {}) from {} (gateway: {}, mode: {}, form: {})",
         child.id(),
         bin.display(),
         gateway,
-        mode
+        mode,
+        form
     );
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(OsError::Config(format!(
+            "vikram-companion-overlay exited with status {status}"
+        )));
+    }
     Ok(())
 }
 

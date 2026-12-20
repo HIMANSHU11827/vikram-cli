@@ -239,9 +239,12 @@ enum Command {
         /// V3 Gateway v2 SSE events URL.
         #[arg(long, default_value = "http://127.0.0.1:4096/v2/events")]
         gateway: String,
-        /// Companion overlay mode (e.g. `cursor`, `dock`, `pet`).
+        /// Companion overlay mode (`cursor` or `docked`).
         #[arg(long, default_value = "cursor")]
         mode: String,
+        /// Companion visual form (`sphere`, `blob`, or `cursor`).
+        #[arg(long, default_value = "sphere")]
+        form: String,
     },
 
     /// Serve the Agent Client Protocol over stdio (for IDEs).
@@ -1720,9 +1723,11 @@ async fn async_main(cli: Cli) {
                         )
                         .await
                     }
-                    Command::Companion { gateway, mode } => {
-                        commands::companion(&app, &gateway, &mode).await
-                    }
+                    Command::Companion {
+                        gateway,
+                        mode,
+                        form,
+                    } => commands::companion(&app, &gateway, &mode, &form).await,
                     Command::Subagent { .. }
                     | Command::Provider { .. }
                     | Command::Init { .. }
@@ -2144,9 +2149,14 @@ mod tests {
     fn companion_subcommand_parses() {
         let parsed = Cli::try_parse_from(["vikram", "companion"]).expect("companion should parse");
         match parsed.command {
-            Some(Command::Companion { gateway, mode }) => {
+            Some(Command::Companion {
+                gateway,
+                mode,
+                form,
+            }) => {
                 assert_eq!(gateway, "http://127.0.0.1:4096/v2/events");
                 assert_eq!(mode, "cursor");
+                assert_eq!(form, "sphere");
             }
             other => panic!("expected Companion, got {other:?}"),
         }
@@ -2156,13 +2166,20 @@ mod tests {
             "--gateway",
             "http://127.0.0.1:7890/v2/events",
             "--mode",
-            "dock",
+            "docked",
+            "--form",
+            "blob",
         ])
         .expect("companion with flags should parse");
         match custom.command {
-            Some(Command::Companion { gateway, mode }) => {
+            Some(Command::Companion {
+                gateway,
+                mode,
+                form,
+            }) => {
                 assert_eq!(gateway, "http://127.0.0.1:7890/v2/events");
-                assert_eq!(mode, "dock");
+                assert_eq!(mode, "docked");
+                assert_eq!(form, "blob");
             }
             other => panic!("expected Companion, got {other:?}"),
         }
