@@ -2943,3 +2943,164 @@ async fn gateway_agents_and_status_endpoints_require_auth_and_return_expected_sh
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn gateway_memory_and_tasks_endpoints_require_auth_and_filter_deleted() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/memory", "/v2/tasks"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("memory-tasks-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/memory", "/v2/tasks"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // Empty store -> clean empty lists.
+    let memory_empty: Value = client
+        .get(format!("{base}/v2/memory"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(memory_empty, json!({ "memory": [] }));
+
+    let tasks_empty: Value = client
+        .get(format!("{base}/v2/tasks"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tasks_empty, json!({ "tasks": [] }));
+
+    // Seed active and soft-deleted memory and task tuples.
+    let now = now_ms();
+    let expires_ms = now + 60_000;
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "mem-active".to_owned(),
+            space: "memory".to_owned(),
+            kind: "memory_entry".to_owned(),
+            payload: json!({ "id": "mem-active", "key": "user_pref", "value": "concise" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "mem-deleted".to_owned(),
+            space: "memory".to_owned(),
+            kind: "memory_entry".to_owned(),
+            payload: json!({ "id": "mem-deleted", "key": "old_pref", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "task-active".to_owned(),
+            space: "tasks".to_owned(),
+            kind: "task_item".to_owned(),
+            payload: json!({ "id": "task-active", "title": "ship v2", "status": "open" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "task-deleted".to_owned(),
+            space: "tasks".to_owned(),
+            kind: "task_item".to_owned(),
+            payload: json!({ "id": "task-deleted", "title": "obsolete", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let memory_populated: Value = client
+        .get(format!("{base}/v2/memory"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        memory_populated,
+        json!({ "memory": [{ "id": "mem-active", "key": "user_pref", "value": "concise" }] })
+    );
+
+    let tasks_populated: Value = client
+        .get(format!("{base}/v2/tasks"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks_populated,
+        json!({ "tasks": [{ "id": "task-active", "title": "ship v2", "status": "open" }] })
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}

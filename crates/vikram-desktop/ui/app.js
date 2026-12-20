@@ -142,7 +142,10 @@
       rpReview: null,
       rpReviewLoading: false,
       rpReviewError: "",
-      rpReviewLoaded: false
+      rpReviewLoaded: false,
+      rpTermCmd: "",
+      rpTermRunning: false,
+      rpTermHistory: []
     };
   }
 
@@ -1248,6 +1251,13 @@
     el.stBackend.textContent = state.backend || "";
     el.stWorkspace.textContent = state.workspace || "";
     el.stMode.textContent = modeLabel(state.mode) || "";
+    if (el.stWorkspace) {
+      el.stWorkspace.title = "Click to switch workspace";
+      el.stWorkspace.classList.add("is-clickable");
+      el.stWorkspace.addEventListener("click", function () {
+        openSwitchWorkspaceModal();
+      });
+    }
     if (el.stModeBtn) {
       el.stModeBtn.title = "Permission mode" + (state.mode ? ": " + modeLabel(state.mode) : "");
     }
@@ -1602,6 +1612,93 @@
     });
   }
 
+  function runRightPanelCommand(rawCmd) {
+    const cmd = String(rawCmd != null ? rawCmd : state.rpTermCmd || "").trim();
+    if (!cmd || state.rpTermRunning) return;
+    state.rpTermCmd = cmd;
+    state.rpTermRunning = true;
+    renderRightPanel();
+    invokeCore("workspace_run_shell", { command: cmd }).then(function (res) {
+      state.rpTermRunning = false;
+      state.rpTermHistory.push({
+        cmd: cmd,
+        exitCode: res && typeof res.exitCode === "number" ? res.exitCode : 0,
+        stdout: res && res.stdout ? String(res.stdout) : "",
+        stderr: res && res.stderr ? String(res.stderr) : "",
+        timedOut: !!(res && res.timedOut),
+        error: ""
+      });
+      if (state.rpTermHistory.length > 30) {
+        state.rpTermHistory.shift();
+      }
+      renderRightPanel();
+    }, function (err) {
+      state.rpTermRunning = false;
+      state.rpTermHistory.push({
+        cmd: cmd,
+        exitCode: -1,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        error: errorText(err)
+      });
+      if (state.rpTermHistory.length > 30) {
+        state.rpTermHistory.shift();
+      }
+      renderRightPanel();
+    });
+  }
+
+  function openSwitchWorkspaceModal() {
+    if (!KIT.openModal) return;
+    KIT.openModal({
+      title: "Switch workspace",
+      sub: "Enter a local directory path to use for Files, Review, and Terminal.",
+      render: function (node, close) {
+        const f = KIT.field({
+          label: "Workspace path",
+          placeholder: "/path/to/workspace",
+          value: state.workspace || ""
+        });
+        node.appendChild(f.wrap);
+        const bar = makeNode("div", "modal-inline-actions");
+        bar.appendChild(KIT.button("Switch", {
+          primary: true,
+          onClick: function () {
+            const nextPath = f.value.trim();
+            if (!nextPath) return;
+            invokeCore("set_workspace", { path: nextPath }).then(function (canonical) {
+              state.workspace = canonical || nextPath;
+              state.rpFilesDir = "";
+              state.rpFilesLoadedDir = null;
+              state.rpFilesEntries = [];
+              state.rpFilesError = "";
+              state.rpReview = null;
+              state.rpReviewLoaded = false;
+              state.rpReviewError = "";
+              renderStatus();
+              if (state.rightPanelOpen && state.rightTab === "files") {
+                loadRightPanelFiles("", true);
+              } else if (state.rightPanelOpen && state.rightTab === "review") {
+                loadRightPanelReview(true);
+              } else {
+                renderRightPanel();
+              }
+              close();
+              showNotice("Workspace switched", state.workspace);
+            }, function (err) {
+              showError("Switch workspace failed", err);
+            });
+          }
+        }));
+        bar.appendChild(KIT.button("Cancel", {
+          onClick: function () { close(); }
+        }));
+        node.appendChild(bar);
+      }
+    });
+  }
+
   function formatFileSize(bytes) {
     const n = Number(bytes) || 0;
     if (n < 1024) return n + " B";
@@ -1618,7 +1715,8 @@
     const tabs = [
       { id: "live", label: "LIVE" },
       { id: "files", label: "FILES" },
-      { id: "review", label: "REVIEW" }
+      { id: "review", label: "REVIEW" },
+      { id: "terminal", label: "TERMINAL" }
     ];
     for (let t = 0; t < tabs.length; t += 1) {
       const def = tabs[t];
@@ -1783,6 +1881,91 @@
         sec.appendChild(makeNode("pre", "rp-diff-stat", rev.diffStat));
         el.rpBody.appendChild(sec);
       }
+      return;
+    }
+
+    if (state.rightTab === "terminal") {
+      syncSpinnerTimer();
+      const presetsBar = makeNode("div", "rp-term-presets");
+      const presets = ["git status", "cargo test", "ls -la"];
+      for (let i = 0; i < presets.length; i += 1) {
+        const cmd = presets[i];
+        const pBtn = makeNode("button", "rp-mini-btn", cmd);
+        pBtn.type = "button";
+        pBtn.disabled = state.rpTermRunning;
+        pBtn.addEventListener("click", function () {
+          runRightPanelCommand(cmd);
+        });
+        presetsBar.appendChild(pBtn);
+      }
+      if (state.rpTermHistory.length) {
+        const clrBtn = makeNode("button", "rp-mini-btn rp-term-clear", "Clear");
+        clrBtn.type = "button";
+        clrBtn.disabled = state.rpTermRunning;
+        clrBtn.addEventListener("click", function () {
+          state.rpTermHistory = [];
+          renderRightPanel();
+        });
+        presetsBar.appendChild(clrBtn);
+      }
+      el.rpBody.appendChild(presetsBar);
+
+      const form = makeNode("div", "rp-term-form");
+      const input = makeNode("input", "rp-term-input");
+      input.type = "text";
+      input.placeholder = "Run shell command...";
+      input.value = state.rpTermCmd || "";
+      input.disabled = state.rpTermRunning;
+      input.addEventListener("input", function () {
+        state.rpTermCmd = input.value;
+      });
+      input.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          runRightPanelCommand(input.value);
+        }
+      });
+      form.appendChild(input);
+
+      const runBtn = makeNode("button", "rp-mini-btn rp-term-run", state.rpTermRunning ? "…" : "Run");
+      runBtn.type = "button";
+      runBtn.disabled = state.rpTermRunning;
+      runBtn.addEventListener("click", function () {
+        runRightPanelCommand(input.value);
+      });
+      form.appendChild(runBtn);
+      el.rpBody.appendChild(form);
+
+      const historyEl = makeNode("div", "rp-term-history");
+      if (!state.rpTermHistory.length) {
+        historyEl.appendChild(makeNode("div", "rp-empty", "Run a command in the active workspace."));
+      } else {
+        for (let i = 0; i < state.rpTermHistory.length; i += 1) {
+          const item = state.rpTermHistory[i];
+          const card = makeNode("div", "rp-term-entry");
+          const head = makeNode("div", "rp-term-entry-head");
+          head.appendChild(makeNode("span", "rp-term-cmd", "$ " + item.cmd));
+          const ok = !item.error && !item.timedOut && item.exitCode === 0;
+          const badgeText = item.error ? "error" : (item.timedOut ? "timeout" : ("exit " + item.exitCode));
+          head.appendChild(makeNode("span", "rp-term-exit " + (ok ? "is-ok" : "is-fail"), badgeText));
+          card.appendChild(head);
+          if (item.error) {
+            card.appendChild(makeNode("pre", "rp-term-stderr", item.error));
+          }
+          if (item.stdout) {
+            card.appendChild(makeNode("pre", "rp-term-stdout", item.stdout));
+          }
+          if (item.stderr) {
+            card.appendChild(makeNode("pre", "rp-term-stderr", item.stderr));
+          }
+          if (!item.error && !item.stdout && !item.stderr) {
+            card.appendChild(makeNode("div", "rp-term-noout", "(no output)"));
+          }
+          historyEl.appendChild(card);
+        }
+      }
+      el.rpBody.appendChild(historyEl);
+      historyEl.scrollTop = historyEl.scrollHeight;
       return;
     }
 
@@ -3317,6 +3500,13 @@
       event.stopPropagation();
       togglePopover("reason");
     });
+    if (el.stWorkspace) {
+      el.stWorkspace.title = "Click to switch workspace";
+      el.stWorkspace.classList.add("is-clickable");
+      el.stWorkspace.addEventListener("click", function () {
+        openSwitchWorkspaceModal();
+      });
+    }
     if (el.stModeBtn) {
       el.stModeBtn.addEventListener("click", function (event) {
         event.stopPropagation();

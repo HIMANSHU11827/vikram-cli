@@ -4071,3 +4071,120 @@ textarea.c-input {
 .rp-empty.rp-error {
   color: #e07a88;
 }
+
+#st-workspace.is-clickable {
+  cursor: pointer;
+}
+
+#st-workspace.is-clickable:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.rp-term-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.rp-term-clear {
+  margin-left: auto;
+}
+
+.rp-term-form {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.rp-term-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid #2b2f44;
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--text);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  outline: none;
+}
+
+.rp-term-input:focus {
+  border-color: #9dc0fa;
+}
+
+.rp-term-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.rp-term-entry {
+  border: 1px solid #232532;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.22);
+  padding: 7px 8px;
+}
+
+.rp-term-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.rp-term-cmd {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: #9dc0fa;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-term-exit {
+  flex: 0 0 auto;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid #2b2f44;
+}
+
+.rp-term-exit.is-ok {
+  color: #98c379;
+  border-color: rgba(152, 195, 121, 0.35);
+}
+
+.rp-term-exit.is-fail {
+  color: #e07a88;
+  border-color: rgba(224, 122, 136, 0.35);
+}
+
+.rp-term-stdout,
+.rp-term-stderr {
+  margin: 4px 0 0;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rp-term-stdout {
+  color: var(--text);
+}
+
+.rp-term-stderr {
+  color: #e07a88;
+}
+
+.rp-term-noout {
+  font-size: 10.5px;
+  color: var(--muted);
+}

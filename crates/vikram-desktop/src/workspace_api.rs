@@ -3,11 +3,47 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::State;
 
 use crate::DesktopState;
+
+static WORKSPACE_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+fn workspace_override_lock() -> &'static RwLock<Option<PathBuf>> {
+    WORKSPACE_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+/// Validates and stores a workspace root override, returning its canonical path string.
+pub fn set_workspace_override(path: &str) -> Result<String, String> {
+    let p = Path::new(path);
+    if !p.is_dir() {
+        return Err(format!("workspace path is not a directory: {path}"));
+    }
+    let canonical = p
+        .canonicalize()
+        .map_err(|err| format!("cannot canonicalize workspace path: {err}"))?;
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let mut guard = workspace_override_lock()
+        .write()
+        .map_err(|_| "workspace lock poisoned".to_string())?;
+    *guard = Some(canonical);
+    Ok(canonical_str)
+}
+
+/// Returns the active workspace root, preferring any user-set override.
+pub fn resolve_workspace_root(state: &DesktopState) -> Result<PathBuf, String> {
+    if let Ok(guard) = workspace_override_lock().read()
+        && let Some(ref override_path) = *guard
+    {
+        return Ok(override_path.clone());
+    }
+    let shared = state.shared()?;
+    shared.client.workspace_root()
+}
 
 const MAX_READ_BYTES: usize = 64 * 1024;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
@@ -35,6 +71,15 @@ pub struct WorkspaceGitReview {
     pub dirty: bool,
     pub entries: Vec<GitStatusEntry>,
     pub diff_stat: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceShellResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
 }
 
 fn validate_rel_path(rel: &str) -> Result<PathBuf, String> {
@@ -224,13 +269,41 @@ pub fn collect_git_review(root: &Path) -> Result<WorkspaceGitReview, String> {
     })
 }
 
+/// Runs `sh -lc <command>` inside `root` with a 15-second timeout.
+pub async fn run_workspace_shell(
+    root: &Path,
+    command: &str,
+) -> Result<WorkspaceShellResult, String> {
+    if command.trim().is_empty() {
+        return Err("command is required".to_string());
+    }
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-lc", command])
+        .current_dir(root)
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(output)) => Ok(WorkspaceShellResult {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+        }),
+        Ok(Err(err)) => Err(format!("failed to run shell command: {err}")),
+        Err(_) => Ok(WorkspaceShellResult {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: "command timed out after 15s".to_string(),
+            timed_out: true,
+        }),
+    }
+}
+
 #[tauri::command]
 pub async fn workspace_files(
     state: State<'_, DesktopState>,
     subdir: Option<String>,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
-    let shared = state.shared()?;
-    let root = shared.client.workspace_root()?;
+    let root = resolve_workspace_root(&state)?;
     list_workspace_files(&root, subdir.as_deref())
 }
 
@@ -238,8 +311,7 @@ pub async fn workspace_files(
 pub async fn workspace_git_review(
     state: State<'_, DesktopState>,
 ) -> Result<WorkspaceGitReview, String> {
-    let shared = state.shared()?;
-    let root = shared.client.workspace_root()?;
+    let root = resolve_workspace_root(&state)?;
     collect_git_review(&root)
 }
 
@@ -248,9 +320,22 @@ pub async fn workspace_read_file(
     state: State<'_, DesktopState>,
     rel_path: String,
 ) -> Result<String, String> {
-    let shared = state.shared()?;
-    let root = shared.client.workspace_root()?;
+    let root = resolve_workspace_root(&state)?;
     read_workspace_text_file(&root, &rel_path)
+}
+
+#[tauri::command]
+pub async fn workspace_run_shell(
+    state: State<'_, DesktopState>,
+    command: String,
+) -> Result<WorkspaceShellResult, String> {
+    let root = resolve_workspace_root(&state)?;
+    run_workspace_shell(&root, &command).await
+}
+
+#[tauri::command]
+pub async fn set_workspace(path: String) -> Result<String, String> {
+    set_workspace_override(&path)
 }
 
 #[cfg(test)]
@@ -360,5 +445,32 @@ mod tests {
         assert!(dirty.dirty);
         assert_eq!(dirty.entries.len(), 2);
         assert!(dirty.diff_stat.contains("a.txt"));
+    }
+
+    #[tokio::test]
+    async fn set_workspace_rejects_missing_and_accepts_tempdir() {
+        let missing = "/nonexistent/vikram_desktop_missing_ws_12345";
+        assert!(set_workspace(missing.to_string()).await.is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().canonicalize().unwrap();
+        let got = set_workspace(dir.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert_eq!(got, expected.to_string_lossy());
+
+        if let Ok(mut guard) = workspace_override_lock().write() {
+            *guard = None;
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_run_shell_runs_echo_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = run_workspace_shell(dir.path(), "echo ok").await.unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout.trim(), "ok");
+        assert!(res.stderr.is_empty());
+        assert!(!res.timed_out);
     }
 }

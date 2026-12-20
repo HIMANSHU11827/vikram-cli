@@ -2283,7 +2283,9 @@ fn main() {
             v3_gateway::v3_resolve_approval,
             workspace_api::workspace_files,
             workspace_api::workspace_git_review,
-            workspace_api::workspace_read_file
+            workspace_api::workspace_read_file,
+            workspace_api::workspace_run_shell,
+            workspace_api::set_workspace
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Vikram desktop");

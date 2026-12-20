@@ -401,6 +401,12 @@ async fn handle_http_request(
         (Method::GET, "/v2/approvals") => {
             handle_tuple_space(&ctx, is_owner, "approval_rules", "rules", false).await
         }
+        (Method::GET, "/v2/memory") => {
+            handle_tuple_space(&ctx, is_owner, "memory", "memory", true).await
+        }
+        (Method::GET, "/v2/tasks") => {
+            handle_tuple_space(&ctx, is_owner, "tasks", "tasks", true).await
+        }
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
         (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
