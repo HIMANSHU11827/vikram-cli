@@ -468,6 +468,21 @@ pub async fn run_turn_with_approvals(
                     ) {
                         telemetry.record_intervention();
                         transcript.push(StallMonitor::escalation_message(&reason));
+                        let reason_label = format!("{reason:?}");
+                        for hook in &ctx.config.hooks {
+                            match hook.on_stall(&ctx.session_id, &reason_label).await? {
+                                HookDecision::Continue | HookDecision::ForceContinue(_) => {}
+                                HookDecision::ModifyText(note) if !note.trim().is_empty() => {
+                                    transcript.push(ChatMessage::user(note));
+                                }
+                                HookDecision::ModifyText(_) => {}
+                                HookDecision::Deny(deny_reason) => {
+                                    return Err(LoopError::InvalidState(format!(
+                                        "on_stall hook aborted turn: {deny_reason}"
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
                 if !step_out.assistant_text.is_empty() {

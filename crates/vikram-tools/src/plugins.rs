@@ -793,6 +793,68 @@ impl LoopHook for WasmPluginHost {
         });
         self.dispatch_hook_27(HookPoint27::PostTurn, &payload)
     }
+
+    async fn on_post_model(
+        &self,
+        session_id: &str,
+        step_num: u32,
+        assistant_text: &str,
+        tool_calls: &[ToolCall],
+        stop_reason: vikram_loop::StopReason,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::PostModel.as_str(),
+            "session_id": session_id,
+            "step_num": step_num,
+            "assistant_text_len": assistant_text.len(),
+            "tool_calls_count": tool_calls.len(),
+            "stop_reason": format!("{stop_reason:?}"),
+        });
+        self.dispatch_hook_27(HookPoint27::PostModel, &payload)
+    }
+
+    async fn on_pre_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        preview: &str,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::PreApproval.as_str(),
+            "session_id": session_id,
+            "tool": tool_name,
+            "preview": preview,
+        });
+        self.dispatch_hook_27(HookPoint27::PreApproval, &payload)
+    }
+
+    async fn on_post_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        approved: bool,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::PostApproval.as_str(),
+            "session_id": session_id,
+            "tool": tool_name,
+            "approved": approved,
+        });
+        self.dispatch_hook_27(HookPoint27::PostApproval, &payload)
+    }
+
+    async fn on_stall(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::OnStall.as_str(),
+            "session_id": session_id,
+            "reason": reason,
+        });
+        self.dispatch_hook_27(HookPoint27::OnStall, &payload)
+    }
 }
 
 fn merge_loop_decisions(
