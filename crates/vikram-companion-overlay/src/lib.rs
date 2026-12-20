@@ -122,10 +122,10 @@ mod run;
 #[cfg(target_os = "linux")]
 pub use run::run;
 
-/// The renderer's body form and scale, re-exported for [`surface::Spec`] builders: a host
+/// The renderer's body form, look and scale, re-exported for [`surface::Spec`] builders: a host
 /// describing a surface names the drawn body without depending on the renderer crate
 /// directly (the way `vikram-cli` depends only on this overlay crate).
-pub use vikram_companion::{Form, Size};
+pub use vikram_companion::{Form, Look, Size};
 
 use layout::Config;
 

@@ -15,11 +15,13 @@ fn dump_default_frame(
     unit: f32,
     size: Option<u32>,
     form: vikram_companion::Form,
+    look: vikram_companion::Look,
     body_size: vikram_companion::Size,
 ) -> std::io::Result<(u32, u32)> {
     let side = window_side(unit, size);
     let state = vikram_companion::CompanionState {
         form,
+        look,
         size: body_size,
         ..vikram_companion::CompanionState::default()
     };
@@ -50,6 +52,7 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> ExitCode {
             parsed.unit,
             parsed.size,
             parsed.form,
+            parsed.look,
             parsed.body_size(),
         ) {
             Ok((width, height)) => {
@@ -85,10 +88,11 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> ExitCode {
         "idle".to_string()
     };
     eprintln!(
-        "vikram-companion-overlay: mode={} entrance={} form={:?} body={:?} sphere={}x{} panel={}x{} unit={} radius={:.1} feed={} output={}",
+        "vikram-companion-overlay: mode={} entrance={} form={:?} look={} body={:?} sphere={}x{} panel={}x{} unit={} radius={:.1} feed={} output={}",
         parsed.mode,
         parsed.entrance,
         parsed.form,
+        parsed.look.as_str(),
         parsed.body_size(),
         window_side(parsed.unit, parsed.size),
         window_side(parsed.unit, parsed.size),
@@ -120,6 +124,7 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> ExitCode {
         unit: parsed.unit,
         size: parsed.size,
         form: parsed.form,
+        look: parsed.look,
         body_size: parsed.body_size(),
         reset_pin: parsed.reset_pin,
         auto_hide: parsed.auto_hide,
@@ -174,6 +179,7 @@ mod tests {
             args::DEFAULT_UNIT,
             Some(64),
             vikram_companion::Form::Sphere,
+            vikram_companion::Look::Vikram,
             vikram_companion::Size::Default,
         )
         .expect("the default frame is written");
@@ -208,6 +214,7 @@ mod tests {
             args::DEFAULT_UNIT,
             Some(64),
             vikram_companion::Form::Sphere,
+            vikram_companion::Look::Vikram,
             vikram_companion::Size::Default,
         )
         .expect("the sphere frame is written");
@@ -216,6 +223,7 @@ mod tests {
             args::DEFAULT_UNIT,
             Some(64),
             vikram_companion::Form::Cursor,
+            vikram_companion::Look::Vikram,
             vikram_companion::Size::Small,
         )
         .expect("the cursor frame is written");
@@ -239,11 +247,49 @@ mod tests {
             args::DEFAULT_UNIT,
             None,
             vikram_companion::Form::Sphere,
+            vikram_companion::Look::Vikram,
             vikram_companion::Size::Default,
         )
         .expect("the default frame is written");
         let _ = std::fs::remove_file(&path);
         let side = window_side(args::DEFAULT_UNIT, None);
         assert_eq!((width, height), (side, side));
+    }
+
+    #[test]
+    fn a_dumped_frame_takes_the_requested_look() {
+        let default_path = std::env::temp_dir().join(format!(
+            "vikram-dump-default-look-{}.ppm",
+            std::process::id()
+        ));
+        let ember_path =
+            std::env::temp_dir().join(format!("vikram-dump-ember-look-{}.ppm", std::process::id()));
+        dump_default_frame(
+            &default_path,
+            args::DEFAULT_UNIT,
+            Some(96),
+            vikram_companion::Form::Sphere,
+            vikram_companion::Look::Vikram,
+            vikram_companion::Size::Default,
+        )
+        .expect("the default look frame is written");
+        dump_default_frame(
+            &ember_path,
+            args::DEFAULT_UNIT,
+            Some(96),
+            vikram_companion::Form::Sphere,
+            vikram_companion::Look::Ember,
+            vikram_companion::Size::Default,
+        )
+        .expect("the ember look frame is written");
+        let default = std::fs::read(&default_path).expect("the default PPM exists");
+        let ember = std::fs::read(&ember_path).expect("the ember PPM exists");
+        let _ = std::fs::remove_file(&default_path);
+        let _ = std::fs::remove_file(&ember_path);
+        assert_eq!(default.len(), ember.len(), "same frame dimensions");
+        assert_ne!(
+            default, ember,
+            "the look changes the palette written to the PPM"
+        );
     }
 }

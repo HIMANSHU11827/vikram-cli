@@ -5,8 +5,8 @@
 use crate::cursor::{BRACKET_FROM, BRACKET_TO, RING, SEGMENTS, TIP, segment_lit};
 use crate::sphere::{DOTS, DOTS_SMALL, SMALL_DOT_GATE, dither_pass, heart_shape, points};
 use crate::{
-    CompanionState, Emote, Entrance, Form, Frame, Mood, PALETTE, READOUT_DUR, Readout, Scene, Size,
-    render,
+    CompanionState, Emote, Entrance, Form, Frame, Look, Mood, PALETTE, READOUT_DUR, Readout, Scene,
+    Size, render,
 };
 
 const W: u32 = 480;
@@ -2443,5 +2443,121 @@ fn blob_form_renders_dithered_body_eyes_and_reacts_to_blink_squash_and_voice() {
         render(&talking, 160, 160, 340.0),
         frame,
         "speaking animates the blob's mouth/core"
+    );
+}
+
+fn digest(frame: &Frame) -> u64 {
+    let mut hash = 1469598103934665603u64;
+    for byte in &frame.pixels {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+#[test]
+fn the_default_sphere_and_blob_frames_keep_their_baseline_digests() {
+    let sphere = frame_of(&CompanionState::default());
+    assert_eq!(sphere.pixels.len(), (W * H * 4) as usize);
+    assert_eq!(digest(&sphere), 0x10bb_925d_4d75_49a8);
+
+    let blob = render(
+        &CompanionState {
+            form: Form::Blob,
+            ..CompanionState::default()
+        },
+        W,
+        H,
+        UNIT,
+    );
+    assert_eq!(digest(&blob), 0x4eb0_d543_cbe2_3a9e);
+}
+
+#[test]
+fn the_default_palette_is_byte_identical_to_the_original() {
+    assert_eq!(
+        PALETTE,
+        [
+            [4, 16, 18],
+            [14, 92, 96],
+            [40, 196, 184],
+            [120, 255, 226],
+            [230, 255, 250],
+        ]
+    );
+    assert_eq!(Look::Vikram.palette(), PALETTE);
+    assert_eq!(CompanionState::default().look, Look::Vikram);
+}
+
+#[test]
+fn every_look_name_round_trips_and_parses_case_insensitively() {
+    assert_eq!(Look::ALL.len(), Look::NAMES.len());
+    for (look, name) in Look::ALL.into_iter().zip(Look::NAMES) {
+        assert_eq!(look.as_str(), name);
+        assert_eq!(Look::parse(name), Some(look));
+        assert_eq!(
+            Look::parse(&format!("  {}  ", name.to_uppercase())),
+            Some(look)
+        );
+    }
+    assert_eq!(Look::parse(""), None);
+    assert_eq!(Look::parse("ultraviolet"), None);
+}
+
+#[test]
+fn every_look_palette_is_distinct() {
+    for (index, left) in Look::ALL.into_iter().enumerate() {
+        for right in Look::ALL.into_iter().skip(index + 1) {
+            assert_ne!(
+                left.palette(),
+                right.palette(),
+                "{} and {} must not share a palette",
+                left.as_str(),
+                right.as_str()
+            );
+        }
+    }
+}
+
+#[test]
+fn looks_recolour_without_moving_a_single_pixel() {
+    let base = frame_of(&CompanionState::default());
+    let mut digests = std::collections::BTreeSet::new();
+    digests.insert(digest(&base));
+
+    for look in Look::ALL {
+        let frame = frame_of(&CompanionState {
+            look,
+            ..CompanionState::default()
+        });
+        let palette = look.palette();
+        assert_eq!(frame.width, base.width);
+        assert_eq!(frame.height, base.height);
+        assert_eq!(frame.pixels.len(), base.pixels.len());
+
+        for (base_pixel, pixel) in base.pixels.chunks(4).zip(frame.pixels.chunks(4)) {
+            assert_eq!(pixel[3], base_pixel[3], "alpha must not depend on the look");
+            if base_pixel[3] == 0 {
+                assert_eq!(pixel, [0, 0, 0, 0], "unlit pixels stay transparent");
+                continue;
+            }
+            let level = PALETTE
+                .iter()
+                .position(|entry| entry[..] == base_pixel[..3])
+                .expect("the baseline uses the default palette");
+            assert_eq!(
+                pixel,
+                [palette[level][0], palette[level][1], palette[level][2], 255],
+                "{} must only map the same levels to its own palette",
+                look.as_str()
+            );
+        }
+        digests.insert(digest(&frame));
+    }
+
+    assert_eq!(
+        digests.len(),
+        Look::ALL.len(),
+        "every look draws a visibly distinct frame"
     );
 }

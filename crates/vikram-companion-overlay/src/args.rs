@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use vikram_companion::{Form, Size};
+use vikram_companion::{Form, Look, Size};
 
 use crate::bridge;
 use crate::gateway_v2;
@@ -44,7 +44,7 @@ vikram-companion-overlay — the Vikram companion as a click-through desktop sph
 usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--gateway-v2 [URL]]
                              [--exit-after-secs N]
                              [--entrance materialize|crt|drop|none] [--form sphere|blob|cursor]
-                             [--output NAME|INDEX] [--small] [--size PX] [--unit U]
+                             [--look NAME] [--output NAME|INDEX] [--small] [--size PX] [--unit U]
                              [--dump-frame PATH.ppm] [--reset-pin] [--reduce-motion]
 
   --mode cursor|docked   where the sphere lives (default: cursor; set at launch)
@@ -69,6 +69,8 @@ usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--gate
   --form sphere|blob|cursor   which body is drawn inside the frame (default: sphere;
                          blob is the Bayer-dithered metaball; cursor is the reticle form,
                          with no emote or readout; this is not --mode placement)
+  --look NAME            palette look: vikram, ember, tide, orchid, glacier, solar, rose,
+                         cobalt (default: vikram; case-insensitive)
   --small                draw the body at half scale; the window frame stays globe-sized
   --dump-frame PATH.ppm  render one default frame at the --unit/--size dimensions and write it
                          as a binary PPM, then exit without opening a Wayland surface
@@ -99,6 +101,8 @@ pub struct Args {
     /// `mode`, which is only where the frame is placed; `--small` is this body's scale, not
     /// the window's `size` above.
     pub form: Form,
+    /// Palette look used for every frame. Geometry does not depend on it.
+    pub look: Look,
     /// Draw the body at half scale (`Size::Small`); see [`Args::body_size`].
     pub small: bool,
     /// Write one default frame to this PPM path and exit, before any Wayland surface is opened.
@@ -140,6 +144,7 @@ impl Default for Args {
             size: None,
             unit: DEFAULT_UNIT,
             form: Form::Sphere,
+            look: Look::Vikram,
             small: false,
             dump_frame: None,
             reset_pin: false,
@@ -162,6 +167,7 @@ pub enum ArgError {
     UnknownMode(UnknownMode),
     UnknownEntrance(String),
     UnknownForm(String),
+    UnknownLook(String),
     TooSmall(u32),
     TooLarge(u32),
     UnitOutOfRange(String),
@@ -198,6 +204,11 @@ impl fmt::Display for ArgError {
                 f,
                 "unknown form {form:?}; expected one of {}",
                 FORM_NAMES.join(", ")
+            ),
+            ArgError::UnknownLook(look) => write!(
+                f,
+                "unknown look {look:?}; expected one of {}",
+                Look::NAMES.join(", ")
             ),
             ArgError::TooSmall(size) => {
                 write!(f, "--size must be at least {MIN_SIZE} pixels, got {size}")
@@ -320,6 +331,10 @@ where
             "--form" => {
                 let value = value(&args, &mut index, "--form")?;
                 parsed.form = parse_form(&value).ok_or(ArgError::UnknownForm(value))?;
+            }
+            "--look" => {
+                let value = value(&args, &mut index, "--look")?;
+                parsed.look = Look::parse(&value).ok_or(ArgError::UnknownLook(value))?;
             }
             // Stored verbatim (trimmed): whether the name exists, or the index is in range,
             // only the surface knows, once it has the compositor's output list.
@@ -786,6 +801,39 @@ mod tests {
         assert!(
             USAGE.contains("--output NAME|INDEX"),
             "usage names --output"
+        );
+    }
+
+    #[test]
+    fn the_default_look_is_vikram_and_every_look_name_is_accepted() {
+        assert_eq!(parse(Vec::<String>::new()).unwrap().look, Look::Vikram);
+        for name in Look::NAMES {
+            let args = parse(["--look", name]).unwrap();
+            assert_eq!(
+                args.look,
+                Look::parse(name).expect("every listed name parses"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            parse(["--look", "EMBER"]).unwrap().look,
+            Look::Ember,
+            "look names are case-insensitive"
+        );
+        assert!(USAGE.contains("--look NAME"), "usage names --look: {USAGE}");
+    }
+
+    #[test]
+    fn an_unknown_look_is_refused_and_the_choices_are_listed() {
+        let error = parse(["--look", "infrared"]).unwrap_err();
+        assert_eq!(error, ArgError::UnknownLook("infrared".into()));
+        let text = error.to_string();
+        for name in Look::NAMES {
+            assert!(text.contains(name), "{name} missing from {text}");
+        }
+        assert_eq!(
+            parse(["--look"]).unwrap_err(),
+            ArgError::MissingValue("--look")
         );
     }
 

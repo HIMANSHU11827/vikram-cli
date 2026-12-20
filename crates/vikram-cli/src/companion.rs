@@ -176,6 +176,43 @@ pub enum CompanionForm {
     Cursor,
 }
 
+/// Palette look for the companion body and its panels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CompanionLook {
+    /// Original teal/cyan palette (default).
+    #[default]
+    Vikram,
+    /// Warm orange embers.
+    Ember,
+    /// Deep ocean blue.
+    Tide,
+    /// Violet and magenta.
+    Orchid,
+    /// Cool ice blue.
+    Glacier,
+    /// Golden amber.
+    Solar,
+    /// Crimson and soft pink.
+    Rose,
+    /// Saturated royal blue.
+    Cobalt,
+}
+
+impl CompanionLook {
+    fn overlay(self) -> vikram_companion_overlay::Look {
+        match self {
+            CompanionLook::Vikram => vikram_companion_overlay::Look::Vikram,
+            CompanionLook::Ember => vikram_companion_overlay::Look::Ember,
+            CompanionLook::Tide => vikram_companion_overlay::Look::Tide,
+            CompanionLook::Orchid => vikram_companion_overlay::Look::Orchid,
+            CompanionLook::Glacier => vikram_companion_overlay::Look::Glacier,
+            CompanionLook::Solar => vikram_companion_overlay::Look::Solar,
+            CompanionLook::Rose => vikram_companion_overlay::Look::Rose,
+            CompanionLook::Cobalt => vikram_companion_overlay::Look::Cobalt,
+        }
+    }
+}
+
 /// The flags `vikram companion` takes.
 #[derive(Clone, Debug, Args)]
 pub struct CompanionArgs {
@@ -208,6 +245,10 @@ pub struct CompanionArgs {
     /// The standalone overlay binary takes the same flag.
     #[arg(long, value_enum, default_value = "sphere")]
     pub form: CompanionForm,
+    /// Palette look for the body and panels: vikram, ember, tide, orchid, glacier, solar, rose,
+    /// or cobalt. The standalone overlay binary takes the same flag.
+    #[arg(long, value_enum, default_value = "vikram")]
+    pub look: CompanionLook,
     /// Draw the body at half size (the reference's Small). Not the window `--size`.
     #[arg(long)]
     pub small: bool,
@@ -2915,6 +2956,7 @@ fn spec_for(
             CompanionForm::Sphere => vikram_companion_overlay::Form::Sphere,
             CompanionForm::Cursor => vikram_companion_overlay::Form::Cursor,
         },
+        look: args.look.overlay(),
         body_size: if args.small {
             vikram_companion_overlay::Size::Small
         } else {
@@ -3015,6 +3057,8 @@ mod tests {
             "--auto-hide",
             "--form",
             "cursor",
+            "--look",
+            "ember",
             "--small",
             "--talk",
             "--output",
@@ -3025,6 +3069,11 @@ mod tests {
         assert_eq!(args.output.as_deref(), Some("HDMI-A-1"));
         assert_eq!(args.mode, "cursor");
         assert_eq!(args.form, CompanionForm::Cursor);
+        assert_eq!(
+            args.look,
+            CompanionLook::Ember,
+            "--look selects the palette sent to the overlay"
+        );
         assert!(
             args.small,
             "--small halves the body, like the reference's size pick"
@@ -3046,6 +3095,60 @@ mod tests {
             args.talk,
             "--talk arms push-to-talk in the running companion"
         );
+    }
+
+    #[test]
+    fn every_companion_look_parses_and_maps_to_the_overlay_look() {
+        for (name, expected) in [
+            (
+                "vikram",
+                (
+                    CompanionLook::Vikram,
+                    vikram_companion_overlay::Look::Vikram,
+                ),
+            ),
+            (
+                "ember",
+                (CompanionLook::Ember, vikram_companion_overlay::Look::Ember),
+            ),
+            (
+                "tide",
+                (CompanionLook::Tide, vikram_companion_overlay::Look::Tide),
+            ),
+            (
+                "orchid",
+                (
+                    CompanionLook::Orchid,
+                    vikram_companion_overlay::Look::Orchid,
+                ),
+            ),
+            (
+                "glacier",
+                (
+                    CompanionLook::Glacier,
+                    vikram_companion_overlay::Look::Glacier,
+                ),
+            ),
+            (
+                "solar",
+                (CompanionLook::Solar, vikram_companion_overlay::Look::Solar),
+            ),
+            (
+                "rose",
+                (CompanionLook::Rose, vikram_companion_overlay::Look::Rose),
+            ),
+            (
+                "cobalt",
+                (
+                    CompanionLook::Cobalt,
+                    vikram_companion_overlay::Look::Cobalt,
+                ),
+            ),
+        ] {
+            let args = companion(&["--look", name]);
+            assert_eq!(args.look, expected.0, "{name}");
+            assert_eq!(args.look.overlay(), expected.1, "{name}");
+        }
     }
 
     #[test]
@@ -3074,6 +3177,11 @@ mod tests {
             args.form,
             CompanionForm::Sphere,
             "the globe is the default body"
+        );
+        assert_eq!(
+            args.look,
+            CompanionLook::Vikram,
+            "the original teal palette is the default look"
         );
         assert!(!args.small, "at full size unless asked for small");
         assert_eq!(
@@ -3251,6 +3359,9 @@ mod tests {
                 );
             }
             Source::Link(url) => panic!("the default run must not follow a URL, got {url}"),
+            Source::GatewayV2(url) => {
+                panic!("the default run must not follow a gateway URL, got {url}")
+            }
         }
 
         // --connect: somebody else's server, exactly as written.
@@ -3262,6 +3373,7 @@ mod tests {
         {
             Source::Link(url) => assert_eq!(url, "ws://127.0.0.1:9/events"),
             Source::Channel(_) => panic!("--connect must follow the URL it was given"),
+            Source::GatewayV2(_) => panic!("--connect must follow the URL it was given"),
         }
     }
 
@@ -3340,6 +3452,7 @@ mod tests {
             "--toggle",
             "--talk",
             "--form <FORM>",
+            "--look <LOOK>",
             "--small",
             "--output <NAME_OR_INDEX>",
             "--tray",

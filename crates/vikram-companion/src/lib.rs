@@ -39,6 +39,7 @@ mod emote;
 mod entrance;
 mod font;
 mod grid;
+mod look;
 mod mood;
 mod readout;
 mod sphere;
@@ -57,6 +58,7 @@ pub use bubble::{
 };
 pub use card::{CardBody, CardRects, CardState, Rect, card_rects, render_card};
 pub use cursor::TIP as CURSOR_TIP;
+pub use look::Look;
 pub use mood::Mood;
 pub use readout::{DUR as READOUT_DUR, Readout};
 
@@ -69,14 +71,9 @@ use grid::Grid;
 /// is 14×28 px and the bubble/card cell widths below are doubled to keep their pixel footprint.
 pub const PANEL_CELL: u16 = 2;
 
-/// The five LED levels, darkest first. Nothing else is ever written to a frame.
-pub const PALETTE: [[u8; 3]; 5] = [
-    [4, 16, 18],
-    [14, 92, 96],
-    [40, 196, 184],
-    [120, 255, 226],
-    [230, 255, 250],
-];
+/// The five LED levels of the default [`Look::Vikram`], darkest first. Nothing else is ever
+/// written to a frame.
+pub const PALETTE: [[u8; 3]; 5] = Look::Vikram.palette();
 
 /// Which body to draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +164,8 @@ pub struct CompanionState {
     pub t: f32,
     pub form: Form,
     pub size: Size,
+    /// Palette look. Geometry and motion ignore it; only the five RGB levels change.
+    pub look: Look,
     pub mood: Mood,
     /// The voice's envelope, 0..1. Above zero the body is talking: the level becomes
     /// `0.3 + speaking·0.9`, so a talking sphere never drops below 0.3.
@@ -237,6 +236,7 @@ impl Default for CompanionState {
             t: 0.0,
             form: Form::Sphere,
             size: Size::Default,
+            look: Look::Vikram,
             mood: Mood::Neutral,
             speaking: 0.0,
             listening: 0.0,
@@ -322,7 +322,7 @@ pub fn render(state: &CompanionState, width: u32, height: u32, unit: f32) -> Fra
         Form::Cursor => cursor::draw(&mut grid, &scene),
     }
     bloom::apply(&mut grid);
-    grid.into_frame()
+    grid.into_frame_with(state.look.palette())
 }
 
 /// The most four-pixel steps one LED cell may take: 64 steps is a 256 px pitch, past which a single

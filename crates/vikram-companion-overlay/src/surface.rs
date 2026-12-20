@@ -38,7 +38,7 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
-use vikram_companion::{CompanionState, Emote, Form, Frame, Mood, Size};
+use vikram_companion::{CompanionState, Emote, Form, Frame, Look, Mood, Size};
 use vikram_link::wire::{ApprovalRow, EventKind, WireEvent};
 
 use crate::buffer;
@@ -257,6 +257,8 @@ pub struct Spec {
     /// Which body is drawn inside the frame. This is the form, not the placement: `mode`
     /// above still decides where the frame lives.
     pub form: Form,
+    /// Palette look for the drawn body and its panels.
+    pub look: Look,
     /// The body's scale inside the frame (`--small`): the renderer enum itself, so the
     /// overlay cannot drift from the drawing. Named apart from the window `size` above.
     pub body_size: Size,
@@ -461,6 +463,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         panel: panel_size,
         sphere_side: side,
         form: spec.form,
+        look: spec.look,
         size: spec.body_size,
         unit: spec.unit,
         radius: sphere_radius(spec.unit),
@@ -934,6 +937,8 @@ struct Overlay {
     /// itself (panel, `sphere_side`, window) is sized the same either way, so the reticle
     /// sits centred in a globe-sized frame.
     form: Form,
+    /// Palette look used for every frame drawn on this surface.
+    look: Look,
     /// The body's scale inside the frame. Renderer `Size`, not a pixel side: `sphere_side`
     /// above is the frame, and it does not shrink when the body does.
     size: Size,
@@ -2418,6 +2423,7 @@ impl Overlay {
         // they are untouched by the form drawn inside the sphere's square.
         state.form = self.form;
         state.size = self.size;
+        state.look = self.look;
         let sphere: Frame =
             vikram_companion::render(&state, self.sphere_side, self.sphere_side, self.unit);
 

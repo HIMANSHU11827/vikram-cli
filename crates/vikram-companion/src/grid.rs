@@ -215,12 +215,16 @@ impl Grid {
     }
 
     pub(crate) fn into_frame(self) -> Frame {
+        self.into_frame_with(PALETTE)
+    }
+
+    pub(crate) fn into_frame_with(self, palette: [[u8; 3]; 5]) -> Frame {
         let mut pixels = Vec::with_capacity(self.levels.len() * 4);
         for level in self.levels {
             if level == TRANSPARENT {
                 pixels.extend_from_slice(&[0, 0, 0, 0]);
             } else {
-                let [r, g, b] = PALETTE[level.min(TOP_LEVEL) as usize];
+                let [r, g, b] = palette[level.min(TOP_LEVEL) as usize];
                 pixels.extend_from_slice(&[r, g, b, 255]);
             }
         }
