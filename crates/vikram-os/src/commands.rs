@@ -2738,7 +2738,10 @@ pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
             created_ms: now_ms(),
         };
         registry.save_hive(&hive).await?;
-        println!("created bot lounge `{hive_name}` with {} bot(s)", bots.len());
+        println!(
+            "created bot lounge `{hive_name}` with {} bot(s)",
+            bots.len()
+        );
     } else {
         println!("opened bot lounge `{hive_name}`");
     }
@@ -3098,8 +3101,7 @@ pub async fn bot_chat(rt: &VikramOsApp, from: &str, to: &str, message: &str) -> 
     let recent_count = recent
         .iter()
         .filter(|t| {
-            t.created_ms >= cutoff
-                && t.payload.get("from").and_then(|v| v.as_str()) == Some(from)
+            t.created_ms >= cutoff && t.payload.get("from").and_then(|v| v.as_str()) == Some(from)
         })
         .count();
     if recent_count >= 30 {
@@ -3174,9 +3176,17 @@ pub async fn bot_chats(
         return Ok(());
     }
     for t in tuples {
-        let from = t.payload.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+        let from = t
+            .payload
+            .get("from")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
         let to = t.payload.get("to").and_then(|v| v.as_str()).unwrap_or("?");
-        let message = t.payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let message = t
+            .payload
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         println!("{from} -> {to}: {message}");
     }
     Ok(())
@@ -3239,8 +3249,16 @@ pub async fn tickets_search(rt: &VikramOsApp, query: &str) -> Result<()> {
             .unwrap_or("")
             .to_lowercase();
         if title.contains(&q) || desc.contains(&q) {
-            let id = t.payload.get("id").and_then(|v| v.as_str()).unwrap_or(&t.id);
-            let status = t.payload.get("status").and_then(|v| v.as_str()).unwrap_or("open");
+            let id = t
+                .payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&t.id);
+            let status = t
+                .payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("open");
             println!("{id} [{status}] {title}");
             found = true;
         }
@@ -5083,7 +5101,9 @@ pub async fn approvals_list(data_dir: &Path, json: bool) -> Result<()> {
                     .payload
                     .get("tool")
                     .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id));
+                    .unwrap_or_else(|| {
+                        tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id)
+                    });
                 let created_ms = tuple
                     .payload
                     .get("created_ms")

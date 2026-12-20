@@ -1408,15 +1408,23 @@ async fn async_main(cli: Cli) {
                             tools,
                         } => commands::bot_create(&app, &name, &role, &soul, model, tools).await,
                         BotCommand::Delete { name } => commands::bot_delete(&app, &name).await,
-                        BotCommand::Show { name, json } => commands::bot_show(&app, &name, json).await,
+                        BotCommand::Show { name, json } => {
+                            commands::bot_show(&app, &name, json).await
+                        }
                         BotCommand::Chat { from, to, message } => {
                             commands::bot_chat(&app, &from, &to, &message).await
                         }
-                        BotCommand::Chats { from, to, clear, json } => {
+                        BotCommand::Chats {
+                            from,
+                            to,
+                            clear,
+                            json,
+                        } => {
                             if clear {
                                 commands::bot_chats_clear(&app).await
                             } else {
-                                commands::bot_chats(&app, from.as_deref(), to.as_deref(), json).await
+                                commands::bot_chats(&app, from.as_deref(), to.as_deref(), json)
+                                    .await
                             }
                         }
                         BotCommand::Run { .. } => unreachable!(),
@@ -1428,7 +1436,9 @@ async fn async_main(cli: Cli) {
                             description,
                             members,
                         } => commands::hive_create(&app, &name, &description, &members).await,
-                        HiveCommand::Status { name, json } => commands::hive_show(&app, &name, json).await,
+                        HiveCommand::Status { name, json } => {
+                            commands::hive_show(&app, &name, json).await
+                        }
                         HiveCommand::Delete { name } => commands::hive_delete(&app, &name).await,
                         HiveCommand::Lounge { name } => commands::hive_lounge(&app, &name).await,
                         HiveCommand::Run { .. } => unreachable!(),
@@ -1453,13 +1463,16 @@ async fn async_main(cli: Cli) {
                             )
                             .await
                         }
-                        TicketsCommand::Show { id, json } => commands::tickets_show(&app, &id, json).await,
+                        TicketsCommand::Show { id, json } => {
+                            commands::tickets_show(&app, &id, json).await
+                        }
                         TicketsCommand::New {
                             title,
                             priority,
                             assignee,
                         } => {
-                            commands::tickets_new(&app, &title, &priority, assignee.as_deref()).await
+                            commands::tickets_new(&app, &title, &priority, assignee.as_deref())
+                                .await
                         }
                         TicketsCommand::Assign { id, assignee } => {
                             commands::tickets_assign(&app, &id, &assignee).await
@@ -1483,8 +1496,12 @@ async fn async_main(cli: Cli) {
                             commands::tickets_comment(&app, &id, &text).await
                         }
                         TicketsCommand::Delete { id } => commands::tickets_delete(&app, &id).await,
-                        TicketsCommand::Export { path } => commands::tickets_export(&app, &path).await,
-                        TicketsCommand::Search { query } => commands::tickets_search(&app, &query).await,
+                        TicketsCommand::Export { path } => {
+                            commands::tickets_export(&app, &path).await
+                        }
+                        TicketsCommand::Search { query } => {
+                            commands::tickets_search(&app, &query).await
+                        }
                         TicketsCommand::Stats => commands::tickets_stats(&app).await,
                     },
                     Command::Presence {
@@ -1512,7 +1529,9 @@ async fn async_main(cli: Cli) {
                     },
                     Command::Skills { cmd } => match cmd {
                         SkillsCommand::List { json } => commands::skills_list(&app, json),
-                        SkillsCommand::Show { name, json } => commands::skills_show(&app, &name, json).await,
+                        SkillsCommand::Show { name, json } => {
+                            commands::skills_show(&app, &name, json).await
+                        }
                         SkillsCommand::Create {
                             name,
                             description,

@@ -137,6 +137,9 @@
     tabs: document.getElementById("sb-tabs"),
     sbSessions: document.getElementById("sb-sessions"),
     sbBots: document.getElementById("sb-bots"),
+    sbBotsList: document.getElementById("sb-bots-list"),
+    btnBotAdd: document.getElementById("btn-bot-add"),
+    sideRail: document.getElementById("side-rail"),
     nav: document.getElementById("sb-nav"),
     searchInput: document.getElementById("search-input"),
     pinEmpty: document.getElementById("pin-empty"),
@@ -1050,6 +1053,7 @@
 
   function renderRightPanel() {
     el.rightPanel.hidden = !state.rightPanelOpen;
+    if (el.sideRail) el.sideRail.hidden = !!state.rightPanelOpen;
     const session = activeSession();
     const rows = [];
     if (session) {
@@ -1153,34 +1157,118 @@
     }
   }
 
+  const BOT_AVATAR_TONES = ["purple", "blue", "teal", "amber"];
+
+  function botAge(ms) {
+    const created = Number(ms);
+    if (!created || !isFinite(created)) return "";
+    const diff = Date.now() - created;
+    if (diff < 0) return "now";
+    const sec = Math.floor(diff / 1000);
+    if (sec < 60) return "now";
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + "m";
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + "h";
+    const day = Math.floor(hr / 24);
+    if (day < 30) return day + "d";
+    const month = Math.floor(day / 30);
+    if (month < 12) return month + "mo";
+    return Math.floor(day / 365) + "y";
+  }
+
+  function botPreview(bot) {
+    const candidates = [bot.task, bot.description, bot.role, bot.stateLabel];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const text = String(candidates[i] === undefined || candidates[i] === null ? "" : candidates[i]).trim();
+      if (text) return text;
+    }
+    return "";
+  }
+
+  function botStateTone(stateName, stateLabel) {
+    const raw = String(stateName || stateLabel || "").toLowerCase();
+    if (raw.indexOf("work") !== -1 || raw.indexOf("run") !== -1 || raw.indexOf("busy") !== -1 || raw.indexOf("active") !== -1) return "working";
+    if (raw.indexOf("error") !== -1 || raw.indexOf("fail") !== -1 || raw.indexOf("offline") !== -1) return "error";
+    if (raw.indexOf("wait") !== -1 || raw.indexOf("block") !== -1 || raw.indexOf("approval") !== -1) return "waiting";
+    return "idle";
+  }
+
   function renderBots() {
-    el.sbBots.textContent = "";
+    const host = el.sbBotsList || el.sbBots;
+    if (!host) return;
+    host.textContent = "";
     if (state.botsLoading) {
-      el.sbBots.appendChild(makeNode("div", "sb-empty", "Loading bots…"));
+      host.appendChild(makeNode("div", "sb-empty", "Loading bots…"));
       return;
     }
     const list = state.bots || [];
     if (!list.length) {
-      el.sbBots.appendChild(makeNode("div", "sb-empty", "No bots."));
+      host.appendChild(makeNode("div", "sb-empty", "No bots."));
       return;
     }
-    const wrap = makeNode("div", "sb-bots-list");
     for (let i = 0; i < list.length; i += 1) {
-      const bot = list[i];
-      const row = makeNode("div", "session-row");
-      row.setAttribute("tabindex", "0");
-      row.setAttribute("role", "button");
-      row.appendChild(makeNode("span", "session-dot"));
-      row.appendChild(makeNode("span", "session-title", bot.name || bot.id));
-      row.appendChild(makeNode("span", "session-age", bot.state || ""));
-      row.title = (bot.role || "") + (bot.task ? " — " + bot.task : "");
-      row.addEventListener("click", function () {
-        if (bot.session) openSession(bot.session);
-        else showNotice("Bot", (bot.name || bot.id) + " has no chat session yet.");
+      const bot = list[i] || {};
+      const name = bot.name || bot.id || "Bot";
+      const selected = !!(bot.session && bot.session === state.activeSessionId && state.view === "chat");
+      const card = makeNode("div", "bot-card" + (selected ? " is-selected" : ""));
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("role", "button");
+      card.setAttribute("data-bot-id", bot.id || "");
+
+      const tone = BOT_AVATAR_TONES[i % BOT_AVATAR_TONES.length];
+      const avatar = makeNode("div", "bot-avatar bot-avatar-" + tone);
+      const initial = makeNode("span", "bot-avatar-initial", name.charAt(0).toUpperCase());
+      const img = document.createElement("img");
+      img.className = "bot-avatar-img";
+      img.src = "assets/figma-agent-robot.svg";
+      img.alt = "";
+      img.draggable = false;
+      initial.hidden = true;
+      img.addEventListener("error", function () {
+        img.hidden = true;
+        initial.hidden = false;
       });
-      wrap.appendChild(row);
+      avatar.appendChild(img);
+      avatar.appendChild(initial);
+      card.appendChild(avatar);
+
+      const main = makeNode("div", "bot-main");
+      const top = makeNode("div", "bot-top");
+      const dot = makeNode("span", "bot-status-dot is-" + botStateTone(bot.state, bot.stateLabel));
+      dot.title = bot.stateLabel || bot.state || "";
+      top.appendChild(dot);
+      top.appendChild(makeNode("span", "bot-name", name));
+      const age = botAge(bot.createdMs);
+      const ageNode = makeNode("span", "bot-age", age);
+      if (bot.createdMs) ageNode.title = new Date(Number(bot.createdMs)).toLocaleString();
+      top.appendChild(ageNode);
+      main.appendChild(top);
+
+      const preview = botPreview(bot);
+      main.appendChild(makeNode("div", "bot-sub", preview));
+      card.appendChild(main);
+
+      const titleBits = [];
+      if (bot.role) titleBits.push(bot.role);
+      if (bot.task) titleBits.push(bot.task);
+      else if (bot.description) titleBits.push(bot.description);
+      if (bot.stateLabel) titleBits.push(bot.stateLabel);
+      card.title = titleBits.join(" — ");
+
+      const open = function () {
+        if (bot.session) openSession(bot.session);
+        else showNotice("Bot", name + " has no chat session yet.");
+      };
+      card.addEventListener("click", open);
+      card.addEventListener("keydown", function (event) {
+        if (event.target !== card) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        open();
+      });
+      host.appendChild(card);
     }
-    el.sbBots.appendChild(wrap);
   }
 
   function renderAll() {
@@ -1995,6 +2083,16 @@
     el.btnSwap.addEventListener("click", function () {
       setTab(state.tab === "sessions" ? "bots" : "sessions");
     });
+    if (el.btnBotAdd) {
+      el.btnBotAdd.addEventListener("click", function () {
+        setView("profiles");
+      });
+    }
+    if (el.sideRail) {
+      el.sideRail.addEventListener("click", function () {
+        setView("cron");
+      });
+    }
     el.footProfile.addEventListener("click", function () { openSettings("about"); });
     el.footImport.addEventListener("click", function () { setView("session-import"); });
     el.footPlug.addEventListener("click", function () { setView("connections"); });

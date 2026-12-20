@@ -6,6 +6,7 @@
     <meta name="color-scheme" content="dark" />
     <title>Vikram</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="pages.css" />
   </head>
   <body>
     <div class="app" id="app">
@@ -43,25 +44,13 @@
                 <span class="nav-label">New session</span>
                 <span class="keycaps"><kbd>Ctrl</kbd><kbd>N</kbd></span>
               </button>
-              <button type="button" class="nav-row" data-action="view" data-view="command-center">
-                <span class="nav-lead" data-icon="activity" data-icon-size="15"></span>
-                <span class="nav-label">Command center</span>
-              </button>
               <button type="button" class="nav-row" data-action="view" data-view="capabilities">
                 <span class="nav-lead" data-icon="shapes" data-icon-size="16"></span>
                 <span class="nav-label">Capabilities</span>
               </button>
-              <button type="button" class="nav-row" data-action="view" data-view="connections">
-                <span class="nav-lead" data-icon="plug" data-icon-size="15"></span>
-                <span class="nav-label">Connections</span>
-              </button>
               <button type="button" class="nav-row" data-action="view" data-view="messaging">
                 <span class="nav-lead" data-icon="message-square" data-icon-size="15"></span>
                 <span class="nav-label">Messaging</span>
-              </button>
-              <button type="button" class="nav-row" data-action="view" data-view="webhooks">
-                <span class="nav-lead" data-icon="webhook" data-icon-size="15"></span>
-                <span class="nav-label">Webhooks</span>
               </button>
               <button type="button" class="nav-row" data-action="view" data-view="inbox">
                 <span class="nav-lead" data-icon="inbox" data-icon-size="15"></span>
@@ -74,26 +63,6 @@
               <button type="button" class="nav-row" data-action="view" data-view="cron">
                 <span class="nav-lead" data-icon="watch-smart" data-icon-size="16"></span>
                 <span class="nav-label">Scheduled jobs</span>
-              </button>
-              <button type="button" class="nav-row" data-action="view" data-view="profiles">
-                <span class="nav-lead" data-icon="bot" data-icon-size="15"></span>
-                <span class="nav-label">Profiles / bots</span>
-              </button>
-              <button type="button" class="nav-row" data-action="view" data-view="agents">
-                <span class="nav-lead" data-icon="users" data-icon-size="15"></span>
-                <span class="nav-label">Agents</span>
-              </button>
-              <button type="button" class="nav-row" data-action="view" data-view="starmap">
-                <span class="nav-lead" data-icon="orbit" data-icon-size="15"></span>
-                <span class="nav-label">Starmap</span>
-              </button>
-              <button type="button" class="nav-row" data-action="view" data-view="session-import">
-                <span class="nav-lead" data-icon="cloud-download-badge" data-icon-size="15"></span>
-                <span class="nav-label">Import session</span>
-              </button>
-              <button type="button" class="nav-row" data-action="view" data-view="design-system">
-                <span class="nav-lead" data-icon="shapes" data-icon-size="15"></span>
-                <span class="nav-label">Design system</span>
               </button>
             </nav>
 
@@ -123,13 +92,24 @@
           </div>
 
           <div class="sb-scroll sb-bots" id="sb-bots" hidden>
-            <div class="sb-empty">No bots.</div>
+            <div class="sb-bots-head">
+              <span class="sb-bots-heading">
+                <span class="sb-bots-bell" data-icon="bell-off" data-icon-size="12"></span>
+                <span class="sb-bots-title">BOTS</span>
+              </span>
+              <button type="button" class="sb-bots-add" id="btn-bot-add" data-icon="plus" data-icon-size="14" title="New bot" aria-label="New bot"></button>
+            </div>
+            <div class="sb-bots-list" id="sb-bots-list">
+              <div class="sb-empty">No bots.</div>
+            </div>
           </div>
 
           
 
           <div class="sb-footer">
-            <button type="button" class="foot-home" id="foot-home" data-icon="layers" data-icon-size="13" title="Home" aria-label="Home"></button>
+            <button type="button" class="foot-home" id="foot-home" title="Home" aria-label="Home">
+              <img class="foot-home-robot" src="assets/figma-agent-robot.svg" alt="" draggable="false" />
+            </button>
             <button type="button" class="foot-profile" id="foot-profile" title="Profile" aria-label="Profile"><span id="profile-initial">P</span></button>
             <span class="foot-spacer"></span>
             <button type="button" class="foot-btn foot-dim" id="foot-new" data-icon="plus" data-icon-size="14" title="New session" aria-label="New session"></button>
@@ -166,7 +146,7 @@
 
             <div class="composer" id="composer">
               <button type="button" class="c-plus" id="btn-attach" data-icon="plus" data-icon-size="16" title="Attach" aria-label="Attach"></button>
-              <input id="msg-input" class="c-input" type="text" placeholder="Give Vikram a task" autocomplete="off" spellcheck="false" />
+              <input id="msg-input" class="c-input" type="text" placeholder="What are we building?" autocomplete="off" spellcheck="false" />
               <div class="model-wrap" id="model-wrap">
                 <button type="button" class="composer-select" id="model-btn" aria-haspopup="listbox" aria-expanded="false">
                   <span id="model-label"></span>
@@ -197,20 +177,22 @@
           <div class="rp-head">DETAILS</div>
           <div class="rp-body" id="rp-body"></div>
         </aside>
+
+        <button type="button" class="side-rail" id="side-rail" title="Scheduled jobs" aria-label="Scheduled jobs">
+          <span class="side-rail-label">SCHEDULED JOBS</span>
+          <span class="side-rail-chev" data-icon="chevron-left" data-icon-size="10"></span>
+        </button>
       </div>
 
       <footer class="statusbar">
         <div class="status-left">
-          <span class="status-item status-cmd">
-            <span class="status-lead" data-icon="command" data-icon-size="12"></span>
+          <span class="status-item status-workspace">
+            <span class="status-lead" data-icon="folder" data-icon-size="12"></span>
+            <span id="st-workspace"></span>
           </span>
-          <span class="status-item">
+          <span class="status-item status-backend-dim" id="st-backend-item">
             <span class="status-lead" data-icon="activity" data-icon-size="12"></span>
             <span id="st-backend">Connecting</span>
-          </span>
-          <span class="status-item">
-            <span class="status-lead" data-icon="home" data-icon-size="12"></span>
-            <span id="st-workspace"></span>
           </span>
         </div>
         <div class="status-right">

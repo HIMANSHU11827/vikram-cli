@@ -39,7 +39,9 @@ use crate::extensions::{
     format_skills_prefix, load_verified_plugins,
 };
 use crate::mcp_client::{McpClientManager, McpServerStatus};
-use crate::memory_tools::{MemoryAssertTool, MemoryForgetTool, MemorySearchTool};
+use crate::memory_tools::{
+    MemoryAssertTool, MemoryForgetTool, MemorySearchTool, workspace_memory_scope,
+};
 use crate::runtime::{KernelBase, Result, stable_prefix_for};
 use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
@@ -946,7 +948,7 @@ struct SessionResumeHook {
 impl LoopHook for SessionResumeHook {
     async fn session_resume_sections(
         &self,
-        _session_id: &str,
+        session_id: &str,
         last_user_message: &str,
         step_num: u32,
     ) -> std::result::Result<Option<Vec<String>>, LoopError> {
@@ -971,9 +973,14 @@ impl LoopHook for SessionResumeHook {
         let mut parts: Vec<String> = Vec::new();
         if !keywords.is_empty() {
             let query = keywords.join(" ");
+            let mut scopes = vec![format!("session:{session_id}")];
+            if let Some(workspace_root) = &self.workspace_root {
+                scopes.push(workspace_memory_scope(workspace_root));
+            }
+            scopes.push("global".to_owned());
             if let Ok(facts) = self
                 .memory
-                .query_at(&query, vikram_kernel::now_ms(), 3)
+                .query_at_scoped(&query, vikram_kernel::now_ms(), 3, &scopes)
                 .await
             {
                 let lines: Vec<String> = facts
@@ -1100,6 +1107,43 @@ mod tests {
             .await
             .expect("hook sections");
         assert!(no_match.is_none());
+        memory.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn session_resume_hook_recalls_own_and_global_facts_but_not_other_sessions() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let memory = MemoryFabric::open(dir.path()).await.expect("memory fabric");
+        let now = vikram_kernel::now_ms();
+        for (scope, object) in [
+            ("session:other", "rust-other"),
+            ("session:own", "rust-own"),
+            ("global", "rust-global"),
+        ] {
+            memory
+                .graph
+                .assert_fact_scoped("cargo", "uses", object, 0.9, now, now, "test", scope, None)
+                .await
+                .expect("assert scoped fact");
+        }
+        let hook = SessionResumeHook {
+            memory: memory.graph.clone(),
+            skills: Vec::new(),
+            workspace_root: None,
+            vikram_home: None,
+            memory_fabric: None,
+        };
+
+        let sections = hook
+            .session_resume_sections("own", "Fix the cargo build for the rust project", 1)
+            .await
+            .expect("hook sections")
+            .expect("sections");
+        let joined = sections.join("\n");
+        assert!(joined.contains("rust-own"), "{joined}");
+        assert!(joined.contains("rust-global"), "{joined}");
+        assert!(!joined.contains("rust-other"), "{joined}");
+        assert!(joined.chars().count() <= 500, "{joined}");
         memory.shutdown().await.expect("shutdown");
     }
 
