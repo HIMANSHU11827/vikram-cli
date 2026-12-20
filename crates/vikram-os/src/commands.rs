@@ -17,7 +17,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use vikram_gateway_v2::{AcpHandler, GatewayAuth, GatewayServer, GatewayState};
+use vikram_gateway_v2::{AcpHandler, GatewayAuth, GatewayServer, GatewayState, PooledMcpServer};
 use vikram_hive::{
     BotDefinition, BotRegistry, BotRunner, HiveDefinition, HiveMember, HiveMemberKind,
     HiveOrchestrator, HiveRegistry, HiveTask, SubagentRunner, SubagentSpec, TaskGraph, Verdict,
@@ -53,7 +53,7 @@ use vikram_tui_v2::{
 use crate::app::VikramOsApp;
 use crate::cron::{CronRegistry, dispatch_job};
 use crate::extensions::{discover_skills, load_verified_plugins};
-use crate::mcp_client::load_mcp_configs;
+use crate::mcp_client::{McpServerStatus, load_mcp_configs};
 use crate::render::{EventPump, EventRenderer};
 use crate::runtime::{OsError, Result};
 use crate::settings;
@@ -3596,6 +3596,19 @@ pub async fn dream(app: &VikramOsApp, session: &str) -> Result<()> {
 // serve / acp
 // ---------------------------------------------------------------------------
 
+fn build_pooled_mcp_servers(statuses: &[McpServerStatus]) -> Vec<PooledMcpServer> {
+    statuses
+        .iter()
+        .map(|status| PooledMcpServer {
+            name: status.name.clone(),
+            transport: status.transport_kind.to_owned(),
+            healthy: status.error.is_none(),
+            tool_count: status.tool_count,
+            last_ping_ms: None,
+        })
+        .collect()
+}
+
 fn gateway_state_with_token(
     app: &VikramOsApp,
     token: Option<String>,
@@ -3605,7 +3618,10 @@ fn gateway_state_with_token(
             .ok()
             .filter(|t| !t.trim().is_empty())
     });
-    let state = app.gateway_state.clone();
+    let mcp_pool = Arc::new(tokio::sync::RwLock::new(build_pooled_mcp_servers(
+        &app.mcp.statuses,
+    )));
+    let state = app.gateway_state.clone().with_mcp_pool(mcp_pool);
     match provided {
         Some(bearer) => (
             state.with_auth(GatewayAuth {
@@ -6750,5 +6766,45 @@ mod tests {
         assert_eq!(format_run_snapshot_label("ses-123"), "run:ses-123");
         assert_eq!(format_run_snapshot_label("  ses-abc  "), "run:ses-abc");
         assert_eq!(format_run_snapshot_label("   "), "run");
+    }
+
+    #[test]
+    fn build_pooled_mcp_servers_maps_healthy_and_failed_statuses() {
+        assert!(build_pooled_mcp_servers(&[]).is_empty());
+
+        let statuses = vec![
+            McpServerStatus {
+                name: "filesystem".to_owned(),
+                transport_kind: "stdio",
+                tool_count: 4,
+                error: None,
+            },
+            McpServerStatus {
+                name: "github".to_owned(),
+                transport_kind: "http",
+                tool_count: 0,
+                error: Some("connection refused".to_owned()),
+            },
+        ];
+
+        assert_eq!(
+            build_pooled_mcp_servers(&statuses),
+            vec![
+                PooledMcpServer {
+                    name: "filesystem".to_owned(),
+                    transport: "stdio".to_owned(),
+                    healthy: true,
+                    tool_count: 4,
+                    last_ping_ms: None,
+                },
+                PooledMcpServer {
+                    name: "github".to_owned(),
+                    transport: "http".to_owned(),
+                    healthy: false,
+                    tool_count: 0,
+                    last_ping_ms: None,
+                },
+            ]
+        );
     }
 }

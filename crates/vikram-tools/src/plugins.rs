@@ -155,6 +155,19 @@ impl HookPoint27 {
             Self::OnStall => "on_stall",
         }
     }
+
+    /// Maps this 27-point hook to its corresponding legacy 6-hook surface, if one exists.
+    pub fn to_legacy_6(&self) -> Option<HookPoint6> {
+        match self {
+            Self::PreTurn => Some(HookPoint6::PreRequest),
+            Self::PreTool => Some(HookPoint6::PreToolUse),
+            Self::PostTool => Some(HookPoint6::PostToolUse),
+            Self::PreCompact => Some(HookPoint6::PreCompact),
+            Self::PostCompact => Some(HookPoint6::PostCompact),
+            Self::PostTurn => Some(HookPoint6::Stop),
+            _ => None,
+        }
+    }
 }
 
 impl From<HookPoint6> for HookPoint27 {
@@ -412,6 +425,21 @@ impl WasmPluginHost {
                 annotations.join("\n"),
             ))
         }
+    }
+
+    /// Dispatches a 27-point lifecycle hook to any matching legacy 6-hook Wasm plugins.
+    ///
+    /// Hook points without a legacy 6-hook equivalent return `Ok(vikram_loop::HookDecision::Continue)`.
+    pub fn dispatch_hook_27(
+        &self,
+        hook: HookPoint27,
+        payload: &serde_json::Value,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let Some(legacy) = hook.to_legacy_6() else {
+            return Ok(vikram_loop::HookDecision::Continue);
+        };
+        let payload_str = payload.to_string();
+        self.run_hook(legacy, &payload_str)
     }
 
     pub fn compile_verified(
@@ -1008,5 +1036,81 @@ mod tests {
             HookPoint27::PostCompact
         );
         assert_eq!(HookPoint27::from(HookPoint6::Stop), HookPoint27::PostTurn);
+    }
+
+    #[test]
+    fn hook_point_27_to_legacy_6_round_trips_and_maps_others_to_none() {
+        let legacy_expected = [
+            (HookPoint27::PreTurn, HookPoint6::PreRequest),
+            (HookPoint27::PreTool, HookPoint6::PreToolUse),
+            (HookPoint27::PostTool, HookPoint6::PostToolUse),
+            (HookPoint27::PreCompact, HookPoint6::PreCompact),
+            (HookPoint27::PostCompact, HookPoint6::PostCompact),
+            (HookPoint27::PostTurn, HookPoint6::Stop),
+        ];
+        for (hp27, hp6) in legacy_expected {
+            assert_eq!(hp27.to_legacy_6(), Some(hp6));
+            assert_eq!(HookPoint27::from(hp6), hp27);
+        }
+
+        let legacy_count = HookPoint27::ALL
+            .iter()
+            .filter(|h| h.to_legacy_6().is_some())
+            .count();
+        assert_eq!(legacy_count, 6);
+
+        for hp27 in HookPoint27::ALL {
+            if !legacy_expected
+                .iter()
+                .any(|(expected, _)| *expected == hp27)
+            {
+                assert_eq!(hp27.to_legacy_6(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_hook_27_routes_legacy_hooks_and_skips_non_legacy() {
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let host = WasmPluginHost::new();
+
+        // Returns Allow (0) for PreToolUse (code 1) and Deny (1) for Stop (code 5).
+        let wat = br#"
+            (module
+                (func (export "on_hook") (param $hook i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $hook) (i32.const 5))
+                        (then (i32.const 1))
+                        (else (i32.const 0))
+                    )
+                )
+            )
+        "#;
+        let mut manifest = PluginManifest {
+            name: "hook27-test".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: vec![HookPoint6::PreToolUse, HookPoint6::Stop],
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        host.load_and_verify(manifest, wat, &verifying_key).unwrap();
+
+        let pre_tool = host
+            .dispatch_hook_27(HookPoint27::PreTool, &serde_json::json!({"tool": "bash"}))
+            .unwrap();
+        assert_eq!(pre_tool, vikram_loop::HookDecision::Continue);
+
+        let post_turn = host
+            .dispatch_hook_27(HookPoint27::PostTurn, &serde_json::json!({}))
+            .unwrap();
+        assert!(matches!(post_turn, vikram_loop::HookDecision::Deny(_)));
+
+        // Non-legacy hook points have no legacy 6-hook mapping and continue cleanly.
+        let pre_shell = host
+            .dispatch_hook_27(HookPoint27::PreShell, &serde_json::json!({"cmd": "ls"}))
+            .unwrap();
+        assert_eq!(pre_shell, vikram_loop::HookDecision::Continue);
     }
 }
