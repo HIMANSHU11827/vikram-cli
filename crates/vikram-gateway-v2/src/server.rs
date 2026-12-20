@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -388,13 +388,16 @@ async fn handle_http_request(
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
 
-    let is_public = matches!(
-        (&method, path.as_str()),
-        (&Method::GET, "/")
-            | (&Method::GET, "/web")
-            | (&Method::GET, "/health")
-            | (&Method::GET, "/.well-known/agent-card.json")
-    );
+    let is_static_web_get = method == Method::GET && !is_reserved_api_path(&path);
+    let is_public = is_static_web_get
+        || matches!(
+            (&method, path.as_str()),
+            (&Method::GET, "/")
+                | (&Method::GET, "/web")
+                | (&Method::GET, "/web/")
+                | (&Method::GET, "/health")
+                | (&Method::GET, "/.well-known/agent-card.json")
+        );
     let is_webhook = matches!(
         (&method, path.as_str()),
         (&Method::POST, "/webhooks/telegram")
@@ -417,7 +420,9 @@ async fn handle_http_request(
     }
 
     let resp = match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/web") => handle_web_ui(),
+        (Method::GET, "/") | (Method::GET, "/web") | (Method::GET, "/web/") => {
+            handle_web_ui().await
+        }
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
         (Method::GET, "/v2/sessions") => handle_sessions(&ctx, is_owner).await,
@@ -475,6 +480,9 @@ async fn handle_http_request(
         }
         (Method::POST, "/webhooks/generic") => {
             handle_webhook(WebhookPlatform::Generic, req, &ctx).await
+        }
+        (Method::GET, asset_path) if !is_reserved_api_path(asset_path) => {
+            handle_web_asset(asset_path).await
         }
         _ => json_response(
             StatusCode::NOT_FOUND,
@@ -635,8 +643,112 @@ fn require_json_content_type<B>(req: &Request<B>) -> std::result::Result<(), (St
     }
 }
 
-fn handle_web_ui() -> Response<GatewayBody> {
-    html_response(StatusCode::OK, web_ui::INDEX_HTML)
+fn is_reserved_api_path(path: &str) -> bool {
+    path == "/v2"
+        || path.starts_with("/v2/")
+        || path.starts_with("/health")
+        || path.starts_with("/rpc")
+        || path.starts_with("/mcp")
+        || path == "/webhooks"
+        || path.starts_with("/webhooks/")
+        || path == "/a2a"
+        || path.starts_with("/a2a/")
+        || path.starts_with("/.well-known/")
+}
+
+fn resolve_ui_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("VIKRAM_WEB_UI_DIR") {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let cwd_ui = PathBuf::from("./crates/vikram-desktop/ui");
+    if cwd_ui.is_dir() {
+        return Some(cwd_ui);
+    }
+    let manifest_ui = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../vikram-desktop/ui"));
+    if manifest_ui.is_dir() {
+        return Some(manifest_ui);
+    }
+    None
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn not_found_response(path: &str) -> Response<GatewayBody> {
+    json_response(
+        StatusCode::NOT_FOUND,
+        &json!({ "error": format!("route `{path}` not found") }),
+    )
+}
+
+async fn handle_web_ui() -> Response<GatewayBody> {
+    let Some(ui_root) = resolve_ui_root() else {
+        return html_response(StatusCode::OK, web_ui::INDEX_HTML);
+    };
+    let index_path = ui_root.join("index.html");
+    match tokio::fs::read(&index_path).await {
+        Ok(bytes) => bytes_response(StatusCode::OK, "text/html; charset=utf-8", bytes),
+        Err(_) => not_found_response("/"),
+    }
+}
+
+async fn handle_web_asset(request_path: &str) -> Response<GatewayBody> {
+    let rel_path = request_path
+        .strip_prefix("/web/")
+        .or_else(|| request_path.strip_prefix('/'))
+        .unwrap_or(request_path);
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains("..")
+        || Path::new(rel_path).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return not_found_response(request_path);
+    }
+
+    let Some(ui_root) = resolve_ui_root() else {
+        return not_found_response(request_path);
+    };
+    let Ok(canon_root) = tokio::fs::canonicalize(&ui_root).await else {
+        return not_found_response(request_path);
+    };
+    let Ok(canon_file) = tokio::fs::canonicalize(canon_root.join(rel_path)).await else {
+        return not_found_response(request_path);
+    };
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return not_found_response(request_path);
+    }
+
+    match tokio::fs::read(&canon_file).await {
+        Ok(bytes) => bytes_response(StatusCode::OK, content_type_for_path(&canon_file), bytes),
+        Err(_) => not_found_response(request_path),
+    }
 }
 
 async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
@@ -1961,6 +2073,21 @@ fn html_response(status: StatusCode, html: &'static str) -> Response<GatewayBody
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(body)
+        .expect("valid static response headers")
+}
+
+fn bytes_response(
+    status: StatusCode,
+    content_type: &'static str,
+    bytes: Vec<u8>,
+) -> Response<GatewayBody> {
+    let body = Full::new(Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
         .body(body)
         .expect("valid static response headers")
 }

@@ -3852,8 +3852,69 @@ pub fn desktop(workspace_root: &Path, build: bool) -> Result<()> {
     Ok(())
 }
 
+fn parse_loopback_host_port(gateway: &str) -> Option<(String, u16)> {
+    let without_scheme = gateway
+        .strip_prefix("http://")
+        .or_else(|| gateway.strip_prefix("https://"))
+        .unwrap_or(gateway);
+    let authority = without_scheme.split('/').next()?.trim();
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        Some((host.to_owned(), port))
+    } else {
+        None
+    }
+}
+
+fn ensure_gateway_running_for_companion(
+    sandbox: &Sandbox,
+    workspace_root: &Path,
+    gateway: &str,
+) -> Option<String> {
+    let (host, port) = parse_loopback_host_port(gateway)?;
+    let bind = format!("{host}:{port}");
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>()
+        && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150))
+            .is_ok()
+    {
+        return std::env::var("VIKRAM_GATEWAY_TOKEN").ok();
+    }
+
+    let token = std::env::var("VIKRAM_GATEWAY_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("companion-{}", Uuid::new_v4().simple()));
+    let exe = std::env::current_exe().ok()?;
+    let mut serve_cmd = std::process::Command::new(exe);
+    serve_cmd.args(["serve", "--bind", &bind, "--token", &token]);
+    if sandbox
+        .wrap_command_enforced(&mut serve_cmd, workspace_root)
+        .is_err()
+    {
+        return None;
+    }
+    serve_cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = serve_cmd.spawn().ok()?;
+
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        for _ in 0..20 {
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+                .is_ok()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    Some(token)
+}
+
 /// Locates `vikram-companion-overlay` next to the current executable or on `PATH` and spawns it
-/// connected to V3 Gateway v2.
+/// connected to V3 Gateway v2, auto-starting a local `vikram serve` if none is listening.
 pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str) -> Result<()> {
     let bin = find_binary("vikram-companion-overlay").ok_or_else(|| {
         OsError::Config(
@@ -3863,8 +3924,13 @@ pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str) -> Result<(
     })?;
 
     let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
+    let auto_token = ensure_gateway_running_for_companion(&sandbox, &app.workspace_root, gateway);
+
     let mut cmd = std::process::Command::new(&bin);
     cmd.args(["--gateway-v2", gateway, "--mode", mode]);
+    if let Some(ref token) = auto_token {
+        cmd.env("VIKRAM_GATEWAY_TOKEN", token);
+    }
     sandbox
         .wrap_command_enforced(&mut cmd, &app.workspace_root)
         .map_err(|err| {

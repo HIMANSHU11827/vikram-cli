@@ -2192,7 +2192,7 @@ async fn web_ui_served_at_root_and_web_path() {
     let base = format!("http://{}", handle.local_addr());
     let client = test_http_client();
 
-    for path in ["/", "/web"] {
+    for path in ["/", "/web", "/web/"] {
         let resp = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(
@@ -2204,10 +2204,65 @@ async fn web_ui_served_at_root_and_web_path() {
             "text/html; charset=utf-8"
         );
         let body = resp.text().await.unwrap();
-        assert!(body.contains("VIKRAM-OS"), "missing VIKRAM-OS in {path}");
-        assert!(body.contains("/v2/events"), "missing /v2/events in {path}");
-        assert!(body.contains("/v2/submit"), "missing /v2/submit in {path}");
+        assert!(
+            body.contains("<title>Vikram</title>"),
+            "missing <title>Vikram</title> in {path}"
+        );
+        assert!(body.contains("styles.css"), "missing styles.css in {path}");
+        assert!(body.contains("app.js"), "missing app.js in {path}");
     }
+
+    for (asset_path, expected_ct) in [
+        ("/styles.css", "text/css"),
+        ("/app.js", "application/javascript"),
+        ("/web/styles.css", "text/css"),
+        ("/web/app.js", "application/javascript"),
+    ] {
+        let resp = client
+            .get(format!("{base}{asset_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "for {asset_path}");
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            ct.starts_with(expected_ct),
+            "expected {expected_ct} for {asset_path}, got {ct}"
+        );
+    }
+
+    // Traversal must not leak repo files (raw TCP so URL normalization doesn't strip `..`).
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /../Cargo.toml HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                handle.local_addr()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw_resp = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut raw_resp)
+        .await
+        .unwrap();
+    let status_line = raw_resp.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains("404") || status_line.contains("400"),
+        "expected 404 or 400 for traversal, got: {status_line}"
+    );
+    assert!(
+        !raw_resp.contains("[workspace]") && !raw_resp.contains("[package]"),
+        "traversal leaked Cargo.toml!"
+    );
 
     handle.shutdown().await;
     state.store.shutdown().await.unwrap();
