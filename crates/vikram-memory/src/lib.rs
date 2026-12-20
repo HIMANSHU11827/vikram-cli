@@ -11,13 +11,17 @@ pub use dreamer::{
     DreamReport, Dreamer, DreamerHealthSummary, MAX_MEMORY_LINES, prune_memory_lines,
     scrub_secrets, summarize_health,
 };
-pub use graph::{BiTemporalStore, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport, SkillTelemetryRow};
+pub use graph::{
+    BiTemporalStore, DEFAULT_ACT_R_DECAY, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport,
+    SkillTelemetryRow, act_r_activation, rank_by_act_r,
+};
 pub use memfs::{GitCommit, MemFs};
 pub use skill_compiler::{
     CandidateSkill, DEFAULT_MIN_PASS_RATE, EvalCaseResult, HoldoutCase, MIN_RUNS_FOR_QUARANTINE,
-    QUARANTINE_SUCCESS_THRESHOLD, ReplaySkillEvaluator, SkillCompiler, SkillDecision,
-    SkillEvaluator, SkillTelemetry, SkillTelemetryEntry, TELEMETRY_WINDOW_SIZE,
-    get_skill_telemetry, is_skill_quarantined, record_skill_telemetry,
+    QUARANTINE_SUCCESS_THRESHOLD, ReplaySkillEvaluator, SandboxedSkillEvalCase,
+    SandboxedSkillEvaluator, SkillCompiler, SkillDecision, SkillEvaluator, SkillTelemetry,
+    SkillTelemetryEntry, TELEMETRY_WINDOW_SIZE, get_skill_telemetry, is_skill_quarantined,
+    record_skill_telemetry,
 };
 
 use sha2::{Digest, Sha256};

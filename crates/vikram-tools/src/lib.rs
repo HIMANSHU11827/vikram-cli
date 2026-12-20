@@ -69,8 +69,8 @@ pub use media::{
 };
 pub use output::{OutputReadTool, PlanStepInput, PlanUpdateTool};
 pub use plugins::{
-    HookDecision, HookExecutionResult, HookPoint6, LoadedPlugin, PluginCatalog, PluginError,
-    PluginManifest, SkillDocument, SkillLoader, SkillSummary, WasmPluginHost,
+    HookDecision, HookExecutionResult, HookPoint6, HookPoint27, LoadedPlugin, PluginCatalog,
+    PluginError, PluginManifest, SkillDocument, SkillLoader, SkillSummary, WasmPluginHost,
     canonical_signing_bytes, sha256_hex, sign_manifest, verify_manifest,
 };
 pub use process::{

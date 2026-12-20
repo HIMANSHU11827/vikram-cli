@@ -3336,3 +3336,107 @@ async fn gateway_dreamer_skills_and_tools_endpoints_require_auth_and_return_expe
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn gateway_mcp_pool_endpoint_requires_auth_and_returns_expected_shape() {
+    use vikram_gateway_v2::PooledMcpServer;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    let resp = client
+        .get(format!("{unauth_base}/v2/mcp/pool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("mcp-pool-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    let resp = client
+        .get(format!("{base}/v2/mcp/pool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Empty pool -> 200 OK with empty servers array.
+    let empty_body: Value = client
+        .get(format!("{base}/v2/mcp/pool"))
+        .bearer_auth("mcp-pool-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_body, json!({ "servers": [] }));
+
+    // Seed pooled MCP servers -> 200 OK with expected JSON shape.
+    {
+        let mut pool = state.mcp_pool.write().await;
+        pool.push(PooledMcpServer {
+            name: "filesystem".to_owned(),
+            transport: "stdio".to_owned(),
+            healthy: true,
+            tool_count: 4,
+            last_ping_ms: Some(1_700_000_000_000),
+        });
+        pool.push(PooledMcpServer {
+            name: "github".to_owned(),
+            transport: "http".to_owned(),
+            healthy: false,
+            tool_count: 0,
+            last_ping_ms: None,
+        });
+    }
+
+    let populated_body: Value = client
+        .get(format!("{base}/v2/mcp/pool"))
+        .bearer_auth("mcp-pool-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        populated_body,
+        json!({
+            "servers": [
+                {
+                    "name": "filesystem",
+                    "transport": "stdio",
+                    "healthy": true,
+                    "tool_count": 4,
+                    "last_ping_ms": 1_700_000_000_000u64,
+                },
+                {
+                    "name": "github",
+                    "transport": "http",
+                    "healthy": false,
+                    "tool_count": 0,
+                    "last_ping_ms": null,
+                }
+            ]
+        })
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}

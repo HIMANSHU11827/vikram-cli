@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -90,6 +90,17 @@ pub struct A2aTaskStatus {
     pub updated_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PooledMcpServer {
+    pub name: String,
+    pub transport: String,
+    pub healthy: bool,
+    pub tool_count: usize,
+    pub last_ping_ms: Option<u64>,
+}
+
+pub type McpPool = Arc<RwLock<Vec<PooledMcpServer>>>;
+
 /// Shared state passed to `GatewayServer::bind`.
 #[derive(Clone)]
 pub struct GatewayState {
@@ -105,6 +116,7 @@ pub struct GatewayState {
     pub channel_router: Arc<ChannelRouter>,
     pub node_registry: Arc<NodeRegistry>,
     pub mcp_lease: Option<CapabilityLease>,
+    pub mcp_pool: McpPool,
     pub webhook_secrets: WebhookSecrets,
 }
 
@@ -131,6 +143,7 @@ impl GatewayState {
             channel_router: Arc::new(ChannelRouter::default()),
             node_registry: Arc::new(NodeRegistry::new()),
             mcp_lease: None,
+            mcp_pool: Arc::new(RwLock::new(Vec::new())),
             webhook_secrets: WebhookSecrets::from_env(),
         }
     }
@@ -167,6 +180,11 @@ impl GatewayState {
 
     pub fn with_mcp_lease(mut self, lease: CapabilityLease) -> Self {
         self.mcp_lease = Some(lease);
+        self
+    }
+
+    pub fn with_mcp_pool(mut self, mcp_pool: McpPool) -> Self {
+        self.mcp_pool = mcp_pool;
         self
     }
 
@@ -414,6 +432,7 @@ async fn handle_http_request(
         (Method::GET, "/v2/tools") => {
             handle_tuple_space(&ctx, is_owner, "tools", "tools", true).await
         }
+        (Method::GET, "/v2/mcp/pool") => handle_mcp_pool(&ctx, is_owner).await,
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
         (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
@@ -755,6 +774,17 @@ async fn handle_dreamer(ctx: &ServerContext, is_owner: bool) -> Response<Gateway
             "compiled_skills": compiled_skills,
         }),
     )
+}
+
+async fn handle_mcp_pool(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let servers = ctx.state.mcp_pool.read().await.clone();
+    json_response(StatusCode::OK, &json!({ "servers": servers }))
 }
 
 async fn handle_tuple_space(

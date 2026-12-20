@@ -59,6 +59,117 @@ impl HookPoint6 {
     }
 }
 
+/// Full 27-point lifecycle hook surface for runtime observability and policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HookPoint27 {
+    PreTurn,
+    PostTurn,
+    PreModel,
+    PostModel,
+    PreTool,
+    PostTool,
+    PreShell,
+    PostShell,
+    PreFileRead,
+    PostFileRead,
+    PreFileWrite,
+    PostFileWrite,
+    PrePlan,
+    PostPlan,
+    PreDelegate,
+    PostDelegate,
+    PreCompact,
+    PostCompact,
+    PreDream,
+    PostDream,
+    PreSkillCompile,
+    PostSkillCompile,
+    PreApproval,
+    PostApproval,
+    PreRewind,
+    PostRewind,
+    OnStall,
+}
+
+impl HookPoint27 {
+    /// All 27 lifecycle hook points in canonical order.
+    pub const ALL: [HookPoint27; 27] = [
+        Self::PreTurn,
+        Self::PostTurn,
+        Self::PreModel,
+        Self::PostModel,
+        Self::PreTool,
+        Self::PostTool,
+        Self::PreShell,
+        Self::PostShell,
+        Self::PreFileRead,
+        Self::PostFileRead,
+        Self::PreFileWrite,
+        Self::PostFileWrite,
+        Self::PrePlan,
+        Self::PostPlan,
+        Self::PreDelegate,
+        Self::PostDelegate,
+        Self::PreCompact,
+        Self::PostCompact,
+        Self::PreDream,
+        Self::PostDream,
+        Self::PreSkillCompile,
+        Self::PostSkillCompile,
+        Self::PreApproval,
+        Self::PostApproval,
+        Self::PreRewind,
+        Self::PostRewind,
+        Self::OnStall,
+    ];
+
+    /// Stable snake_case identifier for this hook point.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreTurn => "pre_turn",
+            Self::PostTurn => "post_turn",
+            Self::PreModel => "pre_model",
+            Self::PostModel => "post_model",
+            Self::PreTool => "pre_tool",
+            Self::PostTool => "post_tool",
+            Self::PreShell => "pre_shell",
+            Self::PostShell => "post_shell",
+            Self::PreFileRead => "pre_file_read",
+            Self::PostFileRead => "post_file_read",
+            Self::PreFileWrite => "pre_file_write",
+            Self::PostFileWrite => "post_file_write",
+            Self::PrePlan => "pre_plan",
+            Self::PostPlan => "post_plan",
+            Self::PreDelegate => "pre_delegate",
+            Self::PostDelegate => "post_delegate",
+            Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
+            Self::PreDream => "pre_dream",
+            Self::PostDream => "post_dream",
+            Self::PreSkillCompile => "pre_skill_compile",
+            Self::PostSkillCompile => "post_skill_compile",
+            Self::PreApproval => "pre_approval",
+            Self::PostApproval => "post_approval",
+            Self::PreRewind => "pre_rewind",
+            Self::PostRewind => "post_rewind",
+            Self::OnStall => "on_stall",
+        }
+    }
+}
+
+impl From<HookPoint6> for HookPoint27 {
+    fn from(hook: HookPoint6) -> Self {
+        match hook {
+            HookPoint6::PreRequest => Self::PreTurn,
+            HookPoint6::PreToolUse => Self::PreTool,
+            HookPoint6::PostToolUse => Self::PostTool,
+            HookPoint6::PreCompact => Self::PreCompact,
+            HookPoint6::PostCompact => Self::PostCompact,
+            HookPoint6::Stop => Self::PostTurn,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PluginError {
     #[error("invalid plugin manifest: {0}")]
@@ -856,5 +967,46 @@ fn strip_quotes(s: &str) -> String {
         trimmed[1..trimmed.len() - 1].to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn hook_point_27_all_len_and_unique_names() {
+        assert_eq!(HookPoint27::ALL.len(), 27);
+        let names: HashSet<&str> = HookPoint27::ALL.iter().map(|h| h.as_str()).collect();
+        assert_eq!(names.len(), 27);
+        for name in names {
+            assert!(!name.is_empty());
+        }
+    }
+
+    #[test]
+    fn hook_point_6_converts_to_hook_point_27() {
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PreRequest),
+            HookPoint27::PreTurn
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PreToolUse),
+            HookPoint27::PreTool
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PostToolUse),
+            HookPoint27::PostTool
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PreCompact),
+            HookPoint27::PreCompact
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PostCompact),
+            HookPoint27::PostCompact
+        );
+        assert_eq!(HookPoint27::from(HookPoint6::Stop), HookPoint27::PostTurn);
     }
 }
