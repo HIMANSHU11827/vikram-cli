@@ -2,7 +2,7 @@
   "use strict";
   window.VK_MODULES = window.VK_MODULES || {};
   const K = window.VKKit;
-  const S = { platforms: null, v3: null, status: null, memory: [], tasks: [], loading: false, error: "" };
+  const S = { platforms: null, v3: null, status: null, memory: [], tasks: [], cron: [], approvals: [], loading: false, error: "" };
 
   function countText(val, fallbackLen) {
     if (typeof val === "number" && Number.isFinite(val)) return String(val);
@@ -25,18 +25,22 @@
     if (S.platforms && !force) { vk.refreshView(); return; }
     S.loading = true; S.error = ""; vk.refreshView();
     try {
-      const [platforms, v3, status, memory, tasks] = await Promise.all([
+      const [platforms, v3, status, memory, tasks, cron, approvals] = await Promise.all([
         vk.invoke("gateway_platforms").catch(function (e) { S.error = vk.errorText(e); return []; }),
         vk.invoke("v3_snapshot").catch(function () { return null; }),
         vk.invoke("v3_status").catch(function () { return null; }),
         vk.invoke("v3_memory").catch(function () { return []; }),
-        vk.invoke("v3_tasks").catch(function () { return []; })
+        vk.invoke("v3_tasks").catch(function () { return []; }),
+        vk.invoke("v3_cron").catch(function () { return []; }),
+        vk.invoke("v3_approvals").catch(function () { return []; })
       ]);
       S.platforms = Array.isArray(platforms) ? platforms : [];
       S.v3 = v3;
       S.status = status && typeof status === "object" ? status : null;
       S.memory = Array.isArray(memory) ? memory : (memory && Array.isArray(memory.memory) ? memory.memory : []);
       S.tasks = Array.isArray(tasks) ? tasks : (tasks && Array.isArray(tasks.tasks) ? tasks.tasks : []);
+      S.cron = Array.isArray(cron) ? cron : (cron && Array.isArray(cron.cron) ? cron.cron : []);
+      S.approvals = Array.isArray(approvals) ? approvals : (approvals && Array.isArray(approvals.approvals) ? approvals.approvals : []);
     } catch (e) { S.error = vk.errorText(e); }
     S.loading = false;
     if (vk.state.view === "gateway") vk.refreshView();
@@ -59,6 +63,8 @@
     const agents = Array.isArray(v3.agents) ? v3.agents : [];
     const memory = Array.isArray(S.memory) ? S.memory : [];
     const tasks = Array.isArray(S.tasks) ? S.tasks : [];
+    const cron = Array.isArray(S.cron) ? S.cron : [];
+    const approvals = Array.isArray(S.approvals) ? S.approvals : [];
     const platforms = S.platforms || [];
 
     const cards = K.makeNode("div", "card-grid");
@@ -69,7 +75,9 @@
       K.kvRow("Belief version", status.belief_version != null ? String(status.belief_version) : "—", { mono: true }),
       K.kvRow("Active sessions", countText(status.active_session_count)),
       K.kvRow("Bots", countText(status.bot_count, (v3.bots || []).length)),
-      K.kvRow("Hives", countText(status.hive_count, (v3.hives || []).length))
+      K.kvRow("Hives", countText(status.hive_count, (v3.hives || []).length)),
+      K.kvRow("Cron jobs", connected ? countText(status.cron_count, cron.length) : "—"),
+      K.kvRow("Pending approvals", connected ? countText(status.approval_count, approvals.length) : "—")
     ]));
     root.appendChild(cards);
 
@@ -109,6 +117,37 @@
           });
         })
       : [K.emptyState("check-square", "No tasks", "Gateway task tuples will appear here.")]));
+
+    if (connected) {
+      root.appendChild(K.sectionBlock("Cron jobs (" + cron.length + ")", cron.length
+        ? cron.map(function (c) {
+            const enabled = c && c.enabled !== false;
+            return K.listRow({
+              icon: "watch-smart",
+              label: (c && (c.name || c.id)) || "cron",
+              desc: c && c.schedule ? String(c.schedule) : formatTupleDesc(c),
+              pill: enabled ? "Enabled" : "Disabled",
+              pillOn: enabled
+            });
+          })
+        : [K.emptyState("watch-smart", "No cron jobs", "Gateway cron jobs will appear here.")]));
+
+      root.appendChild(K.sectionBlock("Pending approvals (" + approvals.length + ")", approvals.length
+        ? approvals.map(function (a) {
+            const aid = a && (a.approval || a.id || a.approvalId || a.approval_id || "");
+            const desc = a && (a.resource || a.reason || a.verb)
+              ? [a.verb, a.resource, a.reason].filter(Boolean).join(" · ")
+              : formatTupleDesc(a);
+            return K.listRow({
+              icon: "shield",
+              label: String(aid || "approval"),
+              desc: desc || "Pending approval",
+              pill: a && a.status ? String(a.status) : "Pending",
+              pillOn: true
+            });
+          })
+        : [K.emptyState("shield", "No pending approvals", "Gateway approvals will appear here.")]));
+    }
 
     root.appendChild(K.sectionBlock("Messaging channels (" + platforms.length + ")", platforms.length
       ? platforms.map(function (p) {

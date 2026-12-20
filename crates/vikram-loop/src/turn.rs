@@ -10,7 +10,7 @@ use crate::policy::{
     TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
 };
 use crate::provider::{ChatMessage, Provider, ProviderError, Role, StopReason};
-use crate::stall::{StallMonitor, is_mutating_edit_tool, is_verify_tool};
+use crate::stall::{StallMonitor, TurnTelemetry, is_mutating_edit_tool, is_verify_tool};
 use crate::step::{StepOutcome, StepParams, run_step};
 use crate::tool::{SessionApprovals, ToolRegistry};
 use std::collections::BTreeMap;
@@ -95,6 +95,7 @@ pub struct TurnResult {
     pub transcript: Vec<ChatMessage>,
     pub safety: SafetyTelemetry,
     pub verification_provenance: Option<VerificationProvenance>,
+    pub telemetry: TurnTelemetry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub async fn run_turn_with_approvals(
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
     let mut stall_monitor = StallMonitor::default();
+    let mut telemetry = TurnTelemetry::default();
 
     ctx.bus
         .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
@@ -436,7 +438,11 @@ pub async fn run_turn_with_approvals(
                     state.record_edited_paths(&res.output.edited_paths);
                 }
                 for (call, res) in step_out.tool_calls.iter().zip(step_out.tool_results.iter()) {
+                    telemetry.record_call();
                     let is_error = res.output.is_error;
+                    if is_error {
+                        telemetry.record_failure();
+                    }
                     let is_mutating_edit = is_mutating_edit_tool(&call.name);
                     let is_verify =
                         is_verify_tool(&call.name, &call.arguments, res.output.verified_pass);
@@ -447,6 +453,7 @@ pub async fn run_turn_with_approvals(
                         is_mutating_edit,
                         is_verify,
                     ) {
+                        telemetry.record_intervention();
                         transcript.push(StallMonitor::escalation_message(&reason));
                     }
                 }
@@ -604,6 +611,7 @@ pub async fn run_turn_with_approvals(
         transcript: transcript.clone(),
         safety: SafetyTelemetry::from_policy(&state.policy),
         verification_provenance: state.policy.verification_provenance.clone(),
+        telemetry,
     })
 }
 
@@ -1328,5 +1336,161 @@ mod tests {
                 .as_deref()
                 .is_some_and(|plan| plan.contains("New step"))
         );
+    }
+
+    struct FlakyTestTool {
+        remaining_failures: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for FlakyTestTool {
+        fn name(&self) -> &str {
+            "test.flaky"
+        }
+
+        fn description(&self) -> &str {
+            "Test tool that fails a fixed number of times before succeeding"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> crate::tool::ToolEffectClass {
+            crate::tool::ToolEffectClass::PureRead
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tool::ToolContext,
+        ) -> Result<ToolOutput, crate::tool::ToolError> {
+            let prev =
+                self.remaining_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        if v > 0 { Some(v - 1) } else { None }
+                    });
+            if prev.is_ok() {
+                Ok(ToolOutput::error("simulated failure"))
+            } else {
+                Ok(ToolOutput::ok("recovered"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_telemetry_tracks_calls_failures_and_stall_interventions() {
+        use crate::provider::{ProviderEvent, ScriptedProvider, ScriptedResponse, ToolCall};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(FlakyTestTool {
+            remaining_failures: AtomicUsize::new(3),
+        }));
+
+        let assembler = ContextAssembler::new(vec![ChatMessage::system("test system")]);
+        let mut cache_guard = PromptCacheGuard::new();
+        let lcm = LcmManager::default();
+        let locks = Arc::new(PathLockTable::new());
+        let stamps = Arc::new(FileStampTracker::new());
+        let now = now_ms();
+        let lease = CapabilityLease::new_root(
+            now,
+            now + 3_600_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+
+        let failing_call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "test.flaky".into(),
+            arguments: serde_json::json!({"target": "same"}),
+        };
+
+        let provider = ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(failing_call("c1")),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(failing_call("c2")),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(failing_call("c3")),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "c4".into(),
+                    name: "test.flaky".into(),
+                    arguments: serde_json::json!({"target": "different"}),
+                }),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("Done.".into()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+        ]);
+
+        let mut transcript = vec![ChatMessage::user("run flaky tool")];
+        let res = run_turn(
+            TurnContext {
+                session_id: "ses-telemetry".into(),
+                epoch: 1,
+                starting_step_seq: 0,
+                workspace_root: dir.path().to_path_buf(),
+                provider: &provider,
+                registry,
+                assembler: &assembler,
+                cache_guard: &mut cache_guard,
+                lcm: &lcm,
+                store,
+                bus,
+                belief,
+                locks,
+                stamps,
+                lease,
+                cancel: CancellationToken::new(),
+                config: TurnPolicyConfig::default(),
+                verify_runner: None,
+                auto_compact_override: None,
+            },
+            &mut transcript,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.outcome, TurnOutcome::Completed);
+        assert_eq!(res.telemetry.tool_calls, 4);
+        assert_eq!(res.telemetry.tool_failures, 3);
+        assert_eq!(res.telemetry.stall_interventions, 1);
     }
 }

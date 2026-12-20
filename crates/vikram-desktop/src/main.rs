@@ -2282,6 +2282,8 @@ fn main() {
             v3_gateway::v3_status,
             v3_gateway::v3_memory,
             v3_gateway::v3_tasks,
+            v3_gateway::v3_cron,
+            v3_gateway::v3_approvals,
             v3_gateway::v3_submit_message,
             v3_gateway::v3_resolve_approval,
             workspace_api::workspace_files,

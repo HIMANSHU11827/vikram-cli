@@ -341,6 +341,19 @@ pub async fn v3_tasks() -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn v3_cron() -> Result<Value, String> {
+    Ok(extract_json_array(fetch_v2_json("/v2/cron").await?, "cron"))
+}
+
+#[tauri::command]
+pub async fn v3_approvals() -> Result<Value, String> {
+    Ok(extract_json_array(
+        fetch_v2_json("/v2/approvals").await?,
+        "approvals",
+    ))
+}
+
+#[tauri::command]
 pub async fn v3_submit_message(session_id: String, text: String) -> Result<Value, String> {
     let base = resolve_gateway_url();
     let token = resolve_gateway_token();
@@ -505,6 +518,26 @@ mod tests {
         assert_eq!(
             extract_json_array(Some(json!([{ "id": "t1" }])), "tasks"),
             json!([{ "id": "t1" }])
+        );
+    }
+
+    #[test]
+    fn v2_cron_and_approvals_extract_wrapped_and_offline_payloads() {
+        assert_eq!(extract_json_array(None, "cron"), json!([]));
+        assert_eq!(extract_json_array(None, "approvals"), json!([]));
+        assert_eq!(
+            extract_json_array(
+                Some(json!({ "cron": [{ "id": "c1", "schedule": "*/5 * * * *" }] })),
+                "cron"
+            ),
+            json!([{ "id": "c1", "schedule": "*/5 * * * *" }])
+        );
+        assert_eq!(
+            extract_json_array(
+                Some(json!({ "approvals": [{ "id": "a1", "verb": "exec" }] })),
+                "approvals"
+            ),
+            json!([{ "id": "a1", "verb": "exec" }])
         );
     }
 }
