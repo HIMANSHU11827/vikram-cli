@@ -448,6 +448,15 @@ impl ComputerController {
         capture_screen_png_for(backend, cancel).await
     }
 
+    /// Detects the active display backend and captures the desktop screen as PNG bytes.
+    pub async fn capture_desktop_png(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, ToolError> {
+        let backend = self.detect_backend()?;
+        self.capture_screen_png(backend, cancel).await
+    }
+
     /// Refreshes desktop activity and ensures the 4 FPS live desktop viewport stream
     /// is running for `session_id` unless no event bus is attached.
     pub async fn ensure_live_stream(

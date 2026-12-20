@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 vikram-kernel.workspace = true
 vikram-loop.workspace = true
+vikram-cactus.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 reqwest.workspace = true
@@ -19,4 +20,9 @@ serde_json.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
+base64.workspace = true
+image.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -33,6 +33,16 @@ pub struct ProviderPreset {
 
 pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
+        id: "cactus",
+        name: "Cactus (Local Edge)",
+        kind: "cactus",
+        base_url: "local://cactus",
+        api_key_env: "",
+        model: "needle3",
+        access: "local",
+        notes: "on-device CPU/NPU inference via vikram-cactus (whistle, mirage, needle3)",
+    },
+    ProviderPreset {
         id: "openai",
         name: "OpenAI",
         kind: "openai",
@@ -302,6 +312,7 @@ impl ProviderEntry {
         self.base_url.starts_with("http://localhost")
             || self.base_url.starts_with("http://127.0.0.1")
             || self.base_url.starts_with("http://[::1]")
+            || self.base_url.starts_with("local://")
             || self.access == "local"
     }
 }

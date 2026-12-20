@@ -40,10 +40,11 @@ const FORM_NAMES: [&str; 2] = ["sphere", "cursor"];
 pub const USAGE: &str = "\
 vikram-companion-overlay — the Vikram companion as a click-through desktop sphere
 
-usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit-after-secs N]
-                             [--entrance materialize|crt|drop|none] [--form sphere|cursor]
-                             [--output NAME|INDEX] [--small] [--size PX] [--unit U]
-                             [--dump-frame PATH.ppm] [--reset-pin] [--reduce-motion]
+usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--gateway-v2 URL]
+                             [--exit-after-secs N] [--entrance materialize|crt|drop|none]
+                             [--form sphere|cursor] [--output NAME|INDEX] [--small]
+                             [--size PX] [--unit U] [--dump-frame PATH.ppm]
+                             [--reset-pin] [--reduce-motion]
 
   --mode cursor|docked   where the sphere lives (default: cursor; set at launch)
   --output NAME|INDEX    put the sphere on this monitor: a wl-output name (HDMI-A-1,
@@ -255,6 +256,13 @@ where
                     None => bridge::DEFAULT_URL.to_string(),
                 };
                 if !url.starts_with("ws://") {
+                    return Err(ArgError::BadUrl(url));
+                }
+                parsed.connect = Some(url);
+            }
+            "--gateway-v2" => {
+                let url = value(&args, &mut index, "--gateway-v2")?;
+                if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err(ArgError::BadUrl(url));
                 }
                 parsed.connect = Some(url);
@@ -471,6 +479,16 @@ mod tests {
             ArgError::BadUrl("http://127.0.0.1:7717/events".into())
         );
         assert!(error.to_string().contains("ws://host:port/events"));
+    }
+
+    #[test]
+    fn gateway_v2_accepts_http_url_and_rejects_ws_url() {
+        let args = parse(["--gateway-v2", "http://127.0.0.1:4096/v2/events"]).unwrap();
+        assert_eq!(
+            args.connect.as_deref(),
+            Some("http://127.0.0.1:4096/v2/events")
+        );
+        assert!(parse(["--gateway-v2", "ws://127.0.0.1:7717/events"]).is_err());
     }
 
     #[test]

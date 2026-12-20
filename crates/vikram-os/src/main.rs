@@ -220,6 +220,29 @@ enum Command {
         open: bool,
     },
 
+    /// Launch the desktop companion overlay with live voice capture and TTS.
+    Companion {
+        /// Placement mode (`docked` or `cursor`).
+        #[arg(long, default_value = "docked")]
+        mode: String,
+
+        /// Drawn body form (`sphere` or `cursor`).
+        #[arg(long, default_value = "sphere")]
+        form: String,
+
+        /// Gateway listen address for the V2 SSE stream.
+        #[arg(long, default_value = "127.0.0.1:4096")]
+        bind: String,
+
+        /// Optional bearer token required for authenticated gateway routes.
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Disable live voice capture and TTS (voice is enabled by default).
+        #[arg(long)]
+        no_voice: bool,
+    },
+
     /// Serve the Agent Client Protocol over stdio (for IDEs).
     Acp,
 
@@ -319,6 +342,71 @@ enum Command {
     Sandbox {
         #[command(subcommand)]
         cmd: SandboxCommand,
+    },
+
+    /// Inspect voice readiness or listen for a single voice utterance.
+    Voice {
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
+
+    /// Manage the default-on Cactus Compute local inference plugin and models.
+    Cactus {
+        #[command(subcommand)]
+        action: CactusAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CactusAction {
+    /// Show plugin enabled/mode state, engine library status, and model statuses.
+    Status,
+    /// Enable the Cactus plugin.
+    Enable,
+    /// Disable the Cactus plugin.
+    Disable,
+    /// Set Cactus download/loading mode (`on_demand`, `all`, `off`).
+    Mode {
+        /// Policy mode: on_demand | all | off.
+        mode: String,
+    },
+    /// Toggle individual or all Cactus models (`on` or `off`).
+    Model {
+        /// Action: on | off.
+        #[arg(value_enum)]
+        action: CactusModelToggle,
+        /// Model slug (`whistle`, `mirage`, `needle3`, or `all`).
+        slug: Option<String>,
+        /// Toggle all known models.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Download the Cactus engine and weights (`whistle`, `mirage`, `needle3`, or `all`).
+    Pull {
+        /// Target model slug (`whistle`, `mirage`, `needle3`, or `all`).
+        #[arg(default_value = "all")]
+        slug: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CactusModelToggle {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceAction {
+    /// Probe mic, ASR, TTS, and playback readiness.
+    Status,
+    /// Record one utterance, transcribe it, and optionally run it as a turn.
+    Listen {
+        /// Maximum recording duration in milliseconds.
+        #[arg(long, default_value_t = 10_000)]
+        max_ms: u64,
+        /// Run the transcribed utterance as an agent turn.
+        #[arg(long)]
+        run: bool,
     },
 }
 
@@ -1262,6 +1350,33 @@ async fn async_main(cli: Cli) {
                 exit_with(err);
             }
         }
+        Command::Voice {
+            action: VoiceAction::Status,
+        } => {
+            if let Err(err) = commands::voice_status().await {
+                exit_with(err);
+            }
+        }
+        Command::Cactus { action } => {
+            let res = match action {
+                CactusAction::Status => commands::cactus_status().await,
+                CactusAction::Enable => commands::cactus_set_enabled(true).await,
+                CactusAction::Disable => commands::cactus_set_enabled(false).await,
+                CactusAction::Mode { mode } => commands::cactus_set_mode(&mode).await,
+                CactusAction::Model { action, slug, all } => {
+                    commands::cactus_set_model(
+                        action == CactusModelToggle::On,
+                        slug.as_deref(),
+                        all,
+                    )
+                    .await
+                }
+                CactusAction::Pull { slug } => commands::cactus_pull(&slug).await,
+            };
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
         Command::Completions { shell } => {
             commands::completions(shell, &mut Cli::command());
         }
@@ -1312,6 +1427,10 @@ async fn async_main(cli: Cli) {
                     | Command::Hive {
                         cmd: HiveCommand::Run { .. }
                     }
+                    | Command::Voice {
+                        action: VoiceAction::Listen { run: true, .. }
+                    }
+                    | Command::Companion { .. }
             );
             if full_run_cmd {
                 let (provider, _, _) = match resolve_provider(
@@ -1373,6 +1492,19 @@ async fn async_main(cli: Cli) {
                             !no_verify,
                         )
                         .await
+                    }
+                    Command::Voice {
+                        action: VoiceAction::Listen { max_ms, run },
+                    } => commands::voice_listen(&app, max_ms, run).await,
+                    Command::Companion {
+                        mode,
+                        form,
+                        bind,
+                        token,
+                        no_voice,
+                    } => {
+                        commands::companion(&app, &mode, &form, &bind, token.as_deref(), !no_voice)
+                            .await
                     }
                     _ => Ok(()),
                 };
@@ -1608,7 +1740,13 @@ async fn async_main(cli: Cli) {
                     Command::Undo { id, list, limit } => {
                         commands::undo(&app, id.as_deref(), list, limit).await
                     }
-                    Command::Subagent { .. }
+                    Command::Voice {
+                        action: VoiceAction::Listen { max_ms, run },
+                    } => commands::voice_listen(&app, max_ms, run).await,
+                    Command::Voice {
+                        action: VoiceAction::Status,
+                    }
+                    | Command::Subagent { .. }
                     | Command::Provider { .. }
                     | Command::Init { .. }
                     | Command::Config { .. }
@@ -1621,7 +1759,9 @@ async fn async_main(cli: Cli) {
                     | Command::Chat { .. }
                     | Command::Serve { .. }
                     | Command::Web { .. }
-                    | Command::Acp => unreachable!(),
+                    | Command::Companion { .. }
+                    | Command::Acp
+                    | Command::Cactus { .. } => unreachable!(),
                 };
                 app.shutdown().await;
                 if let Err(err) = result {
@@ -1649,7 +1789,11 @@ fn runs_agent_commands(command: &Command) -> bool {
             | Command::Dream { .. }
             | Command::Serve { .. }
             | Command::Web { .. }
+            | Command::Companion { .. }
             | Command::Acp
+            | Command::Voice {
+                action: VoiceAction::Listen { run: true, .. }
+            }
     )
 }
 
@@ -1754,6 +1898,76 @@ mod tests {
 
         Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "yaml"])
             .expect_err("unknown output formats must be rejected");
+    }
+
+    #[test]
+    fn cactus_subcommands_parse() {
+        let cli = Cli::try_parse_from(["vikram-os", "cactus", "status"]).expect("cactus status");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Status
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["vikram-os", "cactus", "enable"]).expect("cactus enable");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Enable
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["vikram-os", "cactus", "disable"]).expect("cactus disable");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Disable
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["vikram-os", "cactus", "mode", "all"]).expect("cactus mode");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Mode { ref mode }
+            }) if mode == "all"
+        ));
+
+        let cli = Cli::try_parse_from(["vikram-os", "cactus", "model", "off", "mirage"])
+            .expect("cactus model off");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Model {
+                    action: CactusModelToggle::Off,
+                    slug: Some(ref slug),
+                    all: false,
+                }
+            }) if slug == "mirage"
+        ));
+
+        let cli = Cli::try_parse_from(["vikram-os", "cactus", "model", "on", "--all"])
+            .expect("cactus model on --all");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Model {
+                    action: CactusModelToggle::On,
+                    slug: None,
+                    all: true,
+                }
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["vikram-os", "cactus", "pull", "needle3"]).expect("cactus pull");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cactus {
+                action: CactusAction::Pull { ref slug }
+            }) if slug == "needle3"
+        ));
     }
 
     #[test]
@@ -1992,5 +2206,95 @@ mod tests {
         ])
         .expect("profile after nested subcommand");
         assert_eq!(nested.profile.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn voice_subcommands_parse() {
+        let status =
+            Cli::try_parse_from(["vikram-os", "voice", "status"]).expect("voice status parse");
+        assert!(matches!(
+            status.command,
+            Some(Command::Voice {
+                action: VoiceAction::Status
+            })
+        ));
+
+        let listen_default = Cli::try_parse_from(["vikram-os", "voice", "listen"])
+            .expect("voice listen default parse");
+        match listen_default.command {
+            Some(Command::Voice {
+                action: VoiceAction::Listen { max_ms, run },
+            }) => {
+                assert_eq!(max_ms, 10_000);
+                assert!(!run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let listen_run =
+            Cli::try_parse_from(["vikram-os", "voice", "listen", "--max-ms", "5000", "--run"])
+                .expect("voice listen --run parse");
+        match listen_run.command {
+            Some(Command::Voice {
+                action: VoiceAction::Listen { max_ms, run },
+            }) => {
+                assert_eq!(max_ms, 5_000);
+                assert!(run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn companion_subcommand_parses() {
+        let defaults = Cli::try_parse_from(["vikram-os", "companion"]).expect("companion default");
+        match defaults.command {
+            Some(Command::Companion {
+                mode,
+                form,
+                bind,
+                token,
+                no_voice,
+            }) => {
+                assert_eq!(mode, "docked");
+                assert_eq!(form, "sphere");
+                assert_eq!(bind, "127.0.0.1:4096");
+                assert_eq!(token, None);
+                assert!(!no_voice);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cursor = Cli::try_parse_from([
+            "vikram-os",
+            "companion",
+            "--mode",
+            "cursor",
+            "--form",
+            "sphere",
+        ])
+        .expect("companion cursor");
+        match cursor.command {
+            Some(Command::Companion {
+                mode,
+                form,
+                no_voice,
+                ..
+            }) => {
+                assert_eq!(mode, "cursor");
+                assert_eq!(form, "sphere");
+                assert!(!no_voice);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let silent = Cli::try_parse_from(["vikram-os", "companion", "--no-voice"])
+            .expect("companion --no-voice");
+        match silent.command {
+            Some(Command::Companion { no_voice, .. }) => {
+                assert!(no_voice);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

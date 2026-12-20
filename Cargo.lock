@@ -7402,6 +7402,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "vikram-cactus",
  "vikram-gateway-v2",
  "vikram-hive",
  "vikram-kernel",
@@ -7412,6 +7413,7 @@ dependencies = [
  "vikram-sandbox",
  "vikram-tools",
  "vikram-tui-v2",
+ "vikram-voice",
  "webpki-roots 1.0.11",
 ]
 
@@ -7443,15 +7445,19 @@ name = "vikram-providers"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
+ "image",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "vikram-cactus",
  "vikram-kernel",
  "vikram-loop",
  "webpki-roots 1.0.11",

@@ -1074,6 +1074,104 @@ fn speaker_hub(
     speaker_thread(client.events()?, voice, speech_cancel, live_window)
 }
 
+/// Coordinates streaming TTS sentence chunking and full-duplex turn phase state for
+/// [`speaker_thread`], ensuring complete sentences speak immediately as `StreamDelta`
+/// arrives, remainders flush on commit/turn end, and barge-in/reset clears any buffered text.
+#[cfg(target_os = "linux")]
+struct SpeakerTurnState {
+    chunker: vikram_voice::TtsChunker,
+    duplex: vikram_voice::DuplexController,
+    streamed_deltas: bool,
+    spoke_in_turn: bool,
+    last_spoken: String,
+    cancelled: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SpeakerTurnState {
+    fn new() -> Self {
+        Self {
+            chunker: vikram_voice::TtsChunker::new(),
+            duplex: vikram_voice::DuplexController::new(vikram_voice::BargeGate::new(
+                0.05,
+                BARGE_SUSTAIN,
+            )),
+            streamed_deltas: false,
+            spoke_in_turn: false,
+            last_spoken: String::new(),
+            cancelled: false,
+        }
+    }
+
+    fn on_turn_start(&mut self) {
+        self.chunker = vikram_voice::TtsChunker::new();
+        self.streamed_deltas = false;
+        self.spoke_in_turn = false;
+        self.last_spoken.clear();
+        self.cancelled = false;
+        self.duplex.start_thinking();
+    }
+
+    fn on_stream_reset(&mut self) {
+        self.on_turn_start();
+    }
+
+    fn on_delta(&mut self, delta: &str) -> Vec<String> {
+        if self.cancelled {
+            return Vec::new();
+        }
+        self.streamed_deltas = true;
+        self.chunker.push_delta(delta)
+    }
+
+    fn on_message_committed(&mut self, message_text: &str) -> Vec<String> {
+        if self.cancelled {
+            return Vec::new();
+        }
+        if self.streamed_deltas {
+            self.chunker.flush().into_iter().collect()
+        } else {
+            self.chunker = vikram_voice::TtsChunker::new();
+            vec![message_text.to_owned()]
+        }
+    }
+
+    fn flush_turn_end(&mut self) -> Option<String> {
+        if self.cancelled {
+            self.chunker = vikram_voice::TtsChunker::new();
+            return None;
+        }
+        self.chunker.flush()
+    }
+
+    fn begin_speaking(&mut self) {
+        if self.duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+            let _ = self.duplex.start_speaking();
+        }
+    }
+
+    fn on_spoken(&mut self, spoken: &str) {
+        self.spoke_in_turn = true;
+        self.last_spoken = spoken.to_owned();
+    }
+
+    fn on_cancelled(&mut self) {
+        self.cancelled = true;
+        self.chunker = vikram_voice::TtsChunker::new();
+        self.duplex.start_listening();
+    }
+
+    fn finish_turn(&mut self) {
+        self.duplex.start_listening();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn record_live_window(live_window: &LiveWindow, spoken: &str) {
+    *live_window.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((std::time::Instant::now(), ends_with_question(spoken)));
+}
+
 #[cfg(target_os = "linux")]
 fn speaker_thread(
     events: Receiver<WireEvent>,
@@ -1160,6 +1258,7 @@ fn speaker_thread(
             // this thread exactly as before.
             let started = std::time::Instant::now();
             let mut filler = Filler::default();
+            let mut turn_state = SpeakerTurnState::new();
             // When the last act tone played, on this thread's own clock (see `tone_due`).
             let mut last_tone_ms: Option<u64> = None;
             loop {
@@ -1174,13 +1273,16 @@ fn speaker_thread(
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if filler.due(started.elapsed().as_millis() as u64) {
                                 session.cancel_token().reset();
+                                turn_state.begin_speaking();
                                 let spoke = {
                                     let _speaking = SpeakingGuard::new(&busy);
                                     session.speak_streaming("One sec.")
                                 };
                                 match spoke {
                                     Ok(()) => {}
-                                    Err(vikram_voice::VoiceError::Cancelled) => {}
+                                    Err(vikram_voice::VoiceError::Cancelled) => {
+                                        turn_state.on_cancelled();
+                                    }
                                     Err(error) => {
                                         eprintln!("companion: filler skipped ({error})")
                                     }
@@ -1223,42 +1325,113 @@ fn speaker_thread(
                 match &wire.event {
                     EventKind::UserMessage { .. } => {
                         filler.on_user(started.elapsed().as_millis() as u64);
+                        turn_state.on_turn_start();
                         continue;
+                    }
+                    EventKind::StreamStarted { .. } => {
+                        turn_state.on_turn_start();
+                    }
+                    EventKind::StreamReset { .. } => {
+                        turn_state.on_stream_reset();
+                    }
+                    EventKind::StreamDelta { text, .. } => {
+                        filler.on_reply();
+                        for chunk in turn_state.on_delta(text) {
+                            let spoken = vikram_voice::spoken_text(&chunk);
+                            if spoken.trim().is_empty() {
+                                continue;
+                            }
+                            if turn_state.duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+                                // A cancel from the previous reply must not silence this one.
+                                session.cancel_token().reset();
+                                turn_state.begin_speaking();
+                            }
+                            let spoke = {
+                                let _speaking = SpeakingGuard::new(&busy);
+                                session.speak(&spoken)
+                            };
+                            match spoke {
+                                Ok(()) => turn_state.on_spoken(&spoken),
+                                // Asked for by the operator's Stop or barge-in: not a fault.
+                                Err(vikram_voice::VoiceError::Cancelled) => {
+                                    turn_state.on_cancelled();
+                                    break;
+                                }
+                                Err(error) => eprintln!("companion: speech skipped ({error})"),
+                            }
+                        }
                     }
                     EventKind::MessageCommitted { message, .. }
                         if message.role == vikram_contracts::message::Role::Assistant =>
                     {
                         filler.on_reply();
-                        let spoken = vikram_voice::spoken_text(&blocks_text(message));
-                        if spoken.trim().is_empty() {
-                            continue;
-                        }
-                        // A cancel from the previous reply must not silence this one.
-                        session.cancel_token().reset();
-                        let spoke = {
-                            let _speaking = SpeakingGuard::new(&busy);
-                            // Sentence-streamed, like the terminal's speaker and the reference's
-                            // sentence pipeline: the first sentence is audible while the rest is
-                            // still synthesizing, instead of the whole reply's wait landing before
-                            // the first sound. The level pump's busy floor keeps the ears gated
-                            // through the between-sentence synthesis pauses.
-                            session.speak_streaming(&spoken)
-                        };
-                        match spoke {
-                            Ok(()) => {
-                                // Only a reply actually heard can open the live
-                                // follow-up window, and only in ears topologies
-                                // is it read; recording here is harmless where
-                                // there are no ears. The filler path above never
-                                // records, and a cancelled/failed reply leaves
-                                // any previous record to expire on its own.
-                                *live_window.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some((std::time::Instant::now(), ends_with_question(&spoken)));
+                        let was_streamed = turn_state.streamed_deltas;
+                        let segments = turn_state.on_message_committed(&blocks_text(message));
+                        for segment in segments {
+                            let spoken = vikram_voice::spoken_text(&segment);
+                            if spoken.trim().is_empty() {
+                                continue;
                             }
-                            // Asked for by the operator's Stop: not a fault, and not worth a line.
-                            Err(vikram_voice::VoiceError::Cancelled) => {}
-                            Err(error) => eprintln!("companion: speech skipped ({error})"),
+                            if turn_state.duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+                                // A cancel from the previous reply must not silence this one.
+                                session.cancel_token().reset();
+                                turn_state.begin_speaking();
+                            }
+                            let spoke = {
+                                let _speaking = SpeakingGuard::new(&busy);
+                                if was_streamed {
+                                    session.speak(&spoken)
+                                } else {
+                                    // Sentence-streamed, like the terminal's speaker and the
+                                    // reference's sentence pipeline: the first sentence is audible
+                                    // while the rest is still synthesizing, instead of the whole
+                                    // reply's wait landing before the first sound.
+                                    session.speak_streaming(&spoken)
+                                }
+                            };
+                            match spoke {
+                                Ok(()) => turn_state.on_spoken(&spoken),
+                                Err(vikram_voice::VoiceError::Cancelled) => {
+                                    turn_state.on_cancelled();
+                                    break;
+                                }
+                                Err(error) => eprintln!("companion: speech skipped ({error})"),
+                            }
                         }
+                        if turn_state.spoke_in_turn && !turn_state.cancelled {
+                            // Only a reply actually heard can open the live follow-up window,
+                            // and only in ears topologies is it read.
+                            record_live_window(&live_window, &turn_state.last_spoken);
+                        }
+                    }
+                    EventKind::TurnFinished { outcome, .. } => {
+                        if *outcome == vikram_runtime::types::TurnOutcome::Completed
+                            && let Some(rem) = turn_state.flush_turn_end()
+                        {
+                            let spoken = vikram_voice::spoken_text(&rem);
+                            if !spoken.trim().is_empty() {
+                                if turn_state.duplex.phase() != vikram_voice::DuplexPhase::Speaking
+                                {
+                                    session.cancel_token().reset();
+                                    turn_state.begin_speaking();
+                                }
+                                let spoke = {
+                                    let _speaking = SpeakingGuard::new(&busy);
+                                    session.speak(&spoken)
+                                };
+                                match spoke {
+                                    Ok(()) => {
+                                        turn_state.on_spoken(&spoken);
+                                        record_live_window(&live_window, &turn_state.last_spoken);
+                                    }
+                                    Err(vikram_voice::VoiceError::Cancelled) => {
+                                        turn_state.on_cancelled();
+                                    }
+                                    Err(error) => eprintln!("companion: speech skipped ({error})"),
+                                }
+                            }
+                        }
+                        turn_state.finish_turn();
                     }
                     _ => {}
                 }
@@ -1400,6 +1573,127 @@ fn ears_hub(
     )
 }
 
+/// Tracks VAD speech/silence durations and partial transcripts across voice takes so
+/// [`vikram_voice::EotPredictor`] can distinguish a mid-sentence pause from a completed turn.
+#[cfg(target_os = "linux")]
+struct EotTracker {
+    predictor: vikram_voice::EotPredictor,
+    vad_threshold: f32,
+    speech_ms: u64,
+    silence_ms: u64,
+    last_sample_at: Option<std::time::Instant>,
+    speech_started: bool,
+    last_partial: String,
+    pending_utterance: Option<String>,
+    held_since: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl EotTracker {
+    fn new(vad_threshold: f32) -> Self {
+        Self {
+            predictor: vikram_voice::EotPredictor::new(vikram_voice::EotConfig::default()),
+            vad_threshold,
+            speech_ms: 0,
+            silence_ms: 0,
+            last_sample_at: None,
+            speech_started: false,
+            last_partial: String::new(),
+            pending_utterance: None,
+            held_since: None,
+        }
+    }
+
+    fn begin_take(&mut self) {
+        self.speech_ms = 0;
+        self.silence_ms = 0;
+        self.last_sample_at = None;
+        self.speech_started = false;
+        self.last_partial.clear();
+    }
+
+    /// Feed a microphone RMS sample at `now`. Returns `true` when a previously held
+    /// incomplete utterance has waited past `max_hold_silence_ms` without new speech.
+    fn on_level(&mut self, rms: f32, now: std::time::Instant) -> bool {
+        let dt_ms = self
+            .last_sample_at
+            .map(|prev| now.saturating_duration_since(prev).as_millis() as u64)
+            .unwrap_or(0);
+        self.last_sample_at = Some(now);
+
+        if rms.is_finite() && rms >= self.vad_threshold {
+            self.speech_started = true;
+            self.speech_ms = self.speech_ms.saturating_add(dt_ms.max(1));
+            self.silence_ms = 0;
+            self.held_since = None;
+        } else {
+            self.silence_ms = self.silence_ms.saturating_add(dt_ms);
+        }
+
+        self.pending_utterance.is_some()
+            && !self.speech_started
+            && self.held_since.is_some_and(|since| {
+                now.saturating_duration_since(since).as_millis() as u64
+                    >= self.predictor.config().max_hold_silence_ms
+            })
+    }
+
+    fn on_partial(&mut self, partial: &str) {
+        self.last_partial = partial.to_owned();
+    }
+
+    fn join_with_pending(&self, text: &str) -> String {
+        let trimmed = text.trim();
+        match self.pending_utterance.as_deref() {
+            Some(prev) if !prev.trim().is_empty() && !trimmed.is_empty() => {
+                format!("{} {trimmed}", prev.trim())
+            }
+            Some(prev) if !prev.trim().is_empty() => prev.trim().to_owned(),
+            _ => trimmed.to_owned(),
+        }
+    }
+
+    fn on_final_take(&mut self, heard: &str, now: std::time::Instant) -> Option<String> {
+        let combined = self.join_with_pending(heard);
+        self.pending_utterance = None;
+        self.held_since = None;
+        if combined.is_empty() {
+            return None;
+        }
+        // Recognizers that do not capture local audio never fire `on_level`, so dispatch
+        // immediately rather than holding on zeroed timing counters.
+        if self.last_sample_at.is_none() {
+            return Some(combined);
+        }
+        match self
+            .predictor
+            .evaluate(&combined, self.speech_ms, self.silence_ms)
+        {
+            vikram_voice::EotVerdict::EndpointReady
+            | vikram_voice::EotVerdict::FastEndpointReady => Some(combined),
+            vikram_voice::EotVerdict::Hold => {
+                if self.speech_ms >= self.predictor.config().min_speech_ms {
+                    self.pending_utterance = Some(combined);
+                    self.held_since = Some(now);
+                }
+                None
+            }
+        }
+    }
+
+    fn flush_or_join(&mut self, heard: &str) -> Option<String> {
+        let combined = self.join_with_pending(heard);
+        self.pending_utterance = None;
+        self.held_since = None;
+        (!combined.is_empty()).then_some(combined)
+    }
+
+    fn take_held_on_timeout(&mut self) -> Option<String> {
+        self.held_since = None;
+        self.pending_utterance.take()
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn ears_backend(
     backend: SessionBackend,
@@ -1422,7 +1716,8 @@ fn ears_backend(
             // Read before `voice_on` and the move into the session: barge-in is the
             // operator's opt-in (`voice.barge_in`), never forced with the voice switches.
             let barge_in = config.barge_in;
-            let barge_gate = config.rms_threshold * 2.0;
+            let vad_threshold = config.rms_threshold;
+            let barge_gate = vad_threshold * 2.0;
             // Likewise the wake gate is the operator's opt-in (`voice.wake_enabled` /
             // `voice.wake_word`), read here and never forced with the voice switches.
             let wake_enabled = config.wake_enabled;
@@ -1455,6 +1750,10 @@ fn ears_backend(
             // the next submitted utterance. An overlapped take is dropped before the
             // gate is consulted, so it does not spend the flag.
             let mut awake = false;
+            let eot = std::cell::RefCell::new(EotTracker::new(vad_threshold));
+            let duplex = std::cell::RefCell::new(vikram_voice::DuplexController::new(
+                vikram_voice::BargeGate::new(barge_gate, BARGE_SUSTAIN),
+            ));
             loop {
                 if session.is_none() {
                     session = presence_session(&presence).or_else(|| backend.newest());
@@ -1465,6 +1764,8 @@ fn ears_backend(
                 }
                 // A cancel from the previous reply must not silence the next utterance.
                 stop.reset();
+                eot.borrow_mut().begin_take();
+                duplex.borrow_mut().start_listening();
                 // Never capture over Vikram's own voice — unless barge-in is on, in which
                 // case capturing during playback is the point: sustained energy over the
                 // reply stops it (see the level tap below). Without it, speech heard over
@@ -1491,9 +1792,9 @@ fn ears_backend(
                 // the arm is on mid-capture (the press also stopped speech, so this
                 // take is the operator's even if it began over a reply).
                 let ptt_latched = std::cell::Cell::new(false);
+                let hold_timed_out = std::cell::Cell::new(false);
                 let listen_prev = std::cell::Cell::new(0.0f32);
-                let mut barged = false;
-                let mut gate = vikram_voice::BargeGate::new(barge_gate, BARGE_SUSTAIN);
+                let barged = std::cell::Cell::new(false);
                 let latch = |overlapped: &std::cell::Cell<bool>| {
                     if own_voice_audible(&levels) {
                         overlapped.set(true);
@@ -1508,6 +1809,7 @@ fn ears_backend(
                     voice.listen_live_tapped(
                         |partial| {
                             latch(&overlapped);
+                            eot.borrow_mut().on_partial(partial);
                             if ptt_armed.load(std::sync::atomic::Ordering::SeqCst) {
                                 ptt_latched.set(true);
                             }
@@ -1517,16 +1819,26 @@ fn ears_backend(
                         },
                         |rms| {
                             latch(&overlapped);
+                            let now = std::time::Instant::now();
+                            if eot.borrow_mut().on_level(rms, now) {
+                                hold_timed_out.set(true);
+                                stop.cancel();
+                                return;
+                            }
                             if ptt_armed.load(std::sync::atomic::Ordering::SeqCst) {
                                 ptt_latched.set(true);
                             }
                             let smoothed = smooth_level(listen_prev.get(), listening_level(rms));
                             listen_prev.set(smoothed);
                             levels.set_listening(smoothed);
-                            if barged || !own_voice_audible(&levels) {
+                            if barged.get() || !own_voice_audible(&levels) {
                                 return;
                             }
-                            if gate.feed(rms, std::time::Instant::now()) {
+                            let mut ctrl = duplex.borrow_mut();
+                            if ctrl.phase() != vikram_voice::DuplexPhase::Speaking {
+                                let _ = ctrl.start_speaking();
+                            }
+                            if ctrl.on_mic_rms(rms, now) {
                                 if let Some(token) = speech_cancel
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -1534,7 +1846,7 @@ fn ears_backend(
                                 {
                                     token.cancel();
                                 }
-                                barged = true;
+                                barged.set(true);
                                 eprintln!("companion: barge-in — reply stopped, listening");
                             }
                         },
@@ -1543,6 +1855,7 @@ fn ears_backend(
                     voice.listen_live_tapped(
                         |partial| {
                             latch(&overlapped);
+                            eot.borrow_mut().on_partial(partial);
                             if ptt_armed.load(std::sync::atomic::Ordering::SeqCst) {
                                 ptt_latched.set(true);
                             }
@@ -1552,6 +1865,11 @@ fn ears_backend(
                         },
                         |rms| {
                             latch(&overlapped);
+                            if eot.borrow_mut().on_level(rms, std::time::Instant::now()) {
+                                hold_timed_out.set(true);
+                                stop.cancel();
+                                return;
+                            }
                             if ptt_armed.load(std::sync::atomic::Ordering::SeqCst) {
                                 ptt_latched.set(true);
                             }
@@ -1562,85 +1880,18 @@ fn ears_backend(
                     )
                 };
                 levels.set_listening(0.0);
-                match heard {
+                let candidate = match heard {
                     Ok(Some(heard)) if !heard.trim().is_empty() => {
                         last_error = None;
-                        // Speech began while we listened (a reply to a turn from
-                        // elsewhere): what was heard may be our own voice, so it is
-                        // dropped rather than answered — unless this take barged in, in
-                        // which case the energy that stopped the reply is the operator
-                        // by definition of the opt-in, and the take is theirs.
-                        // Order: overlap-drop first (unless latched/barged — a dropped
-                        // take spends neither the push-to-talk arm nor the wake flag),
-                        // then push-to-talk, then the live follow-up window, then
-                        // the wake gate.
-                        let ptt_bypass = ptt_take(
-                            ptt_armed.load(std::sync::atomic::Ordering::SeqCst),
-                            ptt_latched.get(),
-                        );
-                        if !barged
-                            && !ptt_latched.get()
-                            && (overlapped.get() || own_voice_audible(&levels))
-                        {
-                            eprintln!(
-                                "companion: speech heard over Vikram's own voice; not submitting it"
-                            );
-                            continue;
-                        }
-                        // The live window, after push-to-talk and before the wake
-                        // gate: a follow-up inside the window submits as-is with
-                        // no wake word and no armed flag required. It is checked
-                        // here, at submit time, only on a take that survived the
-                        // overlap drop above, and it is not consumed by a submit
-                        // (it is time-based; a new spoken question re-arms it).
-                        // A bare wake phrase is excluded by the helper, so it
-                        // still arms via the gate below.
-                        let live_bypass = !ptt_bypass
-                            && live_window_bypasses_gate(
-                                &heard,
-                                wake_enabled,
-                                &wake_word,
-                                *live_window.lock().unwrap_or_else(|e| e.into_inner()),
-                                std::time::Instant::now(),
-                            );
-                        if ptt_bypass || live_bypass {
-                            // One-shot: spend the push-to-talk arm (on a ptt take,
-                            // submitted as-is, wake word or not) and any wake
-                            // arming. A live submit spends the wake flag the same
-                            // way but does not consume the time-based window.
-                            if ptt_bypass {
-                                ptt_armed.store(false, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            awake = false;
-                        }
-                        // The wake gate, judged only on a take that survived the
-                        // overlap check above — so Vikram's own voice can neither
-                        // submit nor arm the flag (the wait-while-speaking loop and
-                        // the latch are the self-wake guard; the barge-in path is
-                        // unchanged). Unaddressed speech drops silently: a line per
-                        // ambient take would spam the log.
-                        let to_submit = if ptt_bypass || live_bypass {
-                            heard
-                        } else {
-                            match wake_gate(
-                                &heard,
-                                wake_enabled,
-                                &wake_word,
-                                &mut awake,
-                                woke_midtake.get(),
-                            ) {
-                                WakeDecision::Submit(text) => text,
-                                WakeDecision::ArmAwake | WakeDecision::Drop => continue,
-                            }
-                        };
-                        let Some(id) = session.clone() else { continue };
-                        if let Err(error) = backend.submit(&id, &to_submit) {
-                            eprintln!("companion: heard, but could not send ({error})");
-                            session = None;
-                        }
+                        Some((heard, false))
                     }
                     Ok(_) => {
                         last_error = None;
+                        eot.borrow_mut().take_held_on_timeout().map(|h| (h, true))
+                    }
+                    Err(vikram_voice::VoiceError::Cancelled) if hold_timed_out.get() => {
+                        last_error = None;
+                        eot.borrow_mut().take_held_on_timeout().map(|h| (h, true))
                     }
                     Err(error) => {
                         // A missing model or a flaky device is not a reason to go
@@ -1652,6 +1903,94 @@ fn ears_backend(
                             last_error = Some(text);
                         }
                         std::thread::sleep(Duration::from_secs(2));
+                        None
+                    }
+                };
+                if let Some((heard, from_hold_timeout)) = candidate {
+                    // Speech began while we listened (a reply to a turn from
+                    // elsewhere): what was heard may be our own voice, so it is
+                    // dropped rather than answered — unless this take barged in, in
+                    // which case the energy that stopped the reply is the operator
+                    // by definition of the opt-in, and the take is theirs.
+                    // Order: overlap-drop first (unless latched/barged — a dropped
+                    // take spends neither the push-to-talk arm nor the wake flag),
+                    // then EOT endpoint check, then push-to-talk, then the live
+                    // follow-up window, then the wake gate.
+                    let ptt_bypass = ptt_take(
+                        ptt_armed.load(std::sync::atomic::Ordering::SeqCst),
+                        ptt_latched.get(),
+                    );
+                    if !from_hold_timeout
+                        && !barged.get()
+                        && !ptt_latched.get()
+                        && (overlapped.get() || own_voice_audible(&levels))
+                    {
+                        eprintln!(
+                            "companion: speech heard over Vikram's own voice; not submitting it"
+                        );
+                        continue;
+                    }
+                    let utterance = if from_hold_timeout {
+                        Some(heard)
+                    } else if ptt_bypass {
+                        eot.borrow_mut().flush_or_join(&heard)
+                    } else {
+                        eot.borrow_mut()
+                            .on_final_take(&heard, std::time::Instant::now())
+                    };
+                    let Some(heard) = utterance else {
+                        continue;
+                    };
+                    // The live window, after push-to-talk and before the wake
+                    // gate: a follow-up inside the window submits as-is with
+                    // no wake word and no armed flag required. It is checked
+                    // here, at submit time, only on a take that survived the
+                    // overlap drop above, and it is not consumed by a submit
+                    // (it is time-based; a new spoken question re-arms it).
+                    // A bare wake phrase is excluded by the helper, so it
+                    // still arms via the gate below.
+                    let live_bypass = !ptt_bypass
+                        && live_window_bypasses_gate(
+                            &heard,
+                            wake_enabled,
+                            &wake_word,
+                            *live_window.lock().unwrap_or_else(|e| e.into_inner()),
+                            std::time::Instant::now(),
+                        );
+                    if ptt_bypass || live_bypass {
+                        // One-shot: spend the push-to-talk arm (on a ptt take,
+                        // submitted as-is, wake word or not) and any wake
+                        // arming. A live submit spends the wake flag the same
+                        // way but does not consume the time-based window.
+                        if ptt_bypass {
+                            ptt_armed.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        awake = false;
+                    }
+                    // The wake gate, judged only on a take that survived the
+                    // overlap check above — so Vikram's own voice can neither
+                    // submit nor arm the flag (the wait-while-speaking loop and
+                    // the latch are the self-wake guard; the barge-in path is
+                    // unchanged). Unaddressed speech drops silently: a line per
+                    // ambient take would spam the log.
+                    let to_submit = if ptt_bypass || live_bypass {
+                        heard
+                    } else {
+                        match wake_gate(
+                            &heard,
+                            wake_enabled,
+                            &wake_word,
+                            &mut awake,
+                            woke_midtake.get(),
+                        ) {
+                            WakeDecision::Submit(text) => text,
+                            WakeDecision::ArmAwake | WakeDecision::Drop => continue,
+                        }
+                    };
+                    let Some(id) = session.clone() else { continue };
+                    if let Err(error) = backend.submit(&id, &to_submit) {
+                        eprintln!("companion: heard, but could not send ({error})");
+                        session = None;
                     }
                 }
             }
@@ -3992,5 +4331,157 @@ mod companion_voice_tests {
             high = high.max(value);
         }
         assert!(high - low > 0.1, "the fallback moves, it is not a constant");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn speaker_turn_state_streams_sentences_flushes_remainder_and_resets_on_cancel() {
+        let mut state = SpeakerTurnState::new();
+        assert_eq!(state.duplex.phase(), vikram_voice::DuplexPhase::Idle);
+
+        state.on_turn_start();
+        assert_eq!(state.duplex.phase(), vikram_voice::DuplexPhase::Thinking);
+
+        // Partial delta below min_chars / without terminal punctuation stays buffered.
+        assert!(state.on_delta("First complete sentence").is_empty());
+        let chunks = state.on_delta(". Trailing fragment");
+        assert_eq!(chunks, vec!["First complete sentence."]);
+
+        state.begin_speaking();
+        assert_eq!(state.duplex.phase(), vikram_voice::DuplexPhase::Speaking);
+        state.on_spoken("First complete sentence.");
+
+        // MessageCommitted after streaming only flushes the trailing fragment, never re-speaking.
+        let committed = state.on_message_committed("First complete sentence. Trailing fragment");
+        assert_eq!(committed, vec!["Trailing fragment"]);
+        assert!(state.flush_turn_end().is_none());
+
+        state.finish_turn();
+        assert_eq!(state.duplex.phase(), vikram_voice::DuplexPhase::Listening);
+
+        // Non-streamed MessageCommitted speaks the full committed message.
+        state.on_turn_start();
+        let unstreamed = state.on_message_committed("Hello without deltas.");
+        assert_eq!(unstreamed, vec!["Hello without deltas."]);
+
+        // StreamReset clears buffered text.
+        state.on_turn_start();
+        assert!(state.on_delta("Discarded partial").is_empty());
+        state.on_stream_reset();
+        assert!(state.flush_turn_end().is_none());
+
+        // Barge-in / cancellation clears buffer, transitions to Listening, and ignores later deltas.
+        state.on_turn_start();
+        assert!(state.on_delta("Interrupted partial").is_empty());
+        state.begin_speaking();
+        state.on_cancelled();
+        assert_eq!(state.duplex.phase(), vikram_voice::DuplexPhase::Listening);
+        assert!(state.on_delta(" should not speak.").is_empty());
+        assert!(state.flush_turn_end().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn speaker_turn_state_flushes_remainder_on_turn_end_without_commit() {
+        let mut state = SpeakerTurnState::new();
+        state.on_turn_start();
+        assert!(state.on_delta("Short trailing clause").is_empty());
+        assert_eq!(
+            state.flush_turn_end(),
+            Some("Short trailing clause".to_string())
+        );
+        assert!(state.flush_turn_end().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eot_tracker_fast_endpoints_and_holds_incomplete_pauses_until_continuation() {
+        let mut tracker = EotTracker::new(0.01);
+        let t0 = std::time::Instant::now();
+
+        // Simulate 300ms of speech + 260ms of silence on a complete question.
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.05, t0));
+        assert!(!tracker.on_level(0.05, t0 + Duration::from_millis(300)));
+        tracker.on_partial("What time is it?");
+        assert!(!tracker.on_level(0.001, t0 + Duration::from_millis(560)));
+        assert_eq!(
+            tracker.on_final_take("What time is it?", t0 + Duration::from_millis(560)),
+            Some("What time is it?".to_string())
+        );
+
+        // Simulate mid-sentence pause: "I want to" with 800ms silence (< max_hold 1400ms) holds.
+        let t1 = t0 + Duration::from_secs(2);
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.05, t1));
+        assert!(!tracker.on_level(0.05, t1 + Duration::from_millis(300)));
+        tracker.on_partial("I want to");
+        assert!(!tracker.on_level(0.001, t1 + Duration::from_millis(1100)));
+        assert_eq!(
+            tracker.on_final_take("I want to", t1 + Duration::from_millis(1100)),
+            None
+        );
+
+        // Continuation arrives and completes the sentence.
+        let t2 = t1 + Duration::from_millis(1300);
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.05, t2));
+        assert!(!tracker.on_level(0.05, t2 + Duration::from_millis(300)));
+        assert!(!tracker.on_level(0.001, t2 + Duration::from_millis(600)));
+        assert_eq!(
+            tracker.on_final_take("check the logs.", t2 + Duration::from_millis(600)),
+            Some("I want to check the logs.".to_string())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eot_tracker_dispatches_held_utterance_at_max_hold_and_drops_brief_noise() {
+        let mut tracker = EotTracker::new(0.01);
+        let t0 = std::time::Instant::now();
+
+        // Brief noise below min_speech_ms (180ms) is dropped rather than held.
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.05, t0));
+        assert!(!tracker.on_level(0.05, t0 + Duration::from_millis(50)));
+        assert!(!tracker.on_level(0.001, t0 + Duration::from_millis(500)));
+        assert_eq!(
+            tracker.on_final_take("uh", t0 + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(tracker.take_held_on_timeout(), None);
+
+        // Real speech with incomplete trailing word is held, then released at max_hold_silence_ms.
+        let t1 = t0 + Duration::from_secs(2);
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.05, t1));
+        assert!(!tracker.on_level(0.05, t1 + Duration::from_millis(300)));
+        assert!(!tracker.on_level(0.001, t1 + Duration::from_millis(1100)));
+        let held_at = t1 + Duration::from_millis(1100);
+        assert_eq!(tracker.on_final_take("Tell me about the", held_at), None);
+
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.001, held_at + Duration::from_millis(500)));
+        assert!(tracker.on_level(0.001, held_at + Duration::from_millis(1400)));
+        assert_eq!(
+            tracker.take_held_on_timeout(),
+            Some("Tell me about the".to_string())
+        );
+
+        // PTT flush_or_join immediately returns combined text.
+        tracker.begin_take();
+        assert!(!tracker.on_level(0.05, t1 + Duration::from_secs(5)));
+        assert!(!tracker.on_level(
+            0.05,
+            t1 + Duration::from_secs(5) + Duration::from_millis(300)
+        ));
+        assert_eq!(
+            tracker.on_final_take("Wait", t1 + Duration::from_secs(6)),
+            None
+        );
+        assert_eq!(
+            tracker.flush_or_join("never mind"),
+            Some("Wait never mind".to_string())
+        );
     }
 }

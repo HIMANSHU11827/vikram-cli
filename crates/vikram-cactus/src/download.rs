@@ -105,6 +105,10 @@ pub fn link_library_args(archive: &Path, out: &Path) -> Vec<String> {
         "-Wl,--whole-archive".to_string(),
         archive.display().to_string(),
         "-Wl,--no-whole-archive".to_string(),
+        "-lc++".to_string(),
+        "-lc++abi".to_string(),
+        "-lm".to_string(),
+        "-lpthread".to_string(),
         "-o".to_string(),
         out.display().to_string(),
     ]
@@ -416,6 +420,10 @@ mod tests {
                 "-Wl,--whole-archive",
                 "/x/libcactus.a",
                 "-Wl,--no-whole-archive",
+                "-lc++",
+                "-lc++abi",
+                "-lm",
+                "-lpthread",
                 "-o",
                 "/x/libcactus.so"
             ]

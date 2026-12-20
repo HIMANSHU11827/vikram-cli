@@ -28,12 +28,14 @@
 //! the sources and verifies what landed; the HTTP fetch lives in `vikram-voice`.
 
 mod cactus;
+mod config;
 mod download;
 mod engine;
 mod model;
 mod route;
 
 pub use cactus::{Cactus, ENGINE_VERSION, Transcript};
+pub use config::{CactusMode, CactusPluginConfig};
 pub use download::{
     ENGINE_SOURCE, LINKER_PROGRAMS, Sha256, Source, download_platform_error, is_x86_64_elf_header,
     link_library_args, model_source, verify_downloaded_file,

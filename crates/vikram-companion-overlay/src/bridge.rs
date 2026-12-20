@@ -131,6 +131,24 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn select_env_token<'a>(
+    link_token: Option<&'a str>,
+    gateway_token: Option<&'a str>,
+) -> Option<&'a str> {
+    link_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| gateway_token.map(str::trim).filter(|t| !t.is_empty()))
+}
+
+/// Read the link token from `VIKRAM_LINK_TOKEN`, falling back to `VIKRAM_GATEWAY_TOKEN`
+/// when `VIKRAM_LINK_TOKEN` is unset or blank.
+pub fn env_token() -> Option<String> {
+    let link = std::env::var("VIKRAM_LINK_TOKEN").ok();
+    let gateway = std::env::var("VIKRAM_GATEWAY_TOKEN").ok();
+    select_env_token(link.as_deref(), gateway.as_deref()).map(str::to_owned)
+}
+
 /// The URL to open, with `VIKRAM_LINK_TOKEN` as the query token when the environment has one and
 /// the URL does not already name a token. Secrets are `vlink_` plus hex, so nothing needs escaping.
 ///
@@ -427,29 +445,107 @@ pub fn parse_draw_points(arguments: &str) -> Vec<crate::layout::Point> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return Vec::new();
     };
-    let Some(points) = value.get("points").and_then(|p| p.as_array()) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for point in points.iter().take(64) {
-        let (Some(x), Some(y)) = (
-            point.get(0).and_then(|v| v.as_f64()),
-            point.get(1).and_then(|v| v.as_f64()),
-        ) else {
-            continue;
-        };
-        if x.is_finite() && y.is_finite() && x.abs() <= 10_000.0 && y.abs() <= 10_000.0 {
-            out.push(crate::layout::Point::new(x, y));
+    collect_shape_points(&value, &mut out);
+    if let Some(beats) = value.get("beats").and_then(|b| b.as_array()) {
+        for beat in beats.iter().take(16) {
+            collect_shape_points(beat, &mut out);
         }
     }
+    out.truncate(128);
     if out.len() < 2 { Vec::new() } else { out }
+}
+
+fn push_point(out: &mut Vec<crate::layout::Point>, x: f64, y: f64) {
+    if x.is_finite() && y.is_finite() && x.abs() <= 10_000.0 && y.abs() <= 10_000.0 {
+        out.push(crate::layout::Point::new(x, y));
+    }
+}
+
+fn collect_shape_points(value: &serde_json::Value, out: &mut Vec<crate::layout::Point>) {
+    if let Some(points) = value.get("points").and_then(|p| p.as_array()) {
+        for point in points.iter().take(64) {
+            if let (Some(x), Some(y)) = (
+                point.get(0).and_then(|v| v.as_f64()),
+                point.get(1).and_then(|v| v.as_f64()),
+            ) {
+                push_point(out, x, y);
+            }
+        }
+    }
+    if let Some(ring) = value.get("ring")
+        && let (Some(cx), Some(cy), Some(r)) = (
+            ring.get("cx").and_then(|v| v.as_f64()),
+            ring.get("cy").and_then(|v| v.as_f64()),
+            ring.get("r").and_then(|v| v.as_f64()),
+        )
+        && r > 0.0
+    {
+        // Hand-drawn overshooting ring matching Roamies `ink.js::ringPts`.
+        for i in 0..=32 {
+            let a = -2.2 + (i as f64 / 30.0) * std::f64::consts::TAU;
+            let k = 1.0 + 0.05 * (i as f64 * 1.7).sin() + if i > 28 { 0.06 } else { 0.0 };
+            push_point(out, cx + a.cos() * r * k, cy + a.sin() * r * k);
+        }
+    }
+    if let Some(arrow) = value.get("arrow")
+        && let (Some(from), Some(to)) = (
+            arrow.get("from").and_then(|v| v.as_array()),
+            arrow.get("to").and_then(|v| v.as_array()),
+        )
+        && let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+            from.first().and_then(|v| v.as_f64()),
+            from.get(1).and_then(|v| v.as_f64()),
+            to.first().and_then(|v| v.as_f64()),
+            to.get(1).and_then(|v| v.as_f64()),
+        )
+    {
+        push_point(out, x1, y1);
+        push_point(out, x2, y2);
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len = dx.hypot(dy);
+        if len > 1.0 {
+            let ux = dx / len;
+            let uy = dy / len;
+            let head = (len * 0.22).clamp(10.0, 22.0);
+            let wing = head * 0.5;
+            push_point(out, x2 - ux * head + uy * wing, y2 - uy * head - ux * wing);
+            push_point(out, x2, y2);
+            push_point(out, x2 - ux * head - uy * wing, y2 - uy * head + ux * wing);
+        }
+    }
+    if let Some(rect) = value.get("box").or_else(|| value.get("rect"))
+        && let (Some(x), Some(y), Some(w), Some(h)) = (
+            rect.get("x").and_then(|v| v.as_f64()),
+            rect.get("y").and_then(|v| v.as_f64()),
+            rect.get("w").and_then(|v| v.as_f64()),
+            rect.get("h").and_then(|v| v.as_f64()),
+        )
+    {
+        push_point(out, x, y);
+        push_point(out, x + w, y);
+        push_point(out, x + w, y + h);
+        push_point(out, x, y + h);
+        push_point(out, x, y);
+    }
 }
 
 /// A `draw` tool's caption, read defensively like its points: a non-blank string within
 /// the tool's own 80-character bound, else no caption (the marks still stand).
 pub fn parse_draw_label(arguments: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
-    let label = value.get("label")?.as_str()?;
+    let label = value
+        .get("label")
+        .or_else(|| value.get("say"))
+        .or_else(|| {
+            value
+                .get("beats")
+                .and_then(|b| b.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|beat| beat.get("label").or_else(|| beat.get("say")))
+        })?
+        .as_str()?;
     (!label.trim().is_empty() && label.chars().count() <= 80).then(|| label.to_owned())
 }
 
@@ -789,6 +885,10 @@ impl Drop for Link {
 /// Connect, read until the stream ends, back off, repeat. It never stops retrying: a server
 /// restarted after the budget ran out is still reached when it comes back.
 fn follow(url: &str, out: &Sender<LinkEvent>, stop: &AtomicBool) {
+    if url.starts_with("http://") {
+        follow_sse(url, out, stop);
+        return;
+    }
     let mut sessions = Sessions::default();
     // The first failure of a burst is said out loud; the next five are the same fact.
     let mut said = false;
@@ -839,6 +939,392 @@ fn follow(url: &str, out: &Sender<LinkEvent>, stop: &AtomicBool) {
             return;
         }
     }
+}
+
+/// Connect to an HTTP SSE `/v2/events` stream, read `data:` events, and reconnect on drop.
+fn follow_sse(url: &str, out: &Sender<LinkEvent>, stop: &AtomicBool) {
+    let mut sessions = Sessions::default();
+    let mut said = false;
+    loop {
+        let delay = sessions
+            .next_delay()
+            .unwrap_or(Duration::from_millis(BACKOFF_CAP_MS));
+        if wait(stop, delay) {
+            return;
+        }
+        let mut reader = match open_sse(url) {
+            Ok(reader) => reader,
+            Err(error) => {
+                if !said {
+                    said = true;
+                    if out.send(LinkEvent::Unreachable(error.clone())).is_err() {
+                        return;
+                    }
+                }
+                if sessions.gave_up() && out.send(LinkEvent::Gave(error)).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        said = false;
+        if out.send(LinkEvent::Ready).is_err() {
+            return;
+        }
+        let opened = Instant::now();
+        let reason = match read_sse_stream(&mut reader, out, stop) {
+            Some(reason) => reason,
+            None => return,
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if sessions.lost(opened.elapsed()) && out.send(LinkEvent::Lost(reason.clone())).is_err() {
+            return;
+        }
+        if sessions.gave_up() && out.send(LinkEvent::Gave(reason)).is_err() {
+            return;
+        }
+    }
+}
+
+fn open_sse(url: &str) -> Result<std::io::BufReader<TcpStream>, String> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let route = redact_url(url);
+    let uri: Uri = url
+        .parse()
+        .map_err(|error| format!("`{route}` is not a URL: {error}"))?;
+    if uri.scheme_str() != Some("http") {
+        return Err(format!("`{route}` is not an http:// SSE URL"));
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("`{route}` names no host"))?;
+    let port = uri.port_u16().unwrap_or(80);
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/v2/events");
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve {host}:{port}: {error}"))?
+        .collect();
+
+    let mut last = format!("{host}:{port} resolved to no address");
+    for addr in addrs {
+        let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last = format!("cannot connect to {addr}: {error}");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
+        );
+        if let Some(token) = env_token() {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        req.push_str("\r\n");
+
+        if let Err(error) = stream.write_all(req.as_bytes()) {
+            last = format!("failed writing SSE request to {addr}: {error}");
+            continue;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        if let Err(error) = reader.read_line(&mut status_line) {
+            last = format!("failed reading SSE response from {addr}: {error}");
+            continue;
+        }
+        let code_ok = status_line
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|code| code == "200");
+        if !code_ok {
+            return Err(format!(
+                "unexpected HTTP status: {}",
+                status_line.trim_end()
+            ));
+        }
+        loop {
+            let mut header = String::new();
+            if let Err(error) = reader.read_line(&mut header) {
+                return Err(format!("failed reading SSE headers: {error}"));
+            }
+            if header == "\r\n" || header == "\n" || header.is_empty() {
+                break;
+            }
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(READ_TICK));
+        return Ok(reader);
+    }
+    Err(last)
+}
+
+fn read_sse_stream(
+    reader: &mut std::io::BufReader<TcpStream>,
+    out: &Sender<LinkEvent>,
+    stop: &AtomicBool,
+) -> Option<String> {
+    use std::io::BufRead;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Some("stopped".to_string());
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Some("the server closed the stream".to_string()),
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if let Some(payload) = trimmed.strip_prefix("data:") {
+                    let json = payload.trim_start();
+                    if json.is_empty() {
+                        continue;
+                    }
+                    if let Ok(event) = decode_line(json) {
+                        if out.send(LinkEvent::Event(Box::new(event))).is_err() {
+                            return None;
+                        }
+                    } else if let Some(event) = decode_gateway_v2_sse(json)
+                        && out.send(LinkEvent::Event(Box::new(event))).is_err()
+                    {
+                        return None;
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Some(error.to_string()),
+        }
+    }
+}
+
+/// Map a `vikram-gateway-v2` `/v2/events` JSON event into a [`WireEvent`] for the sphere.
+fn decode_gateway_v2_sse(json: &str) -> Option<WireEvent> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let msg = v.get("msg")?;
+    // `vikram-kernel::EventMsg` serializes its variant tag under `"kind"` (`snake_case`).
+    let msg_type = msg.get("kind").or_else(|| msg.get("type"))?.as_str()?;
+    let session = vikram_contracts::SessionId::new(
+        v.get("session_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("ses_gateway"),
+    );
+    let turn = vikram_contracts::TurnId::new(
+        msg.get("turn_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("turn_gateway"),
+    );
+    let ts_ms = v.get("ts_ms").and_then(|t| t.as_u64()).unwrap_or(0);
+
+    let event = match msg_type {
+        "turn_started" => EventKind::StreamStarted { session, turn },
+        "thinking_delta" => EventKind::StreamThinkingDelta {
+            session,
+            turn,
+            text: msg
+                .get("delta")
+                .or_else(|| msg.get("text"))
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "text_delta" => EventKind::StreamDelta {
+            session,
+            turn,
+            text: msg
+                .get("delta")
+                .or_else(|| msg.get("text"))
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "tool_call_started" => {
+            let tool_name = msg
+                .get("tool")
+                .or_else(|| msg.get("name"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("tool");
+            if tool_name == "plan_steps"
+                && let Some(raw_plan) = msg.get("input_preview").and_then(|s| s.as_str())
+                && let Ok(plan) = serde_json::from_str::<vikram_runtime::types::PlanView>(raw_plan)
+            {
+                EventKind::PlanUpdated { session, plan }
+            } else {
+                EventKind::ToolStarted {
+                    session,
+                    call: vikram_contracts::ToolCallId::new(
+                        msg.get("call_id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("call"),
+                    ),
+                    name: tool_name.to_string(),
+                    summary: msg
+                        .get("summary")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    resource: msg
+                        .get("resource")
+                        .or_else(|| msg.get("input_preview"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    arguments: msg
+                        .get("input_preview")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    cwd: String::new(),
+                }
+            }
+        }
+        "tool_call_completed" => EventKind::ToolFinished {
+            session,
+            call: vikram_contracts::ToolCallId::new(
+                msg.get("call_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("call"),
+            ),
+            name: msg
+                .get("tool")
+                .or_else(|| msg.get("name"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("tool")
+                .to_string(),
+            ok: msg.get("ok").and_then(|b| b.as_bool()).unwrap_or(true),
+            summary: String::new(),
+            content: msg
+                .get("output_preview")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            resource: String::new(),
+            arguments: String::new(),
+            cwd: String::new(),
+            duration_ms: msg.get("duration_ms").and_then(|d| d.as_u64()).unwrap_or(0),
+        },
+        "tool_call_aborted" => EventKind::ToolFinished {
+            session,
+            call: vikram_contracts::ToolCallId::new(
+                msg.get("call_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("call"),
+            ),
+            name: msg
+                .get("tool")
+                .and_then(|s| s.as_str())
+                .unwrap_or("tool")
+                .to_string(),
+            ok: false,
+            summary: msg
+                .get("reason")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            content: String::new(),
+            resource: String::new(),
+            arguments: String::new(),
+            cwd: String::new(),
+            duration_ms: 0,
+        },
+        "approval_requested" => EventKind::ApprovalRequested(vikram_link::wire::ApprovalRow {
+            approval: vikram_contracts::ApprovalId::new(
+                msg.get("request_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("apv_gateway"),
+            ),
+            session,
+            verb: msg
+                .get("tool")
+                .and_then(|s| s.as_str())
+                .unwrap_or("tool")
+                .to_string(),
+            resource: msg
+                .get("preview")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            reason: msg
+                .get("preview")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            amendment: None,
+            preview: None,
+        }),
+        "ask_user_requested" => EventKind::UserQuestion {
+            session,
+            question: msg
+                .get("question")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            choices: msg
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            request_id: msg
+                .get("request_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or("req_gateway")
+                .to_string(),
+        },
+        "plan_updated" => {
+            let plan = serde_json::from_value::<vikram_runtime::types::PlanView>(
+                msg.get("plan").cloned().unwrap_or_else(|| msg.clone()),
+            )
+            .ok()?;
+            EventKind::PlanUpdated { session, plan }
+        }
+        "turn_finished" => {
+            let outcome = match msg.get("outcome").and_then(|o| o.as_str()) {
+                Some("completed") | None => vikram_runtime::types::TurnOutcome::Completed,
+                Some("cancelled") => vikram_runtime::types::TurnOutcome::Cancelled,
+                Some("truncated") => vikram_runtime::types::TurnOutcome::Truncated,
+                Some("refused") => vikram_runtime::types::TurnOutcome::Refused,
+                Some("budget_exhausted") => vikram_runtime::types::TurnOutcome::BudgetExhausted,
+                Some("prompt_timeout") => vikram_runtime::types::TurnOutcome::PromptTimeout,
+                _ => vikram_runtime::types::TurnOutcome::Failed,
+            };
+            EventKind::TurnFinished {
+                session,
+                turn,
+                state: vikram_runtime::types::TurnState::Idle,
+                outcome,
+            }
+        }
+        "turn_completed" => EventKind::TurnFinished {
+            session,
+            turn,
+            state: vikram_runtime::types::TurnState::Idle,
+            outcome: vikram_runtime::types::TurnOutcome::Completed,
+        },
+        "turn_failed" | "error" => EventKind::TurnFinished {
+            session,
+            turn,
+            state: vikram_runtime::types::TurnState::Idle,
+            outcome: vikram_runtime::types::TurnOutcome::Failed,
+        },
+        _ => return None,
+    };
+
+    Some(WireEvent { event, ts_ms })
 }
 
 /// Sleep for `delay`, waking every 50 ms to notice a stop. Returns whether it was asked to stop.
@@ -1670,6 +2156,22 @@ mod tests {
     }
 
     #[test]
+    fn parse_draw_points_supports_roamies_ring_arrow_box_and_beats() {
+        let ring = parse_draw_points(r#"{"ring":{"cx":200,"cy":200,"r":40}}"#);
+        assert!(ring.len() >= 30);
+
+        let arrow = parse_draw_points(r#"{"arrow":{"from":[10,10],"to":[100,100]}}"#);
+        assert_eq!(arrow.len(), 5);
+
+        let boxed = parse_draw_points(r#"{"box":{"x":20,"y":30,"w":80,"h":40}}"#);
+        assert_eq!(boxed.len(), 5);
+
+        let beats = r#"{"beats":[{"say":"Event horizon","ring":{"cx":150,"cy":150,"r":30}}]}"#;
+        assert!(parse_draw_points(beats).len() >= 30);
+        assert_eq!(parse_draw_label(beats).as_deref(), Some("Event horizon"));
+    }
+
+    #[test]
     fn a_draw_label_rides_with_its_marks() {
         fn draw_tool(arguments: &str) -> WireEvent {
             wire(RuntimeEvent::ToolStarted {
@@ -2047,6 +2549,61 @@ mod tests {
             with_token("ws://host:1/token=path", Some("vlink_env")),
             "ws://host:1/token=path?token=vlink_env",
             "a token= in the path is not the query token"
+        );
+    }
+
+    #[test]
+    fn decode_gateway_v2_sse_maps_kernel_kind_events_for_animations_and_bubble() {
+        let started =
+            r#"{"seq":1,"session_id":"ses_1","epoch":0,"ts_ms":100,"msg":{"kind":"turn_started"}}"#;
+        let wire_started = decode_gateway_v2_sse(started).expect("turn_started");
+        assert!(matches!(
+            wire_started.event,
+            EventKind::StreamStarted { .. }
+        ));
+
+        let delta = r#"{"seq":2,"session_id":"ses_1","epoch":0,"ts_ms":101,"msg":{"kind":"text_delta","text":"Hello world"}}"#;
+        let wire_delta = decode_gateway_v2_sse(delta).expect("text_delta");
+        assert!(matches!(
+            wire_delta.event,
+            EventKind::StreamDelta { ref text, .. } if text == "Hello world"
+        ));
+
+        let tool = r#"{"seq":3,"session_id":"ses_1","epoch":0,"ts_ms":102,"msg":{"kind":"tool_call_started","call_id":"c1","tool":"web.search","effect_class":"pure_read","summary":"Search news","input_preview":"today news"}}"#;
+        let wire_tool = decode_gateway_v2_sse(tool).expect("tool_call_started");
+        let state = absorb(&BridgeState::idle(), &wire_tool);
+        assert!(state.thinking);
+        assert_eq!(state.tool_resource.as_deref(), Some("today news"));
+
+        let finished = r#"{"seq":4,"session_id":"ses_1","epoch":0,"ts_ms":103,"msg":{"kind":"turn_finished","outcome":"completed","usage":{"input_tokens":1,"output_tokens":2,"cache_read_tokens":0,"cache_write_tokens":0}}}"#;
+        let wire_finished = decode_gateway_v2_sse(finished).expect("turn_finished");
+        assert!(matches!(
+            wire_finished.event,
+            EventKind::TurnFinished {
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
+                ..
+            }
+        ));
+        let plan_ev = r#"{"seq":5,"session_id":"ses_1","epoch":0,"ts_ms":104,"msg":{"kind":"tool_call_started","call_id":"c2","tool":"plan_steps","effect_class":"pure_read","input_preview":"{\"steps\":[{\"title\":\"Search\",\"status\":\"done\"},{\"title\":\"Reply\",\"status\":\"in_progress\"}]}"}}"#;
+        let wire_plan = decode_gateway_v2_sse(plan_ev).expect("plan_steps");
+        assert!(matches!(wire_plan.event, EventKind::PlanUpdated { .. }));
+    }
+
+    #[test]
+    fn env_token_prefers_link_token_and_falls_back_to_gateway_token() {
+        assert_eq!(select_env_token(None, None), None);
+        assert_eq!(select_env_token(Some("  "), Some("   ")), None);
+        assert_eq!(
+            select_env_token(Some("vlink_primary"), Some("vikram_fallback")),
+            Some("vlink_primary")
+        );
+        assert_eq!(
+            select_env_token(None, Some("vikram_fallback")),
+            Some("vikram_fallback")
+        );
+        assert_eq!(
+            select_env_token(Some("  "), Some("  vikram_fallback  ")),
+            Some("vikram_fallback")
         );
     }
 

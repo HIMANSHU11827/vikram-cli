@@ -235,6 +235,50 @@ pub fn resolve_model(config: &VoiceConfig) -> Result<PathBuf> {
     resolve_model_in(&dir, config)
 }
 
+/// Whether Cactus (Whistle) is effectively enabled for `voice`, taking into account
+/// [`VoiceConfig::cactus_enabled`] as well as an active [`vikram_cactus::CactusPluginConfig`]
+/// with `"whistle"` enabled and ready on disk.
+pub fn effective_cactus_enabled(voice: &VoiceConfig, home: Option<&Path>) -> bool {
+    effective_cactus_enabled_with(voice, home, crate::engines::cactus_whistle_ready)
+}
+
+fn effective_cactus_enabled_with(
+    voice: &VoiceConfig,
+    home: Option<&Path>,
+    whistle_ready: impl FnOnce(&VoiceConfig) -> bool,
+) -> bool {
+    if voice.cactus_enabled {
+        return true;
+    }
+    let plugin = vikram_cactus::CactusPluginConfig::load_from_home(home);
+    plugin.is_active()
+        && plugin.is_model_enabled(vikram_cactus::ModelKind::Whistle.slug())
+        && whistle_ready(voice)
+}
+
+/// Resolves the effective local ASR engine for `voice`.
+///
+/// Respects an explicit `wavo` override when `voice.cactus_enabled` is `false`; otherwise
+/// prefers [`AsrEngineChoice::Cactus`] whenever [`effective_cactus_enabled`] is `true`.
+pub fn effective_asr_engine(voice: &VoiceConfig, home: Option<&Path>) -> AsrEngineChoice {
+    effective_asr_engine_with(voice, home, crate::engines::cactus_whistle_ready)
+}
+
+fn effective_asr_engine_with(
+    voice: &VoiceConfig,
+    home: Option<&Path>,
+    whistle_ready: impl FnOnce(&VoiceConfig) -> bool,
+) -> AsrEngineChoice {
+    if voice.asr_engine == AsrEngineChoice::Wavo && !voice.cactus_enabled {
+        return AsrEngineChoice::Wavo;
+    }
+    if effective_cactus_enabled_with(voice, home, whistle_ready) {
+        AsrEngineChoice::Cactus
+    } else {
+        voice.asr_engine
+    }
+}
+
 pub fn probe_asr(config: &VoiceConfig) -> StageStatus {
     // A selected engine this build cannot run is said here, so `voice status` never reports the
     // other engine as if it were the one the operator chose.
@@ -1256,5 +1300,79 @@ mod tests {
             .expect("real speech must produce a transcript");
         eprintln!("transcript ({:?}): {text}", started.elapsed());
         assert!(text.split_whitespace().count() >= 3);
+    }
+
+    #[test]
+    fn effective_asr_engine_prefers_cactus_when_plugin_active_and_whistle_ready() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin = vikram_cactus::CactusPluginConfig::default();
+        plugin.save_to_home(Some(dir.path())).expect("save");
+
+        let voice = VoiceConfig {
+            cactus_enabled: false,
+            asr_engine: AsrEngineChoice::Cactus,
+            ..Default::default()
+        };
+        assert!(effective_cactus_enabled_with(
+            &voice,
+            Some(dir.path()),
+            |_| true
+        ));
+        assert_eq!(
+            effective_asr_engine_with(&voice, Some(dir.path()), |_| true),
+            AsrEngineChoice::Cactus
+        );
+        assert!(!effective_cactus_enabled_with(
+            &voice,
+            Some(dir.path()),
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn effective_asr_engine_respects_explicit_wavo_when_cactus_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin = vikram_cactus::CactusPluginConfig::default();
+        plugin.save_to_home(Some(dir.path())).expect("save");
+
+        let forced_wavo = VoiceConfig {
+            cactus_enabled: false,
+            asr_engine: AsrEngineChoice::Wavo,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_asr_engine_with(&forced_wavo, Some(dir.path()), |_| true),
+            AsrEngineChoice::Wavo
+        );
+    }
+
+    #[test]
+    fn effective_asr_engine_respects_disabled_plugin_or_whistle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut plugin = vikram_cactus::CactusPluginConfig::default();
+        plugin.set_model_enabled("whistle", false);
+        plugin.save_to_home(Some(dir.path())).expect("save");
+
+        let voice = VoiceConfig {
+            cactus_enabled: false,
+            asr_engine: AsrEngineChoice::Cactus,
+            ..Default::default()
+        };
+        assert!(!effective_cactus_enabled_with(
+            &voice,
+            Some(dir.path()),
+            |_| true
+        ));
+
+        let off_plugin = vikram_cactus::CactusPluginConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        off_plugin.save_to_home(Some(dir.path())).expect("save");
+        assert!(!effective_cactus_enabled_with(
+            &voice,
+            Some(dir.path()),
+            |_| true
+        ));
     }
 }

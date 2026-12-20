@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use vikram_cactus::CactusPluginConfig;
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
 use vikram_loop::{ChatMessage, Provider};
 use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
 use vikram_providers::{
-    AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_MODEL, DEFAULT_NVIDIA_MODEL,
-    DEFAULT_OPENAI_MODEL, ModelRouter, OpenAiConfig, OpenAiProvider, ProviderEnvConfig,
-    vikram_home_dir,
+    AnthropicConfig, AnthropicProvider, CactusConfig, CactusProvider, DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_NVIDIA_MODEL, DEFAULT_OPENAI_MODEL, ModelRouter, OpenAiConfig, OpenAiProvider,
+    ProviderEnvConfig, vikram_home_dir,
 };
 use vikram_sandbox::{ConfinementMode, SandboxProfile};
 
@@ -102,6 +103,26 @@ impl KernelBase {
     }
 }
 
+/// System prompt for the desktop companion overlay (`vikram companion`), matching
+/// Roamies's concise spoken/visual buddy persona instead of a text coding agent.
+pub fn companion_prefix() -> Vec<ChatMessage> {
+    let today = vikram_tools::time::current_utc_date();
+    let os = std::env::consts::OS;
+    vec![ChatMessage::system(format!(
+        "You are Vikram, a friendly desktop AI companion living on the user's {os} screen (today is {today}).\n\
+         Rules:\n\
+         - Speak naturally and concisely in 1-3 short plain-text sentences suitable for voice and a compact speech bubble.\n\
+         - Never use markdown (`**`, `` ` ``, `#`) and never introduce yourself as a coding agent or mention a workspace unless asked about code.\n\
+         - Act visually and interactively on the user's desktop when helpful:\n\
+           - Use `plan_steps` to pop up a live checklist card on screen for multi-step tasks.\n\
+           - Use `remember_commitment`, `update_commitment`, `snooze_reminder`, `list_commitments`, and `show_list` for reminders and to-dos.\n\
+           - Use `open` to launch websites, files, folders, or apps.\n\
+           - Use `computer.screenshot`, `computer.windows`, `computer.focus`, `computer.click`, `computer.type`, and `computer.key` to see and control the desktop.\n\
+           - Use `draw` (with shapes/beats: `ring`, `arrow`, `box`, `card`, or `points` + `label`/`say`) to draw diagrams, highlights, and labels on screen while explaining.\n\
+           - Use `pin_avatar` to move beside a target window or screen position, and `see_photo` to inspect image files."
+    ))]
+}
+
 /// Builds the immutable `L0` prefix. Everything here must stay byte-identical for a session,
 /// otherwise the provider prompt cache is invalidated mid-turn.
 pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
@@ -181,6 +202,19 @@ pub fn build_provider_with_env(
     }
 }
 
+fn build_cactus_provider(home: Option<&Path>, model: &str) -> Arc<dyn Provider> {
+    let plugin_cfg = CactusPluginConfig::load_from_home(home);
+    let mut cfg = CactusConfig::new(model).with_home_dir(home.map(Path::to_path_buf));
+    if plugin_cfg.mode != vikram_cactus::CactusMode::Off {
+        cfg = cfg.with_ensure_ready(Arc::new(|slug| {
+            vikram_voice::pull_cactus(slug, |_, _| {})
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }));
+    }
+    Arc::new(CactusProvider::new(cfg))
+}
+
 /// Builds a concrete [`Provider`] from a catalog [`ProviderEntry`] and `$VIKRAM_HOME` secrets.
 pub fn build_provider_from_entry(
     home: Option<&Path>,
@@ -216,6 +250,8 @@ pub fn build_provider_from_entry(
         let mut cfg = AnthropicConfig::new(api_key, &entry.base_url, &chosen_model);
         cfg.extra_headers = entry.headers.clone();
         Arc::new(AnthropicProvider::new(cfg))
+    } else if entry.kind.eq_ignore_ascii_case("cactus") {
+        build_cactus_provider(home, &chosen_model)
     } else {
         let mut cfg = OpenAiConfig::new(api_key, &entry.base_url, &chosen_model);
         cfg.extra_headers = entry.headers.clone();
@@ -300,6 +336,8 @@ pub fn resolve_provider(
                             AnthropicConfig::new(&active.api_key, &active.base_url, &chosen_model);
                         cfg.extra_headers = active.extra_headers.clone();
                         Arc::new(AnthropicProvider::new(cfg))
+                    } else if active.provider.eq_ignore_ascii_case("cactus") {
+                        build_cactus_provider(home.as_deref(), &chosen_model)
                     } else {
                         let mut cfg =
                             OpenAiConfig::new(&active.api_key, &active.base_url, &chosen_model);
