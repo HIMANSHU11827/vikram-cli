@@ -3691,13 +3691,74 @@ fn find_desktop_binary() -> Option<PathBuf> {
 }
 
 /// Locates `vikram-desktop` next to the current executable or on `PATH` and spawns it detached.
-pub fn desktop(workspace_root: &Path) -> Result<()> {
-    let bin = find_desktop_binary().ok_or_else(|| {
+fn build_desktop_binary(workspace_root: &Path) -> Result<std::path::PathBuf> {
+    let manifest_dir = find_workspace_root(workspace_root).ok_or_else(|| {
         OsError::Config(
-            "vikram-desktop binary not found next to `vikram` or on PATH; build it first with `cargo build -p vikram-desktop`"
+            "cannot locate vikram-cli Cargo workspace to compile `vikram-desktop`; use `vikram web` for the Web App instead"
                 .to_owned(),
         )
     })?;
+    println!(
+        "building native vikram-desktop binary from {}...",
+        manifest_dir.display()
+    );
+    let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--release", "-p", "vikram-desktop"]);
+    sandbox
+        .wrap_command_enforced(&mut cmd, &manifest_dir)
+        .map_err(|err| OsError::Config(format!("failed to prepare desktop build: {err}")))?;
+    cmd.current_dir(&manifest_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(OsError::Config(format!(
+            "`cargo build --release -p vikram-desktop` failed with status {status}"
+        )));
+    }
+    let built = manifest_dir
+        .join("target")
+        .join("release")
+        .join(format!("vikram-desktop{}", std::env::consts::EXE_SUFFIX));
+    if built.is_file() {
+        Ok(built)
+    } else {
+        find_desktop_binary().ok_or_else(|| {
+            OsError::Config("vikram-desktop build completed but binary was not found".to_owned())
+        })
+    }
+}
+
+fn find_workspace_root(start: &Path) -> Option<std::path::PathBuf> {
+    let mut dir = start.canonicalize().ok()?;
+    loop {
+        if dir
+            .join("crates")
+            .join("vikram-desktop")
+            .join("Cargo.toml")
+            .is_file()
+        {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+pub fn desktop(workspace_root: &Path, build: bool) -> Result<()> {
+    let bin = if build {
+        build_desktop_binary(workspace_root)?
+    } else {
+        find_desktop_binary().ok_or_else(|| {
+            OsError::Config(
+                "vikram-desktop binary is not built yet; use `vikram web` for the Web App (default) or run `vikram desktop --build` to compile the native desktop binary"
+                    .to_owned(),
+            )
+        })?
+    };
 
     let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
     let mut cmd = std::process::Command::new(&bin);

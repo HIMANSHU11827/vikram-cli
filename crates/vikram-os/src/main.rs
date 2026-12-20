@@ -220,8 +220,15 @@ enum Command {
         open: bool,
     },
 
-    /// Launch the Vikram Desktop GUI.
-    Desktop,
+    /// Launch the Vikram Desktop GUI (or open the Web App with `--web`, or compile with `--build`).
+    Desktop {
+        /// Compile `vikram-desktop` release binary on demand before launching.
+        #[arg(long)]
+        build: bool,
+        /// Open the default Vikram Web App (`vikram web`) instead of native desktop.
+        #[arg(long)]
+        web: bool,
+    },
 
     /// Serve the Agent Client Protocol over stdio (for IDEs).
     Acp,
@@ -1289,8 +1296,37 @@ async fn async_main(cli: Cli) {
         Command::Completions { shell } => {
             commands::completions(shell, &mut Cli::command());
         }
-        Command::Desktop => {
-            if let Err(err) = commands::desktop(&cli.workspace) {
+        Command::Desktop { build, web } => {
+            if web {
+                let (provider, _, _) = match resolve_provider(
+                    cli.provider.as_deref(),
+                    cli.model.as_deref(),
+                    cli.base_url.as_deref(),
+                ) {
+                    Ok(v) => v,
+                    Err(err) => exit_with(err),
+                };
+                let app = match VikramOsApp::open_with_options(
+                    &cli.workspace,
+                    &data_dir,
+                    provider,
+                    sandbox,
+                    cli.allow_code_mode,
+                    base_policy.clone(),
+                    Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
+                )
+                .await
+                {
+                    Ok(app) => app,
+                    Err(err) => exit_with(err),
+                };
+                let bind: std::net::SocketAddr = "127.0.0.1:4096".parse().expect("loopback addr");
+                let res = commands::web(&app, bind, None, true).await;
+                app.shutdown().await;
+                if let Err(err) = res {
+                    exit_with(err);
+                }
+            } else if let Err(err) = commands::desktop(&cli.workspace, build) {
                 exit_with(err);
             }
         }
@@ -1669,7 +1705,7 @@ async fn async_main(cli: Cli) {
                     | Command::Chat { .. }
                     | Command::Serve { .. }
                     | Command::Web { .. }
-                    | Command::Desktop
+                    | Command::Desktop { .. }
                     | Command::Acp => unreachable!(),
                 };
                 app.shutdown().await;
@@ -2046,7 +2082,31 @@ mod tests {
     #[test]
     fn desktop_subcommand_parses() {
         let parsed = Cli::try_parse_from(["vikram", "desktop"]).expect("desktop should parse");
-        assert!(matches!(parsed.command, Some(Command::Desktop)));
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Desktop {
+                build: false,
+                web: false
+            })
+        ));
+        let build_parsed =
+            Cli::try_parse_from(["vikram", "desktop", "--build"]).expect("desktop --build");
+        assert!(matches!(
+            build_parsed.command,
+            Some(Command::Desktop {
+                build: true,
+                web: false
+            })
+        ));
+        let web_parsed =
+            Cli::try_parse_from(["vikram", "desktop", "--web"]).expect("desktop --web");
+        assert!(matches!(
+            web_parsed.command,
+            Some(Command::Desktop {
+                build: false,
+                web: true
+            })
+        ));
     }
 
     #[test]
