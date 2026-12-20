@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
+use vikram_kernel::protocol::{DeliveryMode, Op, Submission};
 
 use crate::runtime::{OsError, Result};
 
@@ -181,6 +182,92 @@ pub async fn probe_gateway(target: &GatewayAttachTarget) -> Result<GatewayAttach
     })
 }
 
+/// Constructs the Gateway v2 `POST /v2/submit` endpoint URL from a base URL.
+pub fn build_gateway_submit_url(base_url: &str) -> String {
+    format!("{}/v2/submit", base_url.trim().trim_end_matches('/'))
+}
+
+/// Constructs the Gateway v2 `GET /v2/events` SSE endpoint URL from a base URL
+/// and an optional `session_id` query filter.
+pub fn build_gateway_events_url(base_url: &str, session_id: Option<&str>) -> String {
+    let base = format!("{}/v2/events", base_url.trim().trim_end_matches('/'));
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    if let Ok(mut url) = Url::parse(&base) {
+        url.query_pairs_mut().append_pair("session_id", sid);
+        url.to_string()
+    } else {
+        format!("{base}?session_id={sid}")
+    }
+}
+
+/// Parses a single SSE `data:` line into a JSON value, returning `None` for
+/// non-data lines, empty payloads, or non-JSON payloads.
+pub fn parse_sse_data_line(line: &str) -> Option<serde_json::Value> {
+    let payload = line.trim().strip_prefix("data:")?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(payload).ok()
+}
+
+/// Submits a user text prompt to a running Gateway v2 instance via `POST /v2/submit`.
+pub async fn submit_text_to_gateway(
+    target: &GatewayAttachTarget,
+    session_id: &str,
+    text: &str,
+) -> Result<serde_json::Value> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = Client::builder()
+        .timeout(ATTACH_PROBE_TIMEOUT)
+        .build()
+        .map_err(|err| OsError::Config(format!("failed to build HTTP client: {err}")))?;
+
+    let url = build_gateway_submit_url(&target.base_url);
+    let submission = Submission {
+        id: format!("attach-{}", uuid::Uuid::new_v4()),
+        session_id: session_id.to_owned(),
+        epoch: 0,
+        lease: None,
+        op: Op::UserPrompt {
+            text: text.to_owned(),
+            delivery: DeliveryMode::Queue,
+        },
+    };
+
+    let mut req = client.post(&url).json(&submission);
+    if let Some(auth) = target.auth_header.as_deref() {
+        req = req.header(AUTHORIZATION, auth);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| OsError::Config(format!("failed to submit to gateway at `{url}`: {err}")))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(OsError::Config(format!(
+            "gateway at `{url}` rejected authentication ({status}); \
+             set or verify {GATEWAY_TOKEN_ENV}"
+        )));
+    }
+
+    if !status.is_success() {
+        return Err(OsError::Config(format!(
+            "gateway at `{url}` returned HTTP {status}: {body}"
+        )));
+    }
+
+    serde_json::from_str::<serde_json::Value>(&body).map_err(|err| {
+        OsError::Config(format!(
+            "gateway at `{url}` returned invalid JSON ({status}): {err}"
+        ))
+    })
+}
+
 /// Attaches to a running Gateway v2 instance, verifies reachability/auth, and prints status.
 pub async fn attach_and_report(raw_url: &str) -> Result<()> {
     let token = gateway_token_from_env();
@@ -324,5 +411,115 @@ mod tests {
         assert_eq!(report.body_json, Some(serde_json::json!({"ok": true})));
 
         server.await.expect("server task");
+    }
+
+    #[test]
+    fn build_gateway_submit_and_events_urls_normalize_slashes_and_session_query() {
+        assert_eq!(
+            build_gateway_submit_url("http://127.0.0.1:7720///"),
+            "http://127.0.0.1:7720/v2/submit"
+        );
+        assert_eq!(
+            build_gateway_events_url("http://127.0.0.1:7720/", None),
+            "http://127.0.0.1:7720/v2/events"
+        );
+        assert_eq!(
+            build_gateway_events_url("http://127.0.0.1:7720", Some("   ")),
+            "http://127.0.0.1:7720/v2/events"
+        );
+        assert_eq!(
+            build_gateway_events_url("http://127.0.0.1:7720/", Some("ses-123")),
+            "http://127.0.0.1:7720/v2/events?session_id=ses-123"
+        );
+        assert_eq!(
+            build_gateway_events_url("http://127.0.0.1:7720", Some("chan:telegram:t-1")),
+            "http://127.0.0.1:7720/v2/events?session_id=chan%3Atelegram%3At-1"
+        );
+    }
+
+    #[test]
+    fn parse_sse_data_line_extracts_json_and_ignores_other_lines() {
+        assert_eq!(
+            parse_sse_data_line("data: {\"type\":\"TurnStarted\",\"seq\":1}"),
+            Some(serde_json::json!({"type": "TurnStarted", "seq": 1}))
+        );
+        assert_eq!(
+            parse_sse_data_line("data:{\"ok\":true}\r"),
+            Some(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(parse_sse_data_line("event: message"), None);
+        assert_eq!(parse_sse_data_line(": keepalive"), None);
+        assert_eq!(parse_sse_data_line(""), None);
+        assert_eq!(parse_sse_data_line("data:   "), None);
+        assert_eq!(parse_sse_data_line("data: [DONE]"), None);
+    }
+
+    #[tokio::test]
+    async fn submit_text_to_gateway_posts_submission_and_receives_202() {
+        use std::sync::Arc;
+        use vikram_gateway_v2::GatewayState;
+        use vikram_kernel::EventBus;
+        use vikram_kernel::belief::{BeliefSnapshot, SharedBeliefStore};
+        use vikram_kernel::capability::CapabilityLease;
+        use vikram_kernel::store::KernelStore;
+        use vikram_loop::ToolRegistry;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = KernelStore::open(tmp.path().join("kernel.db"))
+            .await
+            .expect("open kernel store");
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::from_snapshot(BeliefSnapshot::default());
+        let registry = Arc::new(ToolRegistry::with_builtins());
+        let (submit_tx, mut submit_rx) = tokio::sync::mpsc::channel(16);
+        let root_lease =
+            CapabilityLease::new_root(0, u64::MAX, None, vec![tmp.path().to_path_buf()], true, 3);
+
+        let gw_state = GatewayState::new(
+            bus,
+            belief,
+            store,
+            registry,
+            submit_tx,
+            root_lease,
+            tmp.path().to_path_buf(),
+        )
+        .with_auth(GatewayAuth {
+            bearer_token: Some("submit-test-token".to_owned()),
+            allow_unauthenticated_loopback: false,
+        });
+
+        let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), gw_state)
+            .await
+            .expect("bind gateway");
+        let base_url = format!("http://{}", handle.local_addr());
+
+        // Missing auth -> rejected.
+        let unauthed = prepare_gateway_attach(&base_url, None).unwrap();
+        let err = submit_text_to_gateway(&unauthed, "ses-attach", "hello")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(GATEWAY_TOKEN_ENV), "unexpected error: {err}");
+
+        // Valid auth -> 202 Accepted and submit_rx receives Submission.
+        let authed = prepare_gateway_attach(&base_url, Some("submit-test-token")).unwrap();
+        let resp = submit_text_to_gateway(&authed, "ses-attach", "hello gateway")
+            .await
+            .expect("submit succeeds");
+        assert_eq!(resp["accepted"], serde_json::json!(true));
+        assert_eq!(resp["session_id"], serde_json::json!("ses-attach"));
+
+        let received = submit_rx.recv().await.expect("submission received");
+        assert_eq!(received.session_id, "ses-attach");
+        assert_eq!(
+            received.op,
+            Op::UserPrompt {
+                text: "hello gateway".to_owned(),
+                delivery: DeliveryMode::Queue,
+            }
+        );
+
+        handle.shutdown().await;
     }
 }

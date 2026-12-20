@@ -5,6 +5,7 @@ use crate::LoopError;
 use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
 use crate::intent::classify_intent;
 use crate::locks::{FileStampTracker, PathLockTable};
+use crate::lookahead::{OutputAnomaly, classify_output_anomalies};
 use crate::policy::{
     CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain, StopDecision,
     TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
@@ -96,6 +97,7 @@ pub struct TurnResult {
     pub safety: SafetyTelemetry,
     pub verification_provenance: Option<VerificationProvenance>,
     pub telemetry: TurnTelemetry,
+    pub output_anomalies: Vec<OutputAnomaly>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,6 +604,12 @@ pub async fn run_turn_with_approvals(
         )
         .await?;
 
+    let output_anomalies = if matches!(outcome, TurnOutcome::Completed) {
+        classify_output_anomalies(&state.last_assistant_text)
+    } else {
+        Vec::new()
+    };
+
     Ok(TurnResult {
         outcome,
         usage: state.cumulative_usage,
@@ -612,6 +620,7 @@ pub async fn run_turn_with_approvals(
         safety: SafetyTelemetry::from_policy(&state.policy),
         verification_provenance: state.policy.verification_provenance.clone(),
         telemetry,
+        output_anomalies,
     })
 }
 
@@ -1492,5 +1501,76 @@ mod tests {
         assert_eq!(res.telemetry.tool_calls, 4);
         assert_eq!(res.telemetry.tool_failures, 3);
         assert_eq!(res.telemetry.stall_interventions, 1);
+    }
+
+    #[tokio::test]
+    async fn completed_turn_captures_output_anomalies_for_secret_pattern() {
+        use crate::provider::{ProviderEvent, ScriptedProvider, ScriptedResponse};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let assembler = ContextAssembler::new(vec![ChatMessage::system("test system")]);
+        let mut cache_guard = PromptCacheGuard::new();
+        let lcm = LcmManager::default();
+        let locks = Arc::new(PathLockTable::new());
+        let stamps = Arc::new(FileStampTracker::new());
+        let now = now_ms();
+        let lease = CapabilityLease::new_root(
+            now,
+            now + 3_600_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+
+        let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Here is the token: ghp_1234567890abcdefghijklmnop".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ])]);
+
+        let mut transcript = vec![ChatMessage::user("print token")];
+        let res = run_turn(
+            TurnContext {
+                session_id: "ses-anomaly".into(),
+                epoch: 1,
+                starting_step_seq: 0,
+                workspace_root: dir.path().to_path_buf(),
+                provider: &provider,
+                registry,
+                assembler: &assembler,
+                cache_guard: &mut cache_guard,
+                lcm: &lcm,
+                store,
+                bus,
+                belief,
+                locks,
+                stamps,
+                lease,
+                cancel: CancellationToken::new(),
+                config: TurnPolicyConfig::default(),
+                verify_runner: None,
+                auto_compact_override: None,
+            },
+            &mut transcript,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.outcome, TurnOutcome::Completed);
+        assert_eq!(res.output_anomalies.len(), 1);
+        assert_eq!(
+            res.output_anomalies[0].kind,
+            crate::lookahead::AnomalyKind::GitHubToken
+        );
+        assert_eq!(res.output_anomalies[0].label, "github_token");
+        assert_eq!(res.output_anomalies[0].line, 1);
     }
 }
