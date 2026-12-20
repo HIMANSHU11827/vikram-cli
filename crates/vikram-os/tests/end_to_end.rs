@@ -1,4 +1,4 @@
-//! Full-stack 4-Plane End-to-End Proof Suite for `vikram-os`.
+//! Full-stack 4-Plane End-to-End Proof Suite for `vikram`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

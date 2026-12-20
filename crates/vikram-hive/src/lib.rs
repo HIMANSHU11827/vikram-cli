@@ -11,6 +11,7 @@ pub mod hive;
 pub mod integrator;
 pub mod leases;
 pub mod process;
+pub mod read_cache;
 pub mod subagent;
 pub mod verifier;
 pub mod worktree;
@@ -84,6 +85,7 @@ pub use process::{
     BoundedCommandError, BoundedCommandOutput, DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_OUTPUT_BYTES,
     run_bounded_command,
 };
+pub use read_cache::{BlackboardReadCache, READ_CACHE_SPACE};
 pub use subagent::{SubagentResult, SubagentRunner, SubagentSpec};
 pub use verifier::{AdversarialVerifier, LoopCritic, VERIFIER_READONLY_TOOLS, Verdict};
 pub use worktree::{GitWorktreeManager, WorktreeHandle};

@@ -1,4 +1,4 @@
-//! Typed JSONL stream output for `vikram-os run --output-format stream-json`.
+//! Typed JSONL stream output for `vikram run --output-format stream-json`.
 //!
 //! Every stdout line is one self-describing JSON object. Lines are written in
 //! the order the kernel produced them and carry a monotonic `sequence` that

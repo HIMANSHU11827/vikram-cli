@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "vikram-os"
+name = "vikram"
 path = "src/main.rs"
 
 [dependencies]

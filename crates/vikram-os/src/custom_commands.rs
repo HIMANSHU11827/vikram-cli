@@ -1,4 +1,4 @@
-//! Custom slash command discovery (`.vikram/commands/*.md`) and `vikram-os usage`
+//! Custom slash command discovery (`.vikram/commands/*.md`) and `vikram usage`
 //! token aggregation and formatting.
 
 use std::collections::BTreeMap;

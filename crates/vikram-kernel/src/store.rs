@@ -115,6 +115,8 @@ enum AwakeableWait {
     Pending(oneshot::Receiver<serde_json::Value>),
 }
 
+type SuspendedSessionClaim = (String, String, u64);
+
 enum DbCommand {
     AppendEvent {
         session_id: String,
@@ -304,6 +306,24 @@ enum DbCommand {
     TranscriptLeaf {
         session_id: String,
         reply: oneshot::Sender<Result<Option<String>, KernelError>>,
+    },
+    ClaimSessionExecution {
+        session_id: String,
+        run_id: String,
+        claimed_ms: u64,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    ReleaseSessionExecution {
+        session_id: String,
+        run_id: String,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    ListSuspendedSessions {
+        reply: oneshot::Sender<Result<Vec<SuspendedSessionClaim>, KernelError>>,
+    },
+    ForceReleaseStaleClaim {
+        session_id: String,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -910,6 +930,49 @@ impl KernelStore {
             .await
     }
 
+    pub async fn claim_session_execution(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        claimed_ms: u64,
+    ) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        self.call(|reply| DbCommand::ClaimSessionExecution {
+            session_id,
+            run_id,
+            claimed_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn release_session_execution(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        self.call(|reply| DbCommand::ReleaseSessionExecution {
+            session_id,
+            run_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_suspended_sessions(&self) -> Result<Vec<(String, String, u64)>, KernelError> {
+        self.call(|reply| DbCommand::ListSuspendedSessions { reply })
+            .await
+    }
+
+    pub async fn force_release_stale_claim(&self, session_id: &str) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::ForceReleaseStaleClaim { session_id, reply })
+            .await
+    }
+
     pub async fn shutdown(&self) -> Result<(), KernelError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -1056,6 +1119,12 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
             session_id TEXT PRIMARY KEY,
             leaf_id TEXT,
             updated_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_claims (
+            session_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            claimed_ms INTEGER NOT NULL
         );
         "#,
     )?;
@@ -2345,6 +2414,69 @@ fn handle_command(
 
         DbCommand::TranscriptLeaf { session_id, reply } => {
             let res = transcript_leaf(conn, &session_id);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ClaimSessionExecution {
+            session_id,
+            run_id,
+            claimed_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "INSERT OR IGNORE INTO session_claims (session_id, run_id, claimed_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![session_id, run_id, claimed_ms as i64],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ReleaseSessionExecution {
+            session_id,
+            run_id,
+            reply,
+        } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "DELETE FROM session_claims WHERE session_id = ?1 AND run_id = ?2",
+                    params![session_id, run_id],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ListSuspendedSessions { reply } => {
+            let res = (|| -> Result<Vec<SuspendedSessionClaim>, KernelError> {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, run_id, claimed_ms
+                     FROM session_claims
+                     ORDER BY claimed_ms ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        let session_id: String = row.get(0)?;
+                        let run_id: String = row.get(1)?;
+                        let claimed_ms: i64 = row.get(2)?;
+                        Ok((session_id, run_id, claimed_ms.max(0) as u64))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ForceReleaseStaleClaim { session_id, reply } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "DELETE FROM session_claims WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                Ok(changed > 0)
+            })();
             let _ = reply.send(res);
         }
 
@@ -3928,6 +4060,105 @@ mod tests {
         let path = store.transcript_path("ses-transcript").await.unwrap();
         assert_eq!(path.len(), 1);
         assert_eq!(path[0].id, "entry-1");
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_claims_are_exclusive_and_require_matching_run_id_to_release() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        assert!(
+            store
+                .claim_session_execution("ses-1", "run-a", 1_000)
+                .await
+                .unwrap()
+        );
+        // Competing run cannot claim while held.
+        assert!(
+            !store
+                .claim_session_execution("ses-1", "run-b", 1_100)
+                .await
+                .unwrap()
+        );
+
+        // Non-matching run_id cannot release.
+        assert!(
+            !store
+                .release_session_execution("ses-1", "run-b")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.list_suspended_sessions().await.unwrap(),
+            vec![("ses-1".to_string(), "run-a".to_string(), 1_000)]
+        );
+
+        // Matching run_id releases the claim so a new run can acquire it.
+        assert!(
+            store
+                .release_session_execution("ses-1", "run-a")
+                .await
+                .unwrap()
+        );
+        assert!(store.list_suspended_sessions().await.unwrap().is_empty());
+        assert!(
+            store
+                .claim_session_execution("ses-1", "run-b", 1_200)
+                .await
+                .unwrap()
+        );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_claims_survive_reopen_and_can_be_force_released() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("kernel.db");
+
+        {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            assert!(
+                store
+                    .claim_session_execution("ses-late", "run-2", 2_000)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .claim_session_execution("ses-early", "run-1", 1_000)
+                    .await
+                    .unwrap()
+            );
+            store.shutdown().await.unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let suspended = store.list_suspended_sessions().await.unwrap();
+        assert_eq!(
+            suspended,
+            vec![
+                ("ses-early".to_string(), "run-1".to_string(), 1_000),
+                ("ses-late".to_string(), "run-2".to_string(), 2_000),
+            ]
+        );
+
+        // Competing run is still blocked after reopen until force-released.
+        assert!(
+            !store
+                .claim_session_execution("ses-early", "run-3", 3_000)
+                .await
+                .unwrap()
+        );
+        assert!(store.force_release_stale_claim("ses-early").await.unwrap());
+        assert!(!store.force_release_stale_claim("ses-early").await.unwrap());
+        assert!(
+            store
+                .claim_session_execution("ses-early", "run-3", 3_000)
+                .await
+                .unwrap()
+        );
 
         store.shutdown().await.unwrap();
     }

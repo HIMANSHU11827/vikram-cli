@@ -387,6 +387,18 @@ async fn handle_http_request(
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
         (Method::GET, "/v2/sessions") => handle_sessions(&ctx, is_owner).await,
+        (Method::GET, "/v2/bots") => {
+            handle_tuple_space(&ctx, is_owner, "bots", "bots", false).await
+        }
+        (Method::GET, "/v2/hives") => {
+            handle_tuple_space(&ctx, is_owner, "hives", "hives", false).await
+        }
+        (Method::GET, "/v2/cron") => {
+            handle_tuple_space(&ctx, is_owner, "cron_jobs", "jobs", true).await
+        }
+        (Method::GET, "/v2/approvals") => {
+            handle_tuple_space(&ctx, is_owner, "approval_rules", "rules", false).await
+        }
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
         (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
@@ -582,6 +594,40 @@ async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<Gatewa
     }
     match ctx.state.store.list_sessions(50).await {
         Ok(sessions) => json_response(StatusCode::OK, &json!({ "sessions": sessions })),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_tuple_space(
+    ctx: &ServerContext,
+    is_owner: bool,
+    space: &str,
+    response_key: &str,
+    exclude_deleted: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    match ctx.state.store.query_tuples(space, None, now_ms()).await {
+        Ok(tuples) => {
+            let items: Vec<Value> = tuples
+                .into_iter()
+                .map(|t| t.payload)
+                .filter(|payload| {
+                    !exclude_deleted
+                        || payload.get("deleted").and_then(Value::as_bool) != Some(true)
+                })
+                .collect();
+            let mut body = serde_json::Map::new();
+            body.insert(response_key.to_owned(), Value::Array(items));
+            json_response(StatusCode::OK, &Value::Object(body))
+        }
         Err(err) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": err.to_string() }),

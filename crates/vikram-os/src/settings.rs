@@ -4,10 +4,10 @@
 //! server, and MCP server is allowed to touch, so it is treated as a setting the operator
 //! must consciously make:
 //!
-//! 1. **asked once** — `vikram-os setup` (or `init`), or the first run that would execute
+//! 1. **asked once** — `vikram setup` (or `init`), or the first run that would execute
 //!    commands;
 //! 2. **persisted** — so the answer survives restarts instead of resetting to a default;
-//! 3. **switchable** — `vikram-os config set confinement <none|sandbox|docker>` any time;
+//! 3. **switchable** — `vikram config set confinement <none|sandbox|docker>` any time;
 //!
 //! The permission posture — whether an action is put to the operator before it runs — gets
 //! exactly the same treatment under its own key. The two axes are independent: neither
@@ -164,7 +164,7 @@ pub fn configured_confinement(home: &Path) -> Result<Option<ConfinementMode>, St
             let mode = parse_confinement(raw.trim()).map_err(|err| {
                 format!(
                     "invalid `{CONFINEMENT_KEY}` in {}: {err}. Fix it with \
-                     `vikram-os config set confinement <none|sandbox|docker>`.",
+                     `vikram config set confinement <none|sandbox|docker>`.",
                     config_path(home).display()
                 )
             })?;
@@ -190,7 +190,7 @@ pub fn configured_permissions(home: &Path) -> Result<Option<PermissionPosture>, 
         Some(Value::String(raw)) => PermissionPosture::parse(raw).map(Some).ok_or_else(|| {
             format!(
                 "invalid `{PERMISSIONS_KEY}` value `{raw}` in {} (expected one of \
-                 {POSTURE_NAMES}). Fix it with `vikram-os config set permissions \
+                 {POSTURE_NAMES}). Fix it with `vikram config set permissions \
                  <{POSTURE_NAMES}>`.",
                 config_path(home).display()
             )
@@ -211,7 +211,7 @@ pub fn configured_thinking(home: &Path) -> Result<ReasoningMode, String> {
         Some(Value::String(raw)) => ReasoningMode::parse(raw).ok_or_else(|| {
             format!(
                 "invalid `{THINKING_KEY}` value `{raw}` in {} (expected one of \
-                 default|off|low|medium|high|max). Fix it with `vikram-os config set thinking \
+                 default|off|low|medium|high|max). Fix it with `vikram config set thinking \
                  <default|off|low|medium|high|max>`.",
                 config_path(home).display()
             )
@@ -351,22 +351,19 @@ pub fn resolve_with(
             source: Source::Config,
         });
     }
-    if allow_prompt && interactive() {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let mut input = stdin.lock();
-        let mut out = stdout.lock();
-        if let Some(mode) = prompt(&mut input, &mut out).map_err(|err| err.to_string())? {
-            if let Some(home) = home
-                && let Err(err) = persist(home, mode)
-            {
-                let _ = writeln!(out, "warning: could not save the choice: {err}");
-            }
-            return Ok(Resolution {
-                mode,
-                source: Source::Prompt,
-            });
+    if allow_prompt
+        && interactive()
+        && let Some(mode) = prompt_interactive_tui().map_err(|err| err.to_string())?
+    {
+        if let Some(home) = home
+            && let Err(err) = persist(home, mode)
+        {
+            eprintln!("warning: could not save the choice: {err}");
         }
+        return Ok(Resolution {
+            mode,
+            source: Source::Prompt,
+        });
     }
     Ok(default_resolution())
 }
@@ -392,7 +389,7 @@ pub fn announce_default(resolution: &Resolution) {
     }
     eprintln!(
         "note: no confinement mode is configured — using `{}` (built-in default). \
-         Choose with `vikram-os config set confinement <none|sandbox|docker>`.",
+         Choose with `vikram config set confinement <none|sandbox|docker>`.",
         resolution.mode.as_str()
     );
 }
@@ -495,13 +492,13 @@ pub fn announce_default_permissions(resolution: &PermissionResolution) {
     }
     eprintln!(
         "note: no permission posture is configured — using `{}` (built-in default). \
-         Choose with `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+         Choose with `vikram config set permissions <{POSTURE_NAMES}>`.",
         resolution.posture.as_str()
     );
 }
 
 fn interactive() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    !cfg!(test) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -509,6 +506,23 @@ fn non_empty_env(key: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn prompt_interactive_tui() -> std::io::Result<Option<ConfinementMode>> {
+    loop {
+        let Some(choice) = vikram_tui_v2::run_confinement_onboarding_tui(DOCKER_IMPLEMENTED)?
+        else {
+            return Ok(None);
+        };
+        let mode = match choice {
+            vikram_tui_v2::ConfinementOption::Sandbox => ConfinementMode::Sandbox,
+            vikram_tui_v2::ConfinementOption::Docker => ConfinementMode::Docker,
+            vikram_tui_v2::ConfinementOption::None => ConfinementMode::None,
+        };
+        if ensure_supported(mode).is_ok() {
+            return Ok(Some(mode));
+        }
+    }
 }
 
 /// The one-time question: three modes, a plain-language warning, and the manual entry point.
@@ -555,7 +569,7 @@ pub fn prompt(
     )?;
     writeln!(
         out,
-        "You can change this later with `vikram-os config set confinement <none|sandbox|docker>`.\n"
+        "You can change this later with `vikram config set confinement <none|sandbox|docker>`.\n"
     )?;
 
     loop {
@@ -655,7 +669,7 @@ pub fn prompt_permissions(
         out,
         "This is independent of confinement: confinement decides where commands may run,\n\
          the posture decides whether they are put to you first. Change either later with\n\
-         `vikram-os config set permissions <{POSTURE_NAMES}>`.\n"
+         `vikram config set permissions <{POSTURE_NAMES}>`.\n"
     )?;
 
     loop {
@@ -703,7 +717,7 @@ pub fn prompt_permissions(
     }
 }
 
-/// Entry point for the posture half of `vikram-os setup`/`init`.
+/// Entry point for the posture half of `vikram setup`/`init`.
 ///
 /// Mirrors [`onboard`]: reports an existing choice instead of asking again, saves an
 /// explicit `--permissions`/`VIKRAM_PERMISSIONS` answer, and only asks when nothing is
@@ -720,7 +734,7 @@ pub fn onboard_permissions(
         writeln!(
             out,
             "\npermissions: `{}` (from {}). Change it with \
-             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+             `vikram config set permissions <{POSTURE_NAMES}>`.",
             posture.as_str(),
             Source::Config.label("--permissions", PERMISSIONS_ENV)
         )
@@ -747,7 +761,7 @@ pub fn onboard_permissions(
         writeln!(
             out,
             "\npermissions: `{}` (saved to config.json). Change it with \
-             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+             `vikram config set permissions <{POSTURE_NAMES}>`.",
             posture.as_str()
         )
         .map_err(|err| err.to_string())?;
@@ -767,7 +781,7 @@ pub fn onboard_permissions(
         writeln!(
             out,
             "\npermissions: `{}` (saved to config.json). Change it with \
-             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+             `vikram config set permissions <{POSTURE_NAMES}>`.",
             posture.as_str()
         )
         .map_err(|err| err.to_string())?;
@@ -784,14 +798,14 @@ pub fn onboard_permissions(
     writeln!(
         out,
         "\npermissions: `{}` (built-in default; nothing was saved because no terminal was \
-         available to ask). Set it with `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+         available to ask). Set it with `vikram config set permissions <{POSTURE_NAMES}>`.",
         resolution.posture.as_str()
     )
     .map_err(|err| err.to_string())?;
     Ok(resolution)
 }
 
-/// `vikram-os setup`: (re)configure confinement and permissions interactively.
+/// `vikram setup`: (re)configure confinement and permissions interactively.
 ///
 /// Unlike [`onboard`]/[`onboard_permissions`], existing `config.json` values do not end the
 /// flow — `setup` is the explicit "change my settings" command, so each axis is offered
@@ -839,7 +853,7 @@ pub fn setup_menu(
         writeln!(
             out,
             "confinement: `{}` (current). Change it with \
-             `vikram-os config set confinement <none|sandbox|docker>`.",
+             `vikram config set confinement <none|sandbox|docker>`.",
             current_mode.as_str()
         )
         .map_err(|err| err.to_string())?;
@@ -883,7 +897,7 @@ pub fn setup_menu(
         writeln!(
             out,
             "permissions: `{}` (current). Change it with \
-             `vikram-os config set permissions <{POSTURE_NAMES}>`.",
+             `vikram config set permissions <{POSTURE_NAMES}>`.",
             current_posture.as_str()
         )
         .map_err(|err| err.to_string())?;
@@ -902,7 +916,7 @@ pub fn setup_menu(
     writeln!(
         out,
         "\nprovider: `{provider}` · model: `{model}`\n\
-         Manage providers with `vikram-os provider list|add|auth|use|models`."
+         Manage providers with `vikram provider list|add|auth|use|models`."
     )
     .map_err(|err| err.to_string())?;
     Ok(())
@@ -1041,7 +1055,7 @@ pub fn prompt_permissions_change(
     }
 }
 
-/// Entry point for `vikram-os init`.
+/// Entry point for `vikram init`.
 ///
 /// Reports an existing choice instead of asking again, persists an explicit
 /// `--confinement`/`VIKRAM_CONFINEMENT` answer, and only asks when nothing is configured
@@ -1049,7 +1063,7 @@ pub fn prompt_permissions_change(
 pub fn onboard(
     flag: Option<&str>,
     home: Option<&Path>,
-    input: &mut dyn BufRead,
+    _input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Resolution, String> {
     if let Some(home) = home
@@ -1058,7 +1072,7 @@ pub fn onboard(
         writeln!(
             out,
             "\nconfinement: `{}` (from {}). Change it with \
-             `vikram-os config set confinement <none|sandbox|docker>`.",
+             `vikram config set confinement <none|sandbox|docker>`.",
             mode.as_str(),
             Source::Config.label("--confinement", CONFINEMENT_ENV)
         )
@@ -1084,7 +1098,7 @@ pub fn onboard(
         writeln!(
             out,
             "\nconfinement: `{}` (saved to config.json). Change it with \
-             `vikram-os config set confinement <none|sandbox|docker>`.",
+             `vikram config set confinement <none|sandbox|docker>`.",
             mode.as_str()
         )
         .map_err(|err| err.to_string())?;
@@ -1095,7 +1109,7 @@ pub fn onboard(
     }
 
     if interactive()
-        && let Some(mode) = prompt(input, out).map_err(|err| err.to_string())?
+        && let Some(mode) = prompt_interactive_tui().map_err(|err| err.to_string())?
     {
         if let Some(home) = home {
             persist(home, mode).map_err(|err| format!("failed saving confinement: {err}"))?;
@@ -1103,7 +1117,7 @@ pub fn onboard(
         writeln!(
             out,
             "\nconfinement: `{}` (saved to config.json). Change it with \
-             `vikram-os config set confinement <none|sandbox|docker>`.",
+             `vikram config set confinement <none|sandbox|docker>`.",
             mode.as_str()
         )
         .map_err(|err| err.to_string())?;
@@ -1117,7 +1131,7 @@ pub fn onboard(
     writeln!(
         out,
         "\nconfinement: `{}` (built-in default; nothing was saved because no terminal was \
-         available to ask). Set it with `vikram-os config set confinement <none|sandbox|docker>`.",
+         available to ask). Set it with `vikram config set confinement <none|sandbox|docker>`.",
         resolution.mode.as_str()
     )
     .map_err(|err| err.to_string())?;

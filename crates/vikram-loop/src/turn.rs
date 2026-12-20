@@ -10,6 +10,7 @@ use crate::policy::{
     TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
 };
 use crate::provider::{ChatMessage, Provider, ProviderError, Role, StopReason};
+use crate::stall::{StallMonitor, is_mutating_edit_tool, is_verify_tool};
 use crate::step::{StepOutcome, StepParams, run_step};
 use crate::tool::{SessionApprovals, ToolRegistry};
 use std::collections::BTreeMap;
@@ -178,6 +179,7 @@ pub async fn run_turn_with_approvals(
     state.policy.apply_intent(intent);
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
+    let mut stall_monitor = StallMonitor::default();
 
     ctx.bus
         .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
@@ -432,6 +434,21 @@ pub async fn run_turn_with_approvals(
                     .observe_tool_results(&step_out.tool_calls, &step_out.tool_results);
                 for res in &step_out.tool_results {
                     state.record_edited_paths(&res.output.edited_paths);
+                }
+                for (call, res) in step_out.tool_calls.iter().zip(step_out.tool_results.iter()) {
+                    let is_error = res.output.is_error;
+                    let is_mutating_edit = is_mutating_edit_tool(&call.name);
+                    let is_verify =
+                        is_verify_tool(&call.name, &call.arguments, res.output.verified_pass);
+                    if let Some(reason) = stall_monitor.observe_tool_call(
+                        &call.name,
+                        &call.arguments,
+                        is_error,
+                        is_mutating_edit,
+                        is_verify,
+                    ) {
+                        transcript.push(StallMonitor::escalation_message(&reason));
+                    }
                 }
                 if !step_out.assistant_text.is_empty() {
                     state.last_assistant_text = step_out.assistant_text.clone();

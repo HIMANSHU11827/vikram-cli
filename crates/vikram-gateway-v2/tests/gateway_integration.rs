@@ -2600,3 +2600,170 @@ async fn sse_without_session_filter_requires_bearer_auth() {
     handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn live_state_endpoints_return_blackboard_tuples_and_enforce_bearer_auth() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let unauth_base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+    let now = now_ms();
+    let expires_ms = now + 3_600_000;
+
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "bot-1".to_owned(),
+            space: "bots".to_owned(),
+            kind: "bot".to_owned(),
+            payload: json!({ "id": "bot-1", "name": "planner", "status": "idle" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "hive-1".to_owned(),
+            space: "hives".to_owned(),
+            kind: "hive".to_owned(),
+            payload: json!({ "id": "hive-1", "goal": "ship v3", "status": "active" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "cron-active".to_owned(),
+            space: "cron_jobs".to_owned(),
+            kind: "cron_job".to_owned(),
+            payload: json!({ "id": "cron-active", "schedule": "0 * * * *", "deleted": false }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "cron-deleted".to_owned(),
+            space: "cron_jobs".to_owned(),
+            kind: "cron_job".to_owned(),
+            payload: json!({ "id": "cron-deleted", "schedule": "*/5 * * * *", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "rule-1".to_owned(),
+            space: "approval_rules".to_owned(),
+            kind: "approval_rule".to_owned(),
+            payload: json!({ "id": "rule-1", "tool": "shell.exec", "decision": "ask" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/bots", "/v2/hives", "/v2/cron", "/v2/approvals"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("state-secret-1".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/bots", "/v2/hives", "/v2/cron", "/v2/approvals"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // With Bearer token -> seeded payloads returned, soft-deleted cron job excluded.
+    let bots_resp = client
+        .get(format!("{base}/v2/bots"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bots_resp.status(), reqwest::StatusCode::OK);
+    let bots_json: Value = bots_resp.json().await.unwrap();
+    assert_eq!(
+        bots_json["bots"],
+        json!([{ "id": "bot-1", "name": "planner", "status": "idle" }])
+    );
+
+    let hives_resp = client
+        .get(format!("{base}/v2/hives"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hives_resp.status(), reqwest::StatusCode::OK);
+    let hives_json: Value = hives_resp.json().await.unwrap();
+    assert_eq!(
+        hives_json["hives"],
+        json!([{ "id": "hive-1", "goal": "ship v3", "status": "active" }])
+    );
+
+    let cron_resp = client
+        .get(format!("{base}/v2/cron"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cron_resp.status(), reqwest::StatusCode::OK);
+    let cron_json: Value = cron_resp.json().await.unwrap();
+    assert_eq!(
+        cron_json["jobs"],
+        json!([{ "id": "cron-active", "schedule": "0 * * * *", "deleted": false }])
+    );
+
+    let approvals_resp = client
+        .get(format!("{base}/v2/approvals"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approvals_resp.status(), reqwest::StatusCode::OK);
+    let approvals_json: Value = approvals_resp.json().await.unwrap();
+    assert_eq!(
+        approvals_json["rules"],
+        json!([{ "id": "rule-1", "tool": "shell.exec", "decision": "ask" }])
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}

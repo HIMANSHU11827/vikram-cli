@@ -12,6 +12,7 @@ pub mod db;
 pub mod doc;
 pub mod fs;
 pub mod git;
+pub mod git_snapshot;
 pub mod lsp;
 pub mod media;
 pub mod output;
@@ -61,6 +62,7 @@ pub use fs::{
 pub use git::{
     GitBranchTool, GitCheckoutTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
 };
+pub use git_snapshot::{capture_workspace_tree, diff_workspace_trees, restore_workspace_tree};
 pub use lsp::{LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspManager, LspReferencesTool};
 pub use media::{
     MediaPlayTool, MediaPlayerManager, MediaProbeTool, MediaStatusTool, MediaStopTool,

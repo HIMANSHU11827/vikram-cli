@@ -19,12 +19,116 @@ use vikram_kernel::EventBus;
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+const ACTIVE_WINDOW_PROBE_TIMEOUT: Duration = Duration::from_millis(25);
 const MAX_TYPED_CHARS: usize = 10_000;
 const MAX_SCROLL_CLICKS: u32 = 50;
 const MAX_HELPER_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCREENSHOT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DESKTOP_STREAM_FPS: u32 = 4;
 const DESKTOP_STREAM_IDLE_SECS: u64 = 20;
+
+const SENSITIVE_WINDOW_PATTERNS: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "keepass",
+    "gnome-keyring",
+    "pinentry",
+    "polkit",
+    "gpg-agent",
+    "ssh-askpass",
+];
+
+fn normalize_reflex_modifier(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some("ctrl"),
+        "alt" | "mod1" => Some("alt"),
+        "shift" => Some("shift"),
+        "super" | "logo" | "mod4" | "win" | "meta" => Some("super"),
+        _ => None,
+    }
+}
+
+fn normalize_reflex_key(token: &str) -> String {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "del" | "delete" => "delete".to_owned(),
+        "bs" | "backspace" => "backspace".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn is_dangerous_key_chord(raw_key: &str) -> bool {
+    let parts: Vec<&str> = raw_key
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return false;
+    }
+
+    let Some((&last, mod_parts)) = parts.split_last() else {
+        return false;
+    };
+
+    let mut mods: Vec<&'static str> = Vec::with_capacity(mod_parts.len());
+    for part in mod_parts {
+        let Some(norm_mod) = normalize_reflex_modifier(part) else {
+            return false;
+        };
+        if !mods.contains(&norm_mod) {
+            mods.push(norm_mod);
+        }
+    }
+    mods.sort_unstable();
+
+    let key = normalize_reflex_key(last);
+    matches!(
+        (mods.as_slice(), key.as_str()),
+        (["alt", "ctrl"], "delete")
+            | (["alt", "ctrl"], "backspace")
+            | (["shift", "super"], "q")
+            | (["super"], "m")
+    )
+}
+
+/// Evaluates the VIKRAM v3 Layer-0 Subsumptive Reflex safety policy for desktop
+/// computer-use actions before OS input injection.
+pub fn evaluate_desktop_reflex(
+    active_class: Option<&str>,
+    active_title: Option<&str>,
+    action_kind: &str,
+    detail: Option<&str>,
+) -> std::result::Result<(), String> {
+    let action = action_kind.trim().to_ascii_lowercase();
+    let is_mutating = matches!(action.as_str(), "click" | "type" | "key" | "scroll");
+
+    if is_mutating {
+        let class_lower = active_class.map(str::to_ascii_lowercase);
+        let title_lower = active_title.map(str::to_ascii_lowercase);
+
+        for pattern in SENSITIVE_WINDOW_PATTERNS {
+            let class_hit = class_lower.as_deref().is_some_and(|c| c.contains(pattern));
+            let title_hit = title_lower.as_deref().is_some_and(|t| t.contains(pattern));
+            if class_hit || title_hit {
+                return Err(format!(
+                    "Layer-0 Reflex blocked automated `{action}` input over sensitive credential/auth window (matched `{pattern}`)"
+                ));
+            }
+        }
+    }
+
+    if action == "key"
+        && let Some(raw_key) = detail
+        && is_dangerous_key_chord(raw_key)
+    {
+        return Err(format!(
+            "Layer-0 Reflex blocked dangerous global key chord `{raw_key}`"
+        ));
+    }
+
+    Ok(())
+}
 
 /// Detected graphical display backend and available desktop automation helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +550,69 @@ impl ComputerController {
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, ToolError> {
         capture_screen_png_for(backend, cancel).await
+    }
+
+    /// Best-effort, non-blocking (`<25ms`) active-window probe returning `(class, title)`.
+    /// Returns `(None, None)` on unsupported backends, headless environments, timeouts, or errors.
+    pub async fn probe_active_window(
+        &self,
+        backend: DisplayBackend,
+    ) -> (Option<String>, Option<String>) {
+        let DisplayBackend::Wayland {
+            has_hyprctl: true, ..
+        } = backend
+        else {
+            return (None, None);
+        };
+
+        vikram_sandbox::session_sockets_needed(
+            "active window probe needs the host Wayland session",
+        );
+        let mut cmd = Command::new("hyprctl");
+        cmd.args(["activewindow", "-j"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let has_env_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if !has_env_sig && let Some(sig) = discover_hyprland_signature() {
+            cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+        }
+
+        let Ok(child) = cmd.spawn() else {
+            return (None, None);
+        };
+
+        let Ok(Ok(output)) =
+            tokio::time::timeout(ACTIVE_WINDOW_PROBE_TIMEOUT, child.wait_with_output()).await
+        else {
+            return (None, None);
+        };
+
+        if !output.status.success() {
+            return (None, None);
+        }
+
+        let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) else {
+            return (None, None);
+        };
+
+        let extract = |primary: &str, fallback: &str| -> Option<String> {
+            val.get(primary)
+                .or_else(|| val.get(fallback))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+
+        (
+            extract("class", "initialClass"),
+            extract("title", "initialTitle"),
+        )
     }
 
     /// Refreshes desktop activity and ensures the 4 FPS live desktop viewport stream
@@ -906,6 +1073,15 @@ impl Tool for ComputerClickTool {
         }
 
         let backend = self.controller.detect_backend()?;
+        let (active_class, active_title) = self.controller.probe_active_window(backend).await;
+        evaluate_desktop_reflex(
+            active_class.as_deref(),
+            active_title.as_deref(),
+            "click",
+            Some(button),
+        )
+        .map_err(ToolError::ExecutionFailed)?;
+
         let x_str = x.to_string();
         let y_str = y.to_string();
 
@@ -1079,6 +1255,15 @@ impl Tool for ComputerTypeTool {
         }
 
         let backend = self.controller.detect_backend()?;
+        let (active_class, active_title) = self.controller.probe_active_window(backend).await;
+        evaluate_desktop_reflex(
+            active_class.as_deref(),
+            active_title.as_deref(),
+            "type",
+            None,
+        )
+        .map_err(ToolError::ExecutionFailed)?;
+
         match backend {
             DisplayBackend::Wayland {
                 has_wtype,
@@ -1325,6 +1510,15 @@ impl Tool for ComputerKeyTool {
         }
 
         let backend = self.controller.detect_backend()?;
+        let (active_class, active_title) = self.controller.probe_active_window(backend).await;
+        evaluate_desktop_reflex(
+            active_class.as_deref(),
+            active_title.as_deref(),
+            "key",
+            Some(key),
+        )
+        .map_err(ToolError::ExecutionFailed)?;
+
         match backend {
             DisplayBackend::Wayland {
                 has_hyprctl,
@@ -1457,6 +1651,15 @@ impl Tool for ComputerScrollTool {
         }
 
         let backend = self.controller.detect_backend()?;
+        let (active_class, active_title) = self.controller.probe_active_window(backend).await;
+        evaluate_desktop_reflex(
+            active_class.as_deref(),
+            active_title.as_deref(),
+            "scroll",
+            Some(direction),
+        )
+        .map_err(ToolError::ExecutionFailed)?;
+
         match backend {
             DisplayBackend::Wayland { has_ydotool, .. } => {
                 if has_ydotool {
@@ -2136,5 +2339,108 @@ mod tests {
         }
         drop(controller);
         assert!(cancel2.is_cancelled());
+    }
+
+    #[test]
+    fn layer0_reflex_blocks_credential_and_auth_windows() {
+        let sensitive = [
+            "1password",
+            "bitwarden",
+            "keepassxc",
+            "pinentry",
+            "polkit",
+            "gnome-keyring",
+            "gpg-agent",
+            "ssh-askpass",
+        ];
+
+        for app in sensitive {
+            for action in ["click", "type", "key", "scroll"] {
+                let by_class = evaluate_desktop_reflex(Some(app), Some("Main"), action, None);
+                assert!(
+                    by_class.is_err(),
+                    "expected `{action}` to be blocked for class `{app}`"
+                );
+
+                let upper = app.to_ascii_uppercase();
+                let by_title = evaluate_desktop_reflex(
+                    Some("dialog"),
+                    Some(&format!("Unlock {upper}")),
+                    action,
+                    None,
+                );
+                assert!(
+                    by_title.is_err(),
+                    "expected `{action}` to be blocked for title containing `{upper}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layer0_reflex_blocks_dangerous_global_key_chords() {
+        let blocked = [
+            "ctrl+alt+delete",
+            "Ctrl+Alt+Delete",
+            "alt+ctrl+del",
+            "ctrl+alt+backspace",
+            "super+shift+q",
+            "Super+Shift+Q",
+            "super+m",
+            "SUPER+M",
+        ];
+
+        for chord in blocked {
+            let res = evaluate_desktop_reflex(Some("foot"), Some("Terminal"), "key", Some(chord));
+            assert!(res.is_err(), "expected key chord `{chord}` to be blocked");
+        }
+    }
+
+    #[test]
+    fn layer0_reflex_allows_normal_windows_and_safe_keys() {
+        for (class, title) in [
+            ("foot", "himanshu@arch:~"),
+            ("chromium", "Vikram Docs - Chromium"),
+            ("code", "computer.rs - Visual Studio Code"),
+        ] {
+            for action in ["click", "type", "scroll"] {
+                assert!(
+                    evaluate_desktop_reflex(Some(class), Some(title), action, None).is_ok(),
+                    "expected `{action}` on `{class}` to be allowed"
+                );
+            }
+            for safe_key in ["Return", "ctrl+l", "Escape", "ctrl+c"] {
+                assert!(
+                    evaluate_desktop_reflex(Some(class), Some(title), "key", Some(safe_key))
+                        .is_ok(),
+                    "expected key `{safe_key}` on `{class}` to be allowed"
+                );
+            }
+        }
+
+        // Unknown/headless active window allows safe keys.
+        assert!(evaluate_desktop_reflex(None, None, "key", Some("Return")).is_ok());
+        // Unknown/headless active window still blocks dangerous global key chords.
+        assert!(evaluate_desktop_reflex(None, None, "key", Some("ctrl+alt+delete")).is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_active_window_returns_none_gracefully_without_hyprctl() {
+        let controller = ComputerController::headless_for_test(None);
+        let x11 = DisplayBackend::X11 {
+            has_xdotool: false,
+            has_wmctrl: false,
+        };
+        assert_eq!(controller.probe_active_window(x11).await, (None, None));
+
+        let wayland_no_hypr = DisplayBackend::Wayland {
+            has_hyprctl: false,
+            has_wtype: false,
+            has_ydotool: false,
+        };
+        assert_eq!(
+            controller.probe_active_window(wayland_no_hypr).await,
+            (None, None)
+        );
     }
 }

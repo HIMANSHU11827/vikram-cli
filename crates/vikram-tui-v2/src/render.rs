@@ -307,7 +307,7 @@ fn render_home(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn render_half_block_logo(frame: &mut Frame, area: Rect, theme: &ThemePalette) {
+pub(crate) fn render_half_block_logo(frame: &mut Frame, area: Rect, theme: &ThemePalette) {
     if area.height < 3 {
         return;
     }
@@ -5445,7 +5445,7 @@ fn render_toasts(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn fill_rect(frame: &mut Frame, area: Rect, style: Style) {
+pub(crate) fn fill_rect(frame: &mut Frame, area: Rect, style: Style) {
     let buf = frame.buffer_mut();
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
@@ -5456,7 +5456,7 @@ fn fill_rect(frame: &mut Frame, area: Rect, style: Style) {
     }
 }
 
-fn wrap_text(input: &str, max_width: usize) -> Vec<String> {
+pub(crate) fn wrap_text(input: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 || input.is_empty() {
         return vec![String::new()];
     }

@@ -1,4 +1,4 @@
-//! Shared runtime support for `vikram-os`: kernel base state, provider construction, sandbox
+//! Shared runtime support for `vikram`: kernel base state, provider construction, sandbox
 //! parsing, and the immutable L0 system prefix used by [`crate::app::VikramOsApp`].
 
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use vikram_sandbox::{ConfinementMode, SandboxProfile};
 /// Lifetime of the root capability lease issued for a CLI invocation (12 hours).
 pub const LEASE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 
-/// Errors surfaced by the `vikram-os` CLI.
+/// Errors surfaced by the `vikram` CLI.
 #[derive(Debug, thiserror::Error)]
 pub enum OsError {
     #[error("kernel error: {0}")]
@@ -207,7 +207,7 @@ pub fn build_provider_from_entry(
         String::new()
     } else {
         return Err(OsError::Config(format!(
-            "missing credential `{}` for provider `{}`. Run: vikram-os provider auth {} --key <YOUR_KEY>",
+            "missing credential `{}` for provider `{}`. Run: vikram provider auth {} --key <YOUR_KEY>",
             entry.api_key_env, entry.id, entry.id
         )));
     };
@@ -251,7 +251,7 @@ pub fn resolve_provider(
                 return build_provider_from_entry(home.as_deref(), &entry, model);
             }
             Err(OsError::Config(format!(
-                "unknown provider `{raw_id}` — run `vikram-os provider list` to see built-in & custom providers"
+                "unknown provider `{raw_id}` — run `vikram provider list` to see built-in & custom providers"
             )))
         }
         None => {

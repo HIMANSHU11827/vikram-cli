@@ -66,6 +66,12 @@ pub enum KeyAction {
     MoveDown,
     MoveHome,
     MoveEnd,
+    PasteClipboard,
+    KillToLineStart,
+    KillToLineEnd,
+    DeleteWordBack,
+    MoveWordLeft,
+    MoveWordRight,
     AcceptAutocomplete,
     CloseOverlay,
     PermissionPrevPill,
@@ -145,6 +151,11 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         }
         if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'w')) {
             return KeyAction::CloseTab;
+        }
+        if (ctrl && !alt || alt && !ctrl)
+            && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
+        {
+            return KeyAction::PasteClipboard;
         }
         if alt
             && !ctrl
@@ -252,10 +263,21 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         {
             KeyAction::EnterShellMode
         }
+        KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'u') => {
+            KeyAction::KillToLineStart
+        }
+        KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'k') => {
+            KeyAction::KillToLineEnd
+        }
+        KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'a') => KeyAction::MoveHome,
+        KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'e') => KeyAction::MoveEnd,
+        KeyCode::Backspace if alt && !ctrl => KeyAction::DeleteWordBack,
         KeyCode::Backspace if ctx.shell_mode && ctx.prompt_empty => KeyAction::ExitShellMode,
         KeyCode::Backspace => KeyAction::Backspace,
         KeyCode::Delete => KeyAction::Delete,
+        KeyCode::Left if alt && !ctrl => KeyAction::MoveWordLeft,
         KeyCode::Left => KeyAction::MoveLeft,
+        KeyCode::Right if alt && !ctrl => KeyAction::MoveWordRight,
         KeyCode::Right => KeyAction::MoveRight,
         KeyCode::Home => KeyAction::MoveHome,
         KeyCode::End => KeyAction::MoveEnd,

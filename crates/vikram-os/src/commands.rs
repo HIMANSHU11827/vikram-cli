@@ -1,4 +1,4 @@
-//! Subcommand implementations for the `vikram-os` binary.
+//! Subcommand implementations for the `vikram` binary.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -134,7 +134,7 @@ pub async fn doctor_with_options(app: &VikramOsApp, fix: bool) -> Result<()> {
 
 /// Prints the `doctor` report including any pre-applied fix actions.
 pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Result<()> {
-    println!("vikram-os doctor");
+    println!("vikram doctor");
     println!("────────────────────────────────────────────────────────────");
 
     for action in pre_fixes {
@@ -1408,7 +1408,7 @@ pub async fn resolve_run_session(
     Ok(session.unwrap_or_else(|| new_session_id("run")))
 }
 
-/// Output format for one `vikram-os run` invocation.
+/// Output format for one `vikram run` invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum RunOutputFormat {
     /// Human-readable streamed text (default).
@@ -1451,7 +1451,7 @@ pub fn resolve_run_output_format(
     }
 }
 
-/// Options for one `vikram-os run` invocation.
+/// Options for one `vikram run` invocation.
 pub struct RunOptions<'a> {
     pub prompt: &'a str,
     pub images: &'a [ImageAttachment],
@@ -1529,7 +1529,7 @@ impl LoopHook for RunTelemetryCollector {
     }
 }
 
-/// Final result of one `vikram-os run` invocation.
+/// Final result of one `vikram run` invocation.
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub session_id: String,
@@ -1589,7 +1589,7 @@ impl RunReport {
     }
 }
 
-/// Final result of one `vikram-os run` invocation.
+/// Final result of one `vikram run` invocation.
 #[derive(Debug, Clone, Default)]
 pub struct RunResult {
     /// The final report (identical payload to `--output-format json`).
@@ -1769,7 +1769,7 @@ async fn persist_session_report(app: &VikramOsApp, report: &RunReport) -> Result
                 "artifact_uri": artifact_uri,
                 "saved_ms": saved_ms,
             }),
-            owner: "vikram-os".to_owned(),
+            owner: "vikram".to_owned(),
             expires_ms: NEVER_EXPIRES_MS,
             created_ms: saved_ms,
         })
@@ -1901,7 +1901,7 @@ pub async fn chat(
     let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root);
 
     println!(
-        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /hives  /status  /help  /quit",
+        "vikram chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /hives  /status  /help  /quit",
         app.workspace_root.display()
     );
 
@@ -1926,7 +1926,7 @@ pub async fn chat(
                     "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model [id] | /provider [id] [model] | /connect [id] | /bots | /hives | /status | /quit"
                 );
                 println!(
-                    "provider setup: `vikram-os provider list|add|auth|use|models` — or `/connect <id>` here to paste an API key"
+                    "provider setup: `vikram provider list|add|auth|use|models` — or `/connect <id>` here to paste an API key"
                 );
             }
             _ if line == "/model"
@@ -1954,7 +1954,7 @@ pub async fn chat(
                                 .and_then(|v| v.as_str().map(str::to_owned))
                                 .unwrap_or_else(|| "(default)".to_owned());
                             println!(
-                                "active provider: {pid}\nactive model: {model}\n(switch model: /model <id>   ·   list models: vikram-os provider models)"
+                                "active provider: {pid}\nactive model: {model}\n(switch model: /model <id>   ·   list models: vikram provider models)"
                             );
                         } else if let Some(sw) = swappable.as_deref() {
                             let pid = match active_id {
@@ -2382,7 +2382,7 @@ fn print_subagent_result(result: &vikram_hive::SubagentResult) {
 pub async fn bot_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {
-        println!("no bots defined. create one with: vikram-os bot create <name> ...");
+        println!("no bots defined. create one with: vikram bot create <name> ...");
         return Ok(());
     }
     if json {
@@ -2529,7 +2529,7 @@ pub async fn bot_run(
 pub async fn hive_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let hives = HiveRegistry::new(rt.store.clone()).list_hives().await?;
     if hives.is_empty() {
-        println!("no hives defined. create one with: vikram-os hive create <name> --member ...");
+        println!("no hives defined. create one with: vikram hive create <name> --member ...");
         return Ok(());
     }
     if json {
@@ -2705,7 +2705,7 @@ pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {
         return Err(OsError::Config(
-            "no bots defined. create one with: vikram-os bot create <name> ...".to_owned(),
+            "no bots defined. create one with: vikram bot create <name> ...".to_owned(),
         ));
     }
     let hive_name = if name.is_empty() { "bot-lounge" } else { name };
@@ -3561,10 +3561,7 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
     );
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let handle = GatewayServer::bind(addr, state).await?;
-    println!(
-        "vikram-os gateway listening on http://{}",
-        handle.local_addr()
-    );
+    println!("vikram gateway listening on http://{}", handle.local_addr());
     if let Some(generated) = &generated_token {
         println!("  bearer token (generated for this run, keep secret): {generated}");
     }
@@ -3604,7 +3601,7 @@ pub async fn web(
     );
     let handle = GatewayServer::bind(bind, state).await?;
     let url = format!("http://{}/", handle.local_addr());
-    println!("vikram-os web UI listening on {url}");
+    println!("vikram web UI listening on {url}");
     if let Some(generated) = &generated_token {
         println!("  bearer token (generated for this run, paste into the UI): {generated}");
     }
@@ -4628,7 +4625,7 @@ pub fn provider_use(id: &str, model: Option<&str>) -> Result<()> {
     );
     if entry.requires_key() && resolve_secret_for_env(Some(&home), &entry.api_key_env).is_none() {
         println!(
-            "note: `{}` is not set yet; run: vikram-os provider auth {} --key <YOUR_KEY>",
+            "note: `{}` is not set yet; run: vikram provider auth {} --key <YOUR_KEY>",
             entry.api_key_env, entry.id
         );
     }
@@ -4927,14 +4924,14 @@ pub fn init(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Generates shell completion scripts for `vikram-os` into `writer`, ignoring `BrokenPipe`.
+/// Generates shell completion scripts for `vikram` into `writer`, ignoring `BrokenPipe`.
 pub fn write_completions(
     shell: clap_complete::Shell,
     cmd: &mut clap::Command,
     writer: &mut dyn std::io::Write,
 ) -> Result<()> {
     let mut buf = Vec::new();
-    clap_complete::generate(shell, cmd, "vikram-os", &mut buf);
+    clap_complete::generate(shell, cmd, "vikram", &mut buf);
     match writer.write_all(&buf).and_then(|()| writer.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -4942,7 +4939,7 @@ pub fn write_completions(
     }
 }
 
-/// Prints shell completion scripts to stdout for `vikram-os`.
+/// Prints shell completion scripts to stdout for `vikram`.
 pub fn completions(shell: clap_complete::Shell, cmd: &mut clap::Command) {
     let mut stdout = std::io::stdout().lock();
     if let Err(err) = write_completions(shell, cmd, &mut stdout) {

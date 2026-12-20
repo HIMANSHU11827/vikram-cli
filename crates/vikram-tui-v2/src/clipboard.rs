@@ -108,6 +108,146 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     true
 }
 
+/// Maximum image payload accepted from the system clipboard (20 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Image bytes and normalized metadata read from the system clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub media_type: String,
+    pub extension: String,
+    pub bytes: Vec<u8>,
+}
+
+const SUPPORTED_IMAGE_MIMES: &[(&str, &str, &str)] = &[
+    ("image/png", "image/png", "png"),
+    ("image/jpeg", "image/jpeg", "jpg"),
+    ("image/jpg", "image/jpeg", "jpg"),
+    ("image/webp", "image/webp", "webp"),
+    ("image/gif", "image/gif", "gif"),
+];
+
+fn select_supported_image_mime_with_raw(
+    types_output: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    SUPPORTED_IMAGE_MIMES.iter().copied().find(|(raw, _, _)| {
+        types_output
+            .split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(raw))
+    })
+}
+
+/// Select the highest-priority supported image MIME type from `wl-paste --list-types` or
+/// `xclip -t TARGETS -o` output, returning `(normalized_media_type, file_extension)`.
+pub fn select_supported_image_mime(types_output: &str) -> Option<(&'static str, &'static str)> {
+    select_supported_image_mime_with_raw(types_output).map(|(_, media_type, ext)| (media_type, ext))
+}
+
+fn run_clipboard_read(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_clipboard_image_with(
+    list_program: &str,
+    list_args: &[&str],
+    read_program: &str,
+    read_args_prefix: &[&str],
+    read_args_suffix: &[&str],
+) -> Option<ClipboardImage> {
+    let types_bytes = run_clipboard_read(list_program, list_args)?;
+    let types_str = String::from_utf8_lossy(&types_bytes);
+    let (raw_mime, media_type, ext) = select_supported_image_mime_with_raw(&types_str)?;
+    let mut args = Vec::with_capacity(read_args_prefix.len() + 1 + read_args_suffix.len());
+    args.extend_from_slice(read_args_prefix);
+    args.push(raw_mime);
+    args.extend_from_slice(read_args_suffix);
+    let bytes = run_clipboard_read(read_program, &args)?;
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    Some(ClipboardImage {
+        media_type: media_type.to_owned(),
+        extension: ext.to_owned(),
+        bytes,
+    })
+}
+
+/// Read an image from the system clipboard (Wayland `wl-paste` or X11 `xclip`),
+/// rejecting empty payloads or images larger than 20 MiB.
+pub fn read_clipboard_image() -> Option<ClipboardImage> {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Some(img) = read_linux_clipboard_image_with(
+                "wl-paste",
+                &["--list-types"],
+                "wl-paste",
+                &["--type"],
+                &[],
+            )
+        {
+            return Some(img);
+        }
+        if let Some(img) = read_linux_clipboard_image_with(
+            "xclip",
+            &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+            "xclip",
+            &["-selection", "clipboard", "-t"],
+            &["-o"],
+        ) {
+            return Some(img);
+        }
+    }
+    None
+}
+
+/// Read UTF-8 text from the system clipboard (`wl-paste`, `xclip`/`xsel`, or `pbpaste`).
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return run_clipboard_read("pbpaste", &[])
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Some(text) = run_clipboard_read("wl-paste", &["--no-newline"])
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|s| !s.is_empty())
+        {
+            return Some(text);
+        }
+        if let Some(text) = run_clipboard_read("xclip", &["-selection", "clipboard", "-o"])
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text);
+        }
+        if let Some(text) = run_clipboard_read("xsel", &["--clipboard", "--output"])
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

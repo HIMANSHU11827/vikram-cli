@@ -12,6 +12,7 @@ pub mod permissions;
 pub use permissions::PermissionPosture;
 pub mod policy;
 pub mod provider;
+pub mod stall;
 pub mod step;
 pub mod streaming_executor;
 pub mod tool;
@@ -62,8 +63,9 @@ pub use policy::{
 pub use provider::{
     ChatMessage, CompletionRequest, ImageAttachment, Provider, ProviderError, ProviderEvent,
     ProviderStream, ReasoningMode, Role, ScriptedItem, ScriptedProvider, ScriptedResponse,
-    StopReason, ToolCall, ToolSpec,
+    StopReason, ToolCall, ToolSpec, fork_cache_aligned_prefix,
 };
+pub use stall::{StallMonitor, StallReason};
 pub use step::{StepOutcome, StepParams, run_step};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
 pub use tool::{

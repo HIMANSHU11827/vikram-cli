@@ -1,4 +1,4 @@
-//! `vikram-os` entry point: unified CLI and 4-Plane daemon for VIKRAM-OS v2.
+//! `vikram` entry point: unified CLI and 4-Plane daemon for VIKRAM-OS v2.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use vikram_sandbox::ConfinementMode;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "vikram-os",
+    name = "vikram",
     version,
     about = "VIKRAM-OS v2 — durable Rust coding agent, bots, hives, memory, and gateway",
     long_about = None
@@ -285,7 +285,7 @@ enum Command {
         dir: Option<PathBuf>,
     },
 
-    /// Generate shell completion scripts for vikram-os.
+    /// Generate shell completion scripts for vikram.
     Completions {
         /// Target shell (bash, zsh, fish, elvish, powershell).
         shell: clap_complete::Shell,
@@ -1682,7 +1682,7 @@ mod tests {
     #[test]
     fn run_parses_session_continue_files_json_and_verify_command() {
         let cli = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "run",
             "summarize",
             "--session",
@@ -1722,7 +1722,7 @@ mod tests {
 
     #[test]
     fn run_parses_output_format_and_keeps_json_as_an_alias() {
-        let cli = Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "stream-json"])
+        let cli = Cli::try_parse_from(["vikram", "run", "hi", "--output-format", "stream-json"])
             .expect("output format should parse");
         let Some(Command::Run {
             output_format,
@@ -1736,7 +1736,7 @@ mod tests {
         assert!(!json);
 
         let cli =
-            Cli::try_parse_from(["vikram-os", "run", "hi", "--json"]).expect("--json should parse");
+            Cli::try_parse_from(["vikram", "run", "hi", "--json"]).expect("--json should parse");
         let Some(Command::Run {
             output_format,
             json,
@@ -1752,14 +1752,14 @@ mod tests {
             commands::RunOutputFormat::Json
         );
 
-        Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "yaml"])
+        Cli::try_parse_from(["vikram", "run", "hi", "--output-format", "yaml"])
             .expect_err("unknown output formats must be rejected");
     }
 
     #[test]
     fn run_rejects_no_verify_with_verify_command() {
         let err = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "run",
             "hi",
             "--no-verify",
@@ -1793,7 +1793,7 @@ mod tests {
 
     #[test]
     fn sandbox_rules_and_env_parse() {
-        let rules = Cli::try_parse_from(["vikram-os", "sandbox", "rules"]).expect("rules parse");
+        let rules = Cli::try_parse_from(["vikram", "sandbox", "rules"]).expect("rules parse");
         assert!(matches!(
             rules.command,
             Some(Command::Sandbox {
@@ -1802,7 +1802,7 @@ mod tests {
         ));
 
         let env = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "--sandbox",
             "build",
             "--workspace",
@@ -1823,7 +1823,7 @@ mod tests {
 
     #[test]
     fn sessions_commands_parse() {
-        let list = Cli::try_parse_from(["vikram-os", "sessions", "list"]).expect("list parse");
+        let list = Cli::try_parse_from(["vikram", "sessions", "list"]).expect("list parse");
         match list.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::List { limit, json },
@@ -1834,7 +1834,7 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let list_limit = Cli::try_parse_from(["vikram-os", "sessions", "list", "--limit", "5"])
+        let list_limit = Cli::try_parse_from(["vikram", "sessions", "list", "--limit", "5"])
             .expect("list --limit parse");
         match list_limit.command {
             Some(Command::Sessions {
@@ -1847,7 +1847,7 @@ mod tests {
         }
 
         let show =
-            Cli::try_parse_from(["vikram-os", "sessions", "show", "ses-123"]).expect("show parse");
+            Cli::try_parse_from(["vikram", "sessions", "show", "ses-123"]).expect("show parse");
         match show.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Show { id },
@@ -1855,8 +1855,8 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let delete = Cli::try_parse_from(["vikram-os", "sessions", "delete", "ses-123"])
-            .expect("delete parse");
+        let delete =
+            Cli::try_parse_from(["vikram", "sessions", "delete", "ses-123"]).expect("delete parse");
         match delete.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Delete { id },
@@ -1864,8 +1864,8 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let rewind = Cli::try_parse_from(["vikram-os", "sessions", "rewind", "ses-123"])
-            .expect("rewind parse");
+        let rewind =
+            Cli::try_parse_from(["vikram", "sessions", "rewind", "ses-123"]).expect("rewind parse");
         match rewind.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Rewind { id, step },
@@ -1877,7 +1877,7 @@ mod tests {
         }
 
         let rewind_step =
-            Cli::try_parse_from(["vikram-os", "sessions", "rewind", "ses-123", "--step", "7"])
+            Cli::try_parse_from(["vikram", "sessions", "rewind", "ses-123", "--step", "7"])
                 .expect("rewind --step parse");
         match rewind_step.command {
             Some(Command::Sessions {
@@ -1889,7 +1889,7 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let branch = Cli::try_parse_from(["vikram-os", "sessions", "branch", "ses-123", "ses-new"])
+        let branch = Cli::try_parse_from(["vikram", "sessions", "branch", "ses-123", "ses-new"])
             .expect("branch parse");
         match branch.command {
             Some(Command::Sessions {
@@ -1908,7 +1908,7 @@ mod tests {
         }
 
         let branch_from = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "sessions",
             "branch",
             "ses-123",
@@ -1936,7 +1936,7 @@ mod tests {
 
     #[test]
     fn sessions_report_subcommand_parses() {
-        let parsed = Cli::try_parse_from(["vikram-os", "sessions", "report", "ses-123"])
+        let parsed = Cli::try_parse_from(["vikram", "sessions", "report", "ses-123"])
             .expect("sessions report parse");
         match parsed.command {
             Some(Command::Sessions {
@@ -1949,7 +1949,7 @@ mod tests {
     #[test]
     fn sessions_export_subcommand_parses() {
         let parsed = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "sessions",
             "export",
             "ses-123",
@@ -1967,23 +1967,23 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         assert!(
-            Cli::try_parse_from(["vikram-os", "sessions", "export", "ses-123"]).is_err(),
+            Cli::try_parse_from(["vikram", "sessions", "export", "ses-123"]).is_err(),
             "--output must be required"
         );
     }
 
     #[test]
     fn profile_flag_parses_globally_before_and_after_subcommand() {
-        let before = Cli::try_parse_from(["vikram-os", "--profile", "work", "doctor"])
+        let before = Cli::try_parse_from(["vikram", "--profile", "work", "doctor"])
             .expect("profile before subcommand");
         assert_eq!(before.profile.as_deref(), Some("work"));
 
-        let after = Cli::try_parse_from(["vikram-os", "doctor", "--profile", "work"])
+        let after = Cli::try_parse_from(["vikram", "doctor", "--profile", "work"])
             .expect("profile after subcommand");
         assert_eq!(after.profile.as_deref(), Some("work"));
 
         let nested = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "config",
             "get",
             "confinement",
