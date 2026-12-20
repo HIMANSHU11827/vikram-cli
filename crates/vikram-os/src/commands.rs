@@ -3956,9 +3956,6 @@ pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str, form: &str)
 
     let mut cmd = std::process::Command::new(&bin);
     cmd.args(["--gateway-v2", gateway, "--mode", mode, "--form", form]);
-    if let Some(ref token) = auto_token {
-        cmd.env("VIKRAM_GATEWAY_TOKEN", token);
-    }
     sandbox
         .wrap_command_enforced(&mut cmd, &app.workspace_root)
         .map_err(|err| {
@@ -3966,7 +3963,22 @@ pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str, form: &str)
                 "failed to prepare vikram-companion-overlay launch: {err}"
             ))
         })?;
-    // Configure stdio after wrap_command_enforced so wrapping does not drop handles.
+    // Configure stdio and display/gateway env after wrap_command_enforced so wrapping does not
+    // strip Wayland/Hyprland sockets or VIKRAM_GATEWAY_TOKEN.
+    for key in [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(ref token) = auto_token {
+        cmd.env("VIKRAM_GATEWAY_TOKEN", token);
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
