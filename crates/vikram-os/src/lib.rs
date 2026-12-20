@@ -6,6 +6,7 @@
 pub mod app;
 pub mod attach;
 pub mod commands;
+pub mod companion_tools;
 pub mod cron;
 pub mod custom_commands;
 pub mod exit_policy;

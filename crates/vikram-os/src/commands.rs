@@ -1698,7 +1698,21 @@ pub async fn run_app_prompt_with_options(
     opts: RunOptions<'_>,
 ) -> Result<RunResult> {
     let mut stdout = std::io::stdout();
-    run_app_prompt_into(app, opts, &mut stdout).await
+    run_app_prompt_into(app, opts, None, &mut stdout).await
+}
+
+pub async fn run_app_companion_prompt(
+    app: &VikramOsApp,
+    opts: RunOptions<'_>,
+) -> Result<RunResult> {
+    let mut stdout = std::io::stdout();
+    run_app_prompt_into(
+        app,
+        opts,
+        Some(crate::runtime::companion_prefix()),
+        &mut stdout,
+    )
+    .await
 }
 
 fn should_capture_turn_snapshot(tool_calls: u32) -> bool {
@@ -1717,6 +1731,7 @@ fn format_run_snapshot_label(session_id: &str) -> String {
 async fn run_app_prompt_into(
     app: &VikramOsApp,
     opts: RunOptions<'_>,
+    system_override: Option<Vec<vikram_loop::ChatMessage>>,
     writer: &mut dyn std::io::Write,
 ) -> Result<RunResult> {
     let mut policy = TurnPolicyConfig {
@@ -1727,7 +1742,7 @@ async fn run_app_prompt_into(
     };
     let telemetry = RunTelemetryCollector::new(&policy);
     policy.hooks.push(Arc::new(telemetry.clone()));
-    let coord = app.coordinator_with(policy, opts.verify_runner)?;
+    let coord = app.coordinator_with_prefix(policy, opts.verify_runner, system_override)?;
 
     let session_id = opts.session_id;
     let mut rx = app.bus.subscribe();
@@ -1886,6 +1901,7 @@ pub async fn run_app_prompt_with_format(
             output_format,
             verify_runner: verify,
         },
+        None,
         writer,
     )
     .await
@@ -3849,155 +3865,6 @@ pub fn desktop(workspace_root: &Path, build: bool) -> Result<()> {
         child.id(),
         bin.display()
     );
-    Ok(())
-}
-
-fn parse_loopback_host_port(gateway: &str) -> Option<(String, u16)> {
-    let without_scheme = gateway
-        .strip_prefix("http://")
-        .or_else(|| gateway.strip_prefix("https://"))
-        .unwrap_or(gateway);
-    let authority = without_scheme.split('/').next()?.trim();
-    let (host, port_str) = authority.rsplit_once(':')?;
-    let port: u16 = port_str.parse().ok()?;
-    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
-        Some((host.to_owned(), port))
-    } else {
-        None
-    }
-}
-
-fn companion_token_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("companion").join("gateway.token")
-}
-
-fn load_or_create_companion_token(data_dir: &Path) -> String {
-    if let Ok(env_tok) = std::env::var("VIKRAM_GATEWAY_TOKEN")
-        && !env_tok.trim().is_empty()
-    {
-        return env_tok;
-    }
-    let path = companion_token_path(data_dir);
-    if let Ok(existing) = std::fs::read_to_string(&path)
-        && !existing.trim().is_empty()
-    {
-        return existing.trim().to_owned();
-    }
-    let token = format!("companion-{}", Uuid::new_v4().simple());
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, format!("{token}\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    token
-}
-
-fn ensure_gateway_running_for_companion(
-    sandbox: &Sandbox,
-    workspace_root: &Path,
-    data_dir: &Path,
-    gateway: &str,
-) -> Option<String> {
-    let (host, port) = parse_loopback_host_port(gateway)?;
-    let bind = format!("{host}:{port}");
-    let token = load_or_create_companion_token(data_dir);
-    if let Ok(addr) = bind.parse::<std::net::SocketAddr>()
-        && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150))
-            .is_ok()
-    {
-        return Some(token);
-    }
-
-    let exe = std::env::current_exe().ok()?;
-    let mut serve_cmd = std::process::Command::new(exe);
-    serve_cmd.args(["serve", "--bind", &bind, "--token", &token]);
-    if sandbox
-        .wrap_command_enforced(&mut serve_cmd, workspace_root)
-        .is_err()
-    {
-        return None;
-    }
-    serve_cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let _ = serve_cmd.spawn().ok()?;
-
-    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
-        for _ in 0..20 {
-            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
-                .is_ok()
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    Some(token)
-}
-
-/// Locates `vikram-companion-overlay` next to the current executable or on `PATH` and runs it
-/// connected to V3 Gateway v2, auto-starting a local `vikram serve` if none is listening.
-pub async fn companion(app: &VikramOsApp, gateway: &str, mode: &str, form: &str) -> Result<()> {
-    let bin = find_binary("vikram-companion-overlay").ok_or_else(|| {
-        OsError::Config(
-            "vikram-companion-overlay binary is not built yet; build it with `cargo build --release -p vikram-companion-overlay`"
-                .to_owned(),
-        )
-    })?;
-
-    let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
-    let auto_token =
-        ensure_gateway_running_for_companion(&sandbox, &app.workspace_root, &app.data_dir, gateway);
-
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.args(["--gateway-v2", gateway, "--mode", mode, "--form", form]);
-    sandbox
-        .wrap_command_enforced(&mut cmd, &app.workspace_root)
-        .map_err(|err| {
-            OsError::Config(format!(
-                "failed to prepare vikram-companion-overlay launch: {err}"
-            ))
-        })?;
-    // Configure stdio and display/gateway env after wrap_command_enforced so wrapping does not
-    // strip Wayland/Hyprland sockets or VIKRAM_GATEWAY_TOKEN.
-    for key in [
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "HYPRLAND_INSTANCE_SIGNATURE",
-        "DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    if let Some(ref token) = auto_token {
-        cmd.env("VIKRAM_GATEWAY_TOKEN", token);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
-
-    let mut child = cmd.spawn()?;
-    println!(
-        "vikram-companion-overlay running (pid {}) from {} (gateway: {}, mode: {}, form: {})",
-        child.id(),
-        bin.display(),
-        gateway,
-        mode,
-        form
-    );
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(OsError::Config(format!(
-            "vikram-companion-overlay exited with status {status}"
-        )));
-    }
     Ok(())
 }
 
@@ -6271,6 +6138,691 @@ fn compact_preview(text: &str, max_chars: usize) -> String {
     } else {
         out
     }
+}
+
+/// Probe voice capture, ASR, TTS, and playback readiness and print a report.
+pub async fn voice_status() -> Result<()> {
+    let config = vikram_voice::VoiceConfig::load()
+        .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+    let status = vikram_voice::probe(&config);
+    for line in status.lines() {
+        println!("{line}");
+    }
+    println!("ready:    {}", status.is_ready());
+    Ok(())
+}
+
+/// Record one utterance via `VoiceSession`, transcribe it, print the transcript,
+/// and optionally run it as an autonomous turn when `run` is true.
+pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<()> {
+    let transcript = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let mut config = vikram_voice::VoiceConfig::load()
+            .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+        config.max_record_ms = max_ms.max(1);
+        let mut session = vikram_voice::VoiceSession::start(config)
+            .map_err(|e| OsError::Config(format!("voice session error: {e}")))?;
+        session
+            .listen_once()
+            .map_err(|e| OsError::Config(format!("voice listen error: {e}")))
+    })
+    .await
+    .map_err(|e| OsError::Config(format!("voice listen task failed: {e}")))??;
+
+    let Some(text) = transcript
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+    else {
+        println!("(no speech detected)");
+        return Ok(());
+    };
+
+    println!("{text}");
+    if run {
+        run_app_prompt(app, &text, 24, false).await?;
+    }
+    Ok(())
+}
+
+/// Locate the `vikram-companion-overlay` binary next to the current executable,
+/// falling back to `PATH` lookup.
+fn companion_overlay_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("vikram-companion-overlay");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("vikram-companion-overlay")
+}
+
+/// Speak one chunk via `VoiceSession::speak` on a blocking thread, returning ownership
+/// of the session so it can be reused for subsequent turns.
+async fn speak_companion_chunk(
+    mut session: vikram_voice::VoiceSession,
+    chunk: String,
+) -> (
+    vikram_voice::VoiceSession,
+    std::result::Result<(), vikram_voice::VoiceError>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let res = session.speak(&chunk);
+        (session, res)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        panic!("companion voice speak task panicked: {err}");
+    })
+}
+
+/// Dispatch one completed user utterance through `VikramOsApp`, streaming `TextDelta`
+/// events through `TtsChunker` and `DuplexController` into `VoiceSession::speak`.
+fn utterance_wants_screen(utterance: &str) -> bool {
+    let lower = utterance.to_ascii_lowercase();
+    [
+        "screen",
+        "look at",
+        "see my",
+        "what is this",
+        "what's this",
+        "on my",
+        "window",
+        "where do i",
+        "click",
+        "button",
+        "page",
+        "error on",
+        "show me",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+async fn capture_companion_screen(app: &VikramOsApp) -> Option<vikram_kernel::ImageAttachment> {
+    use base64::Engine as _;
+    let ctrl = vikram_tools::ComputerController::new(Some(app.bus.clone()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let png = ctrl.capture_desktop_png(&cancel).await.ok()?;
+    Some(vikram_kernel::ImageAttachment {
+        media_type: "image/png".to_owned(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+        label: Some("desktop_screen".to_owned()),
+    })
+}
+
+async fn dispatch_companion_utterance(
+    app: &VikramOsApp,
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &mut vikram_voice::DuplexController,
+    utterance: &str,
+) {
+    let mut bus_rx = app.bus.subscribe();
+    let turn_session_id = new_session_id("companion");
+    let mut chunker = vikram_voice::TtsChunker::new();
+    let mut pending_chunks: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut tts_warned = false;
+
+    let mut attached_images = Vec::new();
+    if utterance_wants_screen(utterance)
+        && let Some(shot) = capture_companion_screen(app).await
+    {
+        attached_images.push(shot);
+    }
+
+    let prompt_fut = run_app_companion_prompt(
+        app,
+        RunOptions {
+            prompt: utterance,
+            images: &attached_images,
+            max_steps: 24,
+            session_id: turn_session_id.clone(),
+            output_format: RunOutputFormat::Text,
+            verify_runner: None,
+        },
+    );
+    tokio::pin!(prompt_fut);
+
+    type SpeakFuture = Pin<
+        Box<
+            dyn Future<
+                    Output = (
+                        vikram_voice::VoiceSession,
+                        std::result::Result<(), vikram_voice::VoiceError>,
+                    ),
+                > + Send,
+        >,
+    >;
+    let mut active_speak: Option<SpeakFuture> = None;
+    let mut prompt_done = false;
+    let mut prompt_result: Option<Result<RunResult>> = None;
+
+    while !prompt_done {
+        if active_speak.is_none()
+            && !pending_chunks.is_empty()
+            && let Some(session) = session_slot.take()
+            && let Some(chunk) = pending_chunks.pop_front()
+        {
+            if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+                let _ = duplex.start_speaking();
+            }
+            active_speak = Some(Box::pin(speak_companion_chunk(session, chunk)));
+        }
+
+        tokio::select! {
+            res = &mut prompt_fut => {
+                prompt_result = Some(res);
+                prompt_done = true;
+            }
+            recv = bus_rx.recv() => {
+                if let Ok(event) = recv
+                    && event.session_id == turn_session_id
+                    && let EventMsg::TextDelta { text } = &event.msg
+                {
+                    for chunk in chunker.push_delta(text) {
+                        pending_chunks.push_back(chunk);
+                    }
+                }
+            }
+            speak_out = async {
+                match active_speak.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if active_speak.is_some() => {
+                active_speak = None;
+                let (returned_session, res) = speak_out;
+                *session_slot = Some(returned_session);
+                if let Err(err) = res
+                    && !matches!(err, vikram_voice::VoiceError::Cancelled)
+                    && !tts_warned
+                {
+                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                    tts_warned = true;
+                }
+            }
+        }
+    }
+
+    while let Ok(event) = bus_rx.try_recv() {
+        if event.session_id == turn_session_id
+            && let EventMsg::TextDelta { text } = &event.msg
+        {
+            for chunk in chunker.push_delta(text) {
+                pending_chunks.push_back(chunk);
+            }
+        }
+    }
+    if let Some(tail) = chunker.flush() {
+        pending_chunks.push_back(tail);
+    }
+
+    if let Some(fut) = active_speak.take() {
+        let (returned_session, res) = fut.await;
+        *session_slot = Some(returned_session);
+        if let Err(err) = res
+            && !matches!(err, vikram_voice::VoiceError::Cancelled)
+            && !tts_warned
+        {
+            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+            tts_warned = true;
+        }
+    }
+
+    while let Some(chunk) = pending_chunks.pop_front() {
+        let Some(session) = session_slot.take() else {
+            break;
+        };
+        if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+            let _ = duplex.start_speaking();
+        }
+        let (returned_session, res) = speak_companion_chunk(session, chunk).await;
+        *session_slot = Some(returned_session);
+        if let Err(err) = res {
+            if !matches!(err, vikram_voice::VoiceError::Cancelled) && !tts_warned {
+                eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+            }
+            break;
+        }
+    }
+
+    if let Some(Err(err)) = prompt_result {
+        eprintln!("companion prompt error: {err}");
+    }
+}
+
+/// Run the live voice capture/EOT/TTS loop while the companion overlay is open.
+async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::VoiceSession) {
+    let eot = vikram_voice::EotPredictor::default();
+    let mut duplex = vikram_voice::DuplexController::new(vikram_voice::BargeGate::new(
+        0.02,
+        Duration::from_millis(300),
+    ));
+    let mut session_slot = Some(session);
+    let mut pending_utterance = String::new();
+    let mut speech_ms: u64 = 0;
+    let mut silence_ms: u64 = 0;
+
+    loop {
+        duplex.start_listening();
+        let Some(mut active_session) = session_slot.take() else {
+            break;
+        };
+        let listen_out = tokio::task::spawn_blocking(move || {
+            let res = active_session.listen_once();
+            (active_session, res)
+        })
+        .await;
+
+        let (returned_session, listen_res) = match listen_out {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("voice listen task failed: {err}");
+                break;
+            }
+        };
+        session_slot = Some(returned_session);
+
+        match listen_res {
+            Ok(Some(segment)) => {
+                let trimmed = segment.trim();
+                if !trimmed.is_empty() {
+                    if !pending_utterance.is_empty() {
+                        pending_utterance.push(' ');
+                    }
+                    pending_utterance.push_str(trimmed);
+                    speech_ms = speech_ms.saturating_add(
+                        (trimmed.split_whitespace().count() as u64 * 300)
+                            .max(eot.config().min_speech_ms),
+                    );
+                    silence_ms = eot.config().normal_silence_ms;
+                } else if !pending_utterance.is_empty() {
+                    silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                } else {
+                    continue;
+                }
+            }
+            Ok(None) => {
+                if !pending_utterance.is_empty() {
+                    silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                } else {
+                    continue;
+                }
+            }
+            Err(vikram_voice::VoiceError::Cancelled) => break,
+            Err(err) => {
+                eprintln!("voice listen paused ({err}); run `vikram voice status` for details");
+                break;
+            }
+        }
+
+        match eot.evaluate(&pending_utterance, speech_ms, silence_ms) {
+            vikram_voice::EotVerdict::Hold => continue,
+            vikram_voice::EotVerdict::EndpointReady
+            | vikram_voice::EotVerdict::FastEndpointReady => {
+                let utterance = std::mem::take(&mut pending_utterance);
+                speech_ms = 0;
+                silence_ms = 0;
+                duplex.start_thinking();
+                println!("you: {utterance}");
+                dispatch_companion_utterance(app, &mut session_slot, &mut duplex, &utterance).await;
+            }
+        }
+    }
+}
+
+/// Launch `vikram-companion-overlay` wired to the V2 gateway SSE stream and live voice loop.
+pub async fn companion(
+    app: &VikramOsApp,
+    mode: &str,
+    form: &str,
+    bind: &str,
+    token: Option<&str>,
+    voice_enabled: bool,
+) -> Result<()> {
+    // Host UI, not agent code execution: launches the operator's desktop companion overlay.
+    vikram_sandbox::host_ui("launches the vikram-companion-overlay desktop window");
+
+    let addr: SocketAddr = bind
+        .parse()
+        .map_err(|err| OsError::Config(format!("invalid --bind address `{bind}`: {err}")))?;
+
+    let port_in_use = tokio::net::TcpStream::connect(addr).await.is_ok();
+    let (gateway_handle, presence_cancel, presence_pump, effective_bind, effective_token) =
+        if token.is_some() && port_in_use {
+            (None, None, None, addr, token.map(str::to_owned))
+        } else {
+            let bind_addr = if port_in_use {
+                SocketAddr::from(([127, 0, 0, 1], 0))
+            } else {
+                addr
+            };
+            let (state, generated_token) = gateway_state_with_token(app, token.map(str::to_owned));
+            let presence_cancel = CancellationToken::new();
+            let presence_pump = crate::app::spawn_presence_pump(
+                app.pet.clone(),
+                app.bus.clone(),
+                app.belief.clone(),
+                presence_cancel.clone(),
+            );
+            let handle = GatewayServer::bind(bind_addr, state).await?;
+            let local_addr = handle.local_addr();
+            let effective_token = token.map(str::to_owned).or(generated_token);
+            (
+                Some(handle),
+                Some(presence_cancel),
+                Some(presence_pump),
+                local_addr,
+                effective_token,
+            )
+        };
+
+    let events_url = format!("http://{effective_bind}/v2/events");
+    let overlay_bin = companion_overlay_bin();
+    let mut cmd = Command::new(&overlay_bin);
+    cmd.arg("--gateway-v2")
+        .arg(&events_url)
+        .arg("--mode")
+        .arg(mode)
+        .arg("--form")
+        .arg(form);
+    if let Some(bearer) = effective_token.as_deref() {
+        cmd.env("VIKRAM_GATEWAY_TOKEN", bearer);
+        cmd.env("VIKRAM_LINK_TOKEN", bearer);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        OsError::Config(format!(
+            "failed to launch `{}`: {err}",
+            overlay_bin.display()
+        ))
+    })?;
+
+    println!("vikram companion overlay started ({events_url}, mode={mode}, form={form})");
+
+    let voice_session = if voice_enabled {
+        match tokio::task::spawn_blocking(
+            || -> std::result::Result<vikram_voice::VoiceSession, String> {
+                let mut config = vikram_voice::VoiceConfig::load()
+                    .map_err(|e| format!("voice config error: {e}"))?;
+                config.enabled = true;
+                config.stt_enabled = true;
+                config.tts_enabled = true;
+                vikram_voice::VoiceSession::start(config).map_err(|e| format!("{e}"))
+            },
+        )
+        .await
+        {
+            Ok(Ok(session)) => Some(session),
+            Ok(Err(reason)) => {
+                eprintln!(
+                    "voice disabled for companion ({reason}); run `vikram voice status` for details"
+                );
+                None
+            }
+            Err(err) => {
+                eprintln!(
+                    "voice disabled for companion (task failed: {err}); run `vikram voice status` for details"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(session) = voice_session {
+        let voice_cancel = session.cancel_token();
+        let voice_fut = run_companion_voice_loop(app, session);
+        tokio::pin!(voice_fut);
+        tokio::select! {
+            status = child.wait() => {
+                voice_cancel.cancel();
+                if let Ok(exit) = status && !exit.success() {
+                    eprintln!("companion overlay exited with {exit}");
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                voice_cancel.cancel();
+                let _ = child.kill().await;
+            }
+            () = &mut voice_fut => {
+                tokio::select! {
+                    status = child.wait() => {
+                        if let Ok(exit) = status && !exit.success() {
+                            eprintln!("companion overlay exited with {exit}");
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = child.kill().await;
+                    }
+                }
+            }
+        }
+    } else {
+        tokio::select! {
+            status = child.wait() => {
+                if let Ok(exit) = status && !exit.success() {
+                    eprintln!("companion overlay exited with {exit}");
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let _ = child.kill().await;
+            }
+        }
+    }
+
+    if let Some(handle) = gateway_handle {
+        handle.shutdown().await;
+    }
+    if let Some(cancel) = presence_cancel {
+        cancel.cancel();
+    }
+    if let Some(pump) = presence_pump {
+        let _ = pump.await;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// cactus
+// ---------------------------------------------------------------------------
+
+fn user_home_dir_for_cactus() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn cactus_model_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(env_dir) =
+        std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV).filter(|v| !v.is_empty())
+    {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Some(root) = vikram_cactus::models_root(user_home_dir_for_cactus().as_deref())
+        && !dirs.contains(&root)
+    {
+        dirs.push(root);
+    }
+    dirs
+}
+
+/// Show Cactus plugin configuration, engine readiness, and per-model status.
+pub async fn cactus_status() -> Result<()> {
+    let vikram_home = vikram_home_dir();
+    let cfg = vikram_cactus::CactusPluginConfig::load_from_home(vikram_home.as_deref());
+    let user_home = user_home_dir_for_cactus();
+    let lib_override = std::env::var_os(vikram_cactus::LIBRARY_ENV).map(PathBuf::from);
+    let dirs = cactus_model_dirs();
+
+    println!("enabled:            {}", cfg.enabled);
+    println!("mode:               {}", cfg.mode.as_str());
+    println!("active:             {}", cfg.is_active());
+    println!("default_text_model: {}", cfg.default_text_model);
+    println!("threads:            {}", cfg.threads);
+    match vikram_cactus::resolve_engine_library(user_home.as_deref(), lib_override.as_deref()) {
+        vikram_cactus::Availability::Ready(path) => {
+            println!("engine:             ready ({})", path.display());
+        }
+        vikram_cactus::Availability::Missing(reason) => {
+            println!("engine:             missing ({reason})");
+        }
+    }
+    for kind in vikram_cactus::ModelKind::ALL {
+        let enabled = cfg.is_model_enabled(kind.slug());
+        let override_file = std::env::var_os(vikram_cactus::weights_env(kind)).map(PathBuf::from);
+        let download_state =
+            match vikram_cactus::resolve_model(kind, &dirs, override_file.as_deref()) {
+                vikram_cactus::Availability::Ready(file) => {
+                    let size = std::fs::metadata(&file.path).map(|m| m.len()).unwrap_or(0);
+                    format!(
+                        "downloaded ({}, {:.1} MB)",
+                        file.path.display(),
+                        size as f64 / 1_000_000.0
+                    )
+                }
+                vikram_cactus::Availability::Missing(_) => "not downloaded".to_owned(),
+            };
+        println!(
+            "model {:<12}  {}  {}",
+            format!("{}:", kind.slug()),
+            if enabled { "on " } else { "off" },
+            download_state
+        );
+    }
+    Ok(())
+}
+
+/// Enable or disable the Cactus plugin and persist `cactus.json`.
+pub async fn cactus_set_enabled(enabled: bool) -> Result<()> {
+    let home = vikram_home_dir();
+    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    cfg.enabled = enabled;
+    let path = cfg
+        .save_to_home(home.as_deref())
+        .map_err(|e| OsError::Config(format!("failed saving cactus.json: {e}")))?;
+    println!(
+        "cactus plugin {} (saved {})",
+        if enabled { "enabled" } else { "disabled" },
+        path.display()
+    );
+    Ok(())
+}
+
+/// Set Cactus download/loading mode (`on_demand`, `all`, `off`) and persist `cactus.json`.
+pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
+    let mode = vikram_cactus::CactusMode::parse(raw_mode).ok_or_else(|| {
+        OsError::Config(format!(
+            "invalid cactus mode `{raw_mode}` (expected: on_demand | all | off)"
+        ))
+    })?;
+    let home = vikram_home_dir();
+    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    cfg.mode = mode;
+    let path = cfg
+        .save_to_home(home.as_deref())
+        .map_err(|e| OsError::Config(format!("failed saving cactus.json: {e}")))?;
+    println!(
+        "cactus mode set to `{}` (saved {})",
+        mode.as_str(),
+        path.display()
+    );
+
+    if mode == vikram_cactus::CactusMode::All && cfg.enabled {
+        let slugs = cfg.enabled_model_slugs();
+        if !slugs.is_empty() {
+            let pull_res =
+                tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+                    for slug in slugs {
+                        vikram_voice::pull_cactus(&slug, |_, _| {}).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+                .await;
+            match pull_res {
+                Ok(Ok(())) => println!("all enabled cactus models are downloaded and ready"),
+                Ok(Err(err)) => {
+                    eprintln!("warning: could not pre-download all cactus models: {err}");
+                }
+                Err(err) => {
+                    eprintln!("warning: cactus pre-download task failed: {err}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Toggle one or all Cactus models on/off and persist `cactus.json`.
+pub async fn cactus_set_model(on: bool, slug: Option<&str>, all: bool) -> Result<()> {
+    let home = vikram_home_dir();
+    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let target_label = if all || slug.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")) {
+        cfg.set_all_models(on);
+        "all".to_owned()
+    } else if let Some(raw_slug) = slug {
+        let normalized = raw_slug.trim().to_ascii_lowercase();
+        let known = vikram_cactus::ModelKind::ALL
+            .iter()
+            .any(|k| k.slug() == normalized);
+        if !known {
+            return Err(OsError::Config(format!(
+                "unknown cactus model `{raw_slug}` (expected: whistle | mirage | needle3 | all)"
+            )));
+        }
+        cfg.set_model_enabled(&normalized, on);
+        normalized
+    } else {
+        return Err(OsError::Config(
+            "specify a model slug (`whistle`, `mirage`, `needle3`, or `all`) or `--all`".to_owned(),
+        ));
+    };
+
+    let path = cfg
+        .save_to_home(home.as_deref())
+        .map_err(|e| OsError::Config(format!("failed saving cactus.json: {e}")))?;
+    println!(
+        "cactus model `{target_label}` turned {} (saved {})",
+        if on { "on" } else { "off" },
+        path.display()
+    );
+    Ok(())
+}
+
+/// Download the Cactus engine and requested model weights (`whistle` | `mirage` | `needle3` | `all`).
+pub async fn cactus_pull(slug: &str) -> Result<()> {
+    let slug_owned = slug.trim().to_ascii_lowercase();
+    let pulled =
+        tokio::task::spawn_blocking(move || vikram_voice::pull_cactus(&slug_owned, |_, _| {}))
+            .await
+            .map_err(|e| OsError::Config(format!("cactus pull task failed: {e}")))?
+            .map_err(|e| OsError::Config(format!("cactus pull failed: {e}")))?;
+
+    println!(
+        "engine: {} ({})",
+        pulled.engine_library.display(),
+        if pulled.engine_already_present {
+            "already present"
+        } else {
+            "downloaded"
+        }
+    );
+    for model in pulled.models {
+        println!(
+            "model {}: {} ({})",
+            model.slug,
+            model.path.display(),
+            if model.already_present {
+                "already present"
+            } else {
+                "downloaded"
+            }
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

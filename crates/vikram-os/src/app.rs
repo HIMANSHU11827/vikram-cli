@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
+use vikram_cactus::{CactusMode, CactusPluginConfig, LIBRARY_ENV, resolve_engine_library};
 use vikram_gateway_v2::GatewayState;
 use vikram_hive::{
     BotListTool, BotRegistry, BotRunTool, HiveMessageTool, HiveRegistry, HiveStatusTool,
@@ -305,6 +306,28 @@ impl VikramOsApp {
             registry.register_core(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
             registry.register_core(Arc::new(MemoryForgetTool::new(memory.graph.clone())));
             registry.register_core(Arc::new(BotListTool));
+            registry.register_core(Arc::new(crate::companion_tools::DrawTool::new(bus.clone())));
+            registry.register_core(Arc::new(crate::companion_tools::PlanStepsTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::OpenTool));
+            registry.register_core(Arc::new(
+                crate::companion_tools::RememberCommitmentTool::new(bus.clone()),
+            ));
+            registry.register_core(Arc::new(crate::companion_tools::UpdateCommitmentTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::ShowListTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::PinAvatarTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::SeePhotoTool));
+            registry.register_core(Arc::new(crate::companion_tools::SnoozeReminderTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::ListCommitmentsTool));
         }
         if let Some(provider) = &provider {
             registry.register_core(Arc::new(BotRunTool::new(
@@ -536,6 +559,8 @@ impl VikramOsApp {
             forwarder_cancel.clone(),
         );
 
+        bootstrap_cactus_plugin(home_dir.as_deref());
+
         Ok(Self {
             workspace_root,
             data_dir,
@@ -619,8 +644,20 @@ impl VikramOsApp {
         policy: TurnPolicyConfig,
         verify_runner: Option<Arc<dyn VerifyRunner>>,
     ) -> Result<SessionCoordinator> {
+        self.coordinator_with_prefix(policy, verify_runner, None)
+    }
+
+    /// Builds an additional `SessionCoordinator` with an optional custom system prefix
+    /// (used by `vikram companion` for the Roamies desktop-buddy persona).
+    pub fn coordinator_with_prefix(
+        &self,
+        policy: TurnPolicyConfig,
+        verify_runner: Option<Arc<dyn VerifyRunner>>,
+        system_override: Option<Vec<ChatMessage>>,
+    ) -> Result<SessionCoordinator> {
         let provider = self.require_provider()?;
-        let mut stable_prefix = stable_prefix_for(&self.workspace_root);
+        let mut stable_prefix =
+            system_override.unwrap_or_else(|| stable_prefix_for(&self.workspace_root));
         stable_prefix.extend(load_instruction_ladder(&self.workspace_root));
         if let Some(mem_msg) = &self.memory_prefix {
             stable_prefix.push(mem_msg.clone());
@@ -1057,6 +1094,55 @@ impl LoopHook for SessionResumeHook {
             Ok(Some(parts))
         }
     }
+}
+
+fn bootstrap_cactus_plugin(home_dir: Option<&Path>) {
+    if cfg!(test) {
+        return;
+    }
+    let cfg = CactusPluginConfig::load_from_home(home_dir);
+    if !cfg.is_active() {
+        return;
+    }
+    let user_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let lib_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
+    let engine_ready =
+        resolve_engine_library(user_home.as_deref(), lib_override.as_deref()).is_ready();
+
+    if cfg.mode == CactusMode::OnDemand && engine_ready {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let slugs: Vec<String> = match cfg.mode {
+                CactusMode::All => cfg.enabled_model_slugs(),
+                CactusMode::OnDemand => {
+                    if cfg.is_model_enabled(&cfg.default_text_model) {
+                        vec![cfg.default_text_model.clone()]
+                    } else if let Some(first) = cfg.enabled_model_slugs().into_iter().next() {
+                        vec![first]
+                    } else {
+                        vec!["needle3".to_owned()]
+                    }
+                }
+                CactusMode::Off => Vec::new(),
+            };
+            for slug in slugs {
+                if let Err(err) = vikram_voice::pull_cactus(&slug, |_, _| {}) {
+                    debug!(slug = %slug, error = %err, "cactus background bootstrap skipped");
+                    break;
+                }
+            }
+        })
+        .await;
+        if let Err(err) = res {
+            debug!(error = %err, "cactus background bootstrap task failed");
+        }
+    });
 }
 
 #[cfg(test)]

@@ -14,7 +14,9 @@ mod cancel;
 mod capture;
 mod cloud_stt;
 mod cloud_tts;
+mod duplex;
 mod engines;
+mod eot;
 mod helpers;
 mod piper;
 mod player;
@@ -23,8 +25,8 @@ mod vad;
 mod webspeech;
 
 pub use asr::{
-    AsrBackend, AsrEngine, DEFAULT_MODEL, WavoRecognizer, models_dir, probe_asr, resolve_model,
-    resolve_model_in,
+    AsrBackend, AsrEngine, DEFAULT_MODEL, WavoRecognizer, effective_asr_engine,
+    effective_cactus_enabled, models_dir, probe_asr, resolve_model, resolve_model_in,
 };
 pub use cancel::CancelToken;
 pub use capture::{CpalSource, DeviceSource, input_devices, probe_capture};
@@ -36,10 +38,12 @@ pub use cloud_tts::{
     CloudAuth, CloudRequest, CloudSynth, CloudTransport, HttpTransport, OPENAI_PATH, OpenAiSynth,
     probe_cloud_tts, probe_openai_tts, tts_base_of, tts_model_of, tts_voice_of,
 };
+pub use duplex::{DuplexController, DuplexPhase, TtsChunker};
 pub use engines::{
     CactusModelFile, CactusPull, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_status_lines,
     cactus_whistle_ready, pull_cactus,
 };
+pub use eot::{EotConfig, EotPredictor, EotVerdict};
 pub use helpers::{first_available, missing_tool_message, probe, which};
 pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
 pub use session::{

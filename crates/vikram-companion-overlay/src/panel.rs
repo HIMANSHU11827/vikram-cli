@@ -215,6 +215,28 @@ fn bubble_frame_px(rows: usize) -> u32 {
     BUBBLE_CHROME_PX + BUBBLE_ROW_PX * rows as u32
 }
 
+/// Strip raw markdown syntax (`**`, `` ` ``, leading `# ` headings) so the speech
+/// bubble reads as clean prose rather than raw formatting tokens.
+fn clean_bubble_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        let without_heading = trimmed.trim_start_matches('#');
+        let line_body = if without_heading.len() < trimmed.len() && without_heading.starts_with(' ')
+        {
+            without_heading.trim_start()
+        } else {
+            line
+        };
+        let cleaned_line = line_body.replace("**", "").replace('`', "");
+        out.push_str(&cleaned_line);
+    }
+    out
+}
+
 /// One bubble, measured against the panel it must fit before anything is drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FittedBubble {
@@ -427,11 +449,16 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
             .saturating_sub(u32::try_from(content.sphere_lift.max(0)).unwrap_or(0)),
     );
 
-    let text = extra.composer.unwrap_or(content.text);
+    let cleaned = if extra.composer.is_some() {
+        None
+    } else {
+        Some(clean_bubble_markdown(content.text))
+    };
+    let text = extra.composer.or(cleaned.as_deref()).unwrap_or("");
     let visible_chars = if extra.composer.is_some() {
         text.chars().count()
     } else {
-        content.visible_chars
+        content.visible_chars.min(text.chars().count())
     };
     // A card takes its room before the bubble does: the bubble is shortened to make space.
     let card_room = match (extra.menu, content.plan) {
@@ -797,6 +824,14 @@ pub fn palette_only(frame: &Frame) -> bool {
 mod tests {
     use super::*;
     use vikram_companion::CompanionState;
+
+    #[test]
+    fn clean_bubble_markdown_strips_headings_bold_and_backticks() {
+        assert_eq!(
+            clean_bubble_markdown("### News\n- **Today**: check `~/Work`"),
+            "News\n- Today: check ~/Work"
+        );
+    }
 
     fn sphere(unit: f32) -> Frame {
         let side = crate::window_side(unit, None);

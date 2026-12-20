@@ -2,6 +2,7 @@
 //! incremental SSE parsing, retry/overflow classification, and model routing.
 
 pub mod anthropic;
+pub mod cactus;
 pub mod catalog;
 pub mod openai;
 pub mod retry;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use vikram_loop::Provider;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_VERSION};
+pub use cactus::{CactusConfig, CactusProvider, EnsureReadyFn};
 pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use retry::{
     HttpErrorClassification, RetryPolicy, classify_http_error, classify_http_response,
@@ -223,6 +225,8 @@ impl ProviderEnvConfig {
                     AnthropicConfig::new(&active.api_key, &active.base_url, &active.model);
                 cfg.extra_headers = active.extra_headers.clone();
                 Arc::new(AnthropicProvider::new(cfg))
+            } else if active.provider.eq_ignore_ascii_case("cactus") {
+                Arc::new(CactusProvider::new(CactusConfig::new(&active.model)))
             } else {
                 let mut cfg = OpenAiConfig::new(&active.api_key, &active.base_url, &active.model);
                 cfg.extra_headers = active.extra_headers.clone();
@@ -357,9 +361,11 @@ fn load_home_provider_config(
         .get("api_key_env")
         .and_then(|v| v.as_str())
         .map(str::trim);
-    let is_local_http = base_url.starts_with("http://");
+    let is_local_endpoint = base_url.starts_with("http://")
+        || base_url.starts_with("local://")
+        || provider.eq_ignore_ascii_case("cactus");
     let api_key_env = match raw_key_env {
-        Some("") if is_local_http => String::new(),
+        Some("") if is_local_endpoint => String::new(),
         Some(non_empty) if !non_empty.is_empty() => non_empty.to_owned(),
         _ => "OPENAI_API_KEY".to_owned(),
     };

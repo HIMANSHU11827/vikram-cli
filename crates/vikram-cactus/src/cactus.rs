@@ -93,6 +93,15 @@ impl Cactus {
     /// `threads` is passed straight to `cactus_set_threads`; this crate does not second-guess
     /// what the engine does with it.
     pub fn open(weights: &Path, threads: usize) -> Result<Self, CactusError> {
+        Self::open_model(weights, threads)
+    }
+
+    /// Load any valid `.cact` weight file and open the conversation.
+    ///
+    /// Unlike speech-only or router-only callers, this accepts any archive with at least one
+    /// advertised capability (text, speech, or vision) and initializes the conversation when text
+    /// capability is present.
+    pub fn open_model(weights: &Path, threads: usize) -> Result<Self, CactusError> {
         let threads = thread_count(threads)?;
 
         let mut slot = lock_engine();
@@ -212,6 +221,32 @@ impl Cactus {
             self.engine.complete_into(input, None, max_new_tokens, out)
         })?;
         Route::from_json(&document)
+    }
+
+    /// Initialize a conversation with `system` and optional `tools_json`, then complete `input`.
+    pub fn complete_prompt(
+        &self,
+        system: &str,
+        input: &str,
+        tools_json: Option<&str>,
+        max_new_tokens: u32,
+    ) -> Result<String, CactusError> {
+        let max_new_tokens = i32::try_from(max_new_tokens).map_err(|_| CactusError::TooMany {
+            what: "max_new_tokens",
+            count: max_new_tokens as usize,
+        })?;
+
+        let _owned = lock_engine();
+        let initialised = self
+            .engine
+            .init_conversation(system, tools_json.unwrap_or(""));
+        if initialised < 0 {
+            return Err(engine_failure(&self.engine, "cactus_init", initialised));
+        }
+
+        self.read("cactus_complete", |out| {
+            self.engine.complete_into(input, None, max_new_tokens, out)
+        })
     }
 
     /// Transcribe one whole utterance of 16 kHz mono `f32` samples.

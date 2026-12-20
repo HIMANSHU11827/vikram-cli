@@ -24,7 +24,7 @@ use smithay_client_toolkit::seat::keyboard::{
     KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
 };
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
+    BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -630,7 +630,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         .map_err(|error| OverlayError::Protocol(format!("cannot watch the feed: {error}")))?;
     match source {
         Source::Link(url) => {
-            let url = bridge::with_token(&url, std::env::var("VIKRAM_LINK_TOKEN").ok().as_deref());
+            let url = bridge::with_token(&url, bridge::env_token().as_deref());
             // The thread gets the URL as given; the face keeps only the printable route, so nothing
             // that is printed later can carry the token in the query.
             overlay.link_url = Some(bridge::redact_url(&url));
@@ -762,6 +762,21 @@ fn menu_after_click(form: Form, mode: Mode, visible: bool) -> bool {
     } else {
         true
     }
+}
+
+/// Whether a right click on the companion should toggle the options menu, or ignore the press
+/// when the companion is read-only, held, drawing, or composing.
+fn menu_after_right_click(
+    has_control: bool,
+    held: bool,
+    drawing: bool,
+    composing: bool,
+    visible: bool,
+) -> Option<bool> {
+    if !has_control || held || drawing || composing {
+        return None;
+    }
+    Some(!visible)
 }
 
 /// The hotspot's offset from the frame centre in logical pixels: `draw_hotspot` seats
@@ -1354,7 +1369,84 @@ impl Overlay {
         self.request_redraw();
     }
 
+    /// A right press on the companion: toggles the options menu without touching left-click,
+    /// drag, or double-click state.
+    fn pointer_right_click(&mut self, local: Point) {
+        let Some(visible) = menu_after_right_click(
+            self.control.is_some(),
+            self.presence.held(),
+            self.drawing,
+            self.composer.is_some(),
+            self.menu_visible,
+        ) else {
+            return;
+        };
+        let on_bubble = self.hits.bubble.is_some_and(|bubble| {
+            local.x >= bubble.x
+                && local.x < bubble.x + bubble.w
+                && local.y >= bubble.y
+                && local.y < bubble.y + bubble.h + f64::from(panel::TAIL_PX)
+        });
+        if !self.placed
+            || (!drag::hits_sphere(self.input, local) && !on_bubble && !self.menu_visible)
+        {
+            return;
+        }
+        self.presence.activity(Instant::now());
+        self.menu_visible = visible;
+        self.menu_left_at = None;
+        self.wants_keyboard(visible);
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
+        self.request_redraw();
+    }
+
     /// The pointer moved while it is on the surface.
+    /// Move the docked sphere to follow `pin_avatar` or keep `draw` marks inside the panel.
+    fn follow_agent_target(&mut self, wire: &vikram_link::wire::WireEvent) {
+        if self.mode != Mode::Docked || self.drag.is_some() {
+            return;
+        }
+        let vikram_link::wire::EventKind::ToolStarted {
+            name, arguments, ..
+        } = &wire.event
+        else {
+            return;
+        };
+        let panel_w = f64::from(self.panel.0);
+        let panel_h = f64::from(self.panel.1);
+
+        if name == "pin_avatar"
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments)
+            && let (Some(x), Some(y)) = (
+                val.get("x").and_then(|v| v.as_f64()),
+                val.get("y").and_then(|v| v.as_f64()),
+            )
+        {
+            self.pinned = Some(Point::new(x, y));
+            return;
+        }
+
+        if name == "draw"
+            && let Some(state) = &self.link_state
+            && !state.agent_ink.is_empty()
+        {
+            let inside = state.agent_ink.iter().all(|pt| {
+                pt.x >= self.window.x
+                    && pt.x <= self.window.x + panel_w
+                    && pt.y >= self.window.y
+                    && pt.y <= self.window.y + panel_h
+            });
+            if !inside {
+                let count = state.agent_ink.len() as f64;
+                let cx = state.agent_ink.iter().map(|p| p.x).sum::<f64>() / count;
+                let cy = state.agent_ink.iter().map(|p| p.y).sum::<f64>() / count;
+                self.pinned = Some(Point::new(cx, cy));
+            }
+        }
+    }
+
     fn pointer_motion(&mut self, local: Point) {
         if self.drawing {
             // Motion before the press that starts a stroke (an enter, a hover) draws nothing.
@@ -2768,6 +2860,7 @@ impl Overlay {
                     presence::Reaction::Dim => self.presence.dim(now),
                     presence::Reaction::None => {}
                 }
+                self.follow_agent_target(&wire);
             }
             // The stream ended, or the budget is spent and the bridge is retrying at the cap:
             // there is no feed right now, so the face stops claiming one and the bubble stops
@@ -3432,12 +3525,13 @@ impl PointerHandler for Overlay {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_motion(local);
                 }
-                // Only the left button moves the sphere; a right click on it does nothing (the
-                // options a right-click seems to raise are the proximity menu, which needs no
-                // button at all), and there is no menu here for it to open instead.
+                // Only the left button moves the sphere; a right click toggles the options menu.
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.button_down = true;
                     self.pointer_press(local);
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                    self.pointer_right_click(local);
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.button_down = false;
@@ -4238,6 +4332,53 @@ mod tests {
             !menu_after_click(Form::Cursor, Mode::Cursor, true),
             "a reticle click toggles the click-opened menu closed"
         );
+    }
+
+    #[test]
+    fn right_click_toggles_the_menu_without_interfering_with_left_click_drag_or_double_click() {
+        assert_eq!(
+            menu_after_right_click(true, false, false, false, false),
+            Some(true),
+            "right-click opens the options menu when closed"
+        );
+        assert_eq!(
+            menu_after_right_click(true, false, false, false, true),
+            Some(false),
+            "a second right-click closes the options menu"
+        );
+        assert_eq!(
+            menu_after_right_click(false, false, false, false, false),
+            None,
+            "read-only companion without control ignores right-click"
+        );
+        assert_eq!(
+            menu_after_right_click(true, true, false, false, false),
+            None,
+            "held companion ignores right-click"
+        );
+        assert_eq!(
+            menu_after_right_click(true, false, true, false, false),
+            None,
+            "draw mode ignores right-click"
+        );
+        assert_eq!(
+            menu_after_right_click(true, false, false, true, false),
+            None,
+            "composer mode ignores right-click"
+        );
+
+        // Left-click, drag, and double-click behaviour remain unchanged.
+        assert!(menu_after_click(Form::Sphere, Mode::Cursor, false));
+        let mut drag = Drag::start(Point::new(10.0, 10.0));
+        assert!(!drag.moved());
+        let panel = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let screen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let _ = drag.follow(panel, Point::new(25.0, 25.0), screen, 100.0);
+        assert!(drag.moved());
+
+        let mut clicks = Clicks::default();
+        assert!(!clicks.press(100, Point::new(10.0, 10.0)));
+        assert!(clicks.press(200, Point::new(10.0, 10.0)));
     }
 
     #[test]

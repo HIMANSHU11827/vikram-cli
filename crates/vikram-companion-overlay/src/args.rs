@@ -286,7 +286,7 @@ where
                     }
                     None => gateway_v2::DEFAULT_GATEWAY_V2_URL.to_string(),
                 };
-                if !url.starts_with("http://") {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err(ArgError::BadGatewayUrl(url));
                 }
                 parsed.gateway_v2 = Some(url);
@@ -518,6 +518,16 @@ mod tests {
             ArgError::BadUrl("http://127.0.0.1:7717/events".into())
         );
         assert!(error.to_string().contains("ws://host:port/events"));
+    }
+
+    #[test]
+    fn gateway_v2_accepts_http_url_and_rejects_ws_url() {
+        let args = parse(["--gateway-v2", "http://127.0.0.1:4096/v2/events"]).unwrap();
+        assert_eq!(
+            args.gateway_v2.as_deref(),
+            Some("http://127.0.0.1:4096/v2/events")
+        );
+        assert!(parse(["--gateway-v2", "ws://127.0.0.1:7717/events"]).is_err());
     }
 
     #[test]
