@@ -523,6 +523,8 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         degraded_logged: false,
         link: None,
         gateway_v2: None,
+        gateway_v2_url: None,
+        gateway_v2_token: None,
         bus: None,
         cmds: None,
         link_state: None,
@@ -639,6 +641,8 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
                 .ok()
                 .or_else(|| std::env::var("VIKRAM_LINK_TOKEN").ok());
             overlay.link_url = Some(bridge::redact_url(&url));
+            overlay.gateway_v2_url = Some(url.clone());
+            overlay.gateway_v2_token = token.clone();
             overlay.gateway_v2 = Some(crate::gateway_v2::GatewayV2::spawn(url, token, sender));
         }
         Source::Channel(receiver) => {
@@ -994,6 +998,9 @@ struct Overlay {
     link: Option<bridge::Link>,
     /// The Gateway v2 SSE reader's thread, when the feed is `/v2/events`.
     gateway_v2: Option<crate::gateway_v2::GatewayV2>,
+    /// Raw Gateway v2 URL and optional Bearer token for `POST /v2/approvals/resolve`.
+    gateway_v2_url: Option<String>,
+    gateway_v2_token: Option<String>,
     /// The forwarder's thread, when the feed is this process's own bus.
     bus: Option<Bus>,
     /// The forwarder's thread, when the host gave this run a tray command channel.
@@ -1180,6 +1187,8 @@ impl Overlay {
             bubble: self.hits.bubble,
             card_close: self.hits.card_close,
             menu_rows: &menu_rows,
+            approval_yes: self.hits.approval_yes,
+            approval_no: self.hits.approval_no,
         };
         let rects = drag::region_rects(&spec);
         let key: Vec<(i32, i32, i32, i32)> = rects
@@ -1263,6 +1272,20 @@ impl Overlay {
                 self.dismiss_plan();
             }
             self.request_redraw();
+            return;
+        }
+        // Approval `[Yes]` / `[No]` buttons inside the speech bubble take precedence over
+        // bubble-click / drag so left-clicking them resolves the pending approval immediately.
+        if let Some(yes) = self.hits.approval_yes
+            && yes.contains(local)
+        {
+            self.resolve_pending_approval(true);
+            return;
+        }
+        if let Some(no) = self.hits.approval_no
+            && no.contains(local)
+        {
+            self.resolve_pending_approval(false);
             return;
         }
         // A click on the bubble is the way in: focus the terminal the interface runs in
@@ -1690,6 +1713,49 @@ impl Overlay {
         self.pending_approvals.first()
     }
 
+    /// Resolve the current pending approval via Gateway v2 (`POST /v2/approvals/resolve`) and/or
+    /// in-process `Control::Approval`, then clear it from `stream` and `pending_approvals`.
+    fn resolve_pending_approval(&mut self, allow: bool) {
+        let pending = self.stream.pending_approval().cloned().or_else(|| {
+            self.pending_approval()
+                .map(|row| crate::stream::PendingApproval {
+                    session_id: row.session.as_str().to_owned(),
+                    request_id: row.approval.as_str().to_owned(),
+                    tool: row.verb.clone(),
+                    preview: row.reason.clone(),
+                })
+        });
+        let Some(pending) = pending else {
+            return;
+        };
+        if let Some(url) = self.gateway_v2_url.clone() {
+            let token = self.gateway_v2_token.clone();
+            let session_id = pending.session_id.clone();
+            let request_id = pending.request_id.clone();
+            std::thread::spawn(move || {
+                if let Err(err) = crate::gateway_v2::resolve_approval(
+                    &url,
+                    token.as_deref(),
+                    &session_id,
+                    &request_id,
+                    allow,
+                ) {
+                    eprintln!("vikram-companion-overlay: approval resolve failed: {err}");
+                }
+            });
+        }
+        if self.control.is_some() {
+            self.send_control(Control::Approval {
+                id: pending.request_id.clone(),
+                allow,
+            });
+        }
+        self.stream.clear_pending_approval();
+        self.pending_approvals
+            .retain(|row| row.approval.as_str() != pending.request_id);
+        self.request_redraw();
+    }
+
     /// The rows the menu shows now: two ordinary actions, or Allow/Deny plus them.
     fn menu_rows(&self) -> &'static [&'static str] {
         menu_rows_for(
@@ -1802,6 +1868,70 @@ impl Overlay {
     }
 
     fn send_control(&self, control: Control) {
+        if let Some(url) = self.gateway_v2_url.clone() {
+            let token = self.gateway_v2_token.clone();
+            let session_id = self
+                .stream
+                .session_id()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "companion-default".to_owned());
+            match &control {
+                Control::Submit(text) => {
+                    let text = text.clone();
+                    std::thread::spawn(move || {
+                        if let Err(err) = crate::gateway_v2::submit_prompt(
+                            &url,
+                            token.as_deref(),
+                            &session_id,
+                            &text,
+                        ) {
+                            eprintln!("vikram-companion-overlay: {err}");
+                        }
+                    });
+                }
+                Control::Look => {
+                    std::thread::spawn(move || {
+                        if let Err(err) = crate::gateway_v2::submit_prompt(
+                            &url,
+                            token.as_deref(),
+                            &session_id,
+                            "Take a screenshot of my desktop and tell me what you see.",
+                        ) {
+                            eprintln!("vikram-companion-overlay: {err}");
+                        }
+                    });
+                }
+                Control::AskArea { rect } => {
+                    let prompt = format!(
+                        "Take a screenshot and focus on screen region x={}, y={}, w={}, h={}. Explain what is there.",
+                        rect.x.round() as i32,
+                        rect.y.round() as i32,
+                        rect.w.round() as i32,
+                        rect.h.round() as i32,
+                    );
+                    std::thread::spawn(move || {
+                        if let Err(err) = crate::gateway_v2::submit_prompt(
+                            &url,
+                            token.as_deref(),
+                            &session_id,
+                            &prompt,
+                        ) {
+                            eprintln!("vikram-companion-overlay: {err}");
+                        }
+                    });
+                }
+                Control::Stop => {
+                    std::thread::spawn(move || {
+                        if let Err(err) =
+                            crate::gateway_v2::submit_interrupt(&url, token.as_deref(), &session_id)
+                        {
+                            eprintln!("vikram-companion-overlay: {err}");
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
         if let Some(sender) = &self.control {
             let _ = sender.send(control);
         }
@@ -2040,10 +2170,16 @@ impl Overlay {
         // decision needs the resource and the reason too, and those are the bubble's whole
         // job. The caption resumes underneath once the approval resolves. Computed before
         // the stream view borrows the stream.
-        let approval_text = match (self.pending_approval(), &self.composer) {
-            (Some(row), None) => Some(approval_caption(row)),
+        let approval_text = match (
+            self.pending_approval(),
+            self.stream.pending_approval(),
+            &self.composer,
+        ) {
+            (Some(row), _, None) => Some(approval_caption(row)),
+            (None, Some(pending), None) => Some(format!("{}\n{}", pending.tool, pending.preview)),
             _ => None,
         };
+        let approval_buttons = self.stream.pending_approval().is_some() && self.composer.is_none();
         let view = self.stream.view(now_ms);
         // The thought cloud: while the turn is thinking and no character has arrived yet,
         // the bubble carries cycling dots instead of staying empty above the sphere. The
@@ -2224,6 +2360,8 @@ impl Overlay {
             plan: plan.as_ref().map(|plan| panel::Plan {
                 title: &plan.title,
                 steps: &plan.steps,
+                done: &plan.done,
+                active_index: plan.active_index,
             }),
             // The user's stroke while drawing (empty whenever not: every exit path —
             // release, presence hide — clears it), or the agent's marks while a turn drew.
@@ -2234,6 +2372,7 @@ impl Overlay {
             menu: menu_visible.then_some(menu_rows),
             menu_title: &menu_title,
             composer: composer_display.as_deref(),
+            approval_buttons,
         };
         let composed = panel::compose_with(self.panel, &content, extra);
         self.hits = composed.hits;

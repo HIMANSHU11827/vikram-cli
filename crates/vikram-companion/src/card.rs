@@ -99,6 +99,25 @@ pub struct CardState<'a> {
     /// an ease-out over 180 ms. 1 is the settled card and is byte-identical to a card drawn before
     /// the slide existed; at 0 the card is displaced and its last eight rows are clipped.
     pub reveal_t: f32,
+    /// Per-bullet completion flags for [`CardBody::Bullets`]: completed steps are drawn dimmer
+    /// with a horizontal strikethrough across the text row.
+    pub done_mask: &'a [bool],
+    /// Optional index of the active step in [`CardBody::Bullets`], highlighted with a brighter
+    /// dot and brighter text.
+    pub active_index: Option<usize>,
+}
+
+impl<'a> CardState<'a> {
+    /// Attach per-step completion flags and active step index for [`CardBody::Bullets`].
+    pub const fn with_step_states(
+        mut self,
+        done_mask: &'a [bool],
+        active_index: Option<usize>,
+    ) -> Self {
+        self.done_mask = done_mask;
+        self.active_index = active_index;
+        self
+    }
 }
 
 /// The card's clickable cells, in the card's own cell space.
@@ -166,7 +185,7 @@ pub fn render_card(state: &CardState) -> Frame {
     title(&mut grid, &layout, state.title);
     close(&mut grid, &layout);
     separator(&mut grid, &layout);
-    body(&mut grid, &layout, &state.body);
+    body(&mut grid, &layout, state);
     if let Some(pill) = layout.pill {
         footer(&mut grid, pill, state.footer.unwrap_or_default());
     }
@@ -316,17 +335,38 @@ fn separator(grid: &mut Grid, layout: &CardLayout) {
     }
 }
 
-fn body(grid: &mut Grid, layout: &CardLayout, body: &CardBody) {
+fn body(grid: &mut Grid, layout: &CardLayout, state: &CardState) {
     let max_x = layout.w - PAD_X;
-    match body {
+    match &state.body {
         CardBody::Bullets(items) => {
             if items.is_empty() {
                 return;
             }
             for (row, item) in items.iter().enumerate() {
                 let y = BODY_TOP + row as i32 * ROW;
-                font::draw(grid, PAD_X, y, "-", BORDER_LEVEL, 1, max_x);
-                font::draw(grid, BULLET_TEXT_X, y, item, ACCENT_LEVEL, 1, max_x);
+                let is_done = state.done_mask.get(row).copied().unwrap_or(false);
+                let is_active = !is_done && state.active_index == Some(row);
+
+                if is_done {
+                    font::draw(grid, PAD_X, y, "-", DIM_LEVEL, 1, max_x);
+                    font::draw(grid, BULLET_TEXT_X, y, item, DIM_LEVEL, 1, max_x);
+                    let strike_y = y + GLYPH_H / 2;
+                    let strike_end = (BULLET_TEXT_X + font::width(item, 1)).min(max_x);
+                    for sx in BULLET_TEXT_X..strike_end {
+                        grid.put(sx, strike_y, ACCENT_LEVEL);
+                    }
+                } else if is_active {
+                    let dot_y = y + GLYPH_H / 2 - 1;
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            grid.put(PAD_X + dx, dot_y + dy, NUMBER_LEVEL);
+                        }
+                    }
+                    font::draw(grid, BULLET_TEXT_X, y, item, NUMBER_LEVEL, 1, max_x);
+                } else {
+                    font::draw(grid, PAD_X, y, "-", BORDER_LEVEL, 1, max_x);
+                    font::draw(grid, BULLET_TEXT_X, y, item, ACCENT_LEVEL, 1, max_x);
+                }
             }
         }
         CardBody::Stats { left, right } => {
@@ -465,6 +505,8 @@ mod bullet_tests {
             footer: None,
             width_cells: 120,
             reveal_t: 1.0,
+            done_mask: &[],
+            active_index: None,
         };
         let rows = bullet_rects(&state);
         assert_eq!(rows.len(), 2);

@@ -1647,7 +1647,8 @@ mod companion_panels {
     use crate::PANEL_CELL;
     use crate::bubble::{
         BORDER, BubbleSize, BubbleState, EQ_BARS, EQ_MAX, LINE, PAD_X, PAD_Y, TailSide,
-        bubble_size, equalizer_column, equalizer_heights, render_bubble, tail_dots,
+        bubble_action_rects, bubble_size, equalizer_column, equalizer_heights, render_bubble,
+        tail_dots,
     };
     use crate::card::{
         BODY_TOP, BULLET_TEXT_X, CardBody, CardState, ROW, TITLE_TEXT_X, TITLE_TOP, card_rects,
@@ -1705,6 +1706,7 @@ mod companion_panels {
             size: BubbleSize::Medium,
             t: 0.0,
             pop_t: 1.0,
+            actions: None,
         }
     }
 
@@ -1715,6 +1717,8 @@ mod companion_panels {
             footer,
             width_cells: 96,
             reveal_t: 1.0,
+            done_mask: &[],
+            active_index: None,
         }
     }
 
@@ -1774,6 +1778,7 @@ mod companion_panels {
                 size: BubbleSize::Large,
                 t: 0.0,
                 pop_t: 1.0,
+                actions: None,
             };
             let frame = render_bubble(&state, 200);
             let (w, _) = bubble_size(&state);
@@ -1875,6 +1880,7 @@ mod companion_panels {
                 size: BubbleSize::Small,
                 t: 0.0,
                 pop_t: 1.0,
+                actions: None,
             };
             let frame = render_bubble(&state, 200);
             let (w, h) = bubble_size(&state);
@@ -1918,6 +1924,7 @@ mod companion_panels {
             size: BubbleSize::Small,
             t,
             pop_t: 1.0,
+            actions: None,
         };
         let quiet = render_bubble(&tall(0.1, 0.0625), 200);
         let loud = render_bubble(&tall(0.5, 0.0625), 200);
@@ -1966,6 +1973,7 @@ mod companion_panels {
             size: BubbleSize::Medium,
             t: 0.0,
             pop_t,
+            actions: None,
         };
         let tops = |frame: &Frame| {
             let (w, h) = cells(frame);
@@ -2299,4 +2307,141 @@ mod companion_panels {
             "the footer rect {pill:?} must lie inside the {w}×{h} cell frame"
         );
     }
+
+    #[test]
+    fn bubble_action_buttons_reserve_a_row_and_expose_clickable_rects() {
+        let plain = bubble("Allow tool?", 11, 0.2);
+        assert!(bubble_action_rects(&plain, 200).is_none());
+
+        let with_actions = plain.with_actions("Yes", "No");
+        let (_, h_plain) = bubble_size(&plain);
+        let (w_act, h_act) = bubble_size(&with_actions);
+        assert!(
+            h_act > h_plain,
+            "actions reserve an extra button row: {h_act} > {h_plain}"
+        );
+
+        let rects = bubble_action_rects(&with_actions, 200).expect("actions produce rects");
+        assert!(!rects.yes.is_empty() && !rects.no.is_empty());
+        assert!(
+            rects.yes.x + rects.yes.w <= rects.no.x,
+            "Yes sits to the left of No: {:?} vs {:?}",
+            rects.yes,
+            rects.no
+        );
+        assert!(
+            rects.no.x + rects.no.w <= i32::from(w_act),
+            "No fits inside bubble width {w_act}: {:?}",
+            rects.no
+        );
+        assert!(
+            rects.yes.y + rects.yes.h <= i32::from(h_act),
+            "buttons fit inside bubble height {h_act}: {:?}",
+            rects.yes
+        );
+
+        let frame = render_bubble(&with_actions, 200);
+        assert!(
+            ink_at_least(
+                &frame,
+                rects.yes.x,
+                rects.yes.y,
+                rects.yes.x + rects.yes.w - 1,
+                rects.yes.y + rects.yes.h - 1,
+                3
+            ) > 0,
+            "Yes button has bright border/label ink"
+        );
+        assert!(
+            ink_at_least(
+                &frame,
+                rects.no.x,
+                rects.no.y,
+                rects.no.x + rects.no.w - 1,
+                rects.no.y + rects.no.h - 1,
+                2
+            ) > 0,
+            "No button has border/label ink"
+        );
+    }
+
+    #[test]
+    fn card_bullets_draw_strikethrough_for_done_and_highlight_for_active() {
+        let base = card(
+            "Plan",
+            CardBody::Bullets(&["first step", "second step", "third step"]),
+            None,
+        );
+        let styled = base.with_step_states(&[true, false, false], Some(1));
+
+        let base_frame = render_card(&base);
+        let styled_frame = render_card(&styled);
+        assert_ne!(base_frame, styled_frame);
+
+        let strike_y = BODY_TOP + GLYPH_H / 2;
+        for sx in BULLET_TEXT_X..BULLET_TEXT_X + 20 {
+            assert!(
+                panel_cell(&styled_frame, sx, strike_y).is_some_and(|l| l >= 3),
+                "done row has continuous strikethrough at ({sx}, {strike_y})"
+            );
+        }
+
+        let active_y = BODY_TOP + ROW;
+        let dot_y = active_y + GLYPH_H / 2 - 1;
+        assert_eq!(
+            panel_cell(&styled_frame, crate::card::PAD_X + 1, dot_y + 1),
+            Some(4),
+            "active step has bright level-4 dot"
+        );
+    }
+}
+
+#[test]
+fn blob_form_renders_dithered_body_eyes_and_reacts_to_blink_squash_and_voice() {
+    let neutral = CompanionState {
+        form: Form::Blob,
+        ..CompanionState::default()
+    };
+    let frame = render(&neutral, 160, 160, 340.0);
+    let lit = lit_cells(&frame, 1);
+    assert!(lit > 0, "blob draws lit cells");
+    for pixel in frame.pixels.as_chunks::<4>().0 {
+        if pixel[3] != 0 {
+            let rgb = [pixel[0], pixel[1], pixel[2]];
+            assert!(
+                PALETTE.contains(&rgb),
+                "blob pixel {rgb:?} must stay in PALETTE"
+            );
+        }
+    }
+
+    let blinked = CompanionState {
+        blink: true,
+        ..neutral
+    };
+    assert_ne!(
+        render(&blinked, 160, 160, 340.0),
+        frame,
+        "blink closes the blob's eyes"
+    );
+
+    let squashed = CompanionState {
+        squash: 0.8,
+        ..neutral
+    };
+    assert_ne!(
+        render(&squashed, 160, 160, 340.0),
+        frame,
+        "squash deforms the blob"
+    );
+
+    let talking = CompanionState {
+        speaking: 0.9,
+        ..neutral
+    };
+    assert_ne!(
+        render(&talking, 160, 160, 340.0),
+        frame,
+        "speaking animates the blob's mouth/core"
+    );
 }

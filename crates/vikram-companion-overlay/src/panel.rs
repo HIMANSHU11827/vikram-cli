@@ -31,7 +31,8 @@
 //! Everything here is a pure function of frames and strings: no Wayland, no clock, no socket.
 
 use vikram_companion::bubble::{
-    BubbleSize, BubbleState, TailSide, content_width_cells, render_bubble_at_width, text_columns,
+    BubbleSize, BubbleState, TailSide, bubble_action_rects, content_width_cells,
+    render_bubble_at_width, text_columns,
 };
 use vikram_companion::card::{CardBody, CardState, bullet_rects, card_rects, render_card};
 use vikram_companion::{Frame, PALETTE};
@@ -117,11 +118,13 @@ pub struct Content<'a> {
     pub ink: &'a [(f64, f64)],
 }
 
-/// A plan as a card states it: a title and its steps.
+/// A plan as a card states it: a title, its steps, which steps are done, and the active step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan<'a> {
     pub title: &'a str,
     pub steps: &'a [String],
+    pub done: &'a [bool],
+    pub active_index: Option<usize>,
 }
 
 /// Where each part went, in panel pixels (top-left corner).
@@ -149,17 +152,26 @@ pub struct Hits {
     pub card_close: Option<Rect>,
     /// One rect per menu row, when the card is the proximity menu (four rows is the cap).
     pub menu_rows: [Option<Rect>; 4],
+    /// The `[Yes]` approval button inside the speech bubble, when an approval is pending.
+    pub approval_yes: Option<Rect>,
+    /// The `[No]` approval button inside the speech bubble, when an approval is pending.
+    pub approval_no: Option<Rect>,
 }
 
 impl Hits {
     /// Every rect this frame produced, in surface pixels: the bubble first, then the card's
     /// close cross.
     pub fn all(&self) -> Vec<Rect> {
-        [self.bubble, self.card_close]
-            .into_iter()
-            .flatten()
-            .chain(self.menu_rows.iter().flatten().copied())
-            .collect()
+        [
+            self.bubble,
+            self.card_close,
+            self.approval_yes,
+            self.approval_no,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.menu_rows.iter().flatten().copied())
+        .collect()
     }
 
     /// The box enclosing every hit rect, or `None` when nothing is hit-testable this frame. One
@@ -338,6 +350,8 @@ pub struct Extra<'a> {
     /// The menu card's title: "companion" normally, "allow fs.write?" while one waits.
     pub menu_title: &'a str,
     pub composer: Option<&'a str>,
+    /// Draw interactive `[Yes]` and `[No]` approval buttons inside the speech bubble.
+    pub approval_buttons: bool,
 }
 
 impl Default for Extra<'_> {
@@ -346,6 +360,7 @@ impl Default for Extra<'_> {
             menu: None,
             menu_title: "companion",
             composer: None,
+            approval_buttons: false,
         }
     }
 }
@@ -430,11 +445,27 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
     let room = bubble_bottom.saturating_sub(card_room);
 
     let mut bubble: Option<(Frame, u32)> = None;
+    let mut approval_local_rects: Option<(Rect, Rect)> = None;
     if !text.is_empty() {
         // Measured before drawing: the bubble body is capped by the panel width and its
         // rows by the room, and a box too small for one row draws no bubble at all.
         let fitted = fit_text(text, visible_chars, width, room);
         if fitted.fits {
+            let max_cells = (width / CELL).min(u32::from(BUBBLE_CELLS)) as u16;
+            let bubble_size = if extra.approval_buttons {
+                BubbleSize::Large
+            } else {
+                BubbleSize::Medium
+            };
+            let bubble_width_cells = if extra.approval_buttons {
+                fitted
+                    .width_cells
+                    .max(72)
+                    .min(bubble_size.cells() as u16)
+                    .min(max_cells)
+            } else {
+                fitted.width_cells
+            };
             let mut capacity = fitted.rows * fitted.columns;
             loop {
                 let (text, visible_chars) = window(text, visible_chars, capacity);
@@ -445,15 +476,16 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     // equalizer's one-pixel floor, which is what silence looks like.
                     level: content.level,
                     tail: TailSide::Bottom,
-                    size: BubbleSize::Medium,
+                    size: bubble_size,
                     // With no level the tail's wiggle threshold is never crossed, so the clock only
                     // has to be finite. The panel is a pure function and has no clock of its own.
                     t: 0.0,
                     // Settled: the pop-in is a one-shot on a new bubble's first characters, and this
                     // compose is a pure function with no clock. One is the settled frame.
                     pop_t: 1.0,
+                    actions: extra.approval_buttons.then_some(("Yes", "No")),
                 };
-                let drawn = render_bubble_at_width(&state, fitted.width_cells, fitted.rows);
+                let drawn = render_bubble_at_width(&state, bubble_width_cells, fitted.rows);
                 // The fitted render keeps the newest rows, so this is a backstop: a row's
                 // worth of characters comes off until the frame is inside the room, and a
                 // bubble that still does not fit is omitted rather than drawn clipped at
@@ -462,6 +494,20 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     && drawn.height <= room
                     && text_rows(&drawn) <= fitted.rows;
                 if fits {
+                    if extra.approval_buttons
+                        && let Some(action_rects) = bubble_action_rects(&state, bubble_width_cells)
+                    {
+                        let to_px = |r: vikram_companion::Rect| {
+                            Rect::new(
+                                f64::from(r.x.max(0) as u32 * CELL),
+                                f64::from(r.y.max(0) as u32 * CELL),
+                                f64::from(r.w.max(0) as u32 * CELL),
+                                f64::from(r.h.max(0) as u32 * CELL),
+                            )
+                        };
+                        approval_local_rects =
+                            Some((to_px(action_rects.yes), to_px(action_rects.no)));
+                    }
                     let y = bubble_bottom.saturating_sub(drawn.height);
                     bubble = Some((drawn, y));
                     break;
@@ -486,6 +532,8 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     footer: None,
                     width_cells: CARD_CELLS,
                     reveal_t: 1.0,
+                    done_mask: &[],
+                    active_index: None,
                 };
                 let drawn = render_card(&state);
                 card = Some((drawn, top - tall - GAP, card_rects(&state)));
@@ -499,6 +547,12 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                 continue;
             }
             let labels: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let shown_steps = if plan.steps.len() <= count {
+                lines.len()
+            } else {
+                count.saturating_sub(1)
+            };
+            let done_slice = &plan.done[..plan.done.len().min(shown_steps)];
             let state = CardState {
                 title: plan.title,
                 body: CardBody::Bullets(&labels),
@@ -507,6 +561,8 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                 // Settled: `card_rects` reports the resting geometry, so a card mid-slide would
                 // hand out hit rects its drawing has not reached yet. One is that resting card.
                 reveal_t: 1.0,
+                done_mask: done_slice,
+                active_index: plan.active_index.filter(|&idx| idx < shown_steps),
             };
             let drawn = render_card(&state);
             card = Some((drawn, top - tall - GAP, card_rects(&state)));
@@ -537,6 +593,20 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
             f64::from(drawn.width),
             f64::from(body),
         ));
+        if let Some((yes_local, no_local)) = approval_local_rects {
+            hits.approval_yes = Some(Rect::new(
+                f64::from(x) + yes_local.x,
+                f64::from(*y) + yes_local.y,
+                yes_local.w,
+                yes_local.h,
+            ));
+            hits.approval_no = Some(Rect::new(
+                f64::from(x) + no_local.x,
+                f64::from(*y) + no_local.y,
+                no_local.w,
+                no_local.h,
+            ));
+        }
     }
     if let Some((drawn, y, rects)) = card.as_ref()
         && let Some((x, _)) = placement.card
@@ -568,6 +638,8 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                 footer: None,
                 width_cells: CARD_CELLS,
                 reveal_t: 1.0,
+                done_mask: &[],
+                active_index: None,
             };
             for (slot, row) in hits.menu_rows.iter_mut().zip(bullet_rects(&state)) {
                 *slot = Some(Rect::new(
@@ -740,6 +812,8 @@ mod tests {
         let plan = steps.map(|steps| Plan {
             title: "PLAN 1/3",
             steps,
+            done: &[],
+            active_index: None,
         });
         compose(
             panel_size(sphere.width),
@@ -872,6 +946,8 @@ mod tests {
                 plan: Some(Plan {
                     title: "PLAN 1/3",
                     steps: &steps,
+                    done: &[],
+                    active_index: None,
                 }),
                 ink: &[],
             },
@@ -906,6 +982,7 @@ mod tests {
                 menu: Some(&["Type a message", "Stop turn"]),
                 menu_title: "companion",
                 composer: None,
+                approval_buttons: false,
             },
         );
         assert!(composed.placement.card.is_some(), "the menu is a card");
@@ -936,6 +1013,7 @@ mod tests {
                 menu: None,
                 menu_title: "companion",
                 composer: Some("> hello_"),
+                approval_buttons: false,
             },
         );
         assert!(composed.hits.bubble.is_some(), "the composer is visible");
@@ -1232,6 +1310,8 @@ mod tests {
         let plan = Plan {
             title: "PLAN 0/1",
             steps: &steps,
+            done: &[],
+            active_index: None,
         };
         let rest = compose(
             panel,
@@ -1362,5 +1442,76 @@ mod tests {
         );
         assert_eq!(ink_pixel(&composed.frame, 20, 20), vec![0, 0, 0, 0]);
         assert!(palette_only(&composed.frame), "ink stays in the palette");
+    }
+
+    #[test]
+    fn approval_buttons_render_inside_bubble_and_report_hit_rects() {
+        let sphere = sphere(340.0);
+        let composed = compose_with(
+            panel_size(sphere.width),
+            &Content {
+                sphere: &sphere,
+                sphere_lift: 0,
+                text: "fs.write\nsrc/main.rs",
+                visible_chars: 20,
+                level: 0.0,
+                plan: None,
+                ink: &[],
+            },
+            Extra {
+                approval_buttons: true,
+                ..Extra::default()
+            },
+        );
+        let bubble = composed.hits.bubble.expect("bubble rect");
+        let yes = composed.hits.approval_yes.expect("Yes button rect");
+        let no = composed.hits.approval_no.expect("No button rect");
+        assert!(yes.fits_within(bubble), "{yes:?} vs {bubble:?}");
+        assert!(no.fits_within(bubble), "{no:?} vs {bubble:?}");
+        assert!(yes.right() <= no.x, "Yes sits left of No");
+        assert!(palette_only(&composed.frame), "buttons stay in the palette");
+    }
+
+    #[test]
+    fn completed_plan_steps_draw_strikethrough_in_palette() {
+        let sphere = sphere(340.0);
+        let steps = plan(&["read wire", "write code"]);
+        let done = [true, false];
+        let without_strike = compose(
+            (PANEL_WIDTH, PANEL_HEIGHT * 2),
+            &Content {
+                sphere: &sphere,
+                sphere_lift: 0,
+                text: "working",
+                visible_chars: 7,
+                level: 0.0,
+                plan: Some(Plan {
+                    title: "PLAN 1/2",
+                    steps: &steps,
+                    done: &[false, false],
+                    active_index: None,
+                }),
+                ink: &[],
+            },
+        );
+        let with_strike = compose(
+            (PANEL_WIDTH, PANEL_HEIGHT * 2),
+            &Content {
+                sphere: &sphere,
+                sphere_lift: 0,
+                text: "working",
+                visible_chars: 7,
+                level: 0.0,
+                plan: Some(Plan {
+                    title: "PLAN 1/2",
+                    steps: &steps,
+                    done: &done,
+                    active_index: Some(1),
+                }),
+                ink: &[],
+            },
+        );
+        assert_ne!(without_strike.frame.pixels, with_strike.frame.pixels);
+        assert!(palette_only(&with_strike.frame));
     }
 }

@@ -453,6 +453,26 @@ fn map_event_kind(
                 preview: None,
             })
         }
+        "approval_resolved" | "approvalresolved" => {
+            let request_id = str_field(payload, &["request_id", "approval_id", "approval"]);
+            let allowed = payload
+                .get("allowed")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    payload
+                        .get("decision")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| d.starts_with("Allow") || d.eq_ignore_ascii_case("allow"))
+                });
+            EventKind::ApprovalResolved {
+                approval: ApprovalId::new(if request_id.is_empty() {
+                    "apv"
+                } else {
+                    request_id
+                }),
+                allowed,
+            }
+        }
         "ask_user_requested" | "askuserrequested" | "user_question" => {
             let request_id = str_field(payload, &["request_id"]).to_owned();
             let question = str_field(payload, &["question"]).to_owned();
@@ -522,6 +542,134 @@ pub fn state_for_sse_data(
         return Ok(None);
     };
     Ok(Some(bridge::state_for(&wire, prev)))
+}
+
+fn post_json(
+    gateway_url: &str,
+    token: Option<&str>,
+    path: &str,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    let target = parse_http_url(gateway_url)?;
+    let addrs: Vec<SocketAddr> = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {}:{}: {e}", target.host, target.port))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses for {}:{}", target.host, target.port));
+    }
+    let mut last_err = None;
+    let mut stream = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "connect failed".to_owned())
+    })?;
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+
+    let body = payload.to_string();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        target.host_header,
+        body.len()
+    );
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write {path} request failed: {e}"))?;
+
+    let mut buf = [0u8; 512];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("read {path} response failed: {e}"))?;
+    if n == 0 {
+        return Err("gateway closed connection without HTTP status".to_owned());
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("{path} HTTP error: {status_line}"));
+    }
+    Ok(())
+}
+
+/// Send `POST /v2/approvals/resolve` (`AllowOnce` or `Deny`) to the Gateway v2 host over
+/// `std::net::TcpStream`.
+pub fn resolve_approval(
+    gateway_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+    request_id: &str,
+    allow: bool,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "id": format!("approval-{}", now_ms()),
+        "session_id": session_id,
+        "epoch": 0,
+        "op": {
+            "type": "Approve",
+            "approval_id": request_id,
+            "decision": if allow { "AllowOnce" } else { "Deny" }
+        }
+    });
+    post_json(gateway_url, token, "/v2/approvals/resolve", &body)
+}
+
+/// Submit a user prompt from the companion overlay to `POST /v2/submit`.
+pub fn submit_prompt(
+    gateway_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "id": format!("companion-{}", now_ms()),
+        "session_id": session_id,
+        "epoch": 0,
+        "op": {
+            "type": "UserPrompt",
+            "text": text,
+            "delivery": "steer"
+        }
+    });
+    post_json(gateway_url, token, "/v2/submit", &body)
+}
+
+/// Interrupt the active turn from the companion overlay via `POST /v2/submit`.
+pub fn submit_interrupt(
+    gateway_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "id": format!("companion-stop-{}", now_ms()),
+        "session_id": session_id,
+        "epoch": 0,
+        "op": {
+            "type": "Interrupt"
+        }
+    });
+    post_json(gateway_url, token, "/v2/submit", &body)
 }
 
 /// The Gateway v2 SSE reader thread.
@@ -895,5 +1043,30 @@ mod tests {
         let card = stream.plan().expect("plan card should be present");
         assert_eq!(card.title, "PLAN 1/2");
         assert_eq!(card.steps, vec!["Parse SSE", "Render card"]);
+        assert_eq!(card.done, vec![true, false]);
+        assert_eq!(card.active_index, Some(1));
+    }
+
+    #[test]
+    fn resolve_approval_posts_allow_once_or_deny_over_tcp() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            req
+        });
+
+        let url = format!("http://{addr}/v2/events");
+        resolve_approval(&url, Some("tok_123"), "ses-1", "apv-9", true).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /v2/approvals/resolve HTTP/1.1\r\n"));
+        assert!(req.contains("Authorization: Bearer tok_123\r\n"));
+        assert!(req.contains("\"approval_id\":\"apv-9\""));
+        assert!(req.contains("\"decision\":\"AllowOnce\""));
     }
 }

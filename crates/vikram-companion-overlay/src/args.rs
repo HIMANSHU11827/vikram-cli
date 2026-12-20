@@ -35,7 +35,7 @@ pub const MIN_UNIT: f32 = 64.0;
 pub const MAX_UNIT: f32 = 2000.0;
 
 /// Every name `--form` accepts, in the order the usage text lists them.
-const FORM_NAMES: [&str; 2] = ["sphere", "cursor"];
+const FORM_NAMES: [&str; 3] = ["sphere", "blob", "cursor"];
 
 /// The usage text, printed for `--help` and for a bad argument.
 pub const USAGE: &str = "\
@@ -43,7 +43,7 @@ vikram-companion-overlay — the Vikram companion as a click-through desktop sph
 
 usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--gateway-v2 [URL]]
                              [--exit-after-secs N]
-                             [--entrance materialize|crt|drop|none] [--form sphere|cursor]
+                             [--entrance materialize|crt|drop|none] [--form sphere|blob|cursor]
                              [--output NAME|INDEX] [--small] [--size PX] [--unit U]
                              [--dump-frame PATH.ppm] [--reset-pin] [--reduce-motion]
 
@@ -66,8 +66,9 @@ usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--gate
                          (default: materialize; none is the static start)
   --size PX              side of the square window in logical pixels (32..4096)
   --unit U               renderer unit, which sets the sphere radius (64..2000, default: 340)
-  --form sphere|cursor   which body is drawn inside the frame (default: sphere; cursor is the
-                         reticle form, with no emote or readout; this is not --mode placement)
+  --form sphere|blob|cursor   which body is drawn inside the frame (default: sphere;
+                         blob is the Bayer-dithered metaball; cursor is the reticle form,
+                         with no emote or readout; this is not --mode placement)
   --small                draw the body at half scale; the window frame stays globe-sized
   --dump-frame PATH.ppm  render one default frame at the --unit/--size dimensions and write it
                          as a binary PPM, then exit without opening a Wayland surface
@@ -219,7 +220,7 @@ fn parse_form(text: &str) -> Option<Form> {
     let text = text.trim();
     FORM_NAMES
         .iter()
-        .zip([Form::Sphere, Form::Cursor])
+        .zip([Form::Sphere, Form::Blob, Form::Cursor])
         .find(|(name, _)| name.eq_ignore_ascii_case(text))
         .map(|(_, form)| form)
 }
@@ -715,6 +716,8 @@ mod tests {
     #[test]
     fn the_cursor_form_and_small_flag_are_parsed() {
         assert_eq!(parse(["--form", "cursor"]).unwrap().form, Form::Cursor);
+        assert_eq!(parse(["--form", "blob"]).unwrap().form, Form::Blob);
+        assert_eq!(parse(["--form", "BLOB"]).unwrap().form, Form::Blob);
         assert_eq!(parse(["--form", "sphere"]).unwrap().form, Form::Sphere);
         assert_eq!(
             parse(["--form", "CURSOR"]).unwrap().form,
@@ -728,7 +731,10 @@ mod tests {
             small.size, None,
             "--small is the body's scale, not the window's --size"
         );
-        assert!(USAGE.contains("--form sphere|cursor"), "usage names --form");
+        assert!(
+            USAGE.contains("--form sphere|blob|cursor"),
+            "usage names --form"
+        );
         assert!(USAGE.contains("--small"), "usage names --small");
         assert!(
             !parse(["--form", "cursor"]).unwrap().small,
@@ -779,6 +785,7 @@ mod tests {
         assert_eq!(error, ArgError::UnknownForm("globe".into()));
         let text = error.to_string();
         assert!(text.contains("sphere"), "{text}");
+        assert!(text.contains("blob"), "{text}");
         assert!(text.contains("cursor"), "{text}");
         assert_eq!(
             parse(["--form"]).unwrap_err(),

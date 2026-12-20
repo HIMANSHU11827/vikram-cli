@@ -62,6 +62,14 @@ const TAIL_LEVEL: f32 = 2.0;
 /// Palette level 0: the near-black fill behind the text.
 const FILL_LEVEL: f32 = 0.0;
 
+/// Action button geometry in device pixels (even so cell-space rects align exactly).
+const BTN_PAD_X: i32 = 6;
+const BTN_PAD_Y: i32 = 2;
+const BTN_BORDER: i32 = 1;
+const BTN_GAP_X: i32 = 6;
+const BTN_GAP_Y: i32 = 4;
+const BTN_HEIGHT: i32 = 2 * BTN_BORDER + 2 * BTN_PAD_Y + GLYPH_H;
+
 /// Which edge of the bubble the tail leaves from. Point it at the sphere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailSide {
@@ -112,6 +120,44 @@ pub struct BubbleState<'a> {
     /// frame and is byte-identical to an unpopsed render; the scale is ignored while no characters
     /// are visible, because an empty bubble has not started speaking.
     pub pop_t: f32,
+    /// Optional `(yes_label, no_label)` action buttons drawn in a reserved row at the bottom-right.
+    pub actions: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> BubbleState<'a> {
+    /// Attach `(yes_label, no_label)` action buttons to the bubble.
+    pub const fn with_actions(mut self, yes: &'a str, no: &'a str) -> Self {
+        self.actions = Some((yes, no));
+        self
+    }
+}
+
+/// Clickable `[Yes]` / `[No]` button rects in the bubble's cell space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BubbleActionRects {
+    pub yes: crate::card::Rect,
+    pub no: crate::card::Rect,
+}
+
+/// Clickable action button rects in cell space for `render_bubble(state, max_width_cells)`.
+pub fn bubble_action_rects(state: &BubbleState, max_width_cells: u16) -> Option<BubbleActionRects> {
+    let layout = BubbleLayout::new(
+        state,
+        state.size.cells().min(max_width_cells as i32),
+        usize::MAX,
+    );
+    layout.actions.as_ref().map(|actions| BubbleActionRects {
+        yes: rect_from_px(
+            layout.at(actions.yes_x, actions.y),
+            actions.yes_w,
+            BTN_HEIGHT,
+        ),
+        no: rect_from_px(layout.at(actions.no_x, actions.y), actions.no_w, BTN_HEIGHT),
+    })
+}
+
+fn rect_from_px((x, y): (i32, i32), w: i32, h: i32) -> crate::card::Rect {
+    crate::card::Rect::new(x / CELL, y / CELL, w / CELL, h / CELL)
 }
 
 /// The body's size in cells, before any tail. A caller reserves this much room and places the
@@ -212,6 +258,9 @@ fn render_bubble_with_width(state: &BubbleState, width_cells: i32, max_rows: usi
     outline(&mut grid, &layout);
     text(&mut grid, &layout);
     equalizer(&mut grid, &layout, state.level);
+    if let Some(actions) = &layout.actions {
+        draw_actions(&mut grid, &layout, actions);
+    }
     for (x, y) in dots {
         grid.solid(x * CELL, y * CELL, CELL, CELL, TAIL_LEVEL);
     }
@@ -229,6 +278,44 @@ fn render_bubble_with_width(state: &BubbleState, width_cells: i32, max_rows: usi
         );
     }
     grid.into_frame()
+}
+
+fn draw_actions(grid: &mut Grid, layout: &BubbleLayout, actions: &ActionLayout) {
+    draw_button(
+        grid,
+        layout.at(actions.yes_x, actions.y),
+        actions.yes_w,
+        actions.yes_label,
+        TEXT_LEVEL,
+        4.0,
+    );
+    draw_button(
+        grid,
+        layout.at(actions.no_x, actions.y),
+        actions.no_w,
+        actions.no_label,
+        BORDER_LEVEL,
+        TEXT_LEVEL,
+    );
+}
+
+fn draw_button(
+    grid: &mut Grid,
+    (x, y): (i32, i32),
+    w: i32,
+    label: &str,
+    border_level: f32,
+    text_level: f32,
+) {
+    grid.solid(x, y, w, BTN_BORDER, border_level);
+    grid.solid(x, y + BTN_HEIGHT - BTN_BORDER, w, BTN_BORDER, border_level);
+    grid.solid(x, y, BTN_BORDER, BTN_HEIGHT, border_level);
+    grid.solid(x + w - BTN_BORDER, y, BTN_BORDER, BTN_HEIGHT, border_level);
+
+    let text_w = font::width_fine(label);
+    let text_x = x + ((w - text_w) / 2).max(BTN_BORDER);
+    let text_y = y + BTN_BORDER + BTN_PAD_Y;
+    font::draw_fine(grid, text_x, text_y, label, text_level, x + w - BTN_BORDER);
 }
 
 /// The tail's lateral sway while speaking: four beats a second, two cells either side, read off
@@ -257,9 +344,24 @@ fn matter(body: i32, extents: impl Iterator<Item = i32>) -> i32 {
     extents.fold(body, |wide, edge| wide.max(edge)).max(1)
 }
 
+struct ActionLayout<'a> {
+    yes_label: &'a str,
+    no_label: &'a str,
+    yes_x: i32,
+    yes_w: i32,
+    no_x: i32,
+    no_w: i32,
+    y: i32,
+}
+
+fn button_width(label: &str) -> i32 {
+    let raw = font::width_fine(label) + 2 * BTN_PAD_X + 2 * BTN_BORDER;
+    div_up(raw, CELL) * CELL
+}
+
 /// Everything the marks need, resolved once. Text is wrapped here so the height and the drawing
 /// cannot disagree about how many rows the label takes.
-struct BubbleLayout {
+struct BubbleLayout<'a> {
     /// Body width and height in device pixels; both are even, so cell-space callers agree.
     w: i32,
     h: i32,
@@ -268,16 +370,39 @@ struct BubbleLayout {
     text_y: i32,
     lines: Vec<String>,
     eq_bottom: i32,
+    actions: Option<ActionLayout<'a>>,
 }
 
-impl BubbleLayout {
-    fn new(state: &BubbleState, wanted_cells: i32, max_rows: usize) -> Self {
+impl<'a> BubbleLayout<'a> {
+    fn new(state: &BubbleState<'a>, wanted_cells: i32, max_rows: usize) -> Self {
         let w = (wanted_cells * CELL).max(MIN_WIDTH);
         let lines = fit_text(state.text, state.visible_chars, w / CELL, max_rows);
         let text_y = BORDER + PAD_Y;
         let body = lines.len().max(1) as i32 * LINE;
         let eq_bottom = text_y + body + EQ_GAP + EQ_MAX - 1;
-        let h = eq_bottom + 1 + PAD_Y + BORDER;
+        let (h, actions) = match state.actions {
+            Some((yes_label, no_label)) => {
+                let y = eq_bottom + 1 + BTN_GAP_Y;
+                let no_w = button_width(no_label);
+                let yes_w = button_width(yes_label);
+                let no_x = (w - PAD_X - no_w).max(BORDER);
+                let yes_x = (no_x - BTN_GAP_X - yes_w).max(BORDER);
+                let h = y + BTN_HEIGHT + PAD_Y + BORDER;
+                (
+                    h,
+                    Some(ActionLayout {
+                        yes_label,
+                        no_label,
+                        yes_x,
+                        yes_w,
+                        no_x,
+                        no_w,
+                        y,
+                    }),
+                )
+            }
+            None => (eq_bottom + 1 + PAD_Y + BORDER, None),
+        };
         let origin = match state.tail {
             TailSide::Left => (TAIL_LEN * CELL, 0),
             TailSide::Top => (0, TAIL_LEN * CELL),
@@ -290,6 +415,7 @@ impl BubbleLayout {
             text_y,
             lines,
             eq_bottom,
+            actions,
         }
     }
 
@@ -437,6 +563,7 @@ mod fit_tests {
             size: BubbleSize::Medium,
             t: 0.0,
             pop_t: 1.0,
+            actions: None,
         };
         let frame = render_bubble_at_width(&state, 200, 2);
         assert_eq!(frame.width, 400, "200 cells at the 2 px panel pitch");
@@ -453,6 +580,7 @@ mod fit_tests {
             size: BubbleSize::Medium,
             t: 0.0,
             pop_t: 1.0,
+            actions: None,
         };
         let frame = render_bubble_fitted(&state, 148, 2);
         // Two rows: 30 px of border, padding and equalizer band, two 16 px rows, and the

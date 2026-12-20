@@ -32,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blob;
 mod bloom;
 mod cursor;
 mod emote;
@@ -50,8 +51,9 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 pub use bubble::{
-    BubbleSize, BubbleState, TailSide, bubble_size, content_width_cells, fit_text, render_bubble,
-    render_bubble_at_width, render_bubble_fitted, text_columns,
+    BubbleActionRects, BubbleSize, BubbleState, TailSide, bubble_action_rects, bubble_size,
+    content_width_cells, fit_text, render_bubble, render_bubble_at_width, render_bubble_fitted,
+    text_columns,
 };
 pub use card::{CardBody, CardRects, CardState, Rect, card_rects, render_card};
 pub use cursor::TIP as CURSOR_TIP;
@@ -83,6 +85,8 @@ pub enum Form {
     Sphere,
     /// A HUD reticle: the small form used as a pointer.
     Cursor,
+    /// The Roamie-style Bayer-dithered metaball with blinking eyes and voice-reactive mouth.
+    Blob,
 }
 
 /// Scale of the body: the small form halves the sphere's radius.
@@ -305,6 +309,12 @@ pub fn render(state: &CompanionState, width: u32, height: u32, unit: f32) -> Fra
     match state.form {
         Form::Sphere => {
             sphere::draw(&mut grid, &scene);
+            entrance::apply(&mut grid, &scene);
+            emote::draw(&mut grid, &scene);
+            readout::draw(&mut grid, &scene);
+        }
+        Form::Blob => {
+            blob::draw(&mut grid, &scene);
             entrance::apply(&mut grid, &scene);
             emote::draw(&mut grid, &scene);
             readout::draw(&mut grid, &scene);

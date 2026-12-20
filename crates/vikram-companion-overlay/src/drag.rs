@@ -140,6 +140,8 @@ pub struct RegionSpec<'a> {
     pub bubble: Option<Rect>,
     pub card_close: Option<Rect>,
     pub menu_rows: &'a [Rect],
+    pub approval_yes: Option<Rect>,
+    pub approval_no: Option<Rect>,
 }
 
 /// The input-region rects for one frame. Pure: the same spec always states the same region, and
@@ -166,6 +168,12 @@ pub fn region_rects(spec: &RegionSpec<'_>) -> Vec<Rect> {
     }
     if let Some(bubble) = spec.bubble {
         rects.push(bubble_rect(bubble, spec.panel_size));
+    }
+    if let Some(yes) = spec.approval_yes {
+        rects.push(yes);
+    }
+    if let Some(no) = spec.approval_no {
+        rects.push(no);
     }
     if let Some(close) = spec.card_close {
         rects.push(close);
@@ -465,6 +473,8 @@ mod tests {
                 plan: Some(panel::Plan {
                     title: "PLAN 2/3",
                     steps: &steps,
+                    done: &[],
+                    active_index: None,
                 }),
                 ink: &[],
             },
@@ -536,6 +546,8 @@ mod tests {
             bubble,
             card_close: None,
             menu_rows,
+            approval_yes: None,
+            approval_no: None,
         }
     }
 
@@ -616,6 +628,17 @@ mod tests {
             1,
             "menu rows join the region only while the menu is visible"
         );
+
+        let yes = Rect::new(300.0, 180.0, 52.0, 18.0);
+        let no = Rect::new(360.0, 180.0, 48.0, 18.0);
+        let with_approval = RegionSpec {
+            approval_yes: Some(yes),
+            approval_no: Some(no),
+            ..region_spec(Some(bubble), false, &[])
+        };
+        let rects = region_rects(&with_approval);
+        assert!(rects.contains(&yes));
+        assert!(rects.contains(&no));
     }
 
     #[test]

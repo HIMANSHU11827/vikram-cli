@@ -61,11 +61,22 @@ pub struct View<'a> {
     pub level: f32,
 }
 
+/// An approval request waiting on the user's `[Yes]` / `[No]` decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub session_id: String,
+    pub request_id: String,
+    pub tool: String,
+    pub preview: String,
+}
+
 /// A plan, as the card states it. Built from `PlanUpdated`, replaced whole by the next one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanCard {
     pub title: String,
     pub steps: Vec<String>,
+    pub done: Vec<bool>,
+    pub active_index: Option<usize>,
 }
 
 impl PlanCard {
@@ -73,9 +84,21 @@ impl PlanCard {
         if plan.steps.is_empty() {
             return None;
         }
+        let done: Vec<bool> = plan
+            .steps
+            .iter()
+            .map(|step| step.status == "done")
+            .collect();
+        let active_index = plan
+            .steps
+            .iter()
+            .position(|step| step.status == "in_progress")
+            .or_else(|| plan.steps.iter().position(|step| step.status != "done"));
         Some(Self {
             title: format!("PLAN {}/{}", plan.done(), plan.steps.len()),
             steps: plan.steps.iter().map(|step| step.title.clone()).collect(),
+            done,
+            active_index,
         })
     }
 }
@@ -91,6 +114,8 @@ pub struct Stream {
     /// The session the live plan belongs to. The bubble is one session's words; a plan from
     /// another session is not its card, however recently it arrived.
     plan_session: Option<String>,
+    /// Pending approval request for the interactive `[Yes]` / `[No]` bubble buttons.
+    pending_approval: Option<PendingApproval>,
     /// The speaking envelope the host feeds, 0..1. The stream has no audio of its own; zero is
     /// silence and draws the equalizer's floor.
     voice: f32,
@@ -99,6 +124,11 @@ pub struct Stream {
 impl Stream {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The active session id for the bubble/stream, if known.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session.as_deref()
     }
 
     /// The live plan, if any: at most one card, newest wins, cleared when the turn ends. A plan
@@ -116,6 +146,16 @@ impl Stream {
             }
             (plan, _) => plan.as_ref(),
         }
+    }
+
+    /// The currently pending approval request, if any.
+    pub fn pending_approval(&self) -> Option<&PendingApproval> {
+        self.pending_approval.as_ref()
+    }
+
+    /// Clear the pending approval (e.g. after the user clicks `[Yes]` or `[No]`).
+    pub fn clear_pending_approval(&mut self) {
+        self.pending_approval = None;
     }
 
     /// Fold one event in. `event.ts_ms` is the clock; the overlay reads `view` on its own clock,
@@ -172,10 +212,38 @@ impl Stream {
                 }
                 None => {}
             },
+            EventKind::ApprovalRequested(row) => {
+                self.pending_approval = Some(PendingApproval {
+                    session_id: row.session.as_str().to_string(),
+                    request_id: row.approval.as_str().to_string(),
+                    tool: row.verb.clone(),
+                    preview: if row.reason.is_empty() {
+                        row.resource.clone()
+                    } else {
+                        row.reason.clone()
+                    },
+                });
+            }
+            EventKind::ApprovalResolved { approval, .. } => {
+                if self
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == approval.as_str())
+                {
+                    self.pending_approval = None;
+                }
+            }
             // The turn is over: the card goes at once, the bubble holds its last words briefly.
             // Only the bubble's own session may close it — a turn finishing elsewhere is not this
             // answer's end.
             EventKind::TurnFinished { session, turn, .. } => {
+                if self
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|pending| pending.session_id == session.as_str())
+                {
+                    self.pending_approval = None;
+                }
                 if self.plan_session.as_deref() == Some(session.as_str()) {
                     self.plan = None;
                     self.plan_session = None;
@@ -194,6 +262,7 @@ impl Stream {
             EventKind::Shutdown => {
                 self.plan = None;
                 self.plan_session = None;
+                self.pending_approval = None;
                 if self.done_at.is_none() && !self.text.is_empty() {
                     self.done_at = Some(event.ts_ms);
                 }
@@ -282,6 +351,7 @@ impl Stream {
         self.done_at = None;
         self.plan = None;
         self.plan_session = None;
+        self.pending_approval = None;
     }
 
     /// A different session or turn starts a new bubble; the same one keeps its words and stops
@@ -870,6 +940,64 @@ mod tests {
         assert!(stream.view(while_speaking + hold - 1).is_some());
         assert!(!stream.open(while_speaking + hold));
         assert!(stream.view(while_speaking + hold).is_none());
+    }
+
+    #[test]
+    fn plan_card_tracks_done_steps_and_active_index() {
+        let mut stream = Stream::new();
+        stream.absorb(&plan_event(&[
+            ("read the wire", "done"),
+            ("compose the panel", "in_progress"),
+            ("run the tests", "pending"),
+        ]));
+        let card = stream.plan().expect("plan card");
+        assert_eq!(card.done, vec![true, false, false]);
+        assert_eq!(card.active_index, Some(1));
+    }
+
+    #[test]
+    fn pending_approval_tracks_request_and_clears_on_resolve_or_turn_finish() {
+        let mut stream = Stream::new();
+        assert!(stream.pending_approval().is_none());
+
+        stream.absorb(&wire(RuntimeEvent::ApprovalRequested(
+            vikram_runtime::types::ApprovalPrompt {
+                approval: vikram_contracts::ApprovalId::new("apv_1"),
+                session: session(),
+                verb: "fs.write".into(),
+                resource: "src/main.rs".into(),
+                reason: "write main.rs".into(),
+                amendment: None,
+                preview: None,
+            },
+        )));
+        let pending = stream.pending_approval().expect("pending approval");
+        assert_eq!(pending.session_id, "ses_1");
+        assert_eq!(pending.request_id, "apv_1");
+        assert_eq!(pending.tool, "fs.write");
+        assert_eq!(pending.preview, "write main.rs");
+
+        stream.absorb(&wire(RuntimeEvent::ApprovalResolved {
+            approval: vikram_contracts::ApprovalId::new("apv_1"),
+            allowed: true,
+        }));
+        assert!(stream.pending_approval().is_none());
+
+        // TurnFinished for the same session also clears a pending approval.
+        stream.absorb(&wire(RuntimeEvent::ApprovalRequested(
+            vikram_runtime::types::ApprovalPrompt {
+                approval: vikram_contracts::ApprovalId::new("apv_2"),
+                session: session(),
+                verb: "shell.exec".into(),
+                resource: "cargo test".into(),
+                reason: "run tests".into(),
+                amendment: None,
+                preview: None,
+            },
+        )));
+        assert!(stream.pending_approval().is_some());
+        stream.absorb(&finished());
+        assert!(stream.pending_approval().is_none());
     }
 
     /// A wire event with a chosen `ts_ms`, for a deterministic clock.
