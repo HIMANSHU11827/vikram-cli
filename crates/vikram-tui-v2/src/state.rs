@@ -458,6 +458,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Inspect or search persistent memory (/memory [query])",
     },
     SlashCommandSpec {
+        name: "/dream",
+        aliases: &[],
+        detail: "Inspect sleep-time memory consolidation and compiled skills status",
+    },
+    SlashCommandSpec {
         name: "/approvals",
         aliases: &["/allow"],
         detail: "List or revoke permanent tool approvals (/approvals [clear|revoke <tool>])",
@@ -1859,6 +1864,7 @@ pub struct TuiState {
     pub pending_checkpoint_restore: Option<String>,
     pub pending_usage_refresh: bool,
     pub pending_tickets_refresh: bool,
+    pub pending_dream_refresh: bool,
     pub pending_images: Vec<(String, vikram_kernel::ImageAttachment)>,
     pub pending_approvals_op: Option<PendingApprovalsOp>,
     pub pending_task_op: Option<PendingTaskOp>,
@@ -1982,6 +1988,7 @@ impl TuiState {
             pending_checkpoint_restore: None,
             pending_usage_refresh: false,
             pending_tickets_refresh: false,
+            pending_dream_refresh: false,
             pending_images: Vec::new(),
             pending_approvals_op: None,
             pending_task_op: None,
@@ -4391,6 +4398,48 @@ impl TuiState {
         self.save_active_tab();
     }
 
+    /// Inspect `.vikram/memory` for consolidated `MEMORY.md` lines and compiled skills.
+    pub(crate) fn dream_workspace_status(&self) -> (Option<usize>, Vec<String>) {
+        let mem_dir = self.workspace_root.join(".vikram").join("memory");
+        let memory_lines = std::fs::read_to_string(mem_dir.join("MEMORY.md"))
+            .ok()
+            .map(|content| content.lines().count());
+
+        let mut compiled_skills = Vec::new();
+        let skills_dir = mem_dir.join("skills");
+        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && path.join("SKILL.md").is_file()
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    compiled_skills.push(name.to_owned());
+                }
+            }
+        }
+        compiled_skills.sort();
+        (memory_lines, compiled_skills)
+    }
+
+    fn dream_workspace_status_summary(&self) -> String {
+        let (memory_lines, compiled_skills) = self.dream_workspace_status();
+        let mem_part = match memory_lines {
+            Some(lines) => format!("MEMORY.md ({lines} lines)"),
+            None => "MEMORY.md (none)".to_owned(),
+        };
+        let skills_part = if compiled_skills.is_empty() {
+            "0 compiled skills".to_owned()
+        } else {
+            format!(
+                "{} compiled skill(s): {}",
+                compiled_skills.len(),
+                compiled_skills.join(", ")
+            )
+        };
+        format!("Dreamer consolidation status: {mem_part}, {skills_part}.")
+    }
+
     fn export_active_transcript(&mut self, now: Instant) {
         let export_dir = self.workspace_root.join(".vikram").join("exports");
         if let Err(err) = std::fs::create_dir_all(&export_dir) {
@@ -5733,6 +5782,11 @@ impl TuiState {
             }
             "/memory" => {
                 self.pending_memory_query = Some(arg.trim().to_owned());
+                Some(vec![])
+            }
+            "/dream" => {
+                self.pending_dream_refresh = true;
+                self.push_notice(self.dream_workspace_status_summary(), false);
                 Some(vec![])
             }
             "/approvals" => {

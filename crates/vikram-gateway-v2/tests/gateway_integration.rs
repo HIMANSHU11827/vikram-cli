@@ -3104,3 +3104,235 @@ async fn gateway_memory_and_tasks_endpoints_require_auth_and_filter_deleted() {
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn gateway_dreamer_skills_and_tools_endpoints_require_auth_and_return_expected_shapes() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/dreamer", "/v2/skills", "/v2/tools"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("dreamer-skills-tools-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/dreamer", "/v2/skills", "/v2/tools"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // Empty store -> zero counts for /v2/dreamer and empty lists for /v2/skills and /v2/tools.
+    let dreamer_empty: Value = client
+        .get(format!("{base}/v2/dreamer"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dreamer_empty,
+        json!({
+            "ok": true,
+            "total_episodes": 0,
+            "pending_count": 0,
+            "consolidated_count": 0,
+            "compiled_skills": 0,
+        })
+    );
+
+    let skills_empty: Value = client
+        .get(format!("{base}/v2/skills"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(skills_empty, json!({ "skills": [] }));
+
+    let tools_empty: Value = client
+        .get(format!("{base}/v2/tools"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tools_empty, json!({ "tools": [] }));
+
+    // Seed two sessions, one consolidated dreamer tuple, active & deleted skills, and active & deleted tools.
+    for sid in ["ses-dream-1", "ses-dream-2"] {
+        state
+            .bus
+            .publish(
+                sid,
+                1,
+                EventMsg::TextDelta {
+                    text: format!("episode {sid}"),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let now = now_ms();
+    let expires_ms = now + 60_000;
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "dream-1".to_owned(),
+            space: "dreamer".to_owned(),
+            kind: "episode".to_owned(),
+            payload: json!({ "session_id": "ses-dream-1", "status": "consolidated" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "skill-active".to_owned(),
+            space: "skills".to_owned(),
+            kind: "skill_entry".to_owned(),
+            payload: json!({ "id": "skill-active", "name": "rust-audit" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "skill-deleted".to_owned(),
+            space: "skills".to_owned(),
+            kind: "skill_entry".to_owned(),
+            payload: json!({ "id": "skill-deleted", "name": "old-skill", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "tool-active".to_owned(),
+            space: "tools".to_owned(),
+            kind: "tool_entry".to_owned(),
+            payload: json!({ "id": "tool-active", "name": "cargo.test" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "tool-deleted".to_owned(),
+            space: "tools".to_owned(),
+            kind: "tool_entry".to_owned(),
+            payload: json!({ "id": "tool-deleted", "name": "old.tool", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let dreamer_populated: Value = client
+        .get(format!("{base}/v2/dreamer"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dreamer_populated,
+        json!({
+            "ok": true,
+            "total_episodes": 2,
+            "pending_count": 1,
+            "consolidated_count": 1,
+            "compiled_skills": 1,
+        })
+    );
+
+    let skills_populated: Value = client
+        .get(format!("{base}/v2/skills"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        skills_populated,
+        json!({ "skills": [{ "id": "skill-active", "name": "rust-audit" }] })
+    );
+
+    let tools_populated: Value = client
+        .get(format!("{base}/v2/tools"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tools_populated,
+        json!({ "tools": [{ "id": "tool-active", "name": "cargo.test" }] })
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}

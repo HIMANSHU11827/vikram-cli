@@ -255,6 +255,10 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
         short(&memfs_head),
         app.memory_dir().display()
     );
+    println!(
+        "dreamer       : {}",
+        dreamer_diagnostic(&app.store, &fabric).await
+    );
     fabric.shutdown().await?;
 
     // Desktop binary & workspace Git snapshot store
@@ -277,6 +281,28 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
     }
     println!("status        : OK");
     Ok(())
+}
+
+fn format_dreamer_health(summary: &vikram_memory::DreamerHealthSummary) -> String {
+    let last_run = summary
+        .last_run_ms
+        .map(|ms| format!("{ms}ms"))
+        .unwrap_or_else(|| "never".to_owned());
+    format!(
+        "{} episode(s) ({} consolidated, {} pending), {} compiled skill(s), last_run={}",
+        summary.total_episodes,
+        summary.consolidated_count,
+        summary.pending_count,
+        summary.compiled_skills,
+        last_run,
+    )
+}
+
+async fn dreamer_diagnostic(store: &KernelStore, fabric: &MemoryFabric) -> String {
+    match vikram_memory::summarize_health(store, &fabric.graph, &fabric.memfs).await {
+        Ok(summary) => format_dreamer_health(&summary),
+        Err(err) => format!("unavailable ({err})"),
+    }
 }
 
 fn format_desktop_binary_diagnostic(bin: Option<&Path>) -> String {
@@ -4977,6 +5003,66 @@ fn append_snapshot_record(path: &Path, record: WorkspaceSnapshotRecord) -> Resul
     Ok(())
 }
 
+fn build_snapshot_record(tree_sha: String, raw_label: &str) -> WorkspaceSnapshotRecord {
+    let trimmed = raw_label.trim();
+    let label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    WorkspaceSnapshotRecord {
+        tree_sha,
+        label,
+        created_ms: now_ms(),
+    }
+}
+
+fn block_on_snapshot<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| OsError::Config(format!("failed to build snapshot runtime: {e}")))?;
+            Ok(rt.block_on(fut))
+        })
+        .join()
+        .map_err(|_| OsError::Config("snapshot worker thread panicked".to_owned()))?
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| OsError::Config(format!("failed to build snapshot runtime: {e}")))?;
+        Ok(rt.block_on(fut))
+    }
+}
+
+/// Captures a whole-turn Git tree snapshot of `workspace` and persists it in `data_dir`.
+///
+/// Returns `Ok(None)` when `workspace` is not a Git repository.
+pub fn capture_turn_snapshot_record(
+    workspace: &Path,
+    data_dir: &Path,
+    label: &str,
+) -> Result<Option<WorkspaceSnapshotRecord>> {
+    if !workspace.join(".git").exists() {
+        return Ok(None);
+    }
+
+    let workspace_owned = workspace.to_path_buf();
+    let tree_sha = match block_on_snapshot(async move {
+        vikram_tools::git_snapshot::capture_workspace_tree(&workspace_owned).await
+    })? {
+        Ok(sha) => sha,
+        Err(err) if err.contains("not a git repository") => return Ok(None),
+        Err(err) => return Err(OsError::Config(err)),
+    };
+
+    let record = build_snapshot_record(tree_sha, label);
+    append_snapshot_record(&snapshots_path(data_dir), record.clone())?;
+    Ok(Some(record))
+}
+
 /// Lists, captures, diffs, or restores whole-turn workspace Git tree snapshots.
 pub async fn rewind(
     runtime: &VikramOsApp,
@@ -5004,13 +5090,9 @@ pub async fn rewind(
         let tree_sha = vikram_tools::git_snapshot::capture_workspace_tree(&runtime.workspace_root)
             .await
             .map_err(OsError::Config)?;
-        let trimmed = raw_label.trim();
-        let label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        let record = WorkspaceSnapshotRecord {
-            tree_sha: tree_sha.clone(),
-            label: label.clone(),
-            created_ms: now_ms(),
-        };
+        let record = build_snapshot_record(tree_sha, raw_label);
+        let tree_sha = record.tree_sha.clone();
+        let label = record.label.clone();
         append_snapshot_record(&index_path, record)?;
         match label {
             Some(l) => println!("captured workspace snapshot {tree_sha} ({l})"),
@@ -6465,5 +6547,107 @@ mod tests {
         let present = snapshot_store_diagnostic(dir.path());
         assert!(present.starts_with("2 snapshot(s)"), "{present}");
         assert!(present.contains("snapshots.json"), "{present}");
+    }
+
+    #[test]
+    fn format_dreamer_health_formats_empty_and_populated_summaries() {
+        let empty = vikram_memory::DreamerHealthSummary::default();
+        let formatted_empty = format_dreamer_health(&empty);
+        assert!(
+            formatted_empty.contains("0 episode(s)"),
+            "{formatted_empty}"
+        );
+        assert!(
+            formatted_empty.contains("0 consolidated"),
+            "{formatted_empty}"
+        );
+        assert!(formatted_empty.contains("0 pending"), "{formatted_empty}");
+        assert!(
+            formatted_empty.contains("0 compiled skill(s)"),
+            "{formatted_empty}"
+        );
+        assert!(
+            formatted_empty.contains("last_run=never"),
+            "{formatted_empty}"
+        );
+
+        let populated = vikram_memory::DreamerHealthSummary {
+            total_episodes: 5,
+            consolidated_count: 3,
+            pending_count: 2,
+            compiled_skills: 1,
+            last_run_ms: Some(1_700_000_000_123),
+        };
+        let formatted_populated = format_dreamer_health(&populated);
+        assert!(
+            formatted_populated.contains("5 episode(s) (3 consolidated, 2 pending)"),
+            "{formatted_populated}"
+        );
+        assert!(
+            formatted_populated.contains("1 compiled skill(s)"),
+            "{formatted_populated}"
+        );
+        assert!(
+            formatted_populated.contains("last_run=1700000000123ms"),
+            "{formatted_populated}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dreamer_diagnostic_summarizes_in_memory_store_and_fabric() {
+        let memfs_dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let fabric = MemoryFabric::open_in_memory(memfs_dir.path())
+            .await
+            .unwrap();
+        let diag = dreamer_diagnostic(&store, &fabric).await;
+        assert!(diag.contains("0 episode(s)"), "{diag}");
+        assert!(diag.contains("last_run=never"), "{diag}");
+        fabric.shutdown().await.unwrap();
+    }
+
+    fn run_sandboxed_git(repo_root: &Path, args: &[&str]) {
+        let ws_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, false, Vec::new());
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(&ws_canon);
+        sandbox.wrap_command_enforced(&mut cmd, &ws_canon).unwrap();
+        sandbox.apply_scrubbed_env(&mut cmd, &ws_canon);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn capture_turn_snapshot_record_handles_non_repo_and_persists_git_repo() {
+        let non_repo = tempfile::TempDir::new().unwrap();
+        let data_dir = tempfile::TempDir::new().unwrap();
+        assert!(
+            capture_turn_snapshot_record(non_repo.path(), data_dir.path(), "turn-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!snapshots_path(data_dir.path()).exists());
+
+        let repo = tempfile::TempDir::new().unwrap();
+        run_sandboxed_git(repo.path(), &["init"]);
+        run_sandboxed_git(repo.path(), &["config", "user.email", "test@example.com"]);
+        run_sandboxed_git(repo.path(), &["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+        run_sandboxed_git(repo.path(), &["add", "README.md"]);
+        run_sandboxed_git(repo.path(), &["commit", "-m", "init"]);
+
+        let record = capture_turn_snapshot_record(repo.path(), data_dir.path(), "  turn-1  ")
+            .unwrap()
+            .expect("git repo should yield snapshot record");
+        assert!(record.tree_sha.len() == 40 || record.tree_sha.len() == 64);
+        assert_eq!(record.label.as_deref(), Some("turn-1"));
+
+        let loaded = load_snapshot_records(&snapshots_path(data_dir.path())).unwrap();
+        assert_eq!(loaded, vec![record]);
     }
 }

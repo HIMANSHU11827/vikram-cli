@@ -407,6 +407,13 @@ async fn handle_http_request(
         (Method::GET, "/v2/tasks") => {
             handle_tuple_space(&ctx, is_owner, "tasks", "tasks", true).await
         }
+        (Method::GET, "/v2/dreamer") => handle_dreamer(&ctx, is_owner).await,
+        (Method::GET, "/v2/skills") => {
+            handle_tuple_space(&ctx, is_owner, "skills", "skills", true).await
+        }
+        (Method::GET, "/v2/tools") => {
+            handle_tuple_space(&ctx, is_owner, "tools", "tools", true).await
+        }
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
         (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
@@ -696,6 +703,56 @@ async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayB
             "active_session_count": sessions.len(),
             "bot_count": bots.len(),
             "hive_count": hives.len(),
+        }),
+    )
+}
+
+async fn handle_dreamer(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let now = now_ms();
+    let (sessions, skills, dreamer_tuples) = match tokio::try_join!(
+        ctx.state.store.list_sessions(1000),
+        ctx.state.store.query_tuples("skills", None, now),
+        ctx.state.store.query_tuples("dreamer", None, now),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    let total_episodes = sessions.len();
+    let compiled_skills = skills
+        .into_iter()
+        .filter(|t| t.payload.get("deleted").and_then(Value::as_bool) != Some(true))
+        .count();
+    let consolidated_count = dreamer_tuples
+        .into_iter()
+        .filter(|t| {
+            t.payload.get("deleted").and_then(Value::as_bool) != Some(true)
+                && (t.payload.get("consolidated").and_then(Value::as_bool) == Some(true)
+                    || t.payload.get("status").and_then(Value::as_str) == Some("consolidated"))
+        })
+        .count()
+        .min(total_episodes);
+    let pending_count = total_episodes.saturating_sub(consolidated_count);
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "total_episodes": total_episodes,
+            "pending_count": pending_count,
+            "consolidated_count": consolidated_count,
+            "compiled_skills": compiled_skills,
         }),
     )
 }

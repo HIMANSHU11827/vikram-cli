@@ -1048,6 +1048,12 @@ async fn process_pending_store_ops(
         changed = true;
     }
 
+    if state.pending_dream_refresh {
+        state.pending_dream_refresh = false;
+        push_dream_status_from_store(state, store).await?;
+        changed = true;
+    }
+
     if process_pending_hive_ops(state, store).await? {
         changed = true;
     }
@@ -1831,6 +1837,60 @@ pub(crate) async fn push_usage_summary_from_store(
         "Token Usage",
         "type to filter · enter close · esc close",
         "No token usage recorded yet.",
+        items,
+        true,
+    );
+    Ok(())
+}
+
+pub(crate) async fn push_dream_status_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<(), TuiError> {
+    let sessions = store.list_sessions(100).await?;
+    let (memory_lines, compiled_skills) = state.dream_workspace_status();
+
+    let mut items = vec![
+        state::ActionPaletteItem {
+            label: "Recorded episodes".to_owned(),
+            detail: format!("{} session(s) in kernel store", sessions.len()),
+            action: state::PaletteAction::Close,
+        },
+        state::ActionPaletteItem {
+            label: "Consolidated memory".to_owned(),
+            detail: match memory_lines {
+                Some(lines) => format!("MEMORY.md ({lines} lines)"),
+                None => "Not yet consolidated (.vikram/memory/MEMORY.md missing)".to_owned(),
+            },
+            action: state::PaletteAction::Close,
+        },
+        state::ActionPaletteItem {
+            label: "Compiled skills".to_owned(),
+            detail: if compiled_skills.is_empty() {
+                "0 compiled skills".to_owned()
+            } else {
+                format!(
+                    "{} skill(s): {}",
+                    compiled_skills.len(),
+                    compiled_skills.join(", ")
+                )
+            },
+            action: state::PaletteAction::Close,
+        },
+    ];
+
+    for skill in &compiled_skills {
+        items.push(state::ActionPaletteItem {
+            label: skill.clone(),
+            detail: format!("compiled skill (.vikram/memory/skills/{skill}/SKILL.md)"),
+            action: state::PaletteAction::Close,
+        });
+    }
+
+    state.open_action_palette(
+        "Dreamer Consolidation Status",
+        "type to filter · enter close · esc close",
+        "No Dreamer status recorded yet.",
         items,
         true,
     );
@@ -8315,5 +8375,71 @@ And a compact summary:
             state.dialog,
             Some(DialogState::DiffViewer { scroll: 0, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn dream_slash_command_autocompletes_and_dispatches_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let mem_dir = dir.path().join(".vikram").join("memory");
+        std::fs::create_dir_all(mem_dir.join("skills").join("cargo-check")).unwrap();
+        std::fs::write(
+            mem_dir.join("MEMORY.md"),
+            "# Memory\nConsolidated fact 1\nConsolidated fact 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_dir.join("skills").join("cargo-check").join("SKILL.md"),
+            "# cargo-check\n",
+        )
+        .unwrap();
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Typing `/dre` surfaces `/dream` in prompt autocomplete.
+        for ch in "/dre".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        let ac = state.prompt.autocomplete.as_ref().expect("autocomplete");
+        assert!(
+            ac.items.iter().any(|item| item.label == "/dream"
+                && item.detail
+                    == "Inspect sleep-time memory consolidation and compiled skills status"),
+            "expected `/dream` in autocomplete: {:?}",
+            ac.items
+        );
+
+        // Complete `/dream` and dispatch without a store attached -> clean system notice.
+        for ch in "am".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.pending_dream_refresh);
+        assert!(state.transcript.iter().any(|row| {
+            matches!(
+                row,
+                TranscriptRow::SystemNotice { text, is_error: false }
+                    if text.contains("Dreamer consolidation status:")
+                        && text.contains("MEMORY.md (3 lines)")
+                        && text.contains("1 compiled skill(s): cargo-check")
+            )
+        }));
+
+        // Processing pending store ops with a KernelStore opens the status palette cleanly.
+        let store = KernelStore::open_in_memory().await.unwrap();
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(!state.pending_dream_refresh);
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let items = state.filtered_action_items();
+        assert!(items.iter().any(|item| item.label == "Recorded episodes"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "Consolidated memory" && item.detail.contains("3 lines"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "cargo-check" && item.detail.contains("compiled skill"))
+        );
     }
 }
