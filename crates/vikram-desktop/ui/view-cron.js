@@ -373,17 +373,25 @@
     S.actionError = "";
     if (isActive(vk)) vk.refreshView();
     try {
-      await vk.invoke("cron_create", { name: name, schedule: schedule, prompt: prompt });
+      const created = await vk.invoke("cron_create", { name: name, schedule: schedule, prompt: prompt });
       S.creating = false;
       S.mode = "detail";
       S.blueprintKey = "";
       S.form = { name: "", schedule: "", prompt: "" };
       K.toast("Cron created", { kind: "ok" });
       await load(vk, true);
+      const createdId = created && (created.id || created.jobId || created.job_id) ? String(created.id || created.jobId || created.job_id) : "";
       let target = null;
-      (S.data || []).forEach(function (job) {
-        if (!target && job.name === name) target = job;
-      });
+      if (createdId) {
+        (S.data || []).forEach(function (job) {
+          if (!target && String(job.id) === createdId) target = job;
+        });
+      }
+      if (!target) {
+        (S.data || []).forEach(function (job) {
+          if (!target && job.name === name) target = job;
+        });
+      }
       if (target) {
         S.selectedId = target.id;
         loadDetail(vk, target.id);

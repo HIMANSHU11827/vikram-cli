@@ -243,8 +243,13 @@
     setTimeout(function () { if (item.parentNode) item.parentNode.removeChild(item); }, ms);
   }
 
+  let activeModalKeyHandler = null;
   function closeModal() {
     const root = document.getElementById("modal-root");
+    if (activeModalKeyHandler) {
+      document.removeEventListener("keydown", activeModalKeyHandler);
+      activeModalKeyHandler = null;
+    }
     if (!root) return;
     root.textContent = "";
     root.classList.remove("is-open");
@@ -272,13 +277,18 @@
     modal.appendChild(body);
 
     let closed = false;
+    function onKey(ev) { if (ev.key === "Escape") doClose(); }
     function doClose() {
       if (closed) return;
       closed = true;
-      document.removeEventListener("keydown", onKey);
+      if (activeModalKeyHandler === onKey) {
+        document.removeEventListener("keydown", onKey);
+        activeModalKeyHandler = null;
+      } else {
+        document.removeEventListener("keydown", onKey);
+      }
       closeModal();
     }
-    function onKey(ev) { if (ev.key === "Escape") doClose(); }
 
     closeBtn.addEventListener("click", doClose);
     backdrop.addEventListener("click", function (e) { if (e.target === backdrop) doClose(); });
@@ -305,6 +315,8 @@
 
     backdrop.appendChild(modal);
     root.appendChild(backdrop);
+    if (activeModalKeyHandler) document.removeEventListener("keydown", activeModalKeyHandler);
+    activeModalKeyHandler = onKey;
     document.addEventListener("keydown", onKey);
     return { close: doClose, body: body };
   }
