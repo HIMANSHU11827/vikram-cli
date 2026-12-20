@@ -2846,6 +2846,7 @@ async fn gateway_agents_and_status_endpoints_require_auth_and_return_expected_sh
     assert_eq!(status_empty["active_session_count"], json!(0));
     assert_eq!(status_empty["bot_count"], json!(0));
     assert_eq!(status_empty["hive_count"], json!(0));
+    assert_eq!(status_empty["mcp_pool_count"], json!(0));
 
     // Seed a normal session, a subagent session, a bot tuple, and a hive tuple.
     state

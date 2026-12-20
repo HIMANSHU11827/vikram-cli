@@ -722,6 +722,7 @@ async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayB
             "active_session_count": sessions.len(),
             "bot_count": bots.len(),
             "hive_count": hives.len(),
+            "mcp_pool_count": ctx.state.mcp_pool.read().await.len(),
         }),
     )
 }

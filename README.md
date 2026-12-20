@@ -1,305 +1,167 @@
 # VIKRAM
 
 <p align="center">
-  <b>A personal AI assistant.</b> One Rust binary — interactive TUI, headless chat, multi-platform gateway,
-  scheduled jobs, and a desktop companion — over one permission-based permission model and one durable SQLite store.
+  <b>One Rust Kernel. Five Interacting Loops. Unified Surfaces.</b><br/>
+  A durable, local-first autonomous engineering &amp; computer-use runtime — interactive TUI, full V3 Web App, headless CLI, Gateway v2 control plane, multi-agent Hives, and optional native desktop.
 </p>
 
 <p align="center">
   <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust&style=flat-square"></a>
   <a href="#"><img alt="Edition" src="https://img.shields.io/badge/edition-2024-blue?style=flat-square"></a>
-  <a href="#"><img alt="Status" src="https://img.shields.io/badge/status-0.2.0-brightgreen?style=flat-square"></a>
+  <a href="#"><img alt="Architecture" src="https://img.shields.io/badge/architecture-v3-7aa2f7?style=flat-square"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square"></a>
 </p>
 
-VIKRAM is built as a *presence* rather than a prompt box: it keeps a durable journal per session,
-delegates work to bots, hives and workers, answers from messaging platforms, and runs scheduled
-jobs while you are away. Where a feature is partial, this README and the docs say so.
+VIKRAM v3 is built as a durable autonomous runtime rather than a single-turn prompt wrapper. One Rust kernel (`vikram-kernel` + `vikram-os`) owns state, leases, write-ahead session claims, 3-lane tool execution, sleep-time memory consolidation, multi-agent coordination, continuous desktop perception, and kernel-enforced sandboxing — exposed uniformly over **Gateway v2** (`/v2/*` HTTP + SSE + JSON-RPC + ACP).
 
-**Target class: the companion.** What that means, and how it differs from an LLM, a chatbot, an agent
-or an Alexa-class assistant, is defined in [`docs/companion-class.md`](docs/companion-class.md) —
-including what is still missing.
+> **Full V3 A-to-Z Architecture Docs:** Start at [`docs/v3/README.md`](docs/v3/README.md) — covering all 6 layers, the 5 interacting loops, tools/skills/plugins/MCP, Hive & Board coordination, Gateway v2, perception/safety, and the 20-point lifecycle playbook.
 
 ---
 
-## Why VIKRAM
+## Why VIKRAM v3
 
-| | |
-|---|---|
-| **Journal-first execution** | Every message, tool call, tool result and policy decision is appended to a per-session journal before the next step depends on it; records with an outside effect carry an idempotency key (`effect`). A restart replays the journal through `project_from_journal` instead of re-running work. |
-| **Permission-based** | You choose one of 7 postures — `ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list` — and a safety floor blocks the dangerous cases. |
-| **Real multi-entity work** | Hives (agent teams), bots (persistent workers), and sub-agents share one Ticket engine: conversations, assignments, reports, and recovery all live in SQLite. |
-| **Beyond the terminal** | A gateway carries 28 platform modules behind per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries, delivery targets, and heartbeats. |
-| **A tool surface that admits what it costs** | 180 built-in tools registered, but a request carries **23** by default; optional families are admitted by detected facts, capped at 40 tools / 14,800 schema tokens. Anything left out stays reachable through `tools.search`. |
+| Pillar | What It Delivers |
+| :--- | :--- |
+| **Five Interacting Loops** | **1. Outer Durable Runtime** (`effect_log`, `awakeables`, `session_claims`, cron/webhooks) · **2. Dual-Horizon Cognitive** (`PromptCacheGuard`, `StallMonitor`, `TurnTelemetry`, $H=2$ `LookaheadEvaluator`, Layer-4 anomaly guard) · **3. Streaming Concurrent Execution** (3-lane tool dispatch, CAS spill `output.read`, `code.execute`) · **4. Continuous Perception & Subsumptive Safety** (4 FPS live streams, `grim -l 0`, `<25ms` Layer-0 reflex probe, `TakeControlGuard` human preemption, 4-layer safety lattice, whole-turn Git snapshots) · **5. Sleep-Time Consolidation & Evolution** (`Dreamer`, `BiTemporalStore` with ACT-R decay, `SandboxedSkillEvaluator` + auto-quarantine) |
+| **Zero-Collision Hive & Board** | **Agents** (ephemeral workers with KV-cache prefix forking), **Bots** (persistent role-bound assistants), and **Hives** (collaborative teams) coordinate on a SQLite WAL Blackboard (`vikram-hive`) with `PathLeaseRegistry`, `BlackboardReadCache`, and isolated Git worktrees for parallel writers |
+| **Unified Gateway v2 Control Plane** | One authenticated HTTP/SSE/JSON-RPC/ACP server (`vikram serve` / `vikram web`) serving `/v2/submit`, `/v2/events`, `/v2/status`, `/v2/sessions`, `/v2/agents`, `/v2/bots`, `/v2/hives`, `/v2/cron`, `/v2/memory`, `/v2/tasks`, `/v2/dreamer`, `/v2/skills`, `/v2/tools`, `/v2/mcp/pool`, and `/v2/approvals/resolve` |
+| **Web App by Default, Native Desktop Optional** | `vikram web` opens the full V3 Web App in your browser with zero extra build time. Prefer a native desktop window? Run `vikram desktop --build` to compile and launch `vikram-desktop` on demand |
+| **Cache-Safe & Reversible** | Immutable KV-cache prefixes with trailing-delta injection, `tools.search` deferred schema loading, empirical skill evaluation, and whole-turn Git tree snapshots (`vikram rewind`, TUI `/undo` & `/rewind`) |
+| **Confinement & Posture Control** | Interactive Ratatui first-run onboarding for **Confinement** (`sandbox` via `bwrap` / `docker` / `none`) and **Permission Posture** (`ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list`), backed by a non-widenable safety floor |
 
 ---
 
-## Quick install
+## Architecture at a Glance
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
-vikram --version
-vikram setup            # choose endpoint / model / key variable (first run)
-vikram doctor
+```text
+Layer 6  Surfaces       vikram (TUI) · vikram web (Web App) · vikram --attach · Chat/ACP · vikram desktop --build
+                              │
+                         Gateway v2 (/v2/submit · /v2/events SSE · JSON-RPC · /mcp · Webhooks)
+                              │
+Layer 5  Perception     4 FPS live desktop/browser streams · grim -l 0 · Layer-0 reflex probe · TakeControlGuard
+Layer 4  Hive & Board   SQLite WAL Blackboard · PathLeaseRegistry · BlackboardReadCache · Prefix Forking · Worktrees
+Layer 3  Cognitive      PromptCacheGuard · StallMonitor · TurnTelemetry · H=2 Lookahead · Layer-4 Anomaly Guard
+Layer 2  Memory         Dreamer 4-Phase Consolidation · BiTemporalStore (ACT-R decay) · SandboxedSkillEvaluator
+Layer 1  Kernel         SQLite WAL · effect_log · session_claims · 4-Layer Safety Lattice · bwrap · Git Snapshots
 ```
 
-The installer downloads the latest release for Linux/macOS (x86_64/aarch64), verifies its SHA-256
-when `SHA256SUMS` is published, and installs into `~/.local/bin` without sudo. Add `--add-to-path`
-to write the PATH line to your shell rc, or `--system` from a checkout for `/usr/local` plus
-systemd units.
+---
 
-Prefer to build from source:
+## Quick Start
+
+### Install or Build from Source
 
 ```sh
 git clone https://github.com/HIMANSHU11827/vikram-cli.git
 cd vikram-cli
-cargo build --release --locked -p vikram-cli
-sh install.sh --bin target/release/vikram --no-service
+cargo build --release -p vikram-os
+ln -sf "$(pwd)/target/release/vikram" ~/.local/bin/vikram
 ```
 
-Requires **Rust 1.89+**. SQLite is bundled (`rusqlite/bundled`) — no system dependencies.
-Full per-OS install guide: [`docs/install.md`](docs/install.md).
+Requires **Rust 1.89+** (2024 edition). SQLite is bundled (`rusqlite/bundled`). `vikram-desktop` is excluded from default workspace builds so `cargo build` / `cargo test` stay fast; build it on demand with `vikram desktop --build` or `cargo build --release -p vikram-desktop`.
 
----
-
-## Quick start
+### Everyday Commands
 
 ```sh
-vikram                    # interactive TUI
-vikram chat "explain this repo"
-vikram chat --interactive # REPL-style session on one session
-vikram doctor             # check local prerequisites and config
-```
+# Launch the interactive Ratatui TUI (with first-run confinement & posture wizards)
+vikram
 
-First run creates `~/.vikram/` (mode `0700`) and the SQLite database. Point it at a model with
-`--model` / `--base-url` or `~/.vikram/config.json`; the key is read from the env var named by
-`api_key_env`, with `~/.vikram/.env` as fallback. Any OpenAI-compatible endpoint works, plus a
-native Anthropic backend.
+# Start the default V3 Web App in your browser (Chat, Agents/Bots/Hives, Cron, Dreamer, Skills/Tools, MCP Pool)
+vikram web
 
-### Three surfaces, one runtime
+# Run headless Gateway v2 control plane, or attach an interactive SSE REPL from any terminal
+vikram serve
+vikram --attach http://127.0.0.1:4096
 
-The same binary gives you three ways in. They share one `~/.vikram` store, one policy and one
-journal, so a headless `vikram chat` run lands in the session list the TUI shows.
+# Run a single non-interactive turn (with optional JSON event streaming)
+vikram run "Audit crates/vikram-kernel for lease leaks"
+vikram run --json "Summarize recent test failures"
 
-| Surface | Start it with | What it is |
-|---|---|---|
-| **TUI** | `vikram` | Full terminal interface: tabs, transcript, panels, approvals |
-| **Browser** | `vikram web` | The same TUI in a tab — a PTY in, a WebSocket out, no second UI |
-| **CLI** | `vikram chat "…"` + `vikram <verb> …` | One-shot turns and operator commands |
-| **Companion** | `vikram companion` | The sphere on a desktop overlay — a presence over your work |
+# Whole-turn Git tree snapshots & rollback
+vikram rewind --list
+vikram rewind --capture "before refactor"
+vikram rewind --restore <TREE_SHA>
 
----
+# Diagnostics (kernel, bwrap, providers, MCP, Dreamer, snapshots, desktop)
+vikram doctor
 
-## The terminal interface
-
-`vikram` opens a responsive TUI: session tabs, transcript, optional BOTS and HIVE panes, a notice
-row, and a composer with an explicit send mode (while a turn runs, `Enter` steers by default like
-OpenCode; `Ctrl+X` then `Enter` queues; `Tab` flips between *queue* and *steer*).
-
-- **50 slash commands** behind one table — popup, `/help`, and palette read the same list.
-- **Mouse = keyboard** — every chip, tab, picker row, suggestion, approval request, and pane
-  records its hit region while drawing; a click runs the same handler the chord does.
-- **Honest panels** — read-only views carry `esc close` and nothing else; empty states explain
-  themselves.
-- **Approvals that stay reachable** — pending permission requests queue up; `a`/`d`/`p` chords and
-  `allow` rules persist what you decide.
-- **Voice, local by default** — wavo ASR and piper/espeak-ng TTS run on this machine; Cactus is
-  opt-in and off by default. `/voice` toggles hands-free mode; `Ctrl+G` dictates one utterance.
-- **Media control** — `media.play`, `media.stop`, `media.status` drive a local player from a search
-  query or an http(s) link.
-
-Key map and hit-region contract: [`docs/tui.md`](docs/tui.md).
-
-### The same interface in a browser
-
-`vikram web` puts the TUI in a browser tab without a second UI. Loopback by default, with direct
-TLS (`--tls-cert`/`--tls-key`) or a TLS reverse proxy (`--trust-proxy`). Each account keeps one
-PTY across reloads (30 minutes idle, replayed on reconnect). Setup, modes, roles, security model:
-[`docs/web.md`](docs/web.md).
-
----
-
-## Architecture
-
-```
-User (TUI / headless chat / gateway platforms / daemon jobs)
-  └─► Runtime::boot ── store · memory · provider · MCP · plugins · skills · evolution
-        └─► Turn loop ── skills/identity injection → provider stream → tools under policy → journal
-  └─► Shutdown (cancel all, flush journal)
-```
-
-23 workspace crates, layered:
-
-```
-vikram-contracts   IDs, messages, policy types, journal, trust, tickets
-vikram-policy      permission-based evaluation + non-widenable mandatory floor
-vikram-store       SQLite durable state (WAL)
-vikram-runtime     host: sessions, agents, providers, tools, MCP, plugins, skills, memory,
-                   context engine, learning, workspace, sandbox, tickets
-vikram-gateway     28 platform modules + access control + ingress
-vikram-daemon      scheduled jobs: claim/settle transactions, retries, delivery, heartbeats
-vikram-evolution   experience → reflection → proposals learning pipeline
-vikram-link        remote devices over HTTP + WebSocket; per-device tiers, audited actions
-vikram-companion   CPU renderer for the companion sphere (RGBA, no GPU, unsafe forbidden)
-vikram-tui         ratatui interface
-vikram-cli         the `vikram` binary
-supporting         vikram-skills · vikram-mcp · vikram-sandbox · vikram-terminals ·
-                   vikram-codeindex · vikram-acp · vikram-bench · vikram-voice ·
-                   vikram-cactus · vikram-cactus-sys · vikram-gpu
+# Optional native desktop app (compiles vikram-desktop on demand, or opens Web App with --web)
+vikram desktop --build
+vikram desktop --web
 ```
 
 ---
 
-## Security model
+## Surfaces
 
-- **Permission-based.** You choose one of 7 postures — `ask`, `accept edit`, `plan`, `auto`,
-  `unattended`, `bypass`, `allow list`:
-  - `ask` — reads, in-workspace writes and ordinary commands run; gated actions prompt.
-  - `accept edit` — ask + workspace writes auto-approved.
-  - `plan` — read-only; mutations refused.
-  - `auto` — deterministic risk tiers; `Destructive` is never auto-approved.
-  - `unattended` — prompts become denials.
-  - `bypass` — prompts auto-approved; the safety floor still applies.
-  - `allow list` — only saved rules run quietly.
-- **Safety floor** — a few dangerous cases are always blocked, no matter the posture.
-- **Gateway authorization** — inbound platform messages are checked before they reach the runtime.
-- **Sandboxed execution** — shell/PTY/verify tools honour the sandbox profile (bubblewrap on
-  Linux, Seatbelt on macOS; pass-through on Windows with the reason reported).
-- **Plugin isolation** — plugin ids are validated and canonicalized under the plugin root.
-- **File-integrity watch** — watched paths are re-hashed every pass; changes are reported.
-
-📖 [`docs/security.md`](docs/security.md) · [`docs/permissions.md`](docs/permissions.md) ·
-[`docs/gateway-platforms.md`](docs/gateway-platforms.md)
+| Surface | Command | Description |
+| :--- | :--- | :--- |
+| **Terminal UI (TUI)** | `vikram` | Ratatui interface with multi-tab workspaces, live `AGENTS` / `BOTS` / `HIVES` activity sidebar (6-frame spinner + Hive Plasma indicator), `/dream`, `/rewind`, `/undo`, image paste/drag-drop, and live viewport streaming |
+| **Web App (Default GUI)** | `vikram web` | Embedded V3 Web App served by Gateway v2 (`/web`) with live SSE activity, Markdown/code rendering, approvals, Agents/Bots/Hives, Cron, Memory/Tasks, Dreamer, Skills/Tools, and MCP Pool |
+| **Attached Gateway REPL** | `vikram --attach <URL>` | Interactive CLI client streaming `/v2/events` SSE and submitting turns via `/v2/submit` (supports `VIKRAM_GATEWAY_TOKEN`) |
+| **Headless CLI** | `vikram run` / `rewind` / `doctor` | Scriptable turns, JSONL streaming, workspace Git snapshots, and diagnostics |
+| **Native Desktop (Optional)** | `vikram desktop --build` | Tauri 2 desktop shell compiled on demand into `vikram-desktop` |
 
 ---
 
-## Entities and work
+## Workspace Crates (V3 Core)
 
-| Concept | What it is |
-|---|---|
-| **Session** | One conversation with full history, workspace, and journal |
-| **Bot** | Persistent worker with its own context files and Tickets |
-| **Sub-agent** | Delegated worker under a parent, narrowed capability scope, authorized reports |
-| **Hive** | Team chat of agents/bots with shared authorized context |
-| **Ticket** | One durable unit of work shared across all participant types |
-| **Entity** | User/profile-scoped named thing (agent, bot, org, project…) with scaffolded context |
-
----
-
-## Gateway and daemon
-
-**Gateway** (`vikram gateway`) connects the runtime to messaging platforms: 28 modules — Telegram,
-Discord, Slack, WhatsApp (bridge and Cloud API), email, IRC, Matrix, Mattermost, Signal, SimpleX,
-BlueBubbles, Google Chat, Teams, Feishu, LINE, DingTalk (+ stream), QQ Bot, WeChat (Weixin/WeCom),
-Twilio SMS, ntfy, Photon, Yuanbao, Buzz/Nostr, raft and A2A. Webhook signatures verified per
-platform; `/a2a` requires `A2A_TOKEN`.
-
-**Daemon** (`vikram cron`) runs scheduled agent jobs — prompts or shell commands on cron
-expressions or `on <trigger>` events, with retries, per-job delivery targets, pause/resume,
-history, quiet hours and heartbeat monitoring.
+| Crate | Responsibility |
+| :--- | :--- |
+| [`vikram-kernel`](crates/vikram-kernel) | SQLite WAL store, `effect_log`, `awakeables`, `session_claims` (suspend/lease expiry), Blackboard tuples, capability leases |
+| [`vikram-loop`](crates/vikram-loop) | Dual-horizon turn loop, `PromptCacheGuard`, 3-lane `StreamingToolExecutor`, `StallMonitor`, `TurnTelemetry`, $H=2$ `LookaheadEvaluator`, Layer-4 anomaly guard |
+| [`vikram-tools`](crates/vikram-tools) | Windowed ACI tools, CAS `output.read`, `code.execute`, `HookPoint27` `wasmi` plugins, `git_snapshot`, 4 FPS perception, `TakeControlGuard` |
+| [`vikram-memory`](crates/vikram-memory) | `MemoryFabric`, `Dreamer` consolidation & `DreamerHealthSummary`, `BiTemporalStore` with ACT-R decay, `SandboxedSkillEvaluator` |
+| [`vikram-hive`](crates/vikram-hive) | `BotRegistry`, `HiveOrchestrator`, `TaskGraph`, `PathLeaseRegistry`, `BlackboardReadCache`, prefix forking, Git worktrees |
+| [`vikram-gateway-v2`](crates/vikram-gateway-v2) | Gateway v2 HTTP/SSE/JSON-RPC/ACP server, `/web` V3 Web App, `McpPool`, `/mcp` server, messaging webhook adapters |
+| [`vikram-tui-v2`](crates/vikram-tui-v2) | Ratatui TUI, onboarding wizards, live sidebar, `/dream`, `/rewind`, `/undo`, viewport renderer |
+| [`vikram-os`](crates/vikram-os) | `vikram` CLI binary, `doctor`, `rewind`, `desktop`, `--attach`, `cron`, `serve`, `web`, `skill.compile` |
+| Supporting | `vikram-providers`, `vikram-sandbox`, `vikram-policy`, `vikram-contracts`, `vikram-presence`, `vikram-mcp`, `vikram-skills`, `vikram-codeindex`, `vikram-acp`, `vikram-terminals`, `vikram-voice` |
 
 ---
 
-## CLI surface
+## Providers & Configuration
+
+VIKRAM speaks OpenAI `/chat/completions`, Anthropic Messages, and NVIDIA NIM endpoints (plus local Ollama / LM Studio / vLLM). Configuration lives in `~/.vikram/config.json` (mode `0700`) and secrets in environment variables or `~/.vikram/.env`.
 
 ```sh
-vikram                  # TUI
-vikram mode owner|team|users
-vikram web              # the same TUI in a browser
-vikram companion …      # desktop companion (cursor/docked, drag+pin)
-vikram chat "…"         # one-shot headless turn
-vikram sessions|project|workspace|files …
-vikram entities|users|profiles …
-vikram hive|tickets …
-vikram bots …
-vikram kanban …
-vikram cron …
-vikram daemon …
-vikram gateway …
-vikram workers …
-vikram link …
-vikram evolution …
-vikram plugins|skills|mcp|tools …
-vikram presets providers|use|provider-add|provider-remove
-vikram voice setup
-vikram doctor [--fix]
-vikram config|allow|presets|learning …
+vikram config set confinement sandbox
+vikram config set permissions "accept edit"
 ```
-
----
-
-## Providers
-
-Vikram speaks the OpenAI `/chat/completions` API and Anthropic's native Messages API. Twenty-plus
-endpoints built in — OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Cerebras, Mistral,
-Together, Fireworks, xAI, Perplexity, Qwen, Ollama, LM Studio, vLLM and more — with free,
-free-tier, paid and local labels. Keys are read from the named environment variable or `.env`,
-never stored in config. See [`docs/providers.md`](docs/providers.md).
-
-## Configuration
-
-`~/.vikram/config.json` (example, not the built-in defaults):
-
-```json
-{
-  "model": "…", "base_url": "…", "provider": "openai",
-  "api_key_env": "OPENAI_API_KEY",
-  "context_window": 128000, "workspace_root": "/work",
-  "max_steps": 24, "max_output_tokens": 4096,
-  "mode": "ask", "thinking": false, "ascii_fallback": false
-}
-```
-
-Built-in defaults differ: `base_url` is `https://api.openai.com/v1`, `model` is empty,
-`context_window` and `max_output_tokens` are unset (resolved per model), `max_steps` is 24,
-`mode` is `ask`, `thinking` is false. `max_steps` is advisory for interactive turns.
-
-Flags: `--model --base-url --workspace --mode --ascii`. See [`docs/cli.md`](docs/cli.md).
 
 ---
 
 ## Development
 
 ```sh
-cargo build --workspace
-cargo test --workspace
-cargo fmt --all
-cargo clippy --workspace --all-targets
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-Rust 2024 edition, MSRV 1.89. Tests live in crate-local `#[cfg(test)]` modules. Project
-conventions for agents: [`AGENTS.md`](AGENTS.md) · refinement log: [`REFINEMENT.md`](REFINEMENT.md).
+> Default workspace members build and test all core V3 crates without compiling `vikram-desktop`. To build or test the optional native desktop crate explicitly, pass `-p vikram-desktop`.
 
 ---
 
-## Documentation
+## Documentation (A to Z)
 
+### V3 Architecture Specification (`docs/v3/`)
 | Doc | Contents |
-|---|---|
-| [`HARNESS.md`](HARNESS.md) | Architecture deep-dive |
-| [`docs/tui.md`](docs/tui.md) | TUI layout, keys, mouse contract, commands |
-| [`docs/concepts.md`](docs/concepts.md) | Users, profiles, entities, sessions, permissions |
-| [`docs/tickets.md`](docs/tickets.md) | Unified Ticket System |
-| [`docs/agents.md`](docs/agents.md) | Agents, bots, hives, assignments |
-| [`docs/permissions.md`](docs/permissions.md) | Policy model, postures, floor, allow-list |
-| [`docs/security.md`](docs/security.md) | Security model and known gaps |
-| [`docs/gateway-platforms.md`](docs/gateway-platforms.md) | Platform adapters, auth env, webhook routes |
-| [`docs/runtime.md`](docs/runtime.md) | Turn loop and runtime host |
-| [`docs/store.md`](docs/store.md) | SQLite schema and durability |
-| [`docs/tools.md`](docs/tools.md) | Tool surface |
-| [`docs/extension-surfaces.md`](docs/extension-surfaces.md) | Tools vs skills vs plugins vs MCP |
-| [`docs/plugins.md`](docs/plugins.md) · [`docs/skills/`](docs/skills/) | Extension systems |
-| [`docs/memory.md`](docs/memory.md) · [`docs/context.md`](docs/context.md) | Memory and context management |
-| [`docs/evolution.md`](docs/evolution.md) | Learning pipeline |
-| [`docs/cli.md`](docs/cli.md) | Operator command reference |
-| [`docs/session-workspace.md`](docs/session-workspace.md) | Workspaces, projects, checkpoints |
-| [`docs/link.md`](docs/link.md) | Link API, device tiers, token lifecycle |
-| [`docs/comparison.md`](docs/comparison.md) | Parity table against other agent frameworks |
-| [`docs/roadmap.md`](docs/roadmap.md) | Priorities |
-| [`docs/companion.md`](docs/companion.md) | Desktop companion |
-| [`docs/companion-class.md`](docs/companion-class.md) | What a companion is, and what is still missing |
-| [`docs/always-on.md`](docs/always-on.md) | Always-on presence-session design |
-| [`docs/docker.md`](docs/docker.md) · [`docs/kubernetes.md`](docs/kubernetes.md) · [`docs/termux.md`](docs/termux.md) | Deployment guides |
+| :--- | :--- |
+| [`docs/v3/README.md`](docs/v3/README.md) | V3 Overview, 6-Layer Stack & CLI Quickstart |
+| [`docs/v3/01-architecture-and-5-loops.md`](docs/v3/01-architecture-and-5-loops.md) | All 5 Interacting Loops with execution flowcharts |
+| [`docs/v3/02-tools-skills-plugins-mcp.md`](docs/v3/02-tools-skills-plugins-mcp.md) | Tools, CAS spill, `code.execute`, `skill.compile`, 27-point hooks, `wasmi` plugins, MCP |
+| [`docs/v3/03-board-agents-bots-hives-memory.md`](docs/v3/03-board-agents-bots-hives-memory.md) | Board, Agents vs. Bots vs. Hives, prefix forking, worktrees, 4-Store Memory & Dreamer |
+| [`docs/v3/04-gateway-desktop-perception-safety.md`](docs/v3/04-gateway-desktop-perception-safety.md) | Gateway v2, `/web` & `vikram-desktop`, 4 FPS perception, Layer-0 reflex, 4-layer safety, Git snapshots |
+| [`docs/v3/05-lifecycle-playbook.md`](docs/v3/05-lifecycle-playbook.md) | 20-item Decision & Lifecycle Playbook (Use / Create / Reuse / Delete / Update / Upgrade) |
+
+### Reference Guides (`docs/`)
+| Doc | Contents |
+| :--- | :--- |
+| [`docs/security.md`](docs/security.md) · [`docs/permissions.md`](docs/permissions.md) | Security model, postures, safety floor, allow-rules |
+| [`docs/tui.md`](docs/tui.md) · [`docs/web.md`](docs/web.md) | TUI keybindings, mouse contract & Web App guide |
+| [`docs/providers.md`](docs/providers.md) · [`docs/cli.md`](docs/cli.md) | Provider setup & operator CLI reference |
+| [`docs/gateway-platforms.md`](docs/gateway-platforms.md) · [`docs/docker.md`](docs/docker.md) | Messaging platform adapters & container deployment |
 
 ---
 

@@ -1701,6 +1701,19 @@ pub async fn run_app_prompt_with_options(
     run_app_prompt_into(app, opts, &mut stdout).await
 }
 
+fn should_capture_turn_snapshot(tool_calls: u32) -> bool {
+    tool_calls > 0
+}
+
+fn format_run_snapshot_label(session_id: &str) -> String {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        "run".to_owned()
+    } else {
+        format!("run:{trimmed}")
+    }
+}
+
 async fn run_app_prompt_into(
     app: &VikramOsApp,
     opts: RunOptions<'_>,
@@ -1728,6 +1741,7 @@ async fn run_app_prompt_into(
         RunOutputFormat::Text | RunOutputFormat::Json => None,
     };
     let mut timed_out = false;
+    let mut tool_calls: u32 = 0;
 
     let op = if opts.images.is_empty() {
         Op::UserPrompt {
@@ -1783,6 +1797,10 @@ async fn run_app_prompt_into(
                         break;
                     }
                     EventMsg::StopVetoed { reason, .. } => telemetry.record_veto(reason),
+                    EventMsg::ToolCallCompleted { .. } => {
+                        tool_calls = tool_calls.saturating_add(1);
+                        renderer.render(&event);
+                    }
                     _ => {
                         renderer.render(&event);
                     }
@@ -1795,6 +1813,17 @@ async fn run_app_prompt_into(
     coord.shutdown().await;
     report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
     persist_session_report(app, &report).await?;
+
+    if !timed_out
+        && matches!(report.outcome, Some(TurnOutcome::Completed))
+        && should_capture_turn_snapshot(tool_calls)
+    {
+        let _ = capture_turn_snapshot_record(
+            &app.workspace_root,
+            &app.data_dir,
+            &format_run_snapshot_label(&session_id),
+        );
+    }
 
     if let Some(mut emitter) = emitter {
         let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
@@ -6710,5 +6739,16 @@ mod tests {
 
         let loaded = load_snapshot_records(&snapshots_path(data_dir.path())).unwrap();
         assert_eq!(loaded, vec![record]);
+    }
+
+    #[test]
+    fn run_snapshot_helpers_gate_on_tool_calls_and_format_label() {
+        assert!(!should_capture_turn_snapshot(0));
+        assert!(should_capture_turn_snapshot(1));
+        assert!(should_capture_turn_snapshot(5));
+
+        assert_eq!(format_run_snapshot_label("ses-123"), "run:ses-123");
+        assert_eq!(format_run_snapshot_label("  ses-abc  "), "run:ses-abc");
+        assert_eq!(format_run_snapshot_label("   "), "run");
     }
 }
