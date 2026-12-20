@@ -65,7 +65,7 @@ pub use provider::{
     ProviderStream, ReasoningMode, Role, ScriptedItem, ScriptedProvider, ScriptedResponse,
     StopReason, ToolCall, ToolSpec, fork_cache_aligned_prefix,
 };
-pub use stall::{StallMonitor, StallReason};
+pub use stall::{StallMonitor, StallReason, TurnTelemetry};
 pub use step::{StepOutcome, StepParams, run_step};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
 pub use tool::{

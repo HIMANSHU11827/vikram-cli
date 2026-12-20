@@ -78,6 +78,47 @@ async fn fetch_json(client: &reqwest::Client, url: &str, token: Option<&str>) ->
     resp.json::<Value>().await.ok()
 }
 
+fn build_v2_endpoint_url(base: &str, path: &str) -> String {
+    let trimmed_base = base.trim().trim_end_matches('/');
+    let trimmed_path = path.trim().trim_start_matches('/');
+    if trimmed_path.is_empty() {
+        trimmed_base.to_string()
+    } else {
+        format!("{trimmed_base}/{trimmed_path}")
+    }
+}
+
+fn normalize_status_payload(val: Option<Value>) -> Value {
+    match val {
+        Some(v) if v.is_object() => v,
+        _ => Value::Null,
+    }
+}
+
+fn extract_json_array(val: Option<Value>, key: &str) -> Value {
+    let Some(v) = val else {
+        return Value::Array(Vec::new());
+    };
+    let arr = v
+        .get(key)
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Value::Array(arr)
+}
+
+async fn fetch_v2_json(path: &str) -> Result<Option<Value>, String> {
+    let base = resolve_gateway_url();
+    let token = resolve_gateway_token();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(800))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = build_v2_endpoint_url(&base, path);
+    Ok(fetch_json(&client, &url, token.as_deref()).await)
+}
+
 fn parse_bots(val: &Value) -> Vec<V3EntityRow> {
     let items = val
         .get("bots")
@@ -279,6 +320,27 @@ pub async fn v3_snapshot() -> Result<V3Snapshot, String> {
 }
 
 #[tauri::command]
+pub async fn v3_status() -> Result<Value, String> {
+    Ok(normalize_status_payload(fetch_v2_json("/v2/status").await?))
+}
+
+#[tauri::command]
+pub async fn v3_memory() -> Result<Value, String> {
+    Ok(extract_json_array(
+        fetch_v2_json("/v2/memory").await?,
+        "memory",
+    ))
+}
+
+#[tauri::command]
+pub async fn v3_tasks() -> Result<Value, String> {
+    Ok(extract_json_array(
+        fetch_v2_json("/v2/tasks").await?,
+        "tasks",
+    ))
+}
+
+#[tauri::command]
 pub async fn v3_submit_message(session_id: String, text: String) -> Result<Value, String> {
     let base = resolve_gateway_url();
     let token = resolve_gateway_token();
@@ -406,5 +468,43 @@ mod tests {
         assert_eq!(hive.name, "berry");
         assert!(hive.activity.is_empty());
         assert!(hive.active);
+    }
+
+    #[test]
+    fn v2_url_and_json_fallbacks_handle_offline_and_wrapped_payloads() {
+        assert_eq!(
+            build_v2_endpoint_url("http://127.0.0.1:18789/", "/v2/status"),
+            "http://127.0.0.1:18789/v2/status"
+        );
+        assert_eq!(
+            build_v2_endpoint_url("http://127.0.0.1:18789", "v2/memory"),
+            "http://127.0.0.1:18789/v2/memory"
+        );
+
+        assert_eq!(normalize_status_payload(None), Value::Null);
+        assert_eq!(normalize_status_payload(Some(json!([1, 2]))), Value::Null);
+        let status = json!({
+            "ok": true,
+            "version": "0.1.0",
+            "belief_version": 3,
+            "active_session_count": 2,
+            "bot_count": 1,
+            "hive_count": 1
+        });
+        assert_eq!(normalize_status_payload(Some(status.clone())), status);
+
+        assert_eq!(extract_json_array(None, "memory"), json!([]));
+        assert_eq!(
+            extract_json_array(Some(json!({ "other": [1] })), "memory"),
+            json!([])
+        );
+        assert_eq!(
+            extract_json_array(Some(json!({ "memory": [{ "id": "m1" }] })), "memory"),
+            json!([{ "id": "m1" }])
+        );
+        assert_eq!(
+            extract_json_array(Some(json!([{ "id": "t1" }])), "tasks"),
+            json!([{ "id": "t1" }])
+        );
     }
 }

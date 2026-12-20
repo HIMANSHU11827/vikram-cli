@@ -98,6 +98,46 @@ impl StallMonitor {
     }
 }
 
+/// Lightweight per-turn telemetry counters for tool execution, stall interventions, and cache hits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TurnTelemetry {
+    pub tool_calls: u32,
+    pub tool_failures: u32,
+    pub stall_interventions: u32,
+    pub cache_hits: u32,
+}
+
+impl TurnTelemetry {
+    /// Records a completed tool call.
+    pub fn record_call(&mut self) {
+        self.tool_calls = self.tool_calls.saturating_add(1);
+    }
+
+    /// Records a failed tool call.
+    pub fn record_failure(&mut self) {
+        self.tool_failures = self.tool_failures.saturating_add(1);
+    }
+
+    /// Records a stall monitor intervention.
+    pub fn record_intervention(&mut self) {
+        self.stall_interventions = self.stall_interventions.saturating_add(1);
+    }
+
+    /// Records a prompt/tool cache hit.
+    pub fn record_cache_hit(&mut self) {
+        self.cache_hits = self.cache_hits.saturating_add(1);
+    }
+
+    /// Returns the tool failure ratio in `[0.0, 1.0]` (or `0.0` when no tool calls occurred).
+    pub fn failure_rate(&self) -> f64 {
+        if self.tool_calls == 0 {
+            0.0
+        } else {
+            f64::from(self.tool_failures) / f64::from(self.tool_calls)
+        }
+    }
+}
+
 /// Returns `true` if `tool_name` is a mutating file-edit tool.
 pub fn is_mutating_edit_tool(tool_name: &str) -> bool {
     matches!(
@@ -393,5 +433,42 @@ mod tests {
         let msg_unverified = StallMonitor::escalation_message(&StallReason::UnverifiedEdits(6));
         assert!(msg_unverified.content.contains("[Impasse / Stall Monitor]"));
         assert!(msg_unverified.content.contains("verify.run"));
+    }
+
+    #[test]
+    fn turn_telemetry_zero_division_safety() {
+        let mut telemetry = TurnTelemetry::default();
+        assert_eq!(telemetry.tool_calls, 0);
+        assert_eq!(telemetry.tool_failures, 0);
+        assert_eq!(telemetry.stall_interventions, 0);
+        assert_eq!(telemetry.cache_hits, 0);
+        assert_eq!(telemetry.failure_rate(), 0.0);
+
+        // Even if failures are recorded before any calls, failure_rate stays 0.0 instead of inf/NaN.
+        telemetry.record_failure();
+        assert!(!telemetry.failure_rate().is_nan());
+        assert!(!telemetry.failure_rate().is_infinite());
+        assert_eq!(telemetry.failure_rate(), 0.0);
+    }
+
+    #[test]
+    fn turn_telemetry_aggregates_counts_and_failure_rate() {
+        let mut telemetry = TurnTelemetry::default();
+
+        for _ in 0..4 {
+            telemetry.record_call();
+        }
+        telemetry.record_failure();
+        telemetry.record_intervention();
+        telemetry.record_intervention();
+        for _ in 0..3 {
+            telemetry.record_cache_hit();
+        }
+
+        assert_eq!(telemetry.tool_calls, 4);
+        assert_eq!(telemetry.tool_failures, 1);
+        assert_eq!(telemetry.stall_interventions, 2);
+        assert_eq!(telemetry.cache_hits, 3);
+        assert!((telemetry.failure_rate() - 0.25).abs() < f64::EPSILON);
     }
 }
