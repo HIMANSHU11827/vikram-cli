@@ -13,7 +13,6 @@ vikram-store.workspace = true
 vikram-sandbox.workspace = true
 vikram-codeindex.workspace = true
 vikram-terminals.workspace = true
-vikram-cactus.workspace = true
 vikram-gpu = { path = "../vikram-gpu" }
 vikram-skills = { path = "../vikram-skills" }
 vikram-mcp = { path = "../vikram-mcp" }

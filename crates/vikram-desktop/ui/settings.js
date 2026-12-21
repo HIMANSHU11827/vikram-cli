@@ -27,6 +27,10 @@
     if (!prefs || typeof prefs !== "object") return;
     const root = document.documentElement;
     if (!root) return;
+    const themeMode = prefs.themeMode === "light" ? "light" : "dark";
+    root.setAttribute("data-theme", themeMode);
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.setAttribute("content", themeMode);
     if (root.style) {
       if (prefs.accent) root.style.setProperty("--accent", prefs.accent);
       if (prefs.density === "compact") {
@@ -38,7 +42,15 @@
       }
     }
     root.dataset.density = prefs.density || "comfortable";
+    root.dataset.showTabs = prefs.tabs === false ? "false" : "true";
+    root.dataset.showStatus = prefs.status === false ? "false" : "true";
+    root.dataset.showShortcuts = prefs.shortcuts === false ? "false" : "true";
   }
+
+  try {
+    const storedApp = window.localStorage.getItem(APPEARANCE_KEY);
+    if (storedApp) applyAppearancePrefs(JSON.parse(storedApp));
+  } catch (e) {}
 
   const MODEL_SUBTABS = [
     { id: "model-main", label: "Main model" },
@@ -170,8 +182,10 @@
 
   function savePatch(vk, patch, msg) {
     return vk.invoke("config_update", { patch: patch }).then(function (cfg) {
-      S.config = cfg;
-      S.effective = cfg;
+      if (cfg && typeof cfg === "object") {
+        S.config = cfg;
+        S.effective = cfg;
+      }
       K.toast(msg || "Settings saved", { kind: "ok" });
       vk.refreshView();
     }, function (e) {
@@ -722,10 +736,27 @@
     const theme = cfg.theme || {};
     const layout = cfg.layout || {};
     const appPrefs = loadPrefs(APPEARANCE_KEY, {
+      themeMode: document.documentElement.getAttribute("data-theme") || "dark",
       accent: "#7aa2f7",
-      density: layout.density || "comfortable"
+      density: layout.density || "comfortable",
+      tabs: layout.tabs !== false,
+      status: layout.status !== false,
+      shortcuts: layout.shortcuts !== false
     });
     applyAppearancePrefs(appPrefs);
+
+    const surfaceTheme = makeSelect({
+      value: appPrefs.themeMode || "dark",
+      options: [
+        { value: "dark", label: "Dark (Neumorphic Obsidian)" },
+        { value: "light", label: "Light (Neumorphic Alabaster)" }
+      ]
+    });
+    surfaceTheme.addEventListener("change", function () {
+      appPrefs.themeMode = surfaceTheme.value;
+      savePrefs(APPEARANCE_KEY, appPrefs);
+      applyAppearancePrefs(appPrefs);
+    });
 
     const preset = makeSelect({
       value: theme.preset || "vikram",
@@ -794,11 +825,33 @@
     syncAccentButtons();
 
     const panels = makeInput({ value: layout.panels || "hidden" });
-    const tabs = makeSwitch({ checked: layout.tabs !== false });
-    const status = makeSwitch({ checked: layout.status !== false });
-    const shortcuts = makeSwitch({ checked: !!layout.shortcuts });
+    const tabs = makeSwitch({
+      checked: appPrefs.tabs !== false,
+      onChange: function (v) {
+        appPrefs.tabs = v;
+        savePrefs(APPEARANCE_KEY, appPrefs);
+        applyAppearancePrefs(appPrefs);
+      }
+    });
+    const status = makeSwitch({
+      checked: appPrefs.status !== false,
+      onChange: function (v) {
+        appPrefs.status = v;
+        savePrefs(APPEARANCE_KEY, appPrefs);
+        applyAppearancePrefs(appPrefs);
+      }
+    });
+    const shortcuts = makeSwitch({
+      checked: appPrefs.shortcuts !== false,
+      onChange: function (v) {
+        appPrefs.shortcuts = v;
+        savePrefs(APPEARANCE_KEY, appPrefs);
+        applyAppearancePrefs(appPrefs);
+      }
+    });
 
     box.appendChild(settingGroup("Theme & layout", [
+      settingRow({ label: "Surface theme", desc: "Unified dark or light neumorphic surface.", control: surfaceTheme }),
       settingRow({ label: "Accent color", desc: "Live desktop accent highlight color.", control: accentWrap }),
       settingRow({ label: "Theme preset", desc: "Runtime color theme preset.", control: preset }),
       settingRow({ label: "Layout preset", desc: "Workspace panel arrangement preset.", control: layoutPreset }),
@@ -1213,19 +1266,20 @@
 
   /* --- Voice --- */
 
-  function buildVoice(vk, cfg) {
+  function buildVoice() {
     const box = K.makeNode("div", "vk-settings-pane");
-    const voice = cfg.voice || {};
+    const voiceKey = "vikram.desktop.voice";
+    const voice = loadPrefs(voiceKey, { mode: "browser", lang: "en-US", auto_paste: true });
     const mode = makeSelect({
-      value: voice.mode || "offline",
-      options: [{ value: "offline", label: "offline" }, { value: "cloud", label: "cloud" }, { value: "disabled", label: "disabled" }]
+      value: voice.mode || "browser",
+      options: [{ value: "browser", label: "Browser SpeechRecognition" }, { value: "offline", label: "Offline" }, { value: "disabled", label: "Disabled" }]
     });
-    const lang = makeInput({ value: voice.language || "en", placeholder: "en" });
+    const lang = makeInput({ value: voice.lang || "en-US", placeholder: "en-US" });
     const autoPaste = makeSwitch({ checked: voice.auto_paste !== false });
 
     box.appendChild(settingGroup("Dictation", [
-      settingRow({ label: "Dictation mode", desc: "Speech-to-text backend mode.", control: mode }),
-      settingRow({ label: "Language", desc: "BCP-47 language code for transcription.", control: lang }),
+      settingRow({ label: "Dictation mode", desc: "Speech-to-text mode used by the composer mic button.", control: mode }),
+      settingRow({ label: "Language", desc: "BCP-47 language code for transcription (e.g. en-US).", control: lang }),
       settingRow({ label: "Auto-insert transcription", desc: "Automatically insert recognized speech into the composer.", control: autoPaste.el })
     ]));
 
@@ -1233,13 +1287,12 @@
       K.button("Save voice settings", {
         primary: true,
         onClick: function () {
-          savePatch(vk, {
-            voice: {
-              mode: mode.value.trim() || "offline",
-              language: lang.value.trim() || "en",
-              auto_paste: autoPaste.checked
-            }
-          }, "Voice settings saved");
+          savePrefs(voiceKey, {
+            mode: mode.value.trim() || "browser",
+            lang: lang.value.trim() || "en-US",
+            auto_paste: autoPaste.checked
+          });
+          K.toast("Voice settings saved", { kind: "ok" });
         }
       })
     ]));
@@ -1341,11 +1394,20 @@
   function buildNotifications() {
     const box = K.makeNode("div", "vk-settings-pane");
     const key = "vikram.desktop.notifications";
-    const prefs = loadPrefs(key, { desktop: false, sound: false, turnDone: true, errors: true });
-    const d = makeSwitch({ checked: !!prefs.desktop, onChange: function (v) { prefs.desktop = v; savePrefs(key, prefs); } });
+    const prefs = loadPrefs(key, { desktop: false, sound: false, turnDone: true, onError: true });
+    const d = makeSwitch({
+      checked: !!prefs.desktop,
+      onChange: function (v) {
+        prefs.desktop = v;
+        savePrefs(key, prefs);
+        if (v && typeof window.Notification === "function" && window.Notification.permission === "default") {
+          window.Notification.requestPermission().catch(function () {});
+        }
+      }
+    });
     const s = makeSwitch({ checked: !!prefs.sound, onChange: function (v) { prefs.sound = v; savePrefs(key, prefs); } });
     const t = makeSwitch({ checked: !!prefs.turnDone, onChange: function (v) { prefs.turnDone = v; savePrefs(key, prefs); } });
-    const e = makeSwitch({ checked: !!prefs.errors, onChange: function (v) { prefs.errors = v; savePrefs(key, prefs); } });
+    const e = makeSwitch({ checked: prefs.onError !== false, onChange: function (v) { prefs.onError = v; savePrefs(key, prefs); } });
 
     box.appendChild(settingGroup("Desktop alerts", [
       settingRow({ label: "Desktop notifications", desc: "Local UI preference for OS notification delivery.", control: d.el }),
@@ -1404,6 +1466,7 @@
         body.appendChild(K.loadingState("Loading usage detail…"));
         vk.invoke("usage_session", { sessionId: sessionId, limit: 200 }).then(function (detail) {
           body.textContent = "";
+          detail = detail || {};
           const totals = detail.totals || {};
           body.appendChild(K.sectionBlock("Totals", [
             K.listRow({ icon: "activity", label: "Total tokens", value: K.fmtNumber(totals.totalTokens) }),

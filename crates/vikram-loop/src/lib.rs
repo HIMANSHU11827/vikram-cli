@@ -14,6 +14,7 @@ pub mod permissions;
 pub use permissions::PermissionPosture;
 pub mod policy;
 pub mod provider;
+pub mod roamies_route;
 pub mod stall;
 pub mod step;
 pub mod streaming_executor;

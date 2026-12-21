@@ -82,8 +82,8 @@
     return false;
   }
   function openShortcutsHelp(){
-    if(!K || typeof K.modal!=='function') return null;
-    return K.modal({
+    if(!K || typeof K.openModal!=='function') return null;
+    return K.openModal({
       title:'Keyboard Shortcuts',
       sub:'Built-in desktop shortcuts (press F1 or ? anytime)',
       render:function(body){

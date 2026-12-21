@@ -244,9 +244,8 @@
     stCacheItem: document.getElementById("st-cache-item"),
     stCache: document.getElementById("st-cache"),
     btnSettings: document.getElementById("btn-settings"),
-    btnCapabilities: document.getElementById("btn-capabilities"),
-    btnMessaging: document.getElementById("btn-messaging"),
-    btnSwap: document.getElementById("btn-swap"),
+    btnPalette: document.getElementById("btn-palette"),
+    btnTheme: document.getElementById("btn-theme"),
     btnPanelRight: document.getElementById("btn-panel-right"),
     btnAttach: document.getElementById("btn-attach"),
     btnMic: document.getElementById("btn-mic"),
@@ -302,7 +301,9 @@
   function modeLabel(mode) {
     const text = String(mode || "").trim();
     if (!text) return "";
-    return text.charAt(0).toUpperCase() + text.slice(1);
+    return text.split(/[_-]+/).map(function (part) {
+      return part ? (part.charAt(0).toUpperCase() + part.slice(1)) : "";
+    }).join(" ");
   }
 
   function activeSession() {
@@ -335,10 +336,10 @@
       const raw = list[i];
       if (!raw || typeof raw !== "object") continue;
       const item = {
-        kind: normalizeKind(raw.kind),
+        kind: normalizeKind(raw.kind || raw.role),
         text: String(raw.text === undefined || raw.text === null ? "" : raw.text)
       };
-      if (raw.title) item.title = String(raw.title);
+      if (raw.title || raw.name) item.title = String(raw.title || raw.name);
       if (typeof raw.ok === "boolean") item.ok = raw.ok;
       out.push(item);
     }
@@ -1120,6 +1121,10 @@
     add("Archive", "archive", function () {
       invokeCore("archive_session", { sessionId: session.id }).then(function () {
         showNotice("Session archived", session.title || session.id);
+        closeTab(tabKeyFor("session", session.id));
+        if (state.pins && typeof state.pins.delete === "function" && state.pins.delete(session.id)) {
+          savePins(state.pins);
+        }
         if (state.activeSessionId === session.id) {
           state.activeSessionId = null;
           state.view = "landing";
@@ -1135,6 +1140,10 @@
     add("Delete", "trash", function () {
       invokeCore("delete_session", { sessionId: session.id }).then(function () {
         showNotice("Session deleted", session.title || session.id);
+        closeTab(tabKeyFor("session", session.id));
+        if (state.pins && typeof state.pins.delete === "function" && state.pins.delete(session.id)) {
+          savePins(state.pins);
+        }
         if (state.activeSessionId === session.id) {
           state.activeSessionId = null;
           state.view = "landing";
@@ -1219,8 +1228,7 @@
       el.pinnedList.appendChild(sessionRow(pinned[i]));
     }
 
-    const anyPinned = (state.sessions || []).some(function (session) { return isPinned(session.id); });
-    el.pinEmpty.hidden = anyPinned;
+    el.pinEmpty.hidden = pinned.length > 0;
 
     const groups = ["today", "thisWeek", "thisMonth", "older"];
     const groupOrder = groups.slice();
@@ -1267,9 +1275,6 @@
     if (el.stWorkspace) {
       el.stWorkspace.title = "Click to switch workspace";
       el.stWorkspace.classList.add("is-clickable");
-      el.stWorkspace.addEventListener("click", function () {
-        openSwitchWorkspaceModal();
-      });
     }
     if (el.stModeBtn) {
       el.stModeBtn.title = "Permission mode" + (state.mode ? ": " + modeLabel(state.mode) : "");
@@ -1434,11 +1439,17 @@
         openSession(sessionMatch.id);
         return;
       }
-      if (!isChatView(state.view)) leaveView(state.view);
-      state.view = "chat";
-      state.activeSessionId = null;
-      state.pendingNew = true;
-      renderAll();
+      if (kind === "bot") {
+        invokeCore("bot_chat", { botId: id }).then(
+          function (sid) {
+            if (sid) openSession(String(sid));
+            else setView("profiles");
+          },
+          function () { setView("profiles"); }
+        );
+        return;
+      }
+      setView("agents");
     }
   }
 
@@ -1635,7 +1646,7 @@
       state.rpTermRunning = false;
       state.rpTermHistory.push({
         cmd: cmd,
-        exitCode: res && typeof res.exitCode === "number" ? res.exitCode : 0,
+        exitCode: res && typeof res.exitCode === "number" ? res.exitCode : (res && typeof res.code === "number" ? res.code : 0),
         stdout: res && res.stdout ? String(res.stdout) : "",
         stderr: res && res.stderr ? String(res.stderr) : "",
         timedOut: !!(res && res.timedOut),
@@ -1722,6 +1733,12 @@
   function renderRightPanel() {
     el.rightPanel.hidden = !state.rightPanelOpen;
     if (el.sideRail) el.sideRail.hidden = !!state.rightPanelOpen;
+    if (state.rightTab === "terminal") {
+      const activeTerm = el.rpBody.querySelector(".rp-term-input");
+      if (activeTerm && document.activeElement === activeTerm) {
+        return;
+      }
+    }
     el.rpBody.textContent = "";
 
     const tabBar = makeNode("div", "rp-tabs");
@@ -1829,11 +1846,14 @@
       syncSpinnerTimer();
       const bar = makeNode("div", "rp-toolbar");
       const rev = state.rpReview;
+      const revEntries = rev ? (Array.isArray(rev.entries) ? rev.entries : (Array.isArray(rev.files) ? rev.files : [])) : [];
+      const revDirty = rev ? (typeof rev.dirty === "boolean" ? rev.dirty : (typeof rev.clean === "boolean" ? !rev.clean : revEntries.length > 0)) : false;
+      const revDiff = rev ? (rev.diffStat || rev.diff || "") : "";
       const branchLabel = rev && rev.branch ? rev.branch : "git";
       bar.appendChild(makeNode("span", "rp-branch-pill", branchLabel));
       const actions = makeNode("div", "rp-toolbar-actions");
       if (rev) {
-        actions.appendChild(makeNode("span", "rp-dirty-pill " + (rev.dirty ? "is-dirty" : "is-clean"), rev.dirty ? "dirty" : "clean"));
+        actions.appendChild(makeNode("span", "rp-dirty-pill " + (revDirty ? "is-dirty" : "is-clean"), revDirty ? "dirty" : "clean"));
       }
       const refBtn = makeNode("button", "rp-mini-btn", "↻");
       refBtn.type = "button";
@@ -1857,12 +1877,12 @@
         el.rpBody.appendChild(makeNode("div", "rp-empty", "No git status loaded"));
         return;
       }
-      if (!rev.entries || !rev.entries.length) {
+      if (!revEntries.length) {
         el.rpBody.appendChild(makeNode("div", "rp-empty", "Working tree clean"));
       } else {
         const list = makeNode("div", "rp-file-list");
-        for (let i = 0; i < rev.entries.length; i += 1) {
-          const item = rev.entries[i];
+        for (let i = 0; i < revEntries.length; i += 1) {
+          const item = revEntries[i];
           const row = makeNode("div", "rp-file-row");
           const mainBtn = makeNode("button", "rp-file-main");
           mainBtn.type = "button";
@@ -1888,10 +1908,10 @@
         }
         el.rpBody.appendChild(list);
       }
-      if (rev.diffStat) {
+      if (revDiff) {
         const sec = makeNode("div", "rp-section");
         sec.appendChild(makeNode("div", "rp-section-head", "DIFF STAT"));
-        sec.appendChild(makeNode("pre", "rp-diff-stat", rev.diffStat));
+        sec.appendChild(makeNode("pre", "rp-diff-stat", revDiff));
         el.rpBody.appendChild(sec);
       }
       return;
@@ -2308,6 +2328,22 @@
     }
   }
 
+  function syncSendAndThemeButtons() {
+    if (el.btnSend) {
+      el.btnSend.classList.toggle("is-busy", !!state.busy);
+      el.btnSend.title = state.busy ? "Stop generation (Esc)" : "Send (Enter)";
+      el.btnSend.setAttribute("aria-label", state.busy ? "Stop generation" : "Send");
+      el.btnSend.textContent = "";
+      el.btnSend.appendChild(icon(state.busy ? "square" : "arrow-up", 14));
+    }
+    if (el.btnTheme) {
+      const isLight = document.documentElement.getAttribute("data-theme") === "light";
+      el.btnTheme.textContent = "";
+      el.btnTheme.appendChild(icon(isLight ? "moon" : "sun", 13));
+      el.btnTheme.title = isLight ? "Switch to dark theme" : "Switch to light theme";
+    }
+  }
+
   function renderAll() {
     renderTab();
     renderStatus();
@@ -2320,6 +2356,7 @@
     renderBots();
     renderStage();
     renderRightPanel();
+    syncSendAndThemeButtons();
   }
 
   function loadBots() {
@@ -2908,6 +2945,8 @@
           if (state.pendingNew) adoptPendingSession(ack.sessionId);
           else if (!state.activeSessionId) state.activeSessionId = ack.sessionId;
         }
+        state.view = "chat";
+        renderAll();
         refreshSessions();
       },
       function (err) {
@@ -3208,7 +3247,15 @@
     }
 
     if (kind === "error") {
-      showError("Runtime", payload.message || payload.detail || payload.text || "unknown error");
+      const errMsg = payload.message || payload.detail || payload.text || "unknown error";
+      showError("Runtime", errMsg);
+      try {
+        const notifRaw = window.localStorage.getItem("vikram.desktop.notifications");
+        const notif = notifRaw ? JSON.parse(notifRaw) : {};
+        if (notif.desktop && notif.onError !== false && typeof window.Notification === "function" && window.Notification.permission === "granted") {
+          new window.Notification("Vikram Runtime Error", { body: String(errMsg).slice(0, 140) });
+        }
+      } catch (e) {}
       if (id && state.activeSessionId === id) {
         state.busy = false;
         state.busySessionId = null;
@@ -3440,6 +3487,13 @@
   function openPagesMenu() {
     const pages = [
       ["command-center", "Command center", "activity"],
+      ["capabilities", "Capabilities", "shapes"],
+      ["messaging", "Messaging", "message-square"],
+      ["inbox", "Inbox", "inbox"],
+      ["artifacts", "Artifacts", "files"],
+      ["cron", "Scheduled jobs", "watch-smart"],
+      ["connections", "Connections", "plug"],
+      ["session-import", "Import session", "cloud-download-badge"],
       ["learning", "Learning & Memory", "brain"],
       ["library", "Library", "book-open"],
       ["routines", "Routines", "workflow"],
@@ -3474,14 +3528,42 @@
     el.btnSidebar.addEventListener("click", toggleSidebar);
     el.btnNewTab.addEventListener("click", newSession);
     el.footNew.addEventListener("click", newSession);
-    el.footHome.addEventListener("click", function () { setView("landing"); });
-    el.btnSettings.addEventListener("click", function () { openSettings("about"); });
-    el.btnCapabilities.addEventListener("click", function () { setView("capabilities"); });
-    el.btnMessaging.addEventListener("click", function () { setView("messaging"); });
-    el.btnPanelRight.addEventListener("click", toggleRightPanel);
-    el.btnSwap.addEventListener("click", function () {
-      setTab(state.tab === "sessions" ? "bots" : "sessions");
+    el.footHome.addEventListener("click", function () {
+      state.activeSessionId = null;
+      state.activeTabKey = null;
+      state.pendingNew = false;
+      setView("landing");
     });
+    el.btnSettings.addEventListener("click", function () { openSettings("about"); });
+    if (el.btnPalette) {
+      el.btnPalette.addEventListener("click", function () {
+        if (window.VKPalette && typeof window.VKPalette.toggle === "function") {
+          window.VKPalette.toggle(VK);
+        }
+      });
+    }
+    if (el.btnTheme) {
+      el.btnTheme.addEventListener("click", function () {
+        const cur = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+        const next = cur === "light" ? "dark" : "light";
+        try {
+          const raw = window.localStorage.getItem("vikram.desktop.appearance");
+          const saved = raw ? JSON.parse(raw) : {};
+          saved.themeMode = next;
+          window.localStorage.setItem("vikram.desktop.appearance", JSON.stringify(saved));
+        } catch (e) {}
+        document.documentElement.setAttribute("data-theme", next);
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.setAttribute("content", next);
+        syncSendAndThemeButtons();
+      });
+    }
+    el.btnPanelRight.addEventListener("click", toggleRightPanel);
+    if (el.stWorkspace) {
+      el.stWorkspace.addEventListener("click", function () {
+        openSwitchWorkspaceModal();
+      });
+    }
     if (el.btnBotAdd) {
       el.btnBotAdd.addEventListener("click", function () {
         setView("profiles");
@@ -3529,14 +3611,24 @@
         return;
       }
       try {
+        let voiceLang = "en-US";
+        try {
+          const vr = window.localStorage.getItem("vikram.desktop.voice");
+          if (vr) {
+            const vp = JSON.parse(vr);
+            if (vp && vp.lang) voiceLang = String(vp.lang);
+          }
+        } catch (e) {}
         const rec = new SR();
-        rec.lang = "en-US";
+        rec.lang = voiceLang;
         rec.interimResults = false;
         rec.maxAlternatives = 1;
         rec.onresult = function (e) {
           const text = e.results && e.results[0] && e.results[0][0] ? e.results[0][0].transcript : "";
           if (text) {
             el.msgInput.value = (el.msgInput.value ? el.msgInput.value + " " : "") + text;
+            resizeComposerInput();
+            updateSlashMenu();
             el.msgInput.focus();
           }
         };
@@ -3584,9 +3676,6 @@
     if (el.stWorkspace) {
       el.stWorkspace.title = "Click to switch workspace";
       el.stWorkspace.classList.add("is-clickable");
-      el.stWorkspace.addEventListener("click", function () {
-        openSwitchWorkspaceModal();
-      });
     }
     if (el.stModeBtn) {
       el.stModeBtn.addEventListener("click", function (event) {

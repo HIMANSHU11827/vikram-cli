@@ -38,7 +38,7 @@
           primary: true,
           onClick: async function () {
             try {
-              await vk.invoke("skill_import", { source: src.value.trim() });
+              await vk.invoke("skill_import", { path: src.value.trim() });
               close();
               K.toast("Skill imported", { kind: "ok" });
               load(vk, true);

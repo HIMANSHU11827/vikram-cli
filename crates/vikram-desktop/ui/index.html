@@ -23,11 +23,10 @@
           <button type="button" class="tb-btn tb-new" id="btn-new-tab" data-icon="plus" data-icon-size="15" title="New session" aria-label="New session"></button>
         </div>
         <div class="titlebar-right">
-          <button type="button" class="tb-btn" id="btn-settings" data-icon="settings" data-icon-size="13" title="Settings" aria-label="Settings"></button>
-          <button type="button" class="tb-btn" id="btn-capabilities" data-icon="layout-panel-left" data-icon-size="13" title="Capabilities" aria-label="Capabilities"></button>
-          <button type="button" class="tb-btn" id="btn-messaging" data-icon="messages-square" data-icon-size="13" title="Messaging" aria-label="Messaging"></button>
-          <button type="button" class="tb-btn" id="btn-swap" data-icon="arrow-left-right" data-icon-size="13" title="Switch tabs" aria-label="Switch tabs"></button>
-          <button type="button" class="tb-btn" id="btn-panel-right" data-icon="panel-right" data-icon-size="13" title="Details" aria-label="Details"></button>
+          <button type="button" class="tb-btn" id="btn-palette" data-icon="command" data-icon-size="13" title="Command palette (Ctrl+K)" aria-label="Command palette"></button>
+          <button type="button" class="tb-btn" id="btn-theme" data-icon="sun" data-icon-size="13" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
+          <button type="button" class="tb-btn" id="btn-settings" data-icon="settings" data-icon-size="13" title="Settings (Ctrl+,)" aria-label="Settings"></button>
+          <button type="button" class="tb-btn" id="btn-panel-right" data-icon="panel-right" data-icon-size="13" title="Toggle workspace panel (Ctrl+J)" aria-label="Toggle workspace panel"></button>
         </div>
       </header>
 
@@ -123,7 +122,15 @@
         <main class="main" id="main">
           <div class="stage" id="stage">
             <section class="landing-view" id="landing-view">
-              <img class="wing" src="assets/hermes-wing.png" alt="" draggable="false" />
+              <div class="landing-hero">
+                <div class="landing-mark" aria-hidden="true">
+                  <svg width="34" height="34" viewBox="0 0 32 32" fill="none">
+                    <rect x="2" y="2" width="28" height="28" rx="8" stroke="currentColor" stroke-width="1.5" opacity="0.35"/>
+                    <path d="M9 10L16 23L23 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </div>
+                <h1 class="landing-title">VIKRAM</h1>
+              </div>
               <p class="tagline">
                 <span class="tagline-line">Drop a file path, a traceback, or a rough idea. I'll investigate, suggest next steps, and keep</span>
                 <span class="tagline-line">things reversible.</span>
@@ -167,10 +174,9 @@
               </div>
               <button type="button" class="c-mic" id="btn-mic" title="Voice input" aria-label="Voice input">
                 <span class="mic-lead" data-icon="mic" data-icon-size="13"></span>
-                <span class="mic-caret" data-icon="chevron-up" data-icon-size="7"></span>
               </button>
-              <button type="button" class="send-btn" id="btn-send" title="Send" aria-label="Send">
-                <span data-icon="audio-waveform" data-icon-size="15"></span>
+              <button type="button" class="send-btn" id="btn-send" title="Send (Enter)" aria-label="Send">
+                <span data-icon="arrow-up" data-icon-size="14"></span>
               </button>
               <button type="button" class="c-end" id="btn-end" data-icon="chevron-down" data-icon-size="10" title="More composer options" aria-label="More composer options"></button>
             </div>

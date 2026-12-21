@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use vikram_cactus::{CactusMode, CactusPluginConfig, LIBRARY_ENV, resolve_engine_library};
+use vikram_contracts::cactus_plugin::{CactusMode, CactusPluginConfig, plugin_status};
 use vikram_gateway_v2::GatewayState;
 use vikram_hive::{
     BotListTool, BotRegistry, BotRunTool, HiveMessageTool, HiveRegistry, HiveStatusTool,
@@ -328,6 +328,20 @@ impl VikramOsApp {
                 bus.clone(),
             )));
             registry.register_core(Arc::new(crate::companion_tools::ListCommitmentsTool));
+            registry.register_core(Arc::new(crate::companion_tools::StartFocusTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::StopFocusTool));
+            registry.register_core(Arc::new(crate::companion_tools::ScheduleJobTool));
+            registry.register_core(Arc::new(crate::companion_tools::ListJobsTool));
+            registry.register_core(Arc::new(crate::companion_tools::AboutCompanionTool));
+            registry.register_core(Arc::new(crate::companion_tools::SendAgentTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::StopAgentTool));
+            registry.register_core(Arc::new(crate::companion_tools::AgentReportTool));
+            registry.register_core(Arc::new(crate::companion_tools::SyncMemoryTool));
+            registry.register_core(Arc::new(crate::companion_tools::ExportDiagnosticsTool));
         }
         if let Some(provider) = &provider {
             registry.register_core(Arc::new(BotRunTool::new(
@@ -1104,13 +1118,10 @@ fn bootstrap_cactus_plugin(home_dir: Option<&Path>) {
     if !cfg.is_active() {
         return;
     }
-    let user_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let lib_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
-    let engine_ready =
-        resolve_engine_library(user_home.as_deref(), lib_override.as_deref()).is_ready();
+    let engine_ready = plugin_status()
+        .ok()
+        .and_then(|st| st.get("engine")?.get("ready")?.as_bool())
+        .unwrap_or(false);
 
     if cfg.mode == CactusMode::OnDemand && engine_ready {
         return;

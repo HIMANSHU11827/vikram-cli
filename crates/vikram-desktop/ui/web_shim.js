@@ -222,7 +222,14 @@
         id: String(id),
         name: String(item.name || id),
         activity: String(activity),
-        active: typeof item.active === "boolean" ? item.active : isActiveActivity(activity)
+        active: typeof item.active === "boolean" ? item.active : isActiveActivity(activity),
+        role: item.role || "",
+        description: item.description || "",
+        soul: item.soul || "",
+        state: item.state || String(activity),
+        stateLabel: item.stateLabel || String(activity),
+        session: item.session || item.session_id || null,
+        task: item.task || ""
       });
     }
     return out;
@@ -313,23 +320,35 @@
         ]).then(function (results) {
           var status = settledValue(results[0], {}) || {};
           var sessions = mapSessions(settledValue(results[1], { sessions: [] }));
-          var model = lsGet(MODEL_KEY, status.model || "default");
+          var storedModel = lsGet(MODEL_KEY, "");
+          var model = (storedModel && storedModel !== "default")
+            ? storedModel
+            : (status.model || storedModel || "default");
+          var storedWs = lsGet(WORKSPACE_KEY, "");
+          var workspace = (storedWs && storedWs !== "~")
+            ? storedWs
+            : (status.workspace || storedWs || "~");
           var models = Array.isArray(status.models) && status.models.length
             ? status.models.slice()
             : [model];
           if (models.indexOf(model) === -1) models.unshift(model);
+          var storedMode = lsGet(MODE_KEY, "");
+          var allowed = ["ask", "accept_edits", "plan", "auto", "auto_safe", "unattended", "bypass", "allow_list"];
+          var mode = (storedMode && allowed.indexOf(storedMode) !== -1)
+            ? storedMode
+            : (status.mode && allowed.indexOf(status.mode) !== -1 ? status.mode : "accept_edits");
           return {
             appVersion: status.version || "v2",
             appUpdate: "",
             backend: status && status.ok ? "Gateway v2" : "Offline",
-            workspace: lsGet(WORKSPACE_KEY, status.workspace || "~"),
+            workspace: workspace,
             profileInitial: "V",
             model: model,
             reasoning: lsGet(REASONING_KEY, "Off"),
             models: models,
             reasoningOptions: ["Off", "On", "Low", "Med", "High"],
-            mode: lsGet(MODE_KEY, status.mode || "code"),
-            allowedModes: ["ask", "code", "architect", "plan"],
+            mode: mode,
+            allowedModes: allowed,
             sessions: sessions
           };
         });
@@ -507,9 +526,11 @@
       }
 
       case "set_mode": {
-        var nextMode = String(a.mode || "code");
+        var nextMode = String(a.mode || "accept_edits");
         lsSet(MODE_KEY, nextMode);
-        return Promise.resolve(nextMode);
+        return apiPost("/v2/config/update", { patch: { permission_mode: nextMode } })
+          .then(function () { return nextMode; })
+          .catch(function () { return nextMode; });
       }
 
       case "set_model": {
@@ -531,24 +552,493 @@
       }
 
       case "refresh_models": {
-        var current = lsGet(MODEL_KEY, "default");
-        return Promise.resolve([current]);
+        return apiGetSafe("/v2/models", { models: [] }).then(function (res) {
+          var list = res && Array.isArray(res.models) ? res.models : [];
+          var current = lsGet(MODEL_KEY, "default");
+          if (list.indexOf(current) === -1) list.unshift(current);
+          return list;
+        });
       }
 
       case "workspace_files": {
-        return Promise.resolve([]);
+        var sub = a.subdir || a.dir || "";
+        var dirParam = sub ? "?dir=" + encodeURIComponent(String(sub)) : "";
+        return apiGetSafe("/v2/workspace/files" + dirParam, { files: [] }).then(function (res) {
+          var list = res && Array.isArray(res.files) ? res.files : (Array.isArray(res) ? res : []);
+          return list.map(function (it) {
+            return Object.assign({}, it, {
+              relPath: it.relPath || it.path || it.name || "",
+              isDir: typeof it.isDir === "boolean" ? it.isDir : !!it.is_dir
+            });
+          });
+        });
       }
 
       case "workspace_read_file": {
-        return Promise.resolve("");
+        var filePath = String(a.relPath || a.path || "");
+        if (!filePath) return Promise.resolve("");
+        return apiFetch("/v2/workspace/file?path=" + encodeURIComponent(filePath), { method: "GET" })
+          .then(function (res) {
+            return res && typeof res.content === "string" ? res.content : (typeof res === "string" ? res : "");
+          })
+          .catch(function () { return ""; });
       }
 
       case "workspace_git_review": {
-        return Promise.resolve({ branch: "", clean: true, files: [], diff: "" });
+        return apiGetSafe("/v2/workspace/git", { branch: "", clean: true, files: [], diff: "" });
       }
 
       case "workspace_run_shell": {
-        return Promise.resolve({ ok: false, code: 1, stdout: "", stderr: "Shell execution requires desktop host" });
+        return apiPost("/v2/workspace/shell", { command: a.command || "" });
+      }
+
+      case "v3_status":
+      case "runtime_status": {
+        return apiGetSafe("/v2/status", { ok: false, backend: "Gateway v2" });
+      }
+
+      case "runtime_metrics": {
+        return Promise.all([
+          apiGetSafe("/v2/status", {}),
+          apiGetSafe("/v2/skills", { skills: [] }),
+          apiGetSafe("/v2/mcp/pool", { servers: [] }),
+          apiGetSafe("/v2/tasks", { tasks: [] })
+        ]).then(function (res) {
+          var st = res[0] || {};
+          var skills = res[1] && Array.isArray(res[1].skills) ? res[1].skills : [];
+          var mcp = res[2] && Array.isArray(res[2].servers) ? res[2].servers : [];
+          var tasks = res[3] && Array.isArray(res[3].tasks) ? res[3].tasks : [];
+          return {
+            context_used: st.context_used || 0,
+            context_window: st.context_window || 0,
+            tokens_per_sec: st.tokens_per_sec || 0,
+            turn_elapsed_ms: st.turn_elapsed_ms || 0,
+            context_compactions: st.context_compactions || 0,
+            mcp_connected: mcp.length,
+            mcp_configured: mcp.length,
+            plugins_loaded: 0,
+            plugins_installed: 0,
+            skills_loaded: skills.length,
+            skills_discovered: skills.length,
+            bots_active: st.bots || 0,
+            background_tasks: tasks.length
+          };
+        });
+      }
+
+      case "usage_overview": {
+        return apiGetSafe("/v2/status", {}).then(function (st) {
+          return {
+            totals: {
+              costState: "estimated",
+              estimatedCostUsd: st.estimated_cost_usd || 0,
+              promptTokens: st.prompt_tokens || 0,
+              completionTokens: st.completion_tokens || 0,
+              totalTokens: st.total_tokens || 0,
+              measuredRequests: st.requests || 0,
+              cacheReadTokens: st.cache_read_tokens || 0,
+              requests: st.requests || 0
+            },
+            sessions: []
+          };
+        });
+      }
+
+      case "usage_session": {
+        return Promise.resolve({
+          totals: { totalTokens: 0, promptTokens: 0, completionTokens: 0 },
+          rows: []
+        });
+      }
+
+      case "system_info": {
+        return apiGetSafe("/v2/status", {}).then(function (st) {
+          return {
+            platform: (typeof navigator !== "undefined" && navigator.platform) ? navigator.platform : "web",
+            appVersion: st.version || "v2",
+            backend: "Gateway v2 (Web)",
+            workspace: lsGet(WORKSPACE_KEY, st.workspace || "~"),
+            mode: lsGet(MODE_KEY, st.mode || "code"),
+            model: lsGet(MODEL_KEY, st.model || "default"),
+            daemon: { status: st.ok ? "running" : "offline" },
+            databasePath: "gateway-v2",
+            configPath: "gateway-v2"
+          };
+        });
+      }
+
+      case "v3_cron":
+      case "cron_list":
+      case "list_cron_jobs": {
+        return apiGetSafe("/v2/cron", { jobs: [] }).then(function (res) {
+          return res && Array.isArray(res.jobs) ? res.jobs : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "v3_memory":
+      case "memory_list": {
+        return apiGetSafe("/v2/memory", { memory: [] }).then(function (res) {
+          return res && Array.isArray(res.memory) ? res.memory : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "v3_tasks":
+      case "tasks_list": {
+        return apiGetSafe("/v2/tasks", { tasks: [] }).then(function (res) {
+          return res && Array.isArray(res.tasks) ? res.tasks : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "v3_approvals":
+      case "allow_list": {
+        return apiGetSafe("/v2/approvals", { rules: [], approvals: [] }).then(function (res) {
+          if (Array.isArray(res)) return res;
+          if (res && Array.isArray(res.rules)) return res.rules;
+          if (res && Array.isArray(res.approvals)) return res.approvals;
+          return [];
+        });
+      }
+
+      case "skill_list": {
+        return apiGetSafe("/v2/runtime/skills", { skills: [] }).then(function (res) {
+          return res && Array.isArray(res.skills) ? res.skills : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "tools_list": {
+        return apiGetSafe("/v2/runtime/tools", { tools: [] }).then(function (res) {
+          return res && Array.isArray(res.tools) ? res.tools : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "capabilities": {
+        return Promise.all([
+          apiGetSafe("/v2/runtime/skills", { skills: [] }),
+          apiGetSafe("/v2/runtime/tools", { tools: [] }),
+          apiGetSafe("/v2/mcp/pool", { servers: [] }),
+          apiGetSafe("/v2/mcp/config", { servers: [] })
+        ]).then(function (res) {
+          var pool = res[2] && Array.isArray(res[2].servers) ? res[2].servers : [];
+          var cfgMcp = res[3] && Array.isArray(res[3].servers) ? res[3].servers : [];
+          return {
+            skills: res[0] && Array.isArray(res[0].skills) ? res[0].skills : [],
+            tools: res[1] && Array.isArray(res[1].tools) ? res[1].tools : [],
+            mcp: pool.length ? pool : cfgMcp
+          };
+        });
+      }
+
+      case "mcp_runtime_list": {
+        return apiGetSafe("/v2/mcp/pool", { servers: [] }).then(function (res) {
+          return res && Array.isArray(res.servers) ? res.servers : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "mcp_config_list": {
+        return apiGetSafe("/v2/mcp/config", { servers: [] }).then(function (res) {
+          return res && Array.isArray(res.servers) ? res.servers : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "mcp_config_save": {
+        return apiPost("/v2/mcp/config/save", a);
+      }
+
+      case "mcp_config_set_enabled": {
+        return apiPost("/v2/mcp/config/toggle", { name: a.name || "", enabled: !!a.enabled });
+      }
+
+      case "mcp_config_remove": {
+        return apiPost("/v2/mcp/config/remove", { name: a.name || "" });
+      }
+
+      case "inbox_list": {
+        return apiGetSafe("/v2/inbox", { untold: [] }).then(function (res) {
+          return res && Array.isArray(res.untold) ? res.untold : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "inbox_clear": {
+        return apiGetSafe("/v2/inbox", { untold: [] }).then(function (res) {
+          var items = res && Array.isArray(res.untold) ? res.untold : [];
+          var ids = items.map(function (it) { return it && (it.id || it.item_id); }).filter(Boolean);
+          if (!ids.length) return 0;
+          return apiPost("/v2/inbox/ack", { ids: ids }).then(function () { return ids.length; });
+        });
+      }
+
+      case "hive_rosters":
+      case "hive_list_local": {
+        return apiGetSafe("/v2/hives", { hives: [] }).then(function (res) {
+          return res && Array.isArray(res.hives) ? res.hives : (Array.isArray(res) ? res : []);
+        });
+      }
+
+      case "config_get":
+      case "config_effective":
+      case "config_reload": {
+        return apiGetSafe("/v2/config", {}).then(function (cfg) {
+          cfg = cfg && typeof cfg === "object" ? cfg : {};
+          if (!cfg.model) cfg.model = lsGet(MODEL_KEY, "default");
+          if (!cfg.workspace_root) cfg.workspace_root = lsGet(WORKSPACE_KEY, "~");
+          if (!cfg.permission_mode) cfg.permission_mode = lsGet(MODE_KEY, "code");
+          if (!cfg.theme) cfg.theme = { preset: "vikram" };
+          if (!cfg.layout) cfg.layout = { density: "comfortable", tabs: true, status: true };
+          if (!cfg.web) cfg.web = { listen: window.location.hostname, port: window.location.port || 7890 };
+          return cfg;
+        });
+      }
+
+      case "config_update": {
+        return apiPost("/v2/config/update", { patch: a.patch || a });
+      }
+
+      case "set_provider": {
+        return apiPost("/v2/config/provider", a);
+      }
+
+      case "env_list": {
+        return apiGetSafe("/v2/env", { env: [] }).then(function (res) {
+          return res && Array.isArray(res.env) ? res.env : [];
+        });
+      }
+
+      case "env_set": {
+        return apiPost("/v2/env/set", { name: a.name || "", value: a.value || "" });
+      }
+
+      case "skill_get": {
+        return apiFetch("/v2/skills/detail?name=" + encodeURIComponent(String(a.name || "")), { method: "GET" })
+          .catch(function () { return null; });
+      }
+
+      case "skill_create": {
+        return apiPost("/v2/skills/create", a);
+      }
+
+      case "skill_rename": {
+        return apiPost("/v2/skills/rename", a);
+      }
+
+      case "skill_delete": {
+        return apiPost("/v2/skills/delete", { name: a.name || "" });
+      }
+
+      case "skill_import": {
+        return apiPost("/v2/skills/import", { path: a.path || a.source || "" });
+      }
+
+      case "skill_enable": {
+        return apiPost("/v2/skills/toggle", { name: a.name || "", enabled: true });
+      }
+
+      case "skill_disable": {
+        return apiPost("/v2/skills/toggle", { name: a.name || "", enabled: false });
+      }
+
+      case "tool_enable": {
+        return apiPost("/v2/tools/toggle", { name: a.name || "", enabled: true });
+      }
+
+      case "tool_disable": {
+        return apiPost("/v2/tools/toggle", { name: a.name || "", enabled: false });
+      }
+
+      case "plugins_list": {
+        return apiGetSafe("/v2/plugins", { plugins: [] }).then(function (res) {
+          return res && Array.isArray(res.plugins) ? res.plugins : [];
+        });
+      }
+
+      case "plugin_set_enabled": {
+        return apiPost("/v2/plugins/toggle", { id: a.id || "", enabled: !!a.enabled });
+      }
+
+      case "plugin_install": {
+        return apiPost("/v2/plugins/install", { path: a.path || "" }).then(function (res) {
+          return res && res.id ? res.id : null;
+        });
+      }
+
+      case "plugin_uninstall": {
+        return apiPost("/v2/plugins/uninstall", { id: a.id || "" });
+      }
+
+      case "gateway_platforms": {
+        return apiGetSafe("/v2/platforms", { platforms: [] }).then(function (res) {
+          return res && Array.isArray(res.platforms) ? res.platforms : [];
+        });
+      }
+
+      case "gateway_set_enabled": {
+        return apiPost("/v2/platforms/toggle", { platform: a.platform || "", enabled: !!a.enabled });
+      }
+
+      case "gateway_set_credential": {
+        return apiPost("/v2/platforms/credential", a);
+      }
+
+      case "cron_get": {
+        return apiFetch("/v2/cron/get?needle=" + encodeURIComponent(String(a.needle || a.id || "")), { method: "GET" })
+          .catch(function () { return null; });
+      }
+
+      case "cron_history": {
+        return apiGetSafe("/v2/cron/history?needle=" + encodeURIComponent(String(a.needle || a.id || "")), { history: [] })
+          .then(function (res) { return res && Array.isArray(res.history) ? res.history : []; });
+      }
+
+      case "cron_update": {
+        return apiPost("/v2/cron/update", a);
+      }
+
+      case "cron_run_now": {
+        return apiPost("/v2/cron/run", { needle: a.needle || a.id || "" });
+      }
+
+      case "bot_control":
+      case "bot_rename":
+      case "bot_set_role":
+      case "bot_set_soul": {
+        return apiPost("/v2/bots/update", a);
+      }
+
+      case "hive_roster_remove_member": {
+        return apiPost("/v2/hives/remove_member", a);
+      }
+
+      case "list_archived_sessions": {
+        return apiGetSafe("/v2/sessions/archived", { sessions: [] }).then(function (res) {
+          return res && Array.isArray(res.sessions) ? res.sessions : [];
+        });
+      }
+
+      case "unarchive_session": {
+        var uMeta = loadSessionMeta();
+        var uId = String(a.sessionId || a.session_id || "");
+        if (uId && uMeta[uId]) {
+          delete uMeta[uId].archived;
+          saveSessionMeta(uMeta);
+        }
+        return apiPost("/v2/sessions/meta", { sessionId: uId, archived: false });
+      }
+
+      case "artifacts_list": {
+        return apiGetSafe("/v2/artifacts", { artifacts: [] }).then(function (res) {
+          var list = res && Array.isArray(res.artifacts) ? res.artifacts : (Array.isArray(res) ? res : []);
+          return list.map(function (it) {
+            return Object.assign({}, it, { sizeBytes: it.sizeBytes !== undefined ? it.sizeBytes : (it.size || 0) });
+          });
+        });
+      }
+
+      case "artifact_read": {
+        var artPath = String(a.path || "");
+        if (!artPath) return Promise.resolve({ path: "", text: "" });
+        return apiFetch("/v2/artifact?path=" + encodeURIComponent(artPath), { method: "GET" })
+          .then(function (res) {
+            var text = res && typeof res.content === "string" ? res.content : (typeof res === "string" ? res : "");
+            return { path: artPath, text: text };
+          })
+          .catch(function () { return { path: artPath, text: "" }; });
+      }
+
+      case "memory_save": {
+        return apiPost("/v2/memory/save", {
+          key: a.key || "",
+          scope: a.scope || "user",
+          value: a.value || ""
+        });
+      }
+
+      case "memory_delete": {
+        return apiPost("/v2/memory/delete", { key: a.key || "" });
+      }
+
+      case "task_complete": {
+        return apiPost("/v2/tasks/complete", { id: a.id || "" });
+      }
+
+      case "cron_create": {
+        return apiPost("/v2/cron/create", a);
+      }
+
+      case "cron_set_enabled": {
+        return apiPost("/v2/cron/toggle", { id: a.id || a.needle || "", enabled: !!a.enabled });
+      }
+
+      case "cron_delete": {
+        return apiPost("/v2/cron/delete", { id: a.id || a.needle || "" });
+      }
+
+      case "bot_create": {
+        return apiPost("/v2/bots/create", a);
+      }
+
+      case "bot_delete": {
+        return apiPost("/v2/bots/delete", { botId: a.botId || a.id || "" });
+      }
+
+      case "bot_chat":
+      case "bot_new_chat": {
+        var bid = String(a.botId || a.id || "default");
+        return Promise.resolve("bot-" + bid);
+      }
+
+      case "hive_roster_create": {
+        return apiPost("/v2/hives/create", a);
+      }
+
+      case "hive_roster_delete": {
+        return apiPost("/v2/hives/delete", { name: a.name || a.id || "" });
+      }
+
+      case "allow_rule": {
+        return apiPost("/v2/approvals/rule/add", {
+          verb: a.verb || a.amendment || "*",
+          resource: a.resource || a.sessionId || "*"
+        });
+      }
+
+      case "unallow_rule": {
+        var targetId = a.id ? String(a.id) : "";
+        if (targetId) {
+          return apiPost("/v2/approvals/rule/remove", { id: targetId });
+        }
+        var ruleIdx = typeof a.index === "number" ? a.index : -1;
+        if (ruleIdx < 0) return Promise.resolve(null);
+        return apiGetSafe("/v2/approvals", { rules: [] }).then(function (res) {
+          var rules = res && Array.isArray(res.rules) ? res.rules : [];
+          var found = rules[ruleIdx];
+          var rid = found && found.id ? String(found.id) : "";
+          if (!rid) return null;
+          return apiPost("/v2/approvals/rule/remove", { id: rid });
+        });
+      }
+
+      case "triggers_list": {
+        return apiGetSafe("/v2/triggers", { triggers: [] }).then(function (res) {
+          return res && Array.isArray(res.triggers) ? res.triggers : [];
+        });
+      }
+
+      case "trigger_fire": {
+        return apiPost("/v2/triggers/fire", a);
+      }
+
+      case "hive_run": {
+        return apiPost("/v2/hives/run", a);
+      }
+
+      case "hive_run_get": {
+        return apiFetch("/v2/hives/run/get?run=" + encodeURIComponent(String(a.run || "")), { method: "GET" })
+          .catch(function () { return null; });
+      }
+
+      case "list_imports": {
+        return apiGetSafe("/v2/imports", { imports: [] }).then(function (res) {
+          return res && Array.isArray(res.imports) ? res.imports : [];
+        });
       }
 
       case "rename_session": {
@@ -557,6 +1047,7 @@
         if (rId) {
           rMeta[rId] = Object.assign({}, rMeta[rId], { title: String(a.title || "") });
           saveSessionMeta(rMeta);
+          return apiPost("/v2/sessions/meta", { sessionId: rId, title: String(a.title || "") }).catch(function () { return null; });
         }
         return Promise.resolve(null);
       }
@@ -567,6 +1058,7 @@
         if (aId) {
           aMeta[aId] = Object.assign({}, aMeta[aId], { archived: true });
           saveSessionMeta(aMeta);
+          return apiPost("/v2/sessions/meta", { sessionId: aId, archived: true }).catch(function () { return null; });
         }
         return Promise.resolve(null);
       }
@@ -577,23 +1069,35 @@
         if (dId) {
           dMeta[dId] = Object.assign({}, dMeta[dId], { deleted: true });
           saveSessionMeta(dMeta);
+          return apiFetch("/v2/sessions/" + encodeURIComponent(dId), { method: "DELETE" }).catch(function () { return null; });
         }
         return Promise.resolve(null);
       }
 
       case "export_session": {
         var eId = String(a.sessionId || a.session_id || "");
-        var rows = transcriptCache[eId] || [];
-        var md = rows.map(function (r) {
-          return "**" + (r.role || "message") + "**: " + (r.text || "");
-        }).join("\n\n");
-        return Promise.resolve(md);
+        if (!eId) return Promise.resolve("");
+        return apiFetch("/v2/sessions/" + encodeURIComponent(eId), { method: "GET" })
+          .then(function (reply) {
+            var rows = reply && Array.isArray(reply.rows) ? reply.rows : (transcriptCache[eId] || []);
+            return rows.map(function (r) {
+              return "**" + (r.role || r.kind || "message") + "**: " + (r.text || "");
+            }).join("\n\n");
+          })
+          .catch(function () {
+            var rows = transcriptCache[eId] || [];
+            return rows.map(function (r) {
+              return "**" + (r.role || r.kind || "message") + "**: " + (r.text || "");
+            }).join("\n\n");
+          });
       }
 
-      case "bot_chat":
-      case "set_verify_command":
+      case "set_verify_command": {
+        return apiPost("/v2/verify_command", { command: a.command || "" });
+      }
+
       case "record_feedback": {
-        return Promise.resolve(null);
+        return apiPost("/v2/feedback", { feedback: a.feedback || a.text || "" });
       }
 
       default: {

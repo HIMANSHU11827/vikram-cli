@@ -1,0 +1,11 @@
+[package]
+name = "vikram-cactus-sys"
+description = "Raw bindings to the Cactus engine (libcactus 4.1.4), loaded at runtime."
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+libloading = "0.8"

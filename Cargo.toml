@@ -17,7 +17,6 @@ members = [
     "crates/vikram-store",
     "crates/vikram-runtime",
     "crates/vikram-tui",
-    "crates/vikram-cli",
     "crates/vikram-skills",
     "crates/vikram-mcp",
     "crates/vikram-evolution",
@@ -28,11 +27,9 @@ members = [
     "crates/vikram-terminals",
     "crates/vikram-gateway",
     "crates/vikram-voice",
-    "crates/vikram-cactus",
-    "crates/vikram-cactus-sys",
     "crates/vikram-link",
-    "crates/vikram-companion",
-    "crates/vikram-companion-overlay",
+    "crates/vikram-companion-v2",
+    "crates/vikram-companion-v2-overlay",
     "crates/vikram-gpu",
     "crates/vikram-desktop",
 ]
@@ -53,7 +50,6 @@ default-members = [
     "crates/vikram-store",
     "crates/vikram-runtime",
     "crates/vikram-tui",
-    "crates/vikram-cli",
     "crates/vikram-skills",
     "crates/vikram-mcp",
     "crates/vikram-evolution",
@@ -64,11 +60,9 @@ default-members = [
     "crates/vikram-terminals",
     "crates/vikram-gateway",
     "crates/vikram-voice",
-    "crates/vikram-cactus",
-    "crates/vikram-cactus-sys",
     "crates/vikram-link",
-    "crates/vikram-companion",
-    "crates/vikram-companion-overlay",
+    "crates/vikram-companion-v2",
+    "crates/vikram-companion-v2-overlay",
     "crates/vikram-gpu",
 ]
 
@@ -104,7 +98,6 @@ vikram-acp = { path = "crates/vikram-acp" }
 vikram-terminals = { path = "crates/vikram-terminals" }
 vikram-gateway = { path = "crates/vikram-gateway" }
 vikram-voice = { path = "crates/vikram-voice" }
-vikram-cactus = { path = "crates/vikram-cactus" }
 vikram-link = { path = "crates/vikram-link" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

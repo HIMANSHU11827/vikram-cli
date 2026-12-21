@@ -3737,15 +3737,19 @@ pub async fn web(
         presence_cancel.clone(),
     );
     let handle = GatewayServer::bind(bind, state).await?;
-    let url = format!("http://{}/", handle.local_addr());
-    println!("vikram web UI listening on {url}");
+    let base_url = format!("http://{}/", handle.local_addr());
+    let launch_url = match &generated_token {
+        Some(tok) => format!("{base_url}?token={tok}"),
+        None => base_url.clone(),
+    };
+    println!("vikram web UI listening on {base_url}");
     if let Some(generated) = &generated_token {
         println!("  bearer token (generated for this run, paste into the UI): {generated}");
     }
 
     if open_browser {
         let _ = std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(&launch_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -6183,18 +6187,22 @@ pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<(
     Ok(())
 }
 
-/// Locate the `vikram-companion-overlay` binary next to the current executable,
-/// falling back to `PATH` lookup.
+/// Locate the `vikram-companion-v2-overlay` binary next to the current executable,
+/// falling back to `vikram-companion-overlay` or `PATH` lookup.
 fn companion_overlay_bin() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        let v2 = dir.join("vikram-companion-v2-overlay");
+        if v2.is_file() {
+            return v2;
+        }
         let candidate = dir.join("vikram-companion-overlay");
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("vikram-companion-overlay")
+    PathBuf::from("vikram-companion-v2-overlay")
 }
 
 /// Speak one chunk via `VoiceSession::speak` on a blocking thread, returning ownership
@@ -6256,12 +6264,44 @@ async fn dispatch_companion_utterance(
     session_slot: &mut Option<vikram_voice::VoiceSession>,
     duplex: &mut vikram_voice::DuplexController,
     utterance: &str,
+    live_on: bool,
+    live_ending: bool,
 ) {
     let mut bus_rx = app.bus.subscribe();
     let turn_session_id = new_session_id("companion");
-    let mut chunker = vikram_voice::TtsChunker::new();
+    let mut reply_stream = vikram_voice::ReplyStream::new();
+    let mut splitter = vikram_voice::SpeechSplitter::new();
     let mut pending_chunks: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut tts_warned = false;
+
+    vikram_voice::play_chime(vikram_voice::SfxKind::Listen, 0.18);
+    let routed_kinds: Vec<&'static str> = vikram_loop::roamies_route::job_kinds(utterance)
+        .into_iter()
+        .map(|k| k.as_str())
+        .collect();
+    let live_state = crate::companion_prompt::build_live_state(&routed_kinds);
+
+    let now_secs = (crate::companion_habits::now_unix_ms() / 1000) as i64;
+    let marker = vikram_providers::vikram_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("companion")
+        .join("briefing_day");
+    let brief = crate::companion_habits::take_morning_briefing(now_secs, &marker, &[]);
+    let mut effective_prompt = String::new();
+    let live_ctx = crate::companion_live::live_line(live_on, live_ending);
+    if !live_ctx.is_empty() {
+        effective_prompt.push_str(&live_ctx);
+        effective_prompt.push('\n');
+    }
+    if !live_state.is_empty() {
+        effective_prompt.push_str(&live_state);
+        effective_prompt.push('\n');
+    }
+    if let Some(b) = brief {
+        effective_prompt.push_str(&b);
+        effective_prompt.push('\n');
+    }
+    effective_prompt.push_str(utterance);
 
     let mut attached_images = Vec::new();
     if utterance_wants_screen(utterance)
@@ -6273,7 +6313,7 @@ async fn dispatch_companion_utterance(
     let prompt_fut = run_app_companion_prompt(
         app,
         RunOptions {
-            prompt: utterance,
+            prompt: &effective_prompt,
             images: &attached_images,
             max_steps: 24,
             session_id: turn_session_id.clone(),
@@ -6319,8 +6359,12 @@ async fn dispatch_companion_utterance(
                     && event.session_id == turn_session_id
                     && let EventMsg::TextDelta { text } = &event.msg
                 {
-                    for chunk in chunker.push_delta(text) {
-                        pending_chunks.push_back(chunk);
+                    for item in reply_stream.push(text) {
+                        if let vikram_voice::ReplyChunk::Text(visible) = item {
+                            for sentence in splitter.push(&visible) {
+                                pending_chunks.push_back(sentence);
+                            }
+                        }
                     }
                 }
             }
@@ -6348,13 +6392,24 @@ async fn dispatch_companion_utterance(
         if event.session_id == turn_session_id
             && let EventMsg::TextDelta { text } = &event.msg
         {
-            for chunk in chunker.push_delta(text) {
-                pending_chunks.push_back(chunk);
+            for item in reply_stream.push(text) {
+                if let vikram_voice::ReplyChunk::Text(visible) = item {
+                    for sentence in splitter.push(&visible) {
+                        pending_chunks.push_back(sentence);
+                    }
+                }
             }
         }
     }
-    if let Some(tail) = chunker.flush() {
-        pending_chunks.push_back(tail);
+    for item in reply_stream.flush() {
+        if let vikram_voice::ReplyChunk::Text(visible) = item {
+            for sentence in splitter.push(&visible) {
+                pending_chunks.push_back(sentence);
+            }
+        }
+    }
+    for sentence in splitter.flush() {
+        pending_chunks.push_back(sentence);
     }
 
     if let Some(fut) = active_speak.take() {
@@ -6387,7 +6442,10 @@ async fn dispatch_companion_utterance(
     }
 
     if let Some(Err(err)) = prompt_result {
+        vikram_voice::play_chime(vikram_voice::SfxKind::Error, 0.18);
         eprintln!("companion prompt error: {err}");
+    } else {
+        vikram_voice::play_chime(vikram_voice::SfxKind::Done, 0.16);
     }
 }
 
@@ -6402,6 +6460,7 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
     let mut pending_utterance = String::new();
     let mut speech_ms: u64 = 0;
     let mut silence_ms: u64 = 0;
+    let mut live_on = false;
 
     loop {
         duplex.start_listening();
@@ -6465,7 +6524,24 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                 silence_ms = 0;
                 duplex.start_thinking();
                 println!("you: {utterance}");
-                dispatch_companion_utterance(app, &mut session_slot, &mut duplex, &utterance).await;
+                if crate::companion_live::wants_live(&utterance) {
+                    live_on = true;
+                }
+                let live_ending = live_on && crate::companion_live::says_goodbye(&utterance);
+                dispatch_companion_utterance(
+                    app,
+                    &mut session_slot,
+                    &mut duplex,
+                    &utterance,
+                    live_on,
+                    live_ending,
+                )
+                .await;
+                if live_ending {
+                    live_on = false;
+                }
+                // Let speaker/room echo decay before reopening the mic.
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
         }
     }
@@ -6635,63 +6711,56 @@ fn user_home_dir_for_cactus() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn cactus_model_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(env_dir) =
-        std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV).filter(|v| !v.is_empty())
-    {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    if let Some(root) = vikram_cactus::models_root(user_home_dir_for_cactus().as_deref())
-        && !dirs.contains(&root)
-    {
-        dirs.push(root);
-    }
-    dirs
-}
+fn user_home_dir_for_cactus_unused() {}
 
 /// Show Cactus plugin configuration, engine readiness, and per-model status.
 pub async fn cactus_status() -> Result<()> {
     let vikram_home = vikram_home_dir();
-    let cfg = vikram_cactus::CactusPluginConfig::load_from_home(vikram_home.as_deref());
-    let user_home = user_home_dir_for_cactus();
-    let lib_override = std::env::var_os(vikram_cactus::LIBRARY_ENV).map(PathBuf::from);
-    let dirs = cactus_model_dirs();
+    let cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(vikram_home.as_deref());
+    let plugin_bin = vikram_contracts::cactus_plugin::resolve_plugin_bin();
 
+    println!(
+        "plugin:             {}",
+        plugin_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing (~/.vikram/plugins/cactus/vikram-cactus-plugin)".to_owned())
+    );
     println!("enabled:            {}", cfg.enabled);
     println!("mode:               {}", cfg.mode.as_str());
     println!("active:             {}", cfg.is_active());
     println!("default_text_model: {}", cfg.default_text_model);
     println!("threads:            {}", cfg.threads);
-    match vikram_cactus::resolve_engine_library(user_home.as_deref(), lib_override.as_deref()) {
-        vikram_cactus::Availability::Ready(path) => {
-            println!("engine:             ready ({})", path.display());
+    match vikram_contracts::cactus_plugin::plugin_status() {
+        Ok(st) => {
+            if st.get("engine").and_then(|e| e.get("ready")).and_then(|v| v.as_bool()) == Some(true)
+            {
+                let p = st["engine"]["path"].as_str().unwrap_or("");
+                println!("engine:             ready ({p})");
+            } else {
+                let r = st["engine"]["reason"].as_str().unwrap_or("missing");
+                println!("engine:             missing ({r})");
+            }
+            for kind in vikram_contracts::cactus_plugin::ModelKind::ALL {
+                let slug = kind.slug();
+                let enabled = cfg.is_model_enabled(slug);
+                let m = &st["models"][slug];
+                let download_state = if m["ready"].as_bool() == Some(true) {
+                    let path = m["path"].as_str().unwrap_or("");
+                    let size = m["bytes"].as_u64().unwrap_or(0);
+                    format!("downloaded ({path}, {:.1} MB)", size as f64 / 1_000_000.0)
+                } else {
+                    "not downloaded".to_owned()
+                };
+                println!(
+                    "model {:<12}  {}  {}",
+                    format!("{slug}:"),
+                    if enabled { "on " } else { "off" },
+                    download_state
+                );
+            }
         }
-        vikram_cactus::Availability::Missing(reason) => {
-            println!("engine:             missing ({reason})");
-        }
-    }
-    for kind in vikram_cactus::ModelKind::ALL {
-        let enabled = cfg.is_model_enabled(kind.slug());
-        let override_file = std::env::var_os(vikram_cactus::weights_env(kind)).map(PathBuf::from);
-        let download_state =
-            match vikram_cactus::resolve_model(kind, &dirs, override_file.as_deref()) {
-                vikram_cactus::Availability::Ready(file) => {
-                    let size = std::fs::metadata(&file.path).map(|m| m.len()).unwrap_or(0);
-                    format!(
-                        "downloaded ({}, {:.1} MB)",
-                        file.path.display(),
-                        size as f64 / 1_000_000.0
-                    )
-                }
-                vikram_cactus::Availability::Missing(_) => "not downloaded".to_owned(),
-            };
-        println!(
-            "model {:<12}  {}  {}",
-            format!("{}:", kind.slug()),
-            if enabled { "on " } else { "off" },
-            download_state
-        );
+        Err(err) => println!("engine:             plugin unavailable ({err})"),
     }
     Ok(())
 }
@@ -6699,7 +6768,7 @@ pub async fn cactus_status() -> Result<()> {
 /// Enable or disable the Cactus plugin and persist `cactus.json`.
 pub async fn cactus_set_enabled(enabled: bool) -> Result<()> {
     let home = vikram_home_dir();
-    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     cfg.enabled = enabled;
     let path = cfg
         .save_to_home(home.as_deref())
@@ -6714,13 +6783,13 @@ pub async fn cactus_set_enabled(enabled: bool) -> Result<()> {
 
 /// Set Cactus download/loading mode (`on_demand`, `all`, `off`) and persist `cactus.json`.
 pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
-    let mode = vikram_cactus::CactusMode::parse(raw_mode).ok_or_else(|| {
+    let mode = vikram_contracts::cactus_plugin::CactusMode::parse(raw_mode).ok_or_else(|| {
         OsError::Config(format!(
             "invalid cactus mode `{raw_mode}` (expected: on_demand | all | off)"
         ))
     })?;
     let home = vikram_home_dir();
-    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     cfg.mode = mode;
     let path = cfg
         .save_to_home(home.as_deref())
@@ -6731,7 +6800,7 @@ pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
         path.display()
     );
 
-    if mode == vikram_cactus::CactusMode::All && cfg.enabled {
+    if mode == vikram_contracts::cactus_plugin::CactusMode::All && cfg.enabled {
         let slugs = cfg.enabled_model_slugs();
         if !slugs.is_empty() {
             let pull_res =
@@ -6759,13 +6828,13 @@ pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
 /// Toggle one or all Cactus models on/off and persist `cactus.json`.
 pub async fn cactus_set_model(on: bool, slug: Option<&str>, all: bool) -> Result<()> {
     let home = vikram_home_dir();
-    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     let target_label = if all || slug.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")) {
         cfg.set_all_models(on);
         "all".to_owned()
     } else if let Some(raw_slug) = slug {
         let normalized = raw_slug.trim().to_ascii_lowercase();
-        let known = vikram_cactus::ModelKind::ALL
+        let known = vikram_contracts::cactus_plugin::ModelKind::ALL
             .iter()
             .any(|k| k.slug() == normalized);
         if !known {

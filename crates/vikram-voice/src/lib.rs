@@ -20,7 +20,10 @@ mod eot;
 mod helpers;
 mod piper;
 mod player;
+pub mod reply;
 mod session;
+pub mod sfx;
+pub mod speech;
 mod vad;
 mod webspeech;
 
@@ -46,10 +49,13 @@ pub use engines::{
 pub use eot::{EotConfig, EotPredictor, EotVerdict};
 pub use helpers::{first_available, missing_tool_message, probe, which};
 pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
+pub use reply::{ReplyChunk, ReplyStream};
 pub use session::{
     AudioSource, Captioner, HelperPlayer, HelperSource, HelperSynth, Player, Recognizer,
     Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices, spoken_text,
 };
+pub use sfx::{SfxKind, play_chime, synthesize_chime};
+pub use speech::{SpeechSplitter, clean_for_speech};
 pub use vad::{
     BargeGate, chunk_rms, detect_speech, is_silent, noise_floor, speech_gate, trim_silence,
 };

@@ -5,6 +5,7 @@ pub mod acp;
 pub mod adapters;
 pub mod channels;
 pub mod server;
+pub mod web_api;
 pub mod web_ui;
 
 pub use acp::{AcpHandler, AcpSession};

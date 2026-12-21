@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 vikram-kernel.workspace = true
 vikram-loop.workspace = true
-vikram-cactus.workspace = true
+vikram-contracts.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 reqwest.workspace = true

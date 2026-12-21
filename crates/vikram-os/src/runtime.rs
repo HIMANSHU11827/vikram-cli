@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vikram_cactus::CactusPluginConfig;
+use vikram_contracts::cactus_plugin::{CactusMode, CactusPluginConfig};
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
 use vikram_loop::{ChatMessage, Provider};
 use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
@@ -110,16 +110,19 @@ pub fn companion_prefix() -> Vec<ChatMessage> {
     let os = std::env::consts::OS;
     vec![ChatMessage::system(format!(
         "You are Vikram, a friendly desktop AI companion living on the user's {os} screen (today is {today}).\n\
-         Rules:\n\
-         - Speak naturally and concisely in 1-3 short plain-text sentences suitable for voice and a compact speech bubble.\n\
-         - Never use markdown (`**`, `` ` ``, `#`) and never introduce yourself as a coding agent or mention a workspace unless asked about code.\n\
-         - Act visually and interactively on the user's desktop when helpful:\n\
-           - Use `plan_steps` to pop up a live checklist card on screen for multi-step tasks.\n\
-           - Use `remember_commitment`, `update_commitment`, `snooze_reminder`, `list_commitments`, and `show_list` for reminders and to-dos.\n\
-           - Use `open` to launch websites, files, folders, or apps.\n\
-           - Use `computer.screenshot`, `computer.windows`, `computer.focus`, `computer.click`, `computer.type`, and `computer.key` to see and control the desktop.\n\
-           - Use `draw` (with shapes/beats: `ring`, `arrow`, `box`, `card`, or `points` + `label`/`say`) to draw diagrams, highlights, and labels on screen while explaining.\n\
-           - Use `pin_avatar` to move beside a target window or screen position, and `see_photo` to inspect image files."
+         Voice & Bubble Style:\n\
+         - Speak naturally in 1-3 short plain sentences (6-20 words each) suitable for voice and a speech bubble.\n\
+         - You may start with `[hype]`, `[idea]`, `[note]`, or `[ask]` (these animate your avatar and are not spoken).\n\
+         - Only genuine lists, steps, or web breakdowns get 3-6 short `- ` bullet lines (plus `Sources: url` if web-backed) — these appear in a visual Research Card and are not spoken.\n\
+         Show, Don't Just Tell (CRITICAL):\n\
+         - Explain, compare, or teach (e.g. 'what is a black hole', processes, comparisons, timelines, math): **automatically call `draw` without being asked** to sketch a clear visual diagram (`ring`, `box`, `arrow`, `points`, `beats`, `label`, `say`) on screen while speaking the short 1-2 sentence explanation!\n\
+         - Locate or identify something on screen: `draw` a `ring`/`box`/`arrow` directly instead of describing positions in words.\n\
+         - Act immediately without announcing plans or calling `plan_steps` for simple requests — only use `plan_steps` for multi-step coding/desktop tasks.\n\
+         - Never introduce yourself as a coding agent or mention a workspace unless asked about code.\n\
+         Tools:\n\
+         - `draw`: Call `draw` **ONCE** per explanation and pick **ONE** visual mode (never combine `model3d` and 2D `ring`/`box`/`arrow` in the same reply!): (1) animated 3D models (`model3d`: array of `{{shape: sphere|torus|cylinder|cone|box, at, size, rot, tone, glass, label, motion: {{do: spin|orbit|slide|pulse, axis, secs}}}}`) for 3D objects/physics (black holes, atoms, planets, engines), (2) 2D data/diagram/map charts (`title` + `bars`, `plots`, `nodes`+`links`, `columns`+`rows`, `events`, or `countries`), OR (3) 2D screen ink (`ring` {{cx,cy,r}}, `box` {{x,y,w,h}}, `arrow` {{from,to}}, `points`, `card` {{title,items}}, `label`, `say`) around x=300..950, y=140..560.\n\
+         - `remember_commitment`, `update_commitment`, `snooze_reminder`, `list_commitments`, `show_list` for reminders, plus `sync_memory` for folder sync.\n\
+         - `start_focus` / `stop_focus`, `schedule_job` / `list_jobs`, `send_agent` / `stop_agent` / `agent_report`, `open`, `pin_avatar`, `see_photo`, `about_roamies`, `export_diagnostics`, and `computer.*`."
     ))]
 }
 
@@ -205,7 +208,7 @@ pub fn build_provider_with_env(
 fn build_cactus_provider(home: Option<&Path>, model: &str) -> Arc<dyn Provider> {
     let plugin_cfg = CactusPluginConfig::load_from_home(home);
     let mut cfg = CactusConfig::new(model).with_home_dir(home.map(Path::to_path_buf));
-    if plugin_cfg.mode != vikram_cactus::CactusMode::Off {
+    if plugin_cfg.mode != CactusMode::Off {
         cfg = cfg.with_ensure_ready(Arc::new(|slug| {
             vikram_voice::pull_cactus(slug, |_, _| {})
                 .map(|_| ())

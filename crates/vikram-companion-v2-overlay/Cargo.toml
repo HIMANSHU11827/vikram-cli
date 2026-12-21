@@ -1,0 +1,18 @@
+[package]
+name = "vikram-companion-v2-overlay"
+description = "Pure-Rust wlr-layer-shell desktop host for Vikram Companion v2 with full-output click-through regions, notch capsule, ask-bar, agent-home, and Gateway v2 SSE."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+vikram-companion-v2 = { path = "../vikram-companion-v2" }
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
+calloop = "0.14"
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -188,6 +188,18 @@
     return out;
   }
 
+  function humanToolName(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "Tool";
+    return s.split(/[._-]+/).map(function (part) {
+      const low = part.toLowerCase();
+      if (low === "lcm" || low === "mcp" || low === "ui" || low === "api" || low === "ssh" || low === "http") {
+        return low.toUpperCase();
+      }
+      return low.charAt(0).toUpperCase() + low.slice(1);
+    }).join(" ");
+  }
+
   function currentItems() {
     if (S.tab === "plugins") {
       return S.plugins.map(function (p) {
@@ -195,8 +207,8 @@
           key: p.id || p.name,
           icon: "plug",
           name: p.name || p.id,
-          desc: p.id || "Installed plugin",
-          tag: p.state || "plugin",
+          desc: p.description || p.desc || (p.path ? "Installed at " + p.path : "Installed Vikram plugin"),
+          tag: p.state || (p.enabled ? "active" : "disabled"),
           enabled: !!p.enabled,
           raw: p
         };
@@ -232,9 +244,9 @@
       return {
         key: t.name,
         icon: "terminal",
-        name: t.name,
-        desc: t.description || "Runtime tool",
-        tag: "tool",
+        name: humanToolName(t.name),
+        desc: t.description || t.desc || "Runtime tool",
+        tag: t.name,
         enabled: !!t.enabled,
         raw: t
       };
@@ -532,7 +544,7 @@
       actBar.appendChild(K.button("Manage in Connections", {
         small: true,
         onClick: function () {
-          if (typeof vk.navigate === "function") vk.navigate("connections");
+          if (typeof vk.setView === "function") vk.setView("connections");
         }
       }));
     }
@@ -548,8 +560,9 @@
       kvBox.appendChild(kvItem("Status", item.enabled ? "Enabled" : "Disabled"));
     } else if (S.tab === "plugins") {
       kvBox.appendChild(kvItem("Plugin ID", item.raw.id, true));
-      kvBox.appendChild(kvItem("Runtime State", item.raw.state || "—"));
+      kvBox.appendChild(kvItem("Runtime State", item.raw.state || (item.enabled ? "Active" : "Disabled")));
       kvBox.appendChild(kvItem("Status", item.enabled ? "Enabled" : "Disabled"));
+      if (item.raw.path) kvBox.appendChild(kvItem("Path", item.raw.path, true));
     } else if (S.tab === "connectors") {
       const c = item.raw;
       kvBox.appendChild(kvItem("Transport", c.transport || "stdio"));
@@ -711,11 +724,8 @@
     return root;
   }
 
-  function actions(vk) {
-    return [
-      K.button("Refresh", { small: true, icon: "refresh-cw", onClick: function () { load(vk, true); } }),
-      K.button("New skill", { small: true, primary: true, icon: "plus", onClick: function () { openCreateSkill(vk); } })
-    ];
+  function actions() {
+    return [];
   }
 
   window.VK_MODULES.capabilities = {

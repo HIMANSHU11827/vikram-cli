@@ -6,6 +6,12 @@
 pub mod app;
 pub mod attach;
 pub mod commands;
+pub mod companion_activity;
+pub mod companion_diagnostics;
+pub mod companion_habits;
+pub mod companion_live;
+pub mod companion_prompt;
+pub mod companion_sync;
 pub mod companion_tools;
 pub mod cron;
 pub mod custom_commands;

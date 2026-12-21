@@ -6,6 +6,7 @@
 //! on nothing but this one, which is what lets a component be swapped without the components around
 //! it changing.
 
+pub mod cactus_plugin;
 pub mod error;
 pub mod hook;
 pub mod ids;

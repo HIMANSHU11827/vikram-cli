@@ -494,6 +494,14 @@ pub fn evaluate_desktop_reflex(
     let is_mutating = matches!(action.as_str(), "click" | "type" | "key" | "scroll");
 
     if is_mutating {
+        if let Some(class) = active_class
+            && let Some(app_name) = crate::hands_guard::hands_off_app(class)
+        {
+            return Err(format!(
+                "Layer-0 Reflex blocked automated `{action}` input over protected HANDS_OFF app `{app_name}`"
+            ));
+        }
+
         let class_lower = active_class.map(str::to_ascii_lowercase);
         let title_lower = active_title.map(str::to_ascii_lowercase);
 
