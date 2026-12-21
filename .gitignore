@@ -11,3 +11,7 @@ research/
 # voice models are downloaded, not committed
 models/
 .vikram/
+
+# vikram-desktop Hermes UI (vite)
+crates/vikram-desktop/ui/node_modules/
+crates/vikram-desktop/ui/dist/

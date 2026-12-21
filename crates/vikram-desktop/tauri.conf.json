@@ -4,7 +4,7 @@
   "version": "0.21.1",
   "identifier": "ai.vikram.desktop",
   "build": {
-    "frontendDist": "ui"
+    "frontendDist": "ui/dist"
   },
   "app": {
     "withGlobalTauri": true,
