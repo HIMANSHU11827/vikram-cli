@@ -16,6 +16,7 @@
 
   const APPEARANCE_KEY = "vikram.desktop.appearance";
   const ACCENT_COLORS = [
+    { value: "#2dd4bf", label: "Aqua" },
     { value: "#7aa2f7", label: "Blue" },
     { value: "#8585ff", label: "Indigo" },
     { value: "#3fd68a", label: "Emerald" },
@@ -289,7 +290,7 @@
 
   function build(vk) {
     bindEscape(vk);
-    S.tab = normalizeTab(S.tab || vk.state.settingsTab);
+    S.tab = normalizeTab(vk.state.settingsTab || S.tab);
     vk.state.settingsTab = S.tab;
     if (isModelTab(S.tab)) S.modelExpanded = true;
 
@@ -737,7 +738,7 @@
     const layout = cfg.layout || {};
     const appPrefs = loadPrefs(APPEARANCE_KEY, {
       themeMode: document.documentElement.getAttribute("data-theme") || "dark",
-      accent: "#7aa2f7",
+      accent: "#2dd4bf",
       density: layout.density || "comfortable",
       tabs: layout.tabs !== false,
       status: layout.status !== false,
@@ -748,8 +749,8 @@
     const surfaceTheme = makeSelect({
       value: appPrefs.themeMode || "dark",
       options: [
-        { value: "dark", label: "Dark (Neumorphic Obsidian)" },
-        { value: "light", label: "Light (Neumorphic Alabaster)" }
+        { value: "dark", label: "Dark (Deep Ink)" },
+        { value: "light", label: "Light (Warm Paper)" }
       ]
     });
     surfaceTheme.addEventListener("change", function () {
@@ -851,7 +852,7 @@
     });
 
     box.appendChild(settingGroup("Theme & layout", [
-      settingRow({ label: "Surface theme", desc: "Unified dark or light neumorphic surface.", control: surfaceTheme }),
+      settingRow({ label: "Surface theme", desc: "Deep Ink dark or Warm Paper light surface.", control: surfaceTheme }),
       settingRow({ label: "Accent color", desc: "Live desktop accent highlight color.", control: accentWrap }),
       settingRow({ label: "Theme preset", desc: "Runtime color theme preset.", control: preset }),
       settingRow({ label: "Layout preset", desc: "Workspace panel arrangement preset.", control: layoutPreset }),
@@ -1950,7 +1951,7 @@
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
   }
 
-  applyAppearancePrefs(loadPrefs(APPEARANCE_KEY, { accent: "#7aa2f7", density: "comfortable" }));
+  applyAppearancePrefs(loadPrefs(APPEARANCE_KEY, { accent: "#2dd4bf", density: "comfortable" }));
 
   window.VK_MODULES.settings = {
     icon: "settings",

@@ -3392,6 +3392,7 @@
   function prefillComposer(text) {
     el.msgInput.value = String(text || "");
     resizeComposerInput();
+    el.msgInput.dispatchEvent(new Event("input", { bubbles: true }));
     el.msgInput.focus();
   }
 
@@ -3534,6 +3535,15 @@
       state.pendingNew = false;
       setView("landing");
     });
+    const landingView = document.getElementById("landing-view");
+    if (landingView) {
+      landingView.addEventListener("click", function (event) {
+        const chip = event.target && event.target.closest ? event.target.closest(".quick-chip") : null;
+        if (!chip) return;
+        const prompt = chip.getAttribute("data-prompt");
+        if (prompt) prefillComposer(prompt);
+      });
+    }
     el.btnSettings.addEventListener("click", function () { openSettings("about"); });
     if (el.btnPalette) {
       el.btnPalette.addEventListener("click", function () {
@@ -3872,6 +3882,7 @@
   VK.approvalPreviewText = approvalPreviewText;
 
   function init() {
+    if (window.innerWidth <= 640) state.sidebarOpen = false;
     hydrateIcons(document);
     wireEvents();
     listenEvents();

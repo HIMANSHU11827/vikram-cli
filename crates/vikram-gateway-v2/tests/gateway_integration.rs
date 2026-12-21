@@ -2209,13 +2209,16 @@ async fn web_ui_served_at_root_and_web_path() {
             "missing <title>Vikram</title> in {path}"
         );
         assert!(body.contains("styles.css"), "missing styles.css in {path}");
+        assert!(body.contains("theme.css"), "missing theme.css in {path}");
         assert!(body.contains("app.js"), "missing app.js in {path}");
     }
 
     for (asset_path, expected_ct) in [
         ("/styles.css", "text/css"),
+        ("/theme.css", "text/css"),
         ("/app.js", "application/javascript"),
         ("/web/styles.css", "text/css"),
+        ("/web/theme.css", "text/css"),
         ("/web/app.js", "application/javascript"),
     ] {
         let resp = client

@@ -3,15 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>Vikram</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="theme.css" />
   </head>
   <body>
     <div class="app" id="app">
       <header class="titlebar" data-tauri-drag-region>
         <div class="titlebar-left" data-tauri-drag-region>
           <button type="button" class="tb-btn tb-left" id="btn-sidebar" data-icon="panel-left" data-icon-size="13" title="Toggle sidebar" aria-label="Toggle sidebar"></button>
+          <span class="tb-brand"><span class="tb-brand-mark"></span>VIKRAM</span>
         </div>
         <div class="titlebar-main" data-tauri-drag-region>
           <div class="tab-strip" id="tab-strip">
@@ -122,9 +124,10 @@
         <main class="main" id="main">
           <div class="stage" id="stage">
             <section class="landing-view" id="landing-view">
+              <div class="landing-kicker"><span class="landing-kicker-dot"></span>LOCAL-FIRST AGENT WORKSPACE</div>
               <div class="landing-hero">
                 <div class="landing-mark" aria-hidden="true">
-                  <svg width="34" height="34" viewBox="0 0 32 32" fill="none">
+                  <svg width="38" height="38" viewBox="0 0 32 32" fill="none">
                     <rect x="2" y="2" width="28" height="28" rx="8" stroke="currentColor" stroke-width="1.5" opacity="0.35"/>
                     <path d="M9 10L16 23L23 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
@@ -135,6 +138,42 @@
                 <span class="tagline-line">Drop a file path, a traceback, or a rough idea. I'll investigate, suggest next steps, and keep</span>
                 <span class="tagline-line">things reversible.</span>
               </p>
+              <div class="landing-quick" role="group" aria-label="Quick actions">
+                <button type="button" class="quick-chip" data-prompt="Explain this repository. Map the main crates, key modules, and how they fit together.">
+                  <span class="quick-chip-icon" data-icon="folder" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Explain this repo</span>
+                    <span class="quick-chip-desc">Map crates, modules and data flow</span>
+                  </span>
+                </button>
+                <button type="button" class="quick-chip" data-prompt="Debug this failure: help me reproduce it, find the root cause, and propose the smallest safe fix.">
+                  <span class="quick-chip-icon" data-icon="bug" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Debug a failure</span>
+                    <span class="quick-chip-desc">Reproduce, trace root cause, fix safely</span>
+                  </span>
+                </button>
+                <button type="button" class="quick-chip" data-prompt="Plan a new feature. List the steps, risks, and files to touch before writing any code.">
+                  <span class="quick-chip-icon" data-icon="list-checks" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Plan a feature</span>
+                    <span class="quick-chip-desc">Break work into steps and risks</span>
+                  </span>
+                </button>
+                <button type="button" class="quick-chip" data-prompt="Review my current changes for bugs, edge cases, and security issues.">
+                  <span class="quick-chip-icon" data-icon="shield" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Review changes</span>
+                    <span class="quick-chip-desc">Check diffs for bugs and risk</span>
+                  </span>
+                </button>
+              </div>
+              <div class="landing-hints" aria-hidden="true">
+                <span class="hint"><kbd>Ctrl</kbd><kbd>K</kbd> Command palette</span>
+                <span class="hint"><kbd>Ctrl</kbd><kbd>N</kbd> New session</span>
+                <span class="hint"><kbd>Enter</kbd> Send</span>
+                <span class="hint"><kbd>Shift</kbd><kbd>Enter</kbd> New line</span>
+              </div>
             </section>
 
             <section class="chat-view" id="chat-view" hidden>
