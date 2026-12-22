@@ -1301,6 +1301,14 @@ pub struct VoiceSession<S = DeviceSource, R = VoiceRecognizer, Y = VoiceSynth, P
     notes: Mutex<Vec<String>>,
     /// Stale-turn firewall: output tagged with an older generation is never played.
     firewall: crate::TurnFirewall,
+    /// Tool work running off the audio loop (see [`Self::spawn_thinking`]).
+    thinking: Option<ThinkingTask>,
+}
+
+struct ThinkingTask {
+    generation: u64,
+    result: mpsc::Receiver<Result<String>>,
+    pending: Option<Result<String>>,
 }
 
 impl VoiceSession {
@@ -1379,6 +1387,7 @@ where
             player,
             notes: Mutex::new(Vec::new()),
             firewall: crate::TurnFirewall::new(),
+            thinking: None,
         }
     }
 
@@ -1396,6 +1405,65 @@ where
 
     pub fn current_turn_generation(&self) -> u64 {
         self.firewall.current()
+    }
+
+    /// Start a tool turn off the audio loop. The optional `ack` is spoken first ("Let me
+    /// check."), then `work` runs on a background thread. The session stays free to listen and
+    /// speak while it runs; [`Self::take_thinking_result`] collects the answer at the next safe
+    /// point. Starting a new turn replaces an unfinished one.
+    pub fn spawn_thinking<F>(&mut self, ack: Option<&str>, work: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<String> + Send + 'static,
+    {
+        if let Some(ack) = ack.filter(|a| !a.trim().is_empty()) {
+            self.speak(ack)?;
+        }
+        let generation = self.firewall.current();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        self.thinking = Some(ThinkingTask {
+            generation,
+            result: rx,
+            pending: None,
+        });
+        Ok(())
+    }
+
+    /// True while a background tool turn has not been collected yet.
+    pub fn is_thinking(&self) -> bool {
+        self.thinking.is_some()
+    }
+
+    /// Collect a finished background turn without blocking. Returns the answer only when the
+    /// work is done and the session is at a safe point — not capturing, not speaking — and the
+    /// turn was not barged in since it started. A stale result is dropped.
+    pub fn take_thinking_result(&mut self) -> Option<Result<String>> {
+        let stale = match self.thinking.as_ref() {
+            Some(t) => self.firewall.current() != t.generation,
+            None => return None,
+        };
+        if stale {
+            self.thinking = None;
+            return None;
+        }
+        let task = self.thinking.as_mut()?;
+        if task.pending.is_none() {
+            match task.result.try_recv() {
+                Ok(res) => task.pending = Some(res),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    task.pending = Some(Err(VoiceError::InvalidAudio(
+                        "thinking worker stopped".into(),
+                    )));
+                }
+            }
+        }
+        if self.phase != VoicePhase::Idle {
+            return None;
+        }
+        self.thinking.take().and_then(|t| t.pending)
     }
 
     /// The session's cancel token, for callers that wire their own interrupt sources (a signal
@@ -2318,6 +2386,44 @@ mod tests {
         session.phase = VoicePhase::Idle;
         // Once idle again the guard is gone (the mock source yields nothing here).
         assert!(!matches!(session.listen_once(), Err(VoiceError::InputSuspended)));
+    }
+
+    #[test]
+    fn spawn_thinking_acks_and_returns_answer_at_a_safe_point() {
+        let (mut session, _, heard) = session(Vec::new(), None);
+        session
+            .spawn_thinking(Some("Let me check."), || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok("The build is green.".to_string())
+            })
+            .unwrap();
+        assert!(session.is_thinking());
+        assert!(!heard.lock().unwrap().is_empty(), "the ack was spoken immediately");
+        // Speaking blocks the safe point: a finished result waits until playback ends.
+        session.phase = VoicePhase::Speaking;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            assert!(session.take_thinking_result().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        session.phase = VoicePhase::Idle;
+        let answer = session.take_thinking_result().expect("answer at idle").unwrap();
+        assert_eq!(answer, "The build is green.");
+        assert!(!session.is_thinking(), "collected once");
+    }
+
+    #[test]
+    fn barge_in_drops_a_stale_thinking_result() {
+        let (mut session, _, _) = session(Vec::new(), None);
+        session.spawn_thinking(None, || Ok("old answer".to_string())).unwrap();
+        session.barge_in();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while std::time::Instant::now() < deadline {
+            assert!(session.take_thinking_result().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!session.is_thinking(), "stale turn is dropped, not kept");
     }
 
     #[test]
