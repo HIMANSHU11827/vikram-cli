@@ -13,6 +13,17 @@ pub const BASE_DELAY_MS: u64 = 500;
 pub const MAX_OVERLOADED_RETRIES: u32 = 3;
 /// Request timeouts are retried at most this many times.
 pub const MAX_TIMEOUT_RETRIES: u32 = 3;
+/// How far a retry sleep may exceed its requested delay before it counts as an
+/// overrun (typically system suspend/resume or heavy process starvation).
+pub const SLEEP_OVERRUN_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// True when a sleep that requested `requested` took at least
+/// `requested + SLEEP_OVERRUN_TOLERANCE`, signalling that the machine was likely
+/// suspended and the retry backoff should restart instead of continuing to grow.
+pub fn sleep_overran(elapsed: Duration, requested: Duration) -> bool {
+    elapsed > requested.saturating_add(SLEEP_OVERRUN_TOLERANCE)
+}
+
 /// Upper bound applied to any server-provided `Retry-After`.
 pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(15 * 60);
 /// Backoff cap for an unreachable-provider schedule.
@@ -544,10 +555,20 @@ where
                 attempt += 1;
 
                 if !delay.is_zero() {
+                    let sleep_started = tokio::time::Instant::now();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                         _ = tokio::time::sleep(delay) => {}
+                    }
+                    if sleep_overran(sleep_started.elapsed(), delay) {
+                        tracing::warn!(
+                            requested_ms = delay.as_millis() as u64,
+                            "retry sleep overran (system sleep?); restarting backoff"
+                        );
+                        attempt = 0;
+                        overloaded_attempts = 0;
+                        timeout_attempts = 0;
                     }
                 }
             }
@@ -578,10 +599,20 @@ where
                 attempt += 1;
 
                 if !delay.is_zero() {
+                    let sleep_started = tokio::time::Instant::now();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                         _ = tokio::time::sleep(delay) => {}
+                    }
+                    if sleep_overran(sleep_started.elapsed(), delay) {
+                        tracing::warn!(
+                            requested_ms = delay.as_millis() as u64,
+                            "retry sleep overran (system sleep?); restarting backoff"
+                        );
+                        attempt = 0;
+                        overloaded_attempts = 0;
+                        timeout_attempts = 0;
                     }
                 }
             }
@@ -716,5 +747,14 @@ mod tests {
         assert_eq!(policy.max_retries, DEFAULT_MAX_RETRIES);
         assert_eq!(policy.base_delay, Duration::from_millis(BASE_DELAY_MS));
         assert!(policy.jitter);
+    }
+    #[test]
+    fn sleep_overrun_detects_suspend_sized_gaps_only() {
+        let requested = Duration::from_secs(1);
+        assert!(!sleep_overran(Duration::from_secs(1), requested));
+        assert!(!sleep_overran(Duration::from_secs(3), requested));
+        assert!(sleep_overran(Duration::from_millis(3100), requested));
+        assert!(sleep_overran(Duration::from_secs(600), requested));
+        assert!(!sleep_overran(Duration::ZERO, Duration::ZERO));
     }
 }

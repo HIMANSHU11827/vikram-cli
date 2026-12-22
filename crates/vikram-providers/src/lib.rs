@@ -20,12 +20,14 @@ use vikram_loop::Provider;
 pub use anthropic::{AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_VERSION};
 pub use cactus::{CactusConfig, CactusProvider, EnsureReadyFn};
 pub use openai::{OpenAiConfig, OpenAiProvider};
-pub use request_shape::{ShapeIssue, validate_request_shape};
+pub use request_shape::{
+    RepairReport, ShapeIssue, repair_request_parts, repair_request_shape, validate_request_shape,
+};
 pub use retry::{
-    ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, classify_failover,
-    classify_http_error, classify_http_response, extract_error_summary,
+    ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, SLEEP_OVERRUN_TOLERANCE,
+    classify_failover, classify_http_error, classify_http_response, extract_error_summary,
     is_context_overflow_message, is_policy_refusal_message, is_retryable_status, parse_retry_after,
-    unreachable_delay,
+    sleep_overran, unreachable_delay,
 };
 pub use router::{
     FallbackPolicy, FallbackProvider, ModelRouter, RoutedProvider, SwappableProvider,

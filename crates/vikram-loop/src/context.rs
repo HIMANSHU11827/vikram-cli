@@ -1,12 +1,15 @@
 //! Prompt-cache prefix guard, lossless context management (LCM), and context assembly.
 
 use crate::LoopError;
-use crate::provider::{ChatMessage, CompletionRequest, Role, ToolSpec};
+use crate::provider::{
+    ChatMessage, CompletionRequest, ImageAttachment, ProviderError, Role, ToolSpec,
+};
 use crate::streaming_executor::sha256_hex;
 use async_trait::async_trait;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use vikram_kernel::{EventBus, EventMsg, KernelStore, LcmNodeRecord, now_ms};
 
@@ -140,10 +143,55 @@ impl Summarizer for DeterministicSummarizer {
     }
 }
 
+/// Base token charge for a single image attachment (vision models bill a fixed floor
+/// per image regardless of size).
+pub const IMAGE_BASE_TOKENS: u64 = 85;
+/// Additional estimated tokens per KiB of base64 image payload. Derived from the
+/// common rule of thumb that a ~1.5 MiB PNG (a 1024x1024 screenshot) costs roughly
+/// 1.5k tokens on frontier vision models, which keeps media from counting as zero
+/// in compaction budgets.
+pub const IMAGE_TOKENS_PER_KIB: u64 = 1;
+
+/// Estimated token cost of one image attachment for context budgeting.
+pub fn estimate_image_tokens(image: &ImageAttachment) -> u64 {
+    let kib = (image.data_base64.len() as u64).div_ceil(1024);
+    IMAGE_BASE_TOKENS.saturating_add(kib.saturating_mul(IMAGE_TOKENS_PER_KIB))
+}
+
+/// Errors from a model summarizer that will keep failing on this session: policy
+/// refusals and auth/quota/billing failures. On these the LCM falls back to the
+/// deterministic summarizer and stops calling the model summarizer.
+pub fn is_summarizer_fallback_error(err: &LoopError) -> bool {
+    match err {
+        LoopError::Provider(ProviderError::Refused(_)) => true,
+        LoopError::Provider(ProviderError::Stream(msg)) => {
+            let lower = msg.to_ascii_lowercase();
+            [
+                "quota",
+                "insufficient_quota",
+                "billing",
+                "payment",
+                "credit",
+                "unauthorized",
+                "forbidden",
+                "401",
+                "403",
+                "policy",
+                "refus",
+                "safety",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        }
+        _ => false,
+    }
+}
+
 /// Lossless Context Management (LCM) folding manager backed by `KernelStore` CAS + DAG nodes.
 #[derive(Clone)]
 pub struct LcmManager {
     summarizer: Arc<dyn Summarizer>,
+    summarizer_fallback_latched: Arc<AtomicBool>,
 }
 
 impl Default for LcmManager {
@@ -160,7 +208,10 @@ impl std::fmt::Debug for LcmManager {
 
 impl LcmManager {
     pub fn new(summarizer: Arc<dyn Summarizer>) -> Self {
-        Self { summarizer }
+        Self {
+            summarizer,
+            summarizer_fallback_latched: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
@@ -172,7 +223,12 @@ impl LcmManager {
                     .iter()
                     .map(|tc| tc.name.len() + tc.arguments.to_string().len())
                     .sum();
-                ((m.content.len() + tool_chars) as u64).div_ceil(4) + 8
+                let image_chars: usize = m.images.iter().map(|img| img.data_base64.len()).sum();
+                let image_tokens: u64 = m.images.iter().map(estimate_image_tokens).sum();
+                ((m.content.len() + tool_chars + image_chars) as u64)
+                    .div_ceil(4)
+                    .saturating_add(8)
+                    .saturating_add(image_tokens)
             })
             .sum()
     }
@@ -209,7 +265,23 @@ impl LcmManager {
         }
         let depth = max_child_depth.map_or(0, |d| d.saturating_add(1));
 
-        let summary = self.summarizer.summarize(span).await?;
+        let summary = if self.summarizer_fallback_latched.load(Ordering::SeqCst) {
+            DeterministicSummarizer.summarize(span).await?
+        } else {
+            match self.summarizer.summarize(span).await {
+                Ok(summary) => summary,
+                Err(err) if is_summarizer_fallback_error(&err) => {
+                    self.summarizer_fallback_latched
+                        .store(true, Ordering::SeqCst);
+                    tracing::warn!(
+                        error = %err,
+                        "summarizer refused/failed with quota or auth error; falling back to deterministic summarizer"
+                    );
+                    DeterministicSummarizer.summarize(span).await?
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let token_estimate = Self::estimate_tokens(span);
         let node_id = format!("lcm-{}", Uuid::new_v4());
 
@@ -732,5 +804,45 @@ mod tests {
         adaptive.note_compacted(500);
         assert!(!adaptive.is_tightened());
         assert_eq!(adaptive.full_trigger(), 1_000);
+    }
+    #[test]
+    fn image_token_estimate_scales_with_payload_and_keeps_vision_floor() {
+        let tiny = ImageAttachment {
+            media_type: "image/png".into(),
+            label: None,
+            data_base64: String::new(),
+        };
+        assert_eq!(estimate_image_tokens(&tiny), IMAGE_BASE_TOKENS);
+        let one_kib = ImageAttachment {
+            media_type: "image/png".into(),
+            label: None,
+            data_base64: "a".repeat(1024),
+        };
+        assert_eq!(estimate_image_tokens(&one_kib), IMAGE_BASE_TOKENS + 1);
+        let mb = ImageAttachment {
+            media_type: "image/png".into(),
+            label: None,
+            data_base64: "a".repeat(1024 * 1536),
+        };
+        assert_eq!(estimate_image_tokens(&mb), IMAGE_BASE_TOKENS + 1536);
+    }
+
+    #[test]
+    fn summarizer_fallback_classifies_refusal_and_quota_errors_only() {
+        assert!(is_summarizer_fallback_error(&LoopError::Provider(
+            ProviderError::Refused("content policy".into())
+        )));
+        assert!(is_summarizer_fallback_error(&LoopError::Provider(
+            ProviderError::Stream("HTTP 429: insufficient_quota".into())
+        )));
+        assert!(is_summarizer_fallback_error(&LoopError::Provider(
+            ProviderError::Stream("HTTP 401: unauthorized".into())
+        )));
+        assert!(!is_summarizer_fallback_error(&LoopError::Provider(
+            ProviderError::Stream("connection reset".into())
+        )));
+        assert!(!is_summarizer_fallback_error(&LoopError::Provider(
+            ProviderError::Cancelled
+        )));
     }
 }

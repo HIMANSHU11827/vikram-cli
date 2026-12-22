@@ -653,11 +653,19 @@ fn detect_rejected_optional_field(err_msg: &str) -> Option<&'static str> {
 impl Provider for OpenAiProvider {
     async fn stream(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
         cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
+        }
+        let repair = crate::request_shape::repair_request_parts(
+            &mut req.prefix,
+            &mut req.transcript,
+            &mut req.volatile_suffix,
+        );
+        if !repair.is_empty() {
+            tracing::warn!(%repair, "repaired provider request shape before sending");
         }
         crate::request_shape::validate_request_shape([
             &req.prefix[..],
