@@ -37,7 +37,7 @@ pub use asr::{
     AsrBackend, AsrEngine, DEFAULT_MODEL, WavoRecognizer, effective_asr_engine,
     effective_cactus_enabled, models_dir, probe_asr, resolve_model, resolve_model_in,
 };
-pub use cancel::CancelToken;
+pub use cancel::{CancelToken, TurnFirewall};
 pub use capture::{CpalSource, DeviceSource, input_devices, probe_capture};
 pub use cloud_stt::{
     CloudRecognizer, CloudSttRequest, GOOGLE_ENDPOINT, HttpSttTransport, SttTransport,
