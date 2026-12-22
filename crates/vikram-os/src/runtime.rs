@@ -196,6 +196,36 @@ pub fn companion_persona(home: Option<&Path>) -> vikram_companion::Persona {
         .unwrap_or_else(vikram_companion::default_persona)
 }
 
+/// Frozen overlay of the user's durable memory files (`<home>/memories/USER.md`
+/// directives and `MEMORY.md` facts) as one fenced system message. Read once
+/// at coordinator build so the prefix stays byte-stable for prompt caching.
+pub fn memory_files_block(home: &Path) -> Option<ChatMessage> {
+    let dir = home.join("memories");
+    let read = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let user = read("USER.md");
+    let facts = read("MEMORY.md");
+    if user.is_none() && facts.is_none() {
+        return None;
+    }
+    let mut body = String::new();
+    if let Some(u) = user {
+        body.push_str("# USER.md (directives from the user — always follow)\n```\n");
+        body.push_str(&u);
+        body.push_str("\n```\n");
+    }
+    if let Some(f) = facts {
+        body.push_str("# MEMORY.md (durable facts)\n```\n");
+        body.push_str(&f);
+        body.push_str("\n```\n");
+    }
+    Some(ChatMessage::system(body.trim_end().to_string()))
+}
+
 /// Append the session-context layers to an already-built stable prefix:
 /// instruction ladder, memory prefix, skills and MCP. Shared by both
 /// coordinator build sites so they stay identical.
@@ -533,6 +563,31 @@ mod tests {
         let c = stable_prefix_for(root, Some(&other));
         assert!(serde_json::to_string(&c[1]).unwrap().contains("You are Momo"));
         assert_eq!(stable_prefix_for(root, None).len(), 2);
+    }
+
+    #[test]
+    fn memory_files_block_renders_user_and_memory_fenced() {
+        let dir = std::env::temp_dir().join(format!(
+            "vikram-memfiles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("memories")).unwrap();
+        assert!(memory_files_block(&dir).is_none(), "empty home yields nothing");
+        std::fs::write(dir.join("memories/USER.md"), "Always answer in English.").unwrap();
+        std::fs::write(dir.join("memories/MEMORY.md"), "Home is Pune.").unwrap();
+        let a = memory_files_block(&dir).unwrap();
+        let b = memory_files_block(&dir).unwrap();
+        let sa = serde_json::to_string(&a).unwrap();
+        assert_eq!(sa, serde_json::to_string(&b).unwrap(), "frozen and deterministic");
+        assert!(sa.contains("USER.md"));
+        assert!(sa.contains("Always answer in English."));
+        assert!(sa.contains("MEMORY.md"));
+        assert!(sa.contains("Home is Pune."));
+        assert!(sa.contains("```"));
     }
 
     #[test]

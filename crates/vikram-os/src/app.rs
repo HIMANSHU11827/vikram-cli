@@ -44,7 +44,8 @@ use crate::memory_tools::{
     MemoryAssertTool, MemoryForgetTool, MemorySearchTool, workspace_memory_scope,
 };
 use crate::runtime::{
-    KernelBase, Result, companion_persona, extend_context_prefix, stable_prefix_for,
+    KernelBase, Result, companion_persona, extend_context_prefix, memory_files_block,
+    stable_prefix_for,
 };
 use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
@@ -431,6 +432,9 @@ impl VikramOsApp {
                 format_skills_prefix(&skills),
                 format_mcp_prefix(&mcp.statuses),
             );
+            if let Some(mem_files) = home_dir.as_deref().and_then(memory_files_block) {
+                stable_prefix.push(mem_files);
+            }
 
             let policy = attach_opt_in_critic(policy, sandbox_profile);
             let policy = attach_goal_check_runner(policy, sandbox_profile);
@@ -681,6 +685,9 @@ impl VikramOsApp {
             format_skills_prefix(&self.skills),
             format_mcp_prefix(&self.mcp.statuses),
         );
+        if let Some(mem_files) = vikram_home_dir().as_deref().and_then(memory_files_block) {
+            stable_prefix.push(mem_files);
+        }
 
         let mut policy = attach_opt_in_critic(policy, self.sandbox_profile);
         policy.permissions = self.permission_posture();
