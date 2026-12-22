@@ -37,6 +37,23 @@ pub struct Persona {
 }
 
 impl Persona {
+    /// Deterministic prompt block describing who the companion is. Rendered
+    /// once at coordinator build so the prompt prefix stays byte-identical for
+    /// its lifetime (no timestamps, no map iteration).
+    pub fn persona_block(&self) -> String {
+        let cues = if self.cues.is_empty() {
+            "none".to_string()
+        } else {
+            self.cues.join(", ")
+        };
+        format!(
+            "You are {}. Tone: {}. Behavioral cues: {}.",
+            self.name,
+            if self.tone.is_empty() { "neutral" } else { &self.tone },
+            cues
+        )
+    }
+
     /// First line the companion says when it shows up.
     pub fn hello(&self) -> String {
         if self.greeting.is_empty() {

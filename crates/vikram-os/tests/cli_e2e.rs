@@ -86,8 +86,8 @@ async fn runtime_exposes_core_tools_and_scoped_lease() {
     assert!(!app.root_lease.allows_write(&PathBuf::from("/etc/passwd")));
 
     // The L0 prefix must be stable across calls.
-    let first = stable_prefix_for(&app.workspace_root);
-    let second = stable_prefix_for(&app.workspace_root);
+    let first = stable_prefix_for(&app.workspace_root, None);
+    let second = stable_prefix_for(&app.workspace_root, None);
     assert_eq!(
         serde_json::to_string(&first).unwrap(),
         serde_json::to_string(&second).unwrap()
@@ -705,7 +705,7 @@ fn unknown_subcommand_and_bad_sandbox_are_rejected() {
 
 #[test]
 fn prefix_messages_are_system_role() {
-    let prefix = stable_prefix_for(std::path::Path::new("/workspace"));
+    let prefix = stable_prefix_for(std::path::Path::new("/workspace"), None);
     assert!(
         prefix
             .iter()

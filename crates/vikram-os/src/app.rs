@@ -420,7 +420,10 @@ impl VikramOsApp {
 
         let forwarder_cancel = CancellationToken::new();
         let (coordinator, forwarder_join, cron_join) = if let Some(provider) = provider.clone() {
-            let mut stable_prefix = stable_prefix_for(&workspace_root);
+            let mut stable_prefix = stable_prefix_for(
+                &workspace_root,
+                Some(&vikram_companion::default_persona()),
+            );
             stable_prefix.extend(load_instruction_ladder(&workspace_root));
             if let Some(mem_msg) = &memory_prefix {
                 stable_prefix.push(mem_msg.clone());
@@ -670,8 +673,12 @@ impl VikramOsApp {
         system_override: Option<Vec<ChatMessage>>,
     ) -> Result<SessionCoordinator> {
         let provider = self.require_provider()?;
-        let mut stable_prefix =
-            system_override.unwrap_or_else(|| stable_prefix_for(&self.workspace_root));
+        let mut stable_prefix = system_override.unwrap_or_else(|| {
+            stable_prefix_for(
+                &self.workspace_root,
+                Some(&vikram_companion::default_persona()),
+            )
+        });
         stable_prefix.extend(load_instruction_ladder(&self.workspace_root));
         if let Some(mem_msg) = &self.memory_prefix {
             stable_prefix.push(mem_msg.clone());

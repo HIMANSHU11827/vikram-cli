@@ -142,10 +142,13 @@ pub fn companion_prefix() -> Vec<ChatMessage> {
 
 /// Builds the immutable `L0` prefix. Everything here must stay byte-identical for a session,
 /// otherwise the provider prompt cache is invalidated mid-turn.
-pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
+pub fn stable_prefix_for(
+    workspace_root: &Path,
+    persona: Option<&vikram_companion::Persona>,
+) -> Vec<ChatMessage> {
     let today = vikram_tools::time::current_utc_date();
     let os = std::env::consts::OS;
-    vec![
+    let mut prefix = vec![
         ChatMessage::system(
             "You are Vikram, a rigorous autonomous coding agent running on the user's machine.\n\
              Rules:\n\
@@ -179,7 +182,11 @@ pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
              All relative paths resolve against this root. Edits outside it are denied.",
             workspace_root.display()
         )),
-    ]
+    ];
+    if let Some(persona) = persona {
+        prefix.insert(1, ChatMessage::system(persona.persona_block()));
+    }
+    prefix
 }
 
 /// Builds an `Arc<dyn Provider>` from `OPENAI_*` / `ANTHROPIC_*` environment configuration.
@@ -484,10 +491,26 @@ mod tests {
     }
 
     #[test]
+    fn persona_is_inserted_at_index_one_and_is_deterministic() {
+        let root = Path::new("/tmp/workspace");
+        let vikram = vikram_companion::default_persona();
+        let a = stable_prefix_for(root, Some(&vikram));
+        let b = stable_prefix_for(root, Some(&vikram));
+        assert_eq!(a.len(), 3);
+        assert!(serde_json::to_string(&a[1]).unwrap().contains("You are Vikram"));
+        assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+        let mut other = vikram.clone();
+        other.name = "Momo".into();
+        let c = stable_prefix_for(root, Some(&other));
+        assert!(serde_json::to_string(&c[1]).unwrap().contains("You are Momo"));
+        assert_eq!(stable_prefix_for(root, None).len(), 2);
+    }
+
+    #[test]
     fn stable_prefix_is_byte_identical_across_calls() {
         let root = Path::new("/tmp/workspace");
-        let first = stable_prefix_for(root);
-        let second = stable_prefix_for(root);
+        let first = stable_prefix_for(root, None);
+        let second = stable_prefix_for(root, None);
         assert_eq!(first.len(), 2);
         assert_eq!(
             serde_json::to_string(&first).unwrap(),
