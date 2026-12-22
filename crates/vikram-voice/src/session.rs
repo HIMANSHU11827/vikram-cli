@@ -1430,13 +1430,23 @@ where
     /// the session's cancel token, `Speaking` for the play and `Idle` again after it, failure
     /// included. An empty clip is refused before the player is touched.
     pub fn play_wav(&mut self, wav: &[u8]) -> Result<()> {
-        self.cancel.check()?;
+        if let Err(err) = self.cancel.check() {
+            if matches!(err, VoiceError::Cancelled) {
+                self.firewall.barge_in();
+            }
+            return Err(err);
+        }
         if wav.is_empty() {
             return Err(VoiceError::InvalidAudio("no audio to play".into()));
         }
         self.phase = VoicePhase::Speaking;
         let played = self.player.play_cancellable(wav, &self.cancel);
         self.phase = VoicePhase::Idle;
+        if matches!(played, Err(VoiceError::Cancelled)) {
+            // Interrupted mid-reply: invalidate this turn's generation so any
+            // late audio from it is dropped.
+            self.firewall.barge_in();
+        }
         played
     }
 
@@ -1828,11 +1838,25 @@ where
                     if !self.firewall.accepts(generation) {
                         return self.cancel.check();
                     }
-                    let wav = self.synth.synthesize_cancellable(&piece, &self.cancel)?;
+                    let wav = match self.synth.synthesize_cancellable(&piece, &self.cancel) {
+                        Ok(wav) => wav,
+                        Err(VoiceError::Cancelled) => {
+                            self.firewall.barge_in();
+                            return self.cancel.check();
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if !self.firewall.accepts(generation) {
                         return self.cancel.check();
                     }
-                    self.player.play_cancellable(&wav, &self.cancel)?;
+                    match self.player.play_cancellable(&wav, &self.cancel) {
+                        Ok(()) => {}
+                        Err(VoiceError::Cancelled) => {
+                            self.firewall.barge_in();
+                            return self.cancel.check();
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             return self.cancel.check();
@@ -2262,6 +2286,22 @@ mod tests {
         session.play_wav(b"RIFFchime").unwrap();
         assert_eq!(*heard.lock().unwrap(), b"RIFFchime".to_vec());
         assert_eq!(session.phase(), VoicePhase::Idle);
+    }
+
+    #[test]
+    fn interrupted_playback_advances_turn_generation() {
+        let (mut session, _, _heard) = session(Vec::new(), None);
+        let before = session.current_turn_generation();
+        let generation = session.firewall.next_turn();
+        assert!(session.firewall.accepts(generation));
+        session.cancel_token().cancel();
+        let err = session.play_wav(b"RIFFpartial").unwrap_err();
+        assert!(matches!(err, VoiceError::Cancelled));
+        assert!(
+            !session.firewall.accepts(generation),
+            "barge-in must make the interrupted turn stale"
+        );
+        assert!(session.current_turn_generation() > before);
     }
 
     #[test]
