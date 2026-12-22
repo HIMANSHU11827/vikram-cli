@@ -1451,6 +1451,10 @@ where
     }
 
     pub fn listen_once(&mut self) -> Result<Option<String>> {
+        // No new turn while a reply is playing; barge-in must cancel first.
+        if self.phase == VoicePhase::Speaking {
+            return Err(VoiceError::InputSuspended);
+        }
         self.phase = VoicePhase::Capturing;
         let turn = self.listen_turn();
         if turn.is_err() {
@@ -2302,6 +2306,18 @@ mod tests {
             "barge-in must make the interrupted turn stale"
         );
         assert!(session.current_turn_generation() > before);
+    }
+
+    #[test]
+    fn listen_once_is_suspended_while_speaking() {
+        let (mut session, _, _heard) = session(Vec::new(), None);
+        session.phase = VoicePhase::Speaking;
+        let err = session.listen_once().unwrap_err();
+        assert!(matches!(err, VoiceError::InputSuspended));
+        assert_eq!(session.phase, VoicePhase::Speaking, "phase untouched by refused listen");
+        session.phase = VoicePhase::Idle;
+        // Once idle again the guard is gone (the mock source yields nothing here).
+        assert!(!matches!(session.listen_once(), Err(VoiceError::InputSuspended)));
     }
 
     #[test]

@@ -105,6 +105,8 @@ pub enum VoiceError {
     TtsDisabled,
     #[error("cancelled")]
     Cancelled,
+    #[error("input is suspended while the assistant is speaking")]
+    InputSuspended,
     #[error("no audio device: {0}")]
     NoDevice(String),
     #[error("{0}")]
