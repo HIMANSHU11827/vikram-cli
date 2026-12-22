@@ -612,4 +612,17 @@ mod tests {
         );
         assert_eq!(f_after_turn.speech_bubble.as_deref(), Some("Fresh turn"));
     }
+
+    #[test]
+    fn startup_greeting_shows_in_the_pet_speech_bubble() {
+        let belief = BeliefSnapshot::default();
+        let mut fsm = PetStateMachine::new();
+        let frame = fsm.startup_greeting("  Hey, I'm Vikram.  ", &belief);
+        assert_eq!(frame.speech_bubble.as_deref(), Some("Hey, I'm Vikram."));
+        assert_eq!(frame.mood, PetMood::Happy);
+        assert_eq!(frame.animation, "greeting");
+
+        let quiet = fsm.startup_greeting("   ", &belief);
+        assert!(quiet.speech_bubble.is_none(), "empty greeting shows nothing");
+    }
 }

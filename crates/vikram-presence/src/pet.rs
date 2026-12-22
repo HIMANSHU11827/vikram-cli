@@ -269,6 +269,24 @@ impl PetStateMachine {
     }
 
     /// Fold an incoming kernel `EventMsg` alongside the latest `BeliefSnapshot` into a `PetFrame`.
+    /// First frame after startup: the companion greets the user in its speech bubble.
+    /// An empty greeting leaves the resting frame untouched.
+    pub fn startup_greeting(&mut self, greeting: &str, belief: &BeliefSnapshot) -> PetFrame {
+        let mut frame =
+            Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
+        frame.point_target = self.pending_point.clone();
+        frame.answer_card = self.answer_card.clone();
+        let text = greeting.trim();
+        if !text.is_empty() {
+            self.stream_buffer.clear();
+            self.stream_buffer.push_str(text);
+            frame.mood = PetMood::Happy;
+            frame.animation = "greeting".to_owned();
+            frame.speech_bubble = Some(text.to_owned());
+        }
+        frame
+    }
+
     pub fn on_event(&mut self, event: &EventMsg, belief: &BeliefSnapshot) -> PetFrame {
         let mut frame =
             Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());

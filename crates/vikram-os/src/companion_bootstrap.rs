@@ -25,6 +25,11 @@ impl CompanionContext {
     pub fn persona_name(&self) -> &str {
         &self.persona.name
     }
+
+    /// Greeting shown/spoken once when the companion starts (`Persona::hello`).
+    pub fn startup_greeting(&self) -> String {
+        self.persona.hello()
+    }
 }
 
 impl Default for CompanionContext {
@@ -41,6 +46,7 @@ mod tests {
         let ctx = CompanionContext::new();
         assert_eq!(ctx.persona_name(), "Vikram");
         assert_eq!(ctx.persona.appearance.skin, "orb");
+        assert_eq!(ctx.startup_greeting(), "Hey, I'm Vikram.");
         let t = ctx.task_manager.create("smoke", "test", None).await;
         assert_eq!(t.state, vikram_tasks::TaskState::Queued);
     }
