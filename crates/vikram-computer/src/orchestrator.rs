@@ -17,6 +17,14 @@ pub struct TargetPreview {
     pub y: i32,
 }
 
+/// Result of an action together with its settle-verify outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActOutcome {
+    pub action: String,
+    pub verified: bool,
+    pub settle_attempts: u32,
+}
+
 pub struct ComputerUseSession {
     pub safety: SafetyGate,
     pub capturer: Box<dyn Capturer>,
@@ -26,6 +34,7 @@ pub struct ComputerUseSession {
     pub frame_hold: ChangeGate,
     last_frame: Mutex<Option<CapturedFrame>>,
     pending_preview: Mutex<Option<TargetPreview>>,
+    pub settle_steps: u32,
 }
 
 impl ComputerUseSession {
@@ -45,6 +54,7 @@ impl ComputerUseSession {
             frame_hold: ChangeGate::new(1),
             last_frame: Mutex::new(None),
             pending_preview: Mutex::new(None),
+            settle_steps: 3,
         }
     }
 
@@ -130,6 +140,27 @@ impl ComputerUseSession {
         Err("unknown command".into())
     }
 
+    /// Act, then settle-verify: capture the baseline before acting and poll
+    /// the change gate up to `settle_steps` captures until the screen changed.
+    /// A refused action does not capture or verify at all.
+    pub fn act_and_verify(&mut self, command: &str) -> Result<ActOutcome, String> {
+        if self.last_frame.lock().unwrap().is_none() {
+            let baseline = self.capture_frame();
+            *self.last_frame.lock().unwrap() = Some(baseline);
+        }
+        let action = self.act(command)?;
+        let mut attempts = 0;
+        let mut verified = false;
+        for _ in 0..self.settle_steps.max(1) {
+            attempts += 1;
+            if self.verify_action() {
+                verified = true;
+                break;
+            }
+        }
+        Ok(ActOutcome { action, verified, settle_attempts: attempts })
+    }
+
     pub fn verify_action(&mut self) -> bool {
         let before = self.last_frame.lock().unwrap().clone();
         let after = self.capture_frame();
@@ -140,7 +171,10 @@ impl ComputerUseSession {
                 *self.last_frame.lock().unwrap() = Some(after);
                 true
             }
-            Some(b) => self.frame_hold.changed(&b) || self.frame_hold.changed(&after),
+            Some(b) => {
+                self.frame_hold.last_hash = Some(after.hash);
+                b.hash.abs_diff(after.hash) >= self.frame_hold.threshold
+            }
         }
     }
 }
@@ -207,6 +241,48 @@ mod tests {
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let r = sess.act("rm -rf /");
         assert!(r.is_err());
+    }
+
+    struct StaticCapturer;
+    impl Capturer for StaticCapturer {
+        fn capture(&self) -> Result<CapturedFrame, ComputerError> {
+            Ok(CapturedFrame::new(1, 1, vec![7]))
+        }
+    }
+
+    #[test]
+    fn act_and_verify_reports_change_on_first_settle_capture() {
+        let capt = Box::new(DryRunCapturer::new());
+        let mut table = ElementTable::new();
+        table.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        let exec = Box::new(DryRunExecutor::new());
+        let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
+        let out = sess.act_and_verify("click #1").unwrap();
+        assert_eq!(out.action, "clicked #1");
+        assert!(out.verified, "changed screen must verify");
+        assert_eq!(out.settle_attempts, 1);
+    }
+
+    #[test]
+    fn act_and_verify_reports_unverified_when_screen_never_changes() {
+        let capt = Box::new(StaticCapturer);
+        let mut table = ElementTable::new();
+        table.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        let exec = Box::new(DryRunExecutor::new());
+        let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
+        sess.settle_steps = 2;
+        let out = sess.act_and_verify("click #1").unwrap();
+        assert!(!out.verified);
+        assert_eq!(out.settle_attempts, 2, "bounded settle budget");
+    }
+
+    #[test]
+    fn act_and_verify_refused_action_returns_error_without_verifying() {
+        let capt = Box::new(StaticCapturer);
+        let exec = Box::new(DryRunExecutor::new());
+        let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, ElementTable::new(), true, exec);
+        let err = sess.act_and_verify("rm -rf /").unwrap_err();
+        assert!(err.starts_with("denied"));
     }
 
     #[test]
