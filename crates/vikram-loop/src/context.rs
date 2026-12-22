@@ -410,6 +410,75 @@ pub fn resolve_context_budget(
     Some(usize::try_from(budget).unwrap_or(usize::MAX))
 }
 
+/// Adaptive compaction thresholds: compacts earlier when the context is growing
+/// quickly (so one large step does not push it past the limit) and tightens the
+/// triggers after an overflow recovery until a compaction brings usage well down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdaptiveCompaction {
+    limit: usize,
+    prev_tokens: Option<u64>,
+    growth_ema: u64,
+    tightened: bool,
+}
+
+impl AdaptiveCompaction {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            prev_tokens: None,
+            growth_ema: 0,
+            tightened: false,
+        }
+    }
+
+    /// Records the current context size and updates the smoothed per-step growth.
+    pub fn observe(&mut self, tokens: u64) -> u64 {
+        let growth = self
+            .prev_tokens
+            .map(|prev| tokens.saturating_sub(prev))
+            .unwrap_or(0);
+        self.growth_ema = (self.growth_ema.saturating_mul(3).saturating_add(growth)) / 4;
+        self.prev_tokens = Some(tokens);
+        growth
+    }
+
+    /// Tighten thresholds after an overflow recovery.
+    pub fn tighten(&mut self) {
+        self.tightened = true;
+    }
+
+    /// Reset the growth baseline after a compaction and relax the thresholds once
+    /// usage has dropped to half the budget or less.
+    pub fn note_compacted(&mut self, tokens_after: u64) {
+        self.prev_tokens = Some(tokens_after);
+        if tokens_after.saturating_mul(2) <= self.limit as u64 {
+            self.tightened = false;
+        }
+    }
+
+    pub fn is_tightened(&self) -> bool {
+        self.tightened
+    }
+
+    /// Tier-1 (micro-compaction) trigger in estimated tokens.
+    pub fn micro_trigger(&self) -> u64 {
+        let limit = self.limit as u64;
+        let base = limit * if self.tightened { 55 } else { 70 } / 100;
+        let lookahead = self.growth_ema.saturating_mul(2).min(limit * 15 / 100);
+        base.saturating_sub(lookahead).max(limit * 40 / 100)
+    }
+
+    /// Tier-2 (full compaction) trigger in estimated tokens.
+    pub fn full_trigger(&self) -> u64 {
+        let limit = self.limit as u64;
+        if self.tightened {
+            limit * 90 / 100
+        } else {
+            limit
+        }
+    }
+}
+
 fn percent_of(value: u64, percent: u64) -> u64 {
     ((u128::from(value) * u128::from(percent)) / 100) as u64
 }
@@ -626,5 +695,42 @@ mod tests {
             Some(64_000)
         );
         assert_eq!(resolve_context_budget(None, None, 4_096), None);
+    }
+    #[test]
+    fn adaptive_compaction_keeps_nominal_thresholds_without_growth() {
+        let mut adaptive = AdaptiveCompaction::new(1_000);
+        assert_eq!(adaptive.observe(900), 0);
+        assert_eq!(adaptive.micro_trigger(), 700);
+        assert_eq!(adaptive.full_trigger(), 1_000);
+        assert_eq!(adaptive.observe(900), 0);
+    }
+
+    #[test]
+    fn adaptive_compaction_compacts_earlier_when_context_grows_fast() {
+        let mut adaptive = AdaptiveCompaction::new(1_000);
+        adaptive.observe(100);
+        assert_eq!(adaptive.observe(400), 300);
+        // growth EMA = 75 -> lookahead = 150 (capped at 15% of limit)
+        assert_eq!(adaptive.micro_trigger(), 550);
+        // A very large step cannot push the trigger below the 40% floor.
+        assert_eq!(adaptive.observe(50_000), 49_600);
+        assert_eq!(adaptive.micro_trigger(), 550);
+    }
+
+    #[test]
+    fn adaptive_compaction_tightens_after_overflow_and_relaxes_after_shrinking() {
+        let mut adaptive = AdaptiveCompaction::new(1_000);
+        adaptive.observe(100);
+        adaptive.observe(50_000);
+        adaptive.tighten();
+        assert!(adaptive.is_tightened());
+        assert_eq!(adaptive.full_trigger(), 900);
+        assert_eq!(adaptive.micro_trigger(), 400);
+
+        adaptive.note_compacted(600);
+        assert!(adaptive.is_tightened());
+        adaptive.note_compacted(500);
+        assert!(!adaptive.is_tightened());
+        assert_eq!(adaptive.full_trigger(), 1_000);
     }
 }

@@ -2,7 +2,9 @@
 //! truncation continuation, `Steer` injection, `StuckDetector`, and `StopChain`.
 
 use crate::LoopError;
-use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget};
+use crate::context::{
+    AdaptiveCompaction, ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget,
+};
 use crate::intent::classify_intent;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::policy::{
@@ -43,6 +45,7 @@ pub struct TurnState {
     pub truncation_continues: u32,
     pub step_continuations: u32,
     pub last_continuation_step: u32,
+    pub adaptive_compaction: Option<AdaptiveCompaction>,
     pub cumulative_usage: TokenUsage,
     pub last_prompt_tokens: u64,
     pub policy: TurnPolicyState,
@@ -67,6 +70,7 @@ impl TurnState {
             truncation_continues: 0,
             step_continuations: 0,
             last_continuation_step: 0,
+            adaptive_compaction: None,
             cumulative_usage: TokenUsage::default(),
             last_prompt_tokens: 0,
             policy: TurnPolicyState::from_config(config),
@@ -254,11 +258,18 @@ pub async fn run_turn_with_approvals(
         if let Some(limit) = threshold {
             let mut est_tokens = LcmManager::estimate_tokens(ctx.assembler.stable_prefix())
                 + LcmManager::estimate_tokens(transcript);
+            let mut adaptive = state
+                .adaptive_compaction
+                .take()
+                .unwrap_or_else(|| AdaptiveCompaction::new(limit));
+            adaptive.observe(est_tokens);
+            let micro_trigger = adaptive.micro_trigger();
+            let full_trigger = adaptive.full_trigger();
+            state.adaptive_compaction = Some(adaptive);
 
-            // Tier 1: Micro-compaction @ 70% est / 75% real prompt
-            if est_tokens > (limit * 70 / 100) as u64
-                || state.last_prompt_tokens > (limit * 75 / 100) as u64
-            {
+            // Tier 1: Micro-compaction at the adaptive trigger (70% nominal, earlier
+            // when the context grows quickly, tighter after an overflow recovery).
+            if est_tokens > micro_trigger || state.last_prompt_tokens > micro_trigger {
                 let (pruned, _saved) = ctx
                     .lcm
                     .prune_stale_tool_outputs(
@@ -273,11 +284,15 @@ pub async fn run_turn_with_approvals(
                         .await?;
                     est_tokens = LcmManager::estimate_tokens(ctx.assembler.stable_prefix())
                         + LcmManager::estimate_tokens(transcript);
+                    if let Some(a) = state.adaptive_compaction.as_mut() {
+                        a.observe(est_tokens);
+                    }
                 }
             }
 
-            // Tier 2: Full LCM Auto-Compaction @ 100% est or real prompt
-            if est_tokens > limit as u64 || state.last_prompt_tokens > limit as u64 {
+            // Tier 2: Full LCM Auto-Compaction at the adaptive full trigger
+            // (100% nominal, 90% after an overflow recovery).
+            if est_tokens > full_trigger || state.last_prompt_tokens > full_trigger {
                 let mut folded = compact_with_hooks(
                     &ctx.session_id,
                     ctx.epoch,
@@ -321,6 +336,11 @@ pub async fn run_turn_with_approvals(
                 }
                 if folded.is_some() {
                     state.last_prompt_tokens = 0;
+                    let after = LcmManager::estimate_tokens(ctx.assembler.stable_prefix())
+                        + LcmManager::estimate_tokens(transcript);
+                    if let Some(a) = state.adaptive_compaction.as_mut() {
+                        a.note_compacted(after);
+                    }
                     persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript)
                         .await?;
                 }
@@ -475,6 +495,9 @@ pub async fn run_turn_with_approvals(
             StepTransition::RecoverOverflow => {
                 if state.overflow_retries < ctx.config.max_overflow_retries {
                     state.overflow_retries += 1;
+                    if let Some(adaptive) = state.adaptive_compaction.as_mut() {
+                        adaptive.tighten();
+                    }
                     let mut folded = compact_with_hooks(
                         &ctx.session_id,
                         ctx.epoch,
