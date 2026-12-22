@@ -513,6 +513,18 @@ fn event_to_acp_notification(event: &Event) -> Option<Value> {
             "task": ev.task,
             "timestampMs": ev.timestamp_ms,
         }),
+        EventMsg::TaskUpdated {
+            task_id,
+            title,
+            state,
+            error,
+        } => json!({
+            "sessionUpdate": "task_updated",
+            "taskId": task_id,
+            "title": title,
+            "state": state,
+            "error": error,
+        }),
         EventMsg::ApprovalRequested {
             request_id,
             tool,
@@ -599,4 +611,33 @@ fn serialize_error(id: Value, code: i64, message: &str) -> String {
         }
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod task_updated_notification_tests {
+    use super::*;
+    use vikram_kernel::EventMsg;
+
+    #[test]
+    fn task_updated_maps_to_task_updated_session_update() {
+        let event = Event {
+            msg: EventMsg::TaskUpdated {
+                task_id: "t-1".into(),
+                title: "Refactor inbox".into(),
+                state: "running".into(),
+                error: None,
+            },
+            session_id: "ses-a".into(),
+            epoch: 1,
+            seq: 3,
+            ts_ms: 0,
+        };
+        let n = event_to_acp_notification(&event).expect("notification");
+        let update = &n["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "task_updated");
+        assert_eq!(update["taskId"], "t-1");
+        assert_eq!(update["title"], "Refactor inbox");
+        assert_eq!(update["state"], "running");
+        assert!(update["error"].is_null());
+    }
 }
