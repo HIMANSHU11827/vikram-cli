@@ -12,7 +12,7 @@ pub use identity::Identity;
 pub use notification_center::NotificationCenter;
 pub use notifications::Notification;
 pub use onboarding::IntroFlow;
-pub use personality::Persona;
+pub use personality::{Appearance, Persona};
 pub use skills::{Skill, SkillStore, InMemorySkillStore};
 
 /// Default Vikram persona.
@@ -21,6 +21,8 @@ pub fn default_persona() -> Persona {
         name: "Vikram".to_string(),
         tone: "calm, helpful, concise".to_string(),
         cues: vec!["ready".to_string(), "thinking".to_string(), "done".to_string()],
+        greeting: "Hey, I'm Vikram.".to_string(),
+        appearance: Appearance::default(),
     }
 }
 
@@ -30,5 +32,31 @@ mod tests {
     #[test]
     fn default_persona_name() {
         assert_eq!(default_persona().name, "Vikram");
+    }
+
+    #[test]
+    fn persona_greeting_and_appearance_round_trip() {
+        let mut p = default_persona();
+        assert_eq!(p.hello(), "Hey, I'm Vikram.");
+        p.greeting.clear();
+        assert_eq!(p.hello(), "Hi, I'm Vikram.");
+        p.appearance.skin = "cat".into();
+        p.appearance.size = "small".into();
+        p.appearance.pet_name = Some("Momo".into());
+        let json = serde_json::to_string(&p).unwrap();
+        let back: Persona = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.appearance.skin, "cat");
+        assert_eq!(back.appearance.display_name(&back.name), "Momo");
+    }
+
+    #[test]
+    fn appearance_defaults_when_missing_from_old_persona_json() {
+        let p: Persona = serde_json::from_str(
+            r#"{"name":"Vikram","tone":"calm","cues":["done"]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.appearance.skin, "orb");
+        assert_eq!(p.greeting, "");
+        assert_eq!(p.hello(), "Hi, I'm Vikram.");
     }
 }
