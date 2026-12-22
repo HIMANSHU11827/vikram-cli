@@ -26,6 +26,20 @@ pub struct InboxItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub kind: String,
+    pub state: String,
+    pub progress: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AwakeableRecord {
     pub id: String,
     pub session_id: String,
@@ -210,6 +224,19 @@ enum DbCommand {
     GetAwakeable {
         awakeable_id: String,
         reply: oneshot::Sender<Result<Option<AwakeableRecord>, KernelError>>,
+    },
+    PutTask {
+        task: TaskRecord,
+        reply: oneshot::Sender<Result<(), KernelError>>,
+    },
+    GetTask {
+        id: String,
+        reply: oneshot::Sender<Result<Option<TaskRecord>, KernelError>>,
+    },
+    ListTasks {
+        session_id: Option<String>,
+        state: Option<String>,
+        reply: oneshot::Sender<Result<Vec<TaskRecord>, KernelError>>,
     },
     PutArtifact {
         content: Vec<u8>,
@@ -660,6 +687,30 @@ impl KernelStore {
         }
     }
 
+    pub async fn put_task(&self, task: TaskRecord) -> Result<(), KernelError> {
+        self.call(|reply| DbCommand::PutTask { task, reply }).await
+    }
+
+    pub async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, KernelError> {
+        let id = id.to_owned();
+        self.call(|reply| DbCommand::GetTask { id, reply }).await
+    }
+
+    pub async fn list_tasks(
+        &self,
+        session_id: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<Vec<TaskRecord>, KernelError> {
+        let session_id = session_id.map(str::to_owned);
+        let state = state.map(str::to_owned);
+        self.call(|reply| DbCommand::ListTasks {
+            session_id,
+            state,
+            reply,
+        })
+        .await
+    }
+
     pub async fn get_awakeable(
         &self,
         awakeable_id: &str,
@@ -1016,6 +1067,22 @@ impl KernelStore {
     }
 }
 
+fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let result_json: Option<String> = row.get(6)?;
+    Ok(TaskRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        title: row.get(2)?,
+        kind: row.get(3)?,
+        state: row.get(4)?,
+        progress: row.get(5)?,
+        result: result_json.and_then(|raw| serde_json::from_str(&raw).ok()),
+        error: row.get(7)?,
+        created_ms: row.get::<_, i64>(8)? as u64,
+        updated_ms: row.get::<_, i64>(9)? as u64,
+    })
+}
+
 fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
     let conn = match target {
         DbTarget::File(path) => {
@@ -1067,6 +1134,20 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
         );
         CREATE INDEX IF NOT EXISTS idx_inbox_session_status
             ON inbox_items(session_id, status, created_ms);
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            session_id TEXT,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            state TEXT NOT NULL,
+            progress TEXT,
+            result_json TEXT,
+            error TEXT,
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_session_state ON tasks(session_id, state);
 
         CREATE TABLE IF NOT EXISTS awakeables (
             id TEXT PRIMARY KEY,
@@ -1636,6 +1717,67 @@ fn handle_command(
                         Ok(AwakeableWait::Pending(rx))
                     }
                 }
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::PutTask { task, reply } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO tasks (id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                       session_id = excluded.session_id, title = excluded.title, kind = excluded.kind,
+                       state = excluded.state, progress = excluded.progress, result_json = excluded.result_json,
+                       error = excluded.error, updated_ms = excluded.updated_ms",
+                    params![
+                        task.id,
+                        task.session_id,
+                        task.title,
+                        task.kind,
+                        task.state,
+                        task.progress,
+                        task.result.map(|v| v.to_string()),
+                        task.error,
+                        task.created_ms as i64,
+                        task.updated_ms as i64,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(KernelError::from);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::GetTask { id, reply } => {
+            let res = (|| -> Result<Option<TaskRecord>, KernelError> {
+                conn.query_row(
+                    "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
+                     FROM tasks WHERE id = ?1",
+                    params![id],
+                    row_to_task,
+                )
+                .optional()
+                .map_err(KernelError::from)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ListTasks {
+            session_id,
+            state,
+            reply,
+        } => {
+            let res = (|| -> Result<Vec<TaskRecord>, KernelError> {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
+                     FROM tasks
+                     WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR state = ?2)
+                     ORDER BY updated_ms ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![session_id, state], row_to_task)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             })();
             let _ = reply.send(res);
         }

@@ -195,4 +195,38 @@ mod tests {
         assert_eq!(stored, vec![published]);
         reopened.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn task_records_persist_update_and_survive_reopen() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("tasks.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let task = crate::TaskRecord {
+            id: "task-1".into(),
+            session_id: Some("ses-1".into()),
+            title: "clean downloads".into(),
+            kind: "computer".into(),
+            state: "queued".into(),
+            progress: None,
+            result: None,
+            error: None,
+            created_ms: 10,
+            updated_ms: 10,
+        };
+        store.put_task(task.clone()).await.unwrap();
+        let mut running = task.clone();
+        running.state = "running".into();
+        running.progress = Some("step 1/3".into());
+        running.updated_ms = 20;
+        store.put_task(running.clone()).await.unwrap();
+
+        assert_eq!(store.get_task("task-1").await.unwrap(), Some(running.clone()));
+        assert_eq!(store.list_tasks(Some("ses-1"), Some("running")).await.unwrap(), vec![running.clone()]);
+        assert!(store.list_tasks(Some("ses-1"), Some("completed")).await.unwrap().is_empty());
+        store.shutdown().await.unwrap();
+
+        let reopened = KernelStore::open(&db_path).await.unwrap();
+        assert_eq!(reopened.get_task("task-1").await.unwrap(), Some(running));
+        reopened.shutdown().await.unwrap();
+    }
 }
