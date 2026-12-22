@@ -488,6 +488,17 @@ impl LoopHook for WasmPluginHost {
         assistant_text: &str,
         state: &TurnPolicyState,
     ) -> Result<vikram_loop::HookDecision, LoopError> {
+        self.on_stop_with_active(session_id, assistant_text, state, false)
+            .await
+    }
+
+    async fn on_stop_with_active(
+        &self,
+        session_id: &str,
+        assistant_text: &str,
+        state: &TurnPolicyState,
+        stop_hook_active: bool,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
         let payload = serde_json::json!({
             "hook": HookPoint6::Stop.as_str(),
             "session_id": session_id,
@@ -495,6 +506,7 @@ impl LoopHook for WasmPluginHost {
             "unverified_edits": state.unverified_edits.len(),
             "has_verified_pass": state.has_verified_pass,
             "veto_count": state.veto_count,
+            "stop_hook_active": stop_hook_active,
         })
         .to_string();
         self.run_hook(HookPoint6::Stop, &payload)

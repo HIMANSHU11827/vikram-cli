@@ -2561,6 +2561,108 @@ async fn test_11_six_hooks_and_plan_update_tuple_drive_stop_gate() {
     store.shutdown().await.unwrap();
 }
 
+struct AlwaysBlockingStopHook {
+    active_flags: std::sync::Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl LoopHook for AlwaysBlockingStopHook {
+    async fn on_stop(
+        &self,
+        _session_id: &str,
+        _assistant_text: &str,
+        _state: &TurnPolicyState,
+    ) -> Result<HookDecision, LoopError> {
+        panic!("loop should call on_stop_with_active");
+    }
+
+    async fn on_stop_with_active(
+        &self,
+        _session_id: &str,
+        _assistant_text: &str,
+        _state: &TurnPolicyState,
+        stop_hook_active: bool,
+    ) -> Result<HookDecision, LoopError> {
+        self.active_flags.lock().unwrap().push(stop_hook_active);
+        Ok(HookDecision::Deny("stop hook says not yet".into()))
+    }
+}
+
+#[tokio::test]
+async fn test_stop_hook_blocks_are_capped_and_report_active_flag() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let hook = Arc::new(AlwaysBlockingStopHook {
+        active_flags: std::sync::Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(ToolRegistry::new());
+    let end_turn = || {
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("answer".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ])
+    };
+    let provider = ScriptedProvider::new(vec![end_turn(), end_turn(), end_turn()]);
+    let config = TurnPolicyConfig {
+        max_stop_hook_blocks: 2,
+        hooks: vec![hook.clone()],
+        ..Default::default()
+    };
+
+    let assembler = ContextAssembler::new(load_instruction_ladder(dir.path()));
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("do the thing")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-stop-cap".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(
+        *hook.active_flags.lock().unwrap(),
+        vec![false, true, true],
+        "first stop sees false; retries after a block see true; cap then lets stop through"
+    );
+    let events = store.list_events("ses-stop-cap", 0).await.unwrap();
+    let hook_vetoes = events
+        .iter()
+        .filter(|e| matches!(&e.msg, EventMsg::StopVetoed { gate, .. } if gate == "hook_on_stop"))
+        .count();
+    assert_eq!(hook_vetoes, 2);
+
+    store.shutdown().await.unwrap();
+}
+
 struct ObserveBeliefTool {
     belief: SharedBeliefStore,
     observed_active_tools: Arc<std::sync::Mutex<Vec<String>>>,

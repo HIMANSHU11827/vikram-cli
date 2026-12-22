@@ -75,6 +75,20 @@ pub trait LoopHook: Send + Sync {
         Ok(HookDecision::Continue)
     }
 
+    /// Stop hook invoked by the loop with re-entry context. `stop_hook_active` is true
+    /// when this stop follows an earlier block from a stop hook in the same turn.
+    /// Defaults to [`LoopHook::on_stop`] for hooks that do not need the flag.
+    async fn on_stop_with_active(
+        &self,
+        session_id: &str,
+        assistant_text: &str,
+        state: &TurnPolicyState,
+        stop_hook_active: bool,
+    ) -> Result<HookDecision, LoopError> {
+        let _ = stop_hook_active;
+        self.on_stop(session_id, assistant_text, state).await
+    }
+
     /// Optional sections contributing to the step-1 `[Session Resume]` block.
     /// The loop combines these with tickets, active goal and active plan.
     async fn session_resume_sections(
@@ -902,6 +916,9 @@ pub struct TurnPolicyConfig {
     /// but exhausts `max_steps`. Each continuation appends a continuation prompt and
     /// extends the budget by another `max_steps`.
     pub max_budget_continuations: u32,
+    /// Consecutive blocks by stop hooks allowed in one turn before the loop lets the
+    /// stop through (mirrors Claude Code's 8-block stop-hook cap).
+    pub max_stop_hook_blocks: u32,
     pub turn_timeout: Duration,
     pub stream_silence_timeout: Duration,
     pub max_overflow_retries: u32,
@@ -934,6 +951,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
         f.debug_struct("TurnPolicyConfig")
             .field("max_steps", &self.max_steps)
             .field("max_budget_continuations", &self.max_budget_continuations)
+            .field("max_stop_hook_blocks", &self.max_stop_hook_blocks)
             .field("turn_timeout", &self.turn_timeout)
             .field("stream_silence_timeout", &self.stream_silence_timeout)
             .field("max_overflow_retries", &self.max_overflow_retries)
@@ -963,6 +981,7 @@ impl Default for TurnPolicyConfig {
         Self {
             max_steps: 24,
             max_budget_continuations: 2,
+            max_stop_hook_blocks: 8,
             turn_timeout: Duration::from_secs(300),
             stream_silence_timeout: Duration::from_secs(60),
             max_overflow_retries: 2,

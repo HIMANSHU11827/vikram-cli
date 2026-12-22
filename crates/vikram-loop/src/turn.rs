@@ -46,6 +46,7 @@ pub struct TurnState {
     pub step_continuations: u32,
     pub last_continuation_step: u32,
     pub adaptive_compaction: Option<AdaptiveCompaction>,
+    pub stop_hook_blocks: u32,
     pub cumulative_usage: TokenUsage,
     pub last_prompt_tokens: u64,
     pub policy: TurnPolicyState,
@@ -71,6 +72,7 @@ impl TurnState {
             step_continuations: 0,
             last_continuation_step: 0,
             adaptive_compaction: None,
+            stop_hook_blocks: 0,
             cumulative_usage: TokenUsage::default(),
             last_prompt_tokens: 0,
             policy: TurnPolicyState::from_config(config),
@@ -682,10 +684,18 @@ async fn evaluate_step_transition(
             Ok(StepTransition::VetoAndContinue(reason))
         }
         StopDecision::Allow => {
-            if state.policy.veto_count < stop_chain.max_vetoes {
+            if ctx.config.max_stop_hook_blocks > 0
+                && state.policy.veto_count < stop_chain.max_vetoes
+            {
+                let stop_hook_active = state.stop_hook_blocks > 0;
                 for hook in &ctx.config.hooks {
                     match hook
-                        .on_stop(&ctx.session_id, &step_out.assistant_text, &state.policy)
+                        .on_stop_with_active(
+                            &ctx.session_id,
+                            &step_out.assistant_text,
+                            &state.policy,
+                            stop_hook_active,
+                        )
                         .await?
                     {
                         HookDecision::Continue => {}
@@ -693,6 +703,12 @@ async fn evaluate_step_transition(
                             state.last_assistant_text = text;
                         }
                         HookDecision::ForceContinue(reason) | HookDecision::Deny(reason) => {
+                            if state.stop_hook_blocks >= ctx.config.max_stop_hook_blocks {
+                                // Cap reached: let the stop through instead of looping forever.
+                                state.stop_hook_blocks = 0;
+                                break;
+                            }
+                            state.stop_hook_blocks += 1;
                             state.policy.record_veto(reason.clone());
                             ctx.bus
                                 .publish(
@@ -708,6 +724,9 @@ async fn evaluate_step_transition(
                         }
                     }
                 }
+                state.stop_hook_blocks = 0;
+            }
+            if state.policy.veto_count < stop_chain.max_vetoes {
                 let critic_applies = state.policy.task_class.runs_completion_critic()
                     || !state.edited_paths.is_empty();
                 if critic_applies && let Some(critic) = &ctx.config.critic {
