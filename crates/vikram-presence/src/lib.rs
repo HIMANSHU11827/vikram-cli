@@ -11,7 +11,7 @@ pub mod talker;
 pub use barge_in::BargeInController;
 pub use gate::{AttentionGate, GateDecision};
 pub use gum::{FlowState, GumProposition, GumSnapshot, GumStore};
-pub use pet::{PetFrame, PetMood, PetStateMachine};
+pub use pet::{PetFrame, PetMood, PetStateMachine, PointTarget};
 pub use reflex::{
     AMBIENT_BUS_CAPACITY, AmbientEvent, AmbientEventBus, AmbientSignal, AmbientSource,
     DEFAULT_MIN_SALIENCE_URGENCY, ReflexAction, ReflexRouter,
@@ -525,6 +525,35 @@ mod tests {
             }
             other => panic!("expected matching session approval to interrupt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pet_points_and_waits_until_user_confirms() {
+        let belief = BeliefSnapshot::default();
+        let mut fsm = PetStateMachine::new();
+        let target = PointTarget { label: "Save button".into(), x: 42, y: 17 };
+        let frame = fsm.point_and_wait(target.clone(), &belief);
+        assert_eq!(frame.point_target.as_ref(), Some(&target));
+        // A later event frame keeps pointing until the user confirms.
+        let next = fsm.on_event(&EventMsg::TurnStarted, &belief);
+        assert_eq!(next.point_target.as_ref(), Some(&target));
+        assert_eq!(fsm.confirm_point(), Some(target));
+        assert_eq!(fsm.confirm_point(), None);
+        let after = fsm.on_event(&EventMsg::TurnStarted, &belief);
+        assert_eq!(after.point_target, None);
+    }
+
+    #[test]
+    fn pet_shows_and_clears_answer_card() {
+        let belief = BeliefSnapshot::default();
+        let mut fsm = PetStateMachine::new();
+        let frame = fsm.show_answer_card("Done: 12 files moved to Trash.", &belief);
+        assert_eq!(frame.answer_card.as_deref(), Some("Done: 12 files moved to Trash."));
+        let next = fsm.on_event(&EventMsg::TurnStarted, &belief);
+        assert_eq!(next.answer_card.as_deref(), Some("Done: 12 files moved to Trash."));
+        fsm.clear_answer_card();
+        let cleared = fsm.on_event(&EventMsg::TurnStarted, &belief);
+        assert_eq!(cleared.answer_card, None);
     }
 
     #[test]
