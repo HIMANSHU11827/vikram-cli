@@ -383,7 +383,8 @@ fn extract_event_text(msg: &EventMsg) -> Option<(&'static str, String)> {
         | EventMsg::BeliefUpdated { .. }
         | EventMsg::RegistryChanged { .. }
         | EventMsg::LiveViewportUpdated { .. }
-        | EventMsg::LiveViewportClosed => None,
+        | EventMsg::LiveViewportClosed
+        | EventMsg::AmbientSignalPromoted { .. } => None,
     }
 }
 

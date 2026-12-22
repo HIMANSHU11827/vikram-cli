@@ -39,6 +39,7 @@ pub fn event_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::RegistryChanged { .. } => "registry.changed",
         EventMsg::LiveViewportUpdated { .. } => "live_viewport.updated",
         EventMsg::LiveViewportClosed => "live_viewport.closed",
+        EventMsg::AmbientSignalPromoted { .. } => "ambient_signal.promoted",
         EventMsg::Error { .. } => "error",
     }
 }

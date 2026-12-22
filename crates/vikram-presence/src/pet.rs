@@ -349,6 +349,11 @@ impl PetStateMachine {
                 frame.animation = "error_blink".to_owned();
                 frame.speech_bubble = Some(truncate_text(message, 120));
             }
+            EventMsg::AmbientSignalPromoted { summary, .. } => {
+                frame.mood = PetMood::Alert;
+                frame.animation = "notify".to_owned();
+                frame.speech_bubble = Some(truncate_text(summary, 120));
+            }
         }
 
         frame

@@ -139,7 +139,8 @@ impl EventRenderer {
             | EventMsg::EntityActivity(_)
             | EventMsg::RegistryChanged { .. }
             | EventMsg::LiveViewportUpdated { .. }
-            | EventMsg::LiveViewportClosed => false,
+            | EventMsg::LiveViewportClosed
+            | EventMsg::AmbientSignalPromoted { .. } => false,
         }
     }
 }

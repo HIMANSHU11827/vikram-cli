@@ -164,4 +164,35 @@ mod tests {
             assert!(raw.contains("[REDACTED]"));
         }
     }
+
+    #[tokio::test]
+    async fn ambient_signal_promoted_round_trips_and_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("bus-ambient.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let mut rx = bus.subscribe();
+
+        let published = bus
+            .publish(
+                "ses-ambient",
+                1,
+                EventMsg::AmbientSignalPromoted {
+                    signal_id: "sig-1".into(),
+                    source: "CiWebhook".into(),
+                    summary: "build failed on master".into(),
+                    urgency: 90,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rx.recv().await.unwrap(), published);
+        store.shutdown().await.unwrap();
+
+        let reopened = KernelStore::open(&db_path).await.unwrap();
+        let stored = reopened.list_events("ses-ambient", 0).await.unwrap();
+        assert_eq!(stored, vec![published]);
+        reopened.shutdown().await.unwrap();
+    }
 }

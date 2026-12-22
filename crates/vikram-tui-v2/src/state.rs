@@ -7791,7 +7791,8 @@ fn apply_event_to_tab_fields(
         EventMsg::EntityActivity(_)
         | EventMsg::RegistryChanged { .. }
         | EventMsg::LiveViewportUpdated { .. }
-        | EventMsg::LiveViewportClosed => None,
+        | EventMsg::LiveViewportClosed
+        | EventMsg::AmbientSignalPromoted { .. } => None,
     }
 }
 

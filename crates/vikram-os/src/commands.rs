@@ -3910,6 +3910,19 @@ pub async fn presence(
         };
         match app.reflex.evaluate(event) {
             vikram_presence::ReflexAction::PromoteSignal(signal) => {
+                let _ = app
+                    .bus
+                    .publish(
+                        session,
+                        0,
+                        vikram_kernel::EventMsg::AmbientSignalPromoted {
+                            signal_id: signal.id.clone(),
+                            source: format!("{:?}", signal.source),
+                            summary: signal.summary.clone(),
+                            urgency: signal.urgency,
+                        },
+                    )
+                    .await;
                 let belief = app.belief.load();
                 let flow = app.gum.snapshot().await;
                 println!(
