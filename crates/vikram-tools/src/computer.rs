@@ -3110,15 +3110,31 @@ mod tests {
         ];
 
         for chord in blocked {
-            let res = evaluate_desktop_reflex(Some("foot"), Some("Terminal"), "key", Some(chord));
+            let res = evaluate_desktop_reflex(Some("chromium"), Some("Docs"), "key", Some(chord));
             assert!(res.is_err(), "expected key chord `{chord}` to be blocked");
+        }
+    }
+
+    #[test]
+    fn layer0_reflex_blocks_terminals() {
+        for (class, title) in [
+            ("foot", "himanshu@arch:~"),
+            ("kitty", "Terminal"),
+            ("Alacritty", "Terminal"),
+        ] {
+            for action in ["click", "type", "key", "scroll"] {
+                let res = evaluate_desktop_reflex(Some(class), Some(title), action, None);
+                assert!(
+                    res.is_err(),
+                    "expected `{action}` on terminal `{class}` to be blocked"
+                );
+            }
         }
     }
 
     #[test]
     fn layer0_reflex_allows_normal_windows_and_safe_keys() {
         for (class, title) in [
-            ("foot", "himanshu@arch:~"),
             ("chromium", "Vikram Docs - Chromium"),
             ("code", "computer.rs - Visual Studio Code"),
         ] {
