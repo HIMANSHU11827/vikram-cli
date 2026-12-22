@@ -666,15 +666,53 @@ pub struct EndpointChainProvider {
     /// Filled by the stream from the endpoint that answered, not from the first one in the
     /// chain: after a failover the primary's slot still holds whatever it reported last time.
     usage: UsageSlot,
+    /// Per-endpoint cool-down deadline after a transient failure before any output.
+    cooldowns: Arc<Vec<Mutex<Option<std::time::Instant>>>>,
+    cooldown: std::time::Duration,
 }
+
+/// How long a failed endpoint is skipped before it is tried again.
+pub const ENDPOINT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl EndpointChainProvider {
     pub fn new(providers: Vec<Arc<dyn Provider>>) -> Self {
         debug_assert!(!providers.is_empty());
+        let cooldowns = Arc::new(
+            (0..providers.len())
+                .map(|_| Mutex::new(None))
+                .collect::<Vec<_>>(),
+        );
         Self {
             providers,
             usage: usage_slot(),
+            cooldowns,
+            cooldown: ENDPOINT_COOLDOWN,
         }
+    }
+
+    /// Override the cool-down applied to an endpoint after a transient failure.
+    pub fn with_cooldown(mut self, cooldown: std::time::Duration) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
+    fn is_cooling(&self, idx: usize) -> bool {
+        if self.cooldown.is_zero() {
+            return false;
+        }
+        self.cooldowns
+            .get(idx)
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|until| until.is_some_and(|deadline| std::time::Instant::now() < deadline))
+    }
+
+    /// Configured order, with cooling endpoints moved to the back unless every endpoint is
+    /// cooling, so a turn never fails solely because of cool-downs.
+    fn order(&self) -> Vec<usize> {
+        let any_ready = (0..self.providers.len()).any(|idx| !self.is_cooling(idx));
+        (0..self.providers.len())
+            .filter(|idx| !any_ready || !self.is_cooling(*idx))
+            .collect()
     }
 
     /// How many endpoints the chain can try, primary first.
@@ -705,20 +743,30 @@ impl Provider for EndpointChainProvider {
     }
 
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
+        let order = self.order();
+        let first = order[0];
         let mut pending = VecDeque::new();
-        for provider in self.providers.iter().skip(1) {
+        for &idx in order.iter().skip(1) {
+            let provider = &self.providers[idx];
             // Each endpoint answers with the model it was configured for — the request's own
             // model name belongs to the primary, and so does its reasoning.
             let mut endpoint_request = without_reasoning(request.clone());
             endpoint_request.model = provider.model().to_owned();
-            pending.push_back((Arc::clone(provider), endpoint_request));
+            pending.push_back((idx, Arc::clone(provider), endpoint_request));
+        }
+        let mut first_request = request;
+        if first != 0 {
+            first_request.model = self.providers[first].model().to_owned();
         }
         Box::pin(EndpointChainStream {
-            current: self.providers[0].stream(request),
-            current_provider: Arc::clone(&self.providers[0]),
+            current: self.providers[first].stream(first_request),
+            current_idx: first,
+            current_provider: Arc::clone(&self.providers[first]),
             pending,
             started: false,
             usage: Arc::clone(&self.usage),
+            cooldowns: Arc::clone(&self.cooldowns),
+            cooldown: self.cooldown,
         })
     }
 
@@ -729,14 +777,17 @@ impl Provider for EndpointChainProvider {
 
 struct EndpointChainStream {
     current: ProviderStream,
+    current_idx: usize,
     /// The endpoint `current` belongs to, so the cache figures are attributed to the one that
     /// actually answered.
     current_provider: Arc<dyn Provider>,
     /// Held until needed: `Provider::stream` spawns the request eagerly, so building the
     /// fallbacks up front would send every endpoint the same prompt.
-    pending: VecDeque<(Arc<dyn Provider>, CompletionRequest)>,
+    pending: VecDeque<(usize, Arc<dyn Provider>, CompletionRequest)>,
     started: bool,
     usage: UsageSlot,
+    cooldowns: Arc<Vec<Mutex<Option<std::time::Instant>>>>,
+    cooldown: std::time::Duration,
 }
 
 impl Stream for EndpointChainStream {
@@ -758,13 +809,21 @@ impl Stream for EndpointChainStream {
                 }
                 Poll::Ready(Some(Err(err))) => {
                     let transient = matches!(err, VikramError::ProviderTransient(_));
-                    let Some((provider, request)) = (!self.started && transient)
+                    if !self.started
+                        && transient
+                        && let Some(slot) = self.cooldowns.get(self.current_idx)
+                        && let Ok(mut until) = slot.lock()
+                    {
+                        *until = Some(std::time::Instant::now() + self.cooldown);
+                    }
+                    let Some((idx, provider, request)) = (!self.started && transient)
                         .then(|| self.pending.pop_front())
                         .flatten()
                     else {
                         return Poll::Ready(Some(Err(err)));
                     };
                     self.current = provider.stream(request);
+                    self.current_idx = idx;
                     self.current_provider = provider;
                 }
                 other => return other,
@@ -1110,6 +1169,52 @@ mod tests {
         assert!(
             second.seen_model.lock().unwrap().is_empty(),
             "a refusal is the endpoint's final word; it is not replayed elsewhere"
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_chain_skips_a_cooling_endpoint_until_it_expires() {
+        let first = Arc::new(MockProvider::new("first-model", vec![Err(transient())]));
+        let second = Arc::new(MockProvider::new(
+            "second-model",
+            vec![Ok(ProviderEvent::Finished {
+                stop_reason: None,
+                input_tokens: None,
+                output_tokens: None,
+            })],
+        ));
+        let chain = EndpointChainProvider::new(vec![first.clone(), second.clone()])
+            .with_cooldown(std::time::Duration::from_millis(40));
+        let mut stream = chain.stream(request());
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ProviderEvent::Finished { .. }))
+        ));
+        assert_eq!(first.seen_model.lock().unwrap().len(), 1);
+        assert_eq!(second.seen_model.lock().unwrap().len(), 1);
+
+        let mut stream = chain.stream(request());
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ProviderEvent::Finished { .. }))
+        ));
+        assert_eq!(
+            first.seen_model.lock().unwrap().len(),
+            1,
+            "a cooling endpoint is skipped"
+        );
+        assert_eq!(second.seen_model.lock().unwrap().len(), 2);
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let mut stream = chain.stream(request());
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ProviderEvent::Finished { .. }))
+        ));
+        assert_eq!(
+            first.seen_model.lock().unwrap().len(),
+            2,
+            "the endpoint is retried once its cool-down expires"
         );
     }
 
