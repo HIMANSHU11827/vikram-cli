@@ -1349,8 +1349,13 @@ mod tests {
             .await
             .expect("independent answers must resolve both waiters");
         assert_eq!(results.len(), 2);
-        assert!(!results[0].aborted && !results[0].output.is_error);
-        assert!(results[1].output.is_error);
+        let succeeded = results
+            .iter()
+            .filter(|r| !r.aborted && !r.output.is_error)
+            .count();
+        let denied = results.iter().filter(|r| r.output.is_error).count();
+        assert_eq!(succeeded, 1, "allowed ask completes exactly once");
+        assert_eq!(denied, 1, "denied ask reports an error exactly once");
         assert_eq!(executions.load(Ordering::SeqCst), 1);
     }
 

@@ -149,6 +149,10 @@ pub struct FallbackPolicy {
     pub on_stream_error: bool,
     pub on_refused: bool,
     pub on_context_overflow: bool,
+    /// When set (and non-zero), a provider that fails stream setup with a
+    /// fallback-eligible error is skipped for this long on subsequent requests,
+    /// then retried automatically.
+    pub provider_cooldown: Option<std::time::Duration>,
 }
 
 impl Default for FallbackPolicy {
@@ -157,6 +161,7 @@ impl Default for FallbackPolicy {
             on_stream_error: true,
             on_refused: false,
             on_context_overflow: false,
+            provider_cooldown: None,
         }
     }
 }
@@ -167,6 +172,7 @@ impl FallbackPolicy {
             on_stream_error: true,
             on_refused: true,
             on_context_overflow: true,
+            provider_cooldown: None,
         }
     }
 
@@ -177,6 +183,11 @@ impl FallbackPolicy {
 
     pub fn with_context_overflow(mut self, enabled: bool) -> Self {
         self.on_context_overflow = enabled;
+        self
+    }
+
+    pub fn with_provider_cooldown(mut self, cooldown: std::time::Duration) -> Self {
+        self.provider_cooldown = Some(cooldown);
         self
     }
 
@@ -196,6 +207,7 @@ impl FallbackPolicy {
 pub struct FallbackProvider {
     providers: Vec<Arc<dyn Provider>>,
     policy: FallbackPolicy,
+    cooldowns: Arc<Vec<std::sync::Mutex<Option<std::time::Instant>>>>,
 }
 
 impl fmt::Debug for FallbackProvider {
@@ -209,9 +221,40 @@ impl fmt::Debug for FallbackProvider {
 
 impl FallbackProvider {
     pub fn new(providers: Vec<Arc<dyn Provider>>) -> Self {
+        let cooldowns = Arc::new(
+            (0..providers.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect(),
+        );
         Self {
             providers,
             policy: FallbackPolicy::default(),
+            cooldowns,
+        }
+    }
+
+    fn cooldown_duration(&self) -> Option<std::time::Duration> {
+        self.policy
+            .provider_cooldown
+            .filter(|duration| !duration.is_zero())
+    }
+
+    fn is_cooling(&self, idx: usize) -> bool {
+        if self.cooldown_duration().is_none() {
+            return false;
+        }
+        self.cooldowns
+            .get(idx)
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|until| until.is_some_and(|deadline| std::time::Instant::now() < deadline))
+    }
+
+    fn record_cooldown(&self, idx: usize) {
+        if let Some(duration) = self.cooldown_duration()
+            && let Some(slot) = self.cooldowns.get(idx)
+            && let Ok(mut until) = slot.lock()
+        {
+            *until = Some(std::time::Instant::now() + duration);
         }
     }
 
@@ -237,19 +280,29 @@ impl Provider for FallbackProvider {
             ));
         }
 
-        let last_idx = self.providers.len() - 1;
-        for (idx, provider) in self.providers.iter().enumerate() {
+        let any_ready = (0..self.providers.len()).any(|idx| !self.is_cooling(idx));
+        // Keep the configured order; converge on cooling providers only when every
+        // provider is cooling down so a turn never fails solely because of cooldowns.
+        let order: Vec<usize> = (0..self.providers.len())
+            .filter(|idx| !any_ready || !self.is_cooling(*idx))
+            .collect();
+
+        for (position, &idx) in order.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
+            let provider = &self.providers[idx];
+            let is_last = position + 1 == order.len();
 
             match provider.stream(req.clone(), cancel.clone()).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
-                    if matches!(err, ProviderError::Cancelled)
-                        || idx == last_idx
-                        || !self.policy.should_fallback(&err)
-                    {
+                    let eligible = !matches!(err, ProviderError::Cancelled)
+                        && self.policy.should_fallback(&err);
+                    if eligible {
+                        self.record_cooldown(idx);
+                    }
+                    if !eligible || is_last {
                         return Err(err);
                     }
                     tracing::warn!(
@@ -261,7 +314,7 @@ impl Provider for FallbackProvider {
             }
         }
 
-        unreachable!("providers is non-empty and last_idx always returns")
+        unreachable!("order covers at least one provider")
     }
 }
 
@@ -310,5 +363,186 @@ impl Provider for SwappableProvider {
     ) -> Result<ProviderStream, ProviderError> {
         let provider = self.current();
         provider.stream(req, cancel).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use vikram_loop::{ChatMessage, ReasoningMode};
+
+    fn sample_req() -> CompletionRequest {
+        CompletionRequest {
+            session_id: "ses-router-test".into(),
+            prefix: vec![ChatMessage::system("system")],
+            transcript: vec![ChatMessage::user("hello")],
+            volatile_suffix: vec![],
+            tools: vec![],
+            max_output_tokens: 256,
+            reasoning: ReasoningMode::default(),
+        }
+    }
+
+    struct FakeProvider {
+        calls: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl Provider for FakeProvider {
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(ProviderError::Stream("provider down".into()));
+            }
+            Ok(Box::pin(futures_util::stream::empty()))
+        }
+    }
+
+    fn fallback(
+        failing: Arc<AtomicUsize>,
+        healthy: Arc<AtomicUsize>,
+        cooldown: Option<Duration>,
+    ) -> FallbackProvider {
+        let providers: Vec<Arc<dyn Provider>> = vec![
+            Arc::new(FakeProvider {
+                calls: failing,
+                fail: true,
+            }),
+            Arc::new(FakeProvider {
+                calls: healthy,
+                fail: false,
+            }),
+        ];
+        let mut policy = FallbackPolicy::default();
+        if let Some(cooldown) = cooldown {
+            policy = policy.with_provider_cooldown(cooldown);
+        }
+        FallbackProvider::new(providers).with_policy(policy)
+    }
+
+    #[tokio::test]
+    async fn failing_provider_is_skipped_while_cooling_down() {
+        let failing = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let fallback = fallback(
+            failing.clone(),
+            healthy.clone(),
+            Some(Duration::from_secs(60)),
+        );
+
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert_eq!(failing.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy.load(Ordering::SeqCst), 1);
+
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            failing.load(Ordering::SeqCst),
+            1,
+            "cooling provider skipped"
+        );
+        assert_eq!(healthy.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn provider_is_retried_after_cooldown_expires() {
+        let failing = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let fallback = fallback(
+            failing.clone(),
+            healthy.clone(),
+            Some(Duration::from_millis(20)),
+        );
+
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert_eq!(failing.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert_eq!(failing.load(Ordering::SeqCst), 2, "retried after cooldown");
+    }
+
+    #[tokio::test]
+    async fn all_providers_cooling_down_are_still_tried() {
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let providers: Vec<Arc<dyn Provider>> = vec![
+            Arc::new(FakeProvider {
+                calls: first.clone(),
+                fail: true,
+            }),
+            Arc::new(FakeProvider {
+                calls: second.clone(),
+                fail: false,
+            }),
+        ];
+        let fallback = FallbackProvider::new(providers)
+            .with_policy(FallbackPolicy::default().with_provider_cooldown(Duration::from_secs(60)));
+        // Warm the cooldown on the healthy provider too by failing it once through a
+        // direct wrapper, then confirm the next call still reaches a provider.
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        {
+            let mut until = fallback.cooldowns[1].lock().unwrap();
+            *until = Some(std::time::Instant::now() + Duration::from_secs(60));
+        }
+
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert!(second.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn no_cooldown_keeps_existing_retry_every_call_behavior() {
+        let failing = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let fallback = fallback(failing.clone(), healthy.clone(), None);
+
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert!(
+            fallback
+                .stream(sample_req(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+        assert_eq!(failing.load(Ordering::SeqCst), 2);
     }
 }

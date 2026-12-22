@@ -1012,13 +1012,13 @@ async fn execute_task(
     if output.text.chars().count() > max_chars {
         match store.put_artifact(output.text.as_bytes()).await {
             Ok(uri) => {
-                let preview = truncate_chars(&output.text, max_chars);
+                let preview = head_tail_preview(&output.text, max_chars);
                 output.text = format!("{preview}\n... [truncated; full output stored at {uri}]");
                 artifact_uri = Some(uri);
             }
             Err(err) => {
                 warn!(error = %err, "failed to store oversized tool output artifact");
-                let preview = truncate_chars(&output.text, max_chars);
+                let preview = head_tail_preview(&output.text, max_chars);
                 output.text = format!("{preview}\n... [truncated]");
             }
         }
@@ -1641,6 +1641,44 @@ async fn wait_gate(mut rx: watch::Receiver<bool>, cancel: &CancellationToken) ->
             }
         }
     }
+}
+
+/// Builds a preview that keeps the head and tail of an oversized string, omitting the
+/// middle with a `... [N chars omitted] ...` marker. Returns the input unchanged when it
+/// fits within `max_chars`, and is always char-boundary safe and `<= max_chars` chars
+/// (falling back to a head-only cut when `max_chars` cannot hold the marker).
+pub(crate) fn head_tail_preview(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    let marker_for = |omitted: usize| format!("\n... [{omitted} chars omitted] ...\n");
+    // Head gets ~60% of the budget; the marker length varies with the digit count, so
+    // converge on a split whose joined length fits.
+    let base_marker = marker_for(total);
+    let marker_len = base_marker.chars().count();
+    if max_chars <= marker_len + 2 {
+        return truncate_chars(s, max_chars).to_owned();
+    }
+    let mut head_chars = ((max_chars - marker_len) * 60 / 100).max(1);
+    let mut tail_chars = (max_chars - marker_len).saturating_sub(head_chars).max(1);
+    let mut omitted = total.saturating_sub(head_chars + tail_chars);
+    let mut marker_chars = marker_for(omitted).chars().count();
+    let overflow = head_chars + tail_chars + marker_chars;
+    if overflow > max_chars {
+        let excess = overflow - max_chars;
+        if head_chars > tail_chars {
+            head_chars = head_chars.saturating_sub(excess).max(1);
+        } else {
+            tail_chars = tail_chars.saturating_sub(excess).max(1);
+        }
+        omitted = total.saturating_sub(head_chars + tail_chars);
+        marker_chars = marker_for(omitted).chars().count();
+    }
+    debug_assert!(head_chars + tail_chars + marker_chars <= max_chars);
+    let head: String = s.chars().take(head_chars).collect();
+    let tail: String = s.chars().skip(total - tail_chars).collect();
+    format!("{head}{}{tail}", marker_for(omitted))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
@@ -3062,5 +3100,58 @@ mod effect_journal_tests {
                 .all(|outcome| outcome.effect_state == Some(EffectState::Settled))
         );
         store.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn head_tail_preview_keeps_short_input_unchanged() {
+        assert_eq!(head_tail_preview("short text", 40), "short text");
+        assert_eq!(head_tail_preview("exactly ten", 11), "exactly ten");
+    }
+
+    #[test]
+    fn head_tail_preview_keeps_head_and_tail_with_omitted_count() {
+        let input: String = (0..1000)
+            .map(|i| std::char::from_digit(i % 10, 10).unwrap())
+            .collect();
+        let preview = head_tail_preview(&input, 100);
+        assert!(preview.chars().count() <= 100);
+        assert!(preview.starts_with("0123456789"));
+        assert!(preview.ends_with("789"));
+        let marker_start = preview.find("\n... [").unwrap();
+        let marker_end = preview[marker_start..]
+            .find(" chars omitted] ...\n")
+            .unwrap()
+            + marker_start
+            + " chars omitted] ...\n".len();
+        let head = preview[..marker_start].chars().count();
+        let tail = preview[marker_end..].chars().count();
+        let marker = &preview[marker_start..marker_end];
+        let omitted: usize = marker
+            .trim_start_matches("\n... [")
+            .trim_end_matches(" chars omitted] ...\n")
+            .parse()
+            .unwrap();
+        assert_eq!(head + omitted + tail, 1000);
+    }
+
+    #[test]
+    fn head_tail_preview_is_char_boundary_safe_for_multibyte() {
+        let input = "é😀界".repeat(200);
+        let preview = head_tail_preview(&input, 50);
+        assert!(preview.chars().count() <= 50);
+        assert!(preview.starts_with("é😀界"));
+        assert!(preview.contains("chars omitted"));
+    }
+
+    #[test]
+    fn head_tail_preview_falls_back_to_head_cut_for_tiny_budget() {
+        let input = "abcdefghij".repeat(10);
+        let preview = head_tail_preview(&input, 3);
+        assert_eq!(preview, "abc");
     }
 }
