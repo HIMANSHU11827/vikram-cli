@@ -32,6 +32,33 @@ impl TaskState {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Delegated => "delegated",
+            Self::Finalizing => "finalizing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Scheduled => "scheduled",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "delegated" => Some(Self::Delegated),
+            "finalizing" => Some(Self::Finalizing),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "scheduled" => Some(Self::Scheduled),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +190,9 @@ impl TaskManager {
             t.state = state;
             let t = t.clone();
             drop(g);
+            if let Some(store) = &self.store {
+                store.save(t.clone()).await;
+            }
             self.emit("task.state_changed", &t);
             true
         } else {
@@ -176,6 +206,9 @@ impl TaskManager {
             t.progress = Some(progress.into());
             let t = t.clone();
             drop(g);
+            if let Some(store) = &self.store {
+                store.save(t.clone()).await;
+            }
             self.emit("task.progress", &t);
             true
         } else {
@@ -190,6 +223,9 @@ impl TaskManager {
             t.result = Some(result);
             let t = t.clone();
             drop(g);
+            if let Some(store) = &self.store {
+                store.save(t.clone()).await;
+            }
             self.notifications.write().await.push(t.clone());
             self.emit("task.completed", &t);
             true
@@ -205,6 +241,9 @@ impl TaskManager {
             t.error = Some(error.into());
             let t = t.clone();
             drop(g);
+            if let Some(store) = &self.store {
+                store.save(t.clone()).await;
+            }
             self.notifications.write().await.push(t.clone());
             self.emit("task.failed", &t);
             true
@@ -220,6 +259,9 @@ impl TaskManager {
                 t.state = TaskState::Cancelled;
                 let t = t.clone();
                 drop(g);
+                if let Some(store) = &self.store {
+                    store.save(t.clone()).await;
+                }
                 self.notifications.write().await.push(t.clone());
                 self.emit("task.cancelled", &t);
                 return true;
@@ -241,10 +283,19 @@ impl TaskManager {
     }
 
     pub async fn recover_delegated(&self) {
-        let mut g = self.tasks.write().await;
-        for t in g.values_mut() {
-            if t.state == TaskState::Delegated {
-                t.state = TaskState::Queued;
+        let mut changed = Vec::new();
+        {
+            let mut g = self.tasks.write().await;
+            for t in g.values_mut() {
+                if t.state == TaskState::Delegated {
+                    t.state = TaskState::Queued;
+                    changed.push(t.clone());
+                }
+            }
+        }
+        if let Some(store) = &self.store {
+            for t in changed {
+                store.save(t).await;
             }
         }
     }
@@ -340,5 +391,114 @@ mod tests {
         });
         let res = tm.wait(t.id, 1000).await;
         assert!(res.unwrap().state.is_terminal());
+    }
+}
+
+/// Durable [`TaskStore`] backed by the kernel SQLite WAL store — the one task
+/// authority on disk, shared by voice, computer use and the companion.
+pub struct KernelTaskStore {
+    kernel: vikram_kernel::KernelStore,
+}
+
+impl KernelTaskStore {
+    pub fn new(kernel: vikram_kernel::KernelStore) -> Self {
+        Self { kernel }
+    }
+
+    fn to_record(task: &Task) -> vikram_kernel::TaskRecord {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        vikram_kernel::TaskRecord {
+            id: task.id.to_string(),
+            session_id: task.session_id.as_ref().map(|s| s.to_string()),
+            title: task.title.clone(),
+            kind: task.kind.clone(),
+            state: task.state.name().to_owned(),
+            progress: task.progress.clone(),
+            result: task.result.clone(),
+            error: task.error.clone(),
+            created_ms: now_ms,
+            updated_ms: now_ms,
+        }
+    }
+
+    fn from_record(record: vikram_kernel::TaskRecord) -> Option<Task> {
+        let id = uuid::Uuid::parse_str(&record.id).ok()?;
+        let state = TaskState::from_name(&record.state)?;
+        Some(Task {
+            id,
+            session_id: record.session_id.map(SessionId::new),
+            title: record.title,
+            kind: record.kind,
+            state,
+            progress: record.progress,
+            result: record.result,
+            error: record.error,
+        })
+    }
+}
+
+#[async_trait]
+impl TaskStore for KernelTaskStore {
+    async fn save(&self, task: Task) {
+        if let Err(err) = self.kernel.put_task(Self::to_record(&task)).await {
+            eprintln!("kernel task save failed for {}: {err}", task.id);
+        }
+    }
+
+    async fn load(&self, id: Uuid) -> Option<Task> {
+        self.kernel
+            .get_task(&id.to_string())
+            .await
+            .ok()
+            .flatten()
+            .and_then(Self::from_record)
+    }
+
+    async fn load_all(&self) -> Vec<Task> {
+        self.kernel
+            .list_tasks(None, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(Self::from_record)
+            .collect()
+    }
+
+    async fn delete(&self, id: Uuid) {
+        let _ = self.kernel.delete_task(&id.to_string()).await;
+    }
+}
+#[cfg(test)]
+mod kernel_task_store_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tasks_survive_kernel_reopen_via_task_manager() {
+        let dir = std::env::temp_dir().join(format!("vikram-tasks-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("tasks.db");
+        let kernel = vikram_kernel::KernelStore::open(&db_path).await.unwrap();
+        let tm = TaskManager::new_with_store(
+            EventBus::new(64),
+            Arc::new(KernelTaskStore::new(kernel.clone())),
+        );
+        let task = tm.create("scan downloads", "computer", None).await;
+        tm.set_state(task.id, TaskState::Running).await;
+        kernel.shutdown().await.unwrap();
+
+        let reopened = vikram_kernel::KernelStore::open(&db_path).await.unwrap();
+        let tm2 = TaskManager::new_with_store(
+            EventBus::new(64),
+            Arc::new(KernelTaskStore::new(reopened.clone())),
+        );
+        tm2.restore_from_store().await;
+        let restored = tm2.get(task.id).await.expect("task restored after reopen");
+        assert_eq!(restored.title, "scan downloads");
+        assert_eq!(restored.kind, "computer");
+        assert_eq!(restored.state, TaskState::Running);
+        reopened.shutdown().await.unwrap();
     }
 }

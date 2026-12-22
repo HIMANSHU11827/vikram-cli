@@ -233,6 +233,10 @@ enum DbCommand {
         id: String,
         reply: oneshot::Sender<Result<Option<TaskRecord>, KernelError>>,
     },
+    DeleteTask {
+        id: String,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
     ListTasks {
         session_id: Option<String>,
         state: Option<String>,
@@ -694,6 +698,11 @@ impl KernelStore {
     pub async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, KernelError> {
         let id = id.to_owned();
         self.call(|reply| DbCommand::GetTask { id, reply }).await
+    }
+
+    pub async fn delete_task(&self, id: &str) -> Result<bool, KernelError> {
+        let id = id.to_owned();
+        self.call(|reply| DbCommand::DeleteTask { id, reply }).await
     }
 
     pub async fn list_tasks(
@@ -1759,6 +1768,14 @@ fn handle_command(
                 .optional()
                 .map_err(KernelError::from)
             })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::DeleteTask { id, reply } => {
+            let res = conn
+                .execute("DELETE FROM tasks WHERE id = ?1", params![id])
+                .map(|n| n > 0)
+                .map_err(KernelError::from);
             let _ = reply.send(res);
         }
 

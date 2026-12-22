@@ -7461,6 +7461,7 @@ dependencies = [
  "uuid",
  "vikram-contracts",
  "vikram-events",
+ "vikram-kernel",
 ]
 
 [[package]]
