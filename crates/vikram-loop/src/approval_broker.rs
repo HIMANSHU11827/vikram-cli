@@ -1,6 +1,6 @@
 use crate::permissions::ApprovalFingerprint;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -16,6 +16,9 @@ pub(crate) enum PendingState {
 pub(crate) struct PendingApproval {
     state: watch::Sender<PendingState>,
     waiters: AtomicUsize,
+    holds: AtomicUsize,
+    closed: AtomicBool,
+    leader: AtomicBool,
 }
 
 impl PendingApproval {
@@ -24,6 +27,9 @@ impl PendingApproval {
         Self {
             state,
             waiters: AtomicUsize::new(0),
+            holds: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            leader: AtomicBool::new(false),
         }
     }
 
@@ -31,15 +37,20 @@ impl PendingApproval {
         self.waiters.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn initialize(&self, state: PendingState) {
-        self.state.send_replace(state);
+    fn add_hold(&self) {
+        self.holds.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn initialized(&self) -> Option<PendingState> {
-        match self.state.borrow().clone() {
-            PendingState::Initializing => None,
-            state => Some(state),
-        }
+    fn drop_hold(&self) {
+        self.holds.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn claim_leadership(&self) -> bool {
+        !self.leader.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn initialize(&self, state: PendingState) {
+        self.state.send_replace(state);
     }
 
     pub(crate) async fn wait_until_initialized(
@@ -70,60 +81,113 @@ impl PendingApproval {
     }
 }
 
+/// The hold a queued call keeps on its fingerprint's approval round.
+///
+/// The hold is taken when the call is enqueued, before the operator answers, so every
+/// call that was already queued keeps the decision the operator gave. The round is
+/// retired once no queued call can still take it.
+#[derive(Debug)]
+pub(crate) struct ApprovalClaim {
+    broker: PendingApprovalBroker,
+    fingerprint: ApprovalFingerprint,
+    approval: Arc<PendingApproval>,
+    settled: bool,
+}
+
+impl ApprovalClaim {
+    /// Moves the hold to another fingerprint when a hook rewrote the call arguments.
+    pub(crate) fn rekey(&mut self, fingerprint: &ApprovalFingerprint) {
+        if self.fingerprint == *fingerprint {
+            return;
+        }
+        self.release_round();
+        self.approval = self.broker.join_round(fingerprint);
+        self.fingerprint = fingerprint.clone();
+    }
+
+    /// Gives up the hold once the call took the shared decision.
+    pub(crate) fn settle(&mut self) {
+        self.release_round();
+    }
+
+    fn release_round(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        self.approval.drop_hold();
+        self.broker
+            .retire_if_idle(&self.fingerprint, &self.approval);
+    }
+}
+
+impl Drop for ApprovalClaim {
+    fn drop(&mut self) {
+        self.release_round();
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PendingApprovalBroker {
-    pending: Arc<Mutex<HashMap<ApprovalFingerprint, Arc<PendingApproval>>>>,
+    rounds: Arc<Mutex<HashMap<ApprovalFingerprint, Vec<Arc<PendingApproval>>>>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct AcquiredApproval {
     pub(crate) pending: Arc<PendingApproval>,
     pub(crate) leader: bool,
-    pub(crate) was_initialized: bool,
 }
 
 impl PendingApprovalBroker {
-    pub(crate) async fn acquire(&self, fingerprint: &ApprovalFingerprint) -> AcquiredApproval {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        match pending.entry(fingerprint.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let approval = entry.get().clone();
-                let was_initialized = approval.initialized().is_some();
-                approval.add_waiter();
-                AcquiredApproval {
-                    pending: approval,
-                    leader: false,
-                    was_initialized,
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let approval = Arc::new(PendingApproval::new());
-                approval.add_waiter();
-                entry.insert(approval.clone());
-                AcquiredApproval {
-                    pending: approval,
-                    leader: true,
-                    was_initialized: false,
-                }
-            }
+    /// Joins a queued call to the open round for this fingerprint, opening a fresh round
+    /// when the operator already closed the previous one.
+    pub(crate) fn register(&self, fingerprint: &ApprovalFingerprint) -> ApprovalClaim {
+        let approval = self.join_round(fingerprint);
+        ApprovalClaim {
+            broker: self.clone(),
+            fingerprint: fingerprint.clone(),
+            approval,
+            settled: false,
         }
     }
 
-    pub(crate) async fn remove_if_same(
-        &self,
-        fingerprint: &ApprovalFingerprint,
-        approval: &Arc<PendingApproval>,
-    ) -> bool {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending
-            .get(fingerprint)
-            .is_some_and(|current| Arc::ptr_eq(current, approval))
-        {
-            pending.remove(fingerprint);
-            true
-        } else {
-            false
+    fn join_round(&self, fingerprint: &ApprovalFingerprint) -> Arc<PendingApproval> {
+        let mut rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+        let approval = match rounds.get_mut(fingerprint) {
+            Some(list) => match list
+                .iter()
+                .find(|round| !round.closed.load(Ordering::SeqCst))
+            {
+                Some(round) => round.clone(),
+                None => {
+                    let round = Arc::new(PendingApproval::new());
+                    list.push(round.clone());
+                    round
+                }
+            },
+            None => {
+                let round = Arc::new(PendingApproval::new());
+                rounds.insert(fingerprint.clone(), vec![round.clone()]);
+                round
+            }
+        };
+        approval.add_hold();
+        approval
+    }
+
+    pub(crate) async fn acquire(&self, claim: &mut ApprovalClaim) -> AcquiredApproval {
+        let approval = claim.approval.clone();
+        approval.add_waiter();
+        AcquiredApproval {
+            leader: approval.claim_leadership(),
+            pending: approval,
         }
+    }
+
+    /// Closes the round so a later queued call opens a new one instead of inheriting the
+    /// decision that was just made.
+    pub(crate) fn close(&self, approval: &Arc<PendingApproval>) {
+        approval.closed.store(true, Ordering::SeqCst);
     }
 
     pub(crate) async fn release(
@@ -133,15 +197,24 @@ impl PendingApprovalBroker {
     ) -> bool {
         let previous = approval.waiters.fetch_sub(1, Ordering::SeqCst);
         let last = previous == 1;
-        if last {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if pending
-                .get(fingerprint)
-                .is_some_and(|current| Arc::ptr_eq(current, approval))
-            {
-                pending.remove(fingerprint);
-            }
-        }
+        self.retire_if_idle(fingerprint, approval);
         last
+    }
+
+    fn retire_if_idle(&self, fingerprint: &ApprovalFingerprint, approval: &Arc<PendingApproval>) {
+        if approval.holds.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        if approval.waiters.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let mut rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = rounds.get_mut(fingerprint) else {
+            return;
+        };
+        list.retain(|round| !Arc::ptr_eq(round, approval));
+        if list.is_empty() {
+            rounds.remove(fingerprint);
+        }
     }
 }
