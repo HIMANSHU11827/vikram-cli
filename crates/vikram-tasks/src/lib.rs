@@ -300,6 +300,39 @@ impl TaskManager {
         }
     }
 
+    /// Reconcile restored tasks after a crash or restart: work that was
+    /// queued/running/finalizing when the process died can never resume on
+    /// its own, so it fails explicitly instead of sitting "running" forever.
+    /// Delegated work has no verifiable handle after a restart, so it fails
+    /// explicitly too. Returns the ids whose state changed.
+    pub async fn recover_after_restart(&self) -> Vec<Uuid> {
+        let mut changed = Vec::new();
+        {
+            let mut g = self.tasks.write().await;
+            for t in g.values_mut() {
+                let reason = match t.state {
+                    TaskState::Queued | TaskState::Running | TaskState::Finalizing => {
+                        "interrupted by restart"
+                    }
+                    TaskState::Delegated => "delegated work could not be reattached after restart",
+                    _ => continue,
+                };
+                t.state = TaskState::Failed;
+                t.error = Some(reason.to_owned());
+                changed.push(t.clone());
+            }
+        }
+        if let Some(store) = &self.store {
+            for t in &changed {
+                store.save(t.clone()).await;
+            }
+        }
+        for t in &changed {
+            self.notifications.write().await.push(t.clone());
+        }
+        changed.into_iter().map(|t| t.id).collect()
+    }
+
     pub async fn wait(&self, id: Uuid, timeout_ms: u64) -> Option<Task> {
         let start = std::time::Instant::now();
         let timeout = Duration::from_millis(timeout_ms);
@@ -500,5 +533,56 @@ mod kernel_task_store_tests {
         assert_eq!(restored.kind, "computer");
         assert_eq!(restored.state, TaskState::Running);
         reopened.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod restart_recovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_tasks_fail_explicitly_and_persist_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("vikram-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("tasks.db");
+        let kernel = vikram_kernel::KernelStore::open(&db_path).await.unwrap();
+        let tm = TaskManager::new_with_store(
+            EventBus::new(64),
+            Arc::new(KernelTaskStore::new(kernel.clone())),
+        );
+        let running = tm.create("edit files", "computer", None).await;
+        tm.set_state(running.id, TaskState::Running).await;
+        let queued = tm.create("wait in line", "voice", None).await;
+        let delegated = tm.create("remote job", "delegated", None).await;
+        tm.set_state(delegated.id, TaskState::Delegated).await;
+        let done = tm.create("finished", "voice", None).await;
+        tm.complete(done.id, serde_json::json!({"ok": true})).await;
+        kernel.shutdown().await.unwrap();
+
+        let reopened = vikram_kernel::KernelStore::open(&db_path).await.unwrap();
+        let tm2 = TaskManager::new_with_store(
+            EventBus::new(64),
+            Arc::new(KernelTaskStore::new(reopened.clone())),
+        );
+        tm2.restore_from_store().await;
+        let changed = tm2.recover_after_restart().await;
+        assert_eq!(changed.len(), 3, "running, queued and delegated must fail");
+
+        for (id, expected) in [(running.id, "interrupted by restart"), (queued.id, "interrupted by restart"), (delegated.id, "delegated work could not be reattached after restart")] {
+            let t = tm2.get(id).await.unwrap();
+            assert_eq!(t.state, TaskState::Failed);
+            assert_eq!(t.error.as_deref(), Some(expected));
+        }
+        let finished = tm2.get(done.id).await.unwrap();
+        assert_eq!(finished.state, TaskState::Completed, "terminal tasks untouched");
+        assert!(tm2.recover_after_restart().await.is_empty(), "recovery is idempotent");
+        reopened.shutdown().await.unwrap();
+
+        // The explicit failure is durable, not just in memory.
+        let again = vikram_kernel::KernelStore::open(&db_path).await.unwrap();
+        let record = again.get_task(&running.id.to_string()).await.unwrap().unwrap();
+        assert_eq!(record.state, "failed");
+        assert_eq!(record.error.as_deref(), Some("interrupted by restart"));
+        again.shutdown().await.unwrap();
     }
 }
