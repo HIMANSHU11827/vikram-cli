@@ -7,6 +7,16 @@ use std::sync::Mutex;
 
 pub type Frame = CapturedFrame;
 
+/// Where the computer-use session is about to act, published before the safety
+/// gate has decided so the user sees the pointer target while a risky step is
+/// still being evaluated (Freefall's show-target-before-the-gate rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetPreview {
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+}
+
 pub struct ComputerUseSession {
     pub safety: SafetyGate,
     pub capturer: Box<dyn Capturer>,
@@ -15,6 +25,7 @@ pub struct ComputerUseSession {
     pub executor: Box<dyn InputExecutor>,
     pub frame_hold: ChangeGate,
     last_frame: Mutex<Option<CapturedFrame>>,
+    pending_preview: Mutex<Option<TargetPreview>>,
 }
 
 impl ComputerUseSession {
@@ -33,7 +44,27 @@ impl ComputerUseSession {
             executor,
             frame_hold: ChangeGate::new(1),
             last_frame: Mutex::new(None),
+            pending_preview: Mutex::new(None),
         }
+    }
+
+    /// Resolve a command's target element without acting, for pointer preview.
+    pub fn preview_target(&self, command: &str) -> Option<TargetPreview> {
+        let cmd = command.trim();
+        let rest = cmd.strip_prefix("click ")?;
+        let id = rest.trim().trim_start_matches('#');
+        let el = self
+            .elements
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .or_else(|| id.parse::<usize>().ok().and_then(|n| self.elements.elements.get(n.saturating_sub(1))))?;
+        let (x, y) = el.center();
+        Some(TargetPreview { label: format!("#{} {}", el.id, el.name), x, y })
+    }
+
+    pub fn pending_preview(&self) -> Option<TargetPreview> {
+        self.pending_preview.lock().unwrap().clone()
     }
 
     pub fn capture_frame(&self) -> Frame {
@@ -45,12 +76,21 @@ impl ComputerUseSession {
     }
 
     pub fn act(&mut self, command: &str) -> Result<String, String> {
-        let v = self.safety.evaluate(command);
+        // Publish the pointer target before the safety gate evaluates.
+        let preview = self.preview_target(command);
+        *self.pending_preview.lock().unwrap() = preview.clone();
+        // The gate judges the resolved target too, so a harmless-looking
+        // command aimed at a destructive control still prompts.
+        let gate_input = match &preview {
+            Some(p) => format!("{command} {}", p.label),
+            None => command.to_owned(),
+        };
+        let v = self.safety.evaluate(&gate_input);
         if v == Verdict::Block || v == Verdict::Ask {
             return Err(format!("denied: {:?}", v));
         }
         // safety gate check explicit
-        if self.safety.check(command).is_err() {
+        if self.safety.check(&gate_input).is_err() {
             return Err("safety blocked".into());
         }
         // parse + execute
@@ -167,6 +207,36 @@ mod tests {
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let r = sess.act("rm -rf /");
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn preview_target_resolves_by_id_and_index() {
+        let capt = Box::new(DryRunCapturer::new());
+        let mut table = ElementTable::new();
+        table.insert(Element { id: "7".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        let exec = Box::new(DryRunExecutor::new());
+        let sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
+        let by_id = sess.preview_target("click #7").unwrap();
+        assert_eq!((by_id.x, by_id.y), (5, 5));
+        let by_index = sess.preview_target("click #1").unwrap();
+        assert_eq!((by_index.x, by_index.y), (5, 5));
+        assert!(sess.preview_target("type hello").is_none());
+    }
+
+    #[test]
+    fn preview_is_available_even_when_gate_asks() {
+        let capt = Box::new(DryRunCapturer::new());
+        let mut table = ElementTable::new();
+        table.insert(Element { id: "9".into(), role: "button".into(), name: "Delete all".into(), x: 2, y: 4, width: 10, height: 10 });
+        let exec = Box::new(DryRunExecutor::new());
+        let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
+        let r = sess.act("click #9");
+        // "delete" triggers Ask, so the action is denied…
+        assert!(r.is_err());
+        // …but the pointer target was already published for the UI.
+        let p = sess.pending_preview().unwrap();
+        assert_eq!((p.x, p.y), (7, 9));
+        assert!(p.label.contains("Delete all"));
     }
 
     #[test]

@@ -71,13 +71,14 @@ impl PerceptionPipeline {
 mod tests {
     use super::*;
     use crate::accessibility::ElementTable;
+    use crate::capture::CapturedFrame;
 
     #[test]
     fn basic_perceiver_returns_elements() {
         let mut t = ElementTable::new();
         t.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
         let p = BasicPerceiver::new(t);
-        let f = Frame { width: 1, height: 1, data: vec![], timestamp_ms: 0 };
+        let f = CapturedFrame::new(1, 1, vec![]);
         let r = p.perceive(&f);
         assert_eq!(r.elements.len(), 1);
         assert!(r.text.is_empty());
@@ -90,7 +91,7 @@ mod tests {
         t.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
         let p = Box::new(BasicPerceiver::new(t));
         let mut pipe = PerceptionPipeline::new(p);
-        let f = Frame { width: 1, height: 1, data: vec![], timestamp_ms: 0 };
+        let f = CapturedFrame::new(1, 1, vec![]);
         let r1 = pipe.run(&f);
         assert_eq!(r1.change_score, 0.0);
         assert!(pipe.last.is_some());
