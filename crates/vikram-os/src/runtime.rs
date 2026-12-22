@@ -189,6 +189,13 @@ pub fn stable_prefix_for(
     prefix
 }
 
+/// The companion's persona for prefix rendering: the saved
+/// `<vikram_home>/companion/identity.json` when present, else the default.
+pub fn companion_persona(home: Option<&Path>) -> vikram_companion::Persona {
+    home.and_then(vikram_companion::load_identity)
+        .unwrap_or_else(vikram_companion::default_persona)
+}
+
 /// Append the session-context layers to an already-built stable prefix:
 /// instruction ladder, memory prefix, skills and MCP. Shared by both
 /// coordinator build sites so they stay identical.

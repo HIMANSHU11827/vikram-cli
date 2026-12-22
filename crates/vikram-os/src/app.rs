@@ -43,7 +43,9 @@ use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{
     MemoryAssertTool, MemoryForgetTool, MemorySearchTool, workspace_memory_scope,
 };
-use crate::runtime::{KernelBase, Result, extend_context_prefix, stable_prefix_for};
+use crate::runtime::{
+    KernelBase, Result, companion_persona, extend_context_prefix, stable_prefix_for,
+};
 use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
 
@@ -420,8 +422,8 @@ impl VikramOsApp {
 
         let forwarder_cancel = CancellationToken::new();
         let (coordinator, forwarder_join, cron_join) = if let Some(provider) = provider.clone() {
-            let mut stable_prefix =
-                stable_prefix_for(&workspace_root, Some(&vikram_companion::default_persona()));
+            let persona = companion_persona(home_dir.as_deref());
+            let mut stable_prefix = stable_prefix_for(&workspace_root, Some(&persona));
             extend_context_prefix(
                 &mut stable_prefix,
                 load_instruction_ladder(&workspace_root),
@@ -669,10 +671,8 @@ impl VikramOsApp {
     ) -> Result<SessionCoordinator> {
         let provider = self.require_provider()?;
         let mut stable_prefix = system_override.unwrap_or_else(|| {
-            stable_prefix_for(
-                &self.workspace_root,
-                Some(&vikram_companion::default_persona()),
-            )
+            let persona = companion_persona(vikram_home_dir().as_deref());
+            stable_prefix_for(&self.workspace_root, Some(&persona))
         });
         extend_context_prefix(
             &mut stable_prefix,

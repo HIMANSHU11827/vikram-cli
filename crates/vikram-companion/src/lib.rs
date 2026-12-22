@@ -4,7 +4,10 @@ pub mod identity;
 pub mod notification_center;
 pub mod notifications;
 pub mod onboarding;
+pub mod identity_store;
 pub mod personality;
+
+pub use identity_store::{identity_path, load_identity, save_identity};
 pub mod reminders;
 pub mod skills;
 
