@@ -7408,6 +7408,7 @@ dependencies = [
  "vikram-contracts",
  "vikram-evolution",
  "vikram-gpu",
+ "vikram-kernel",
  "vikram-mcp",
  "vikram-policy",
  "vikram-sandbox",

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 vikram-contracts.workspace = true
+vikram-kernel = { path = "../vikram-kernel" }
 vikram-policy.workspace = true
 vikram-store.workspace = true
 vikram-sandbox.workspace = true

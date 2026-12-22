@@ -88,6 +88,7 @@ impl MemoryFile {
 
     /// Append an entry if it fits; returns Ok(added) or Err(reason).
     pub fn add(&mut self, entry: &str) -> Result<(), String> {
+        let entry = vikram_kernel::redact_secrets(entry.trim());
         let entry = entry.trim();
         if entry.is_empty() {
             return Err("empty entry".into());
@@ -159,6 +160,18 @@ mod tests {
         let entries = f.load();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].contains("Rust"));
+    }
+    #[test]
+    fn add_redacts_secrets_before_writing() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let mut f = memory_file(home);
+        let token = format!("ghp_{}", "abcdefghijklmnop1234");
+        f.add(&format!("deploy key {token}")).unwrap();
+        let raw = fs::read_to_string(f.path()).unwrap();
+        assert!(!raw.contains(&token), "secret never hits disk: {raw}");
+        assert!(raw.contains("[REDACTED]"), "kept placeholder: {raw}");
+        assert!(raw.contains("deploy key"));
     }
     #[test]
     fn first_entry_is_charged_its_own_length_not_a_leading_delimiter() {
