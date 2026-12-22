@@ -20,9 +20,10 @@ pub use anthropic::{AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_VERSIO
 pub use cactus::{CactusConfig, CactusProvider, EnsureReadyFn};
 pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use retry::{
-    HttpErrorClassification, RetryPolicy, classify_http_error, classify_http_response,
-    extract_error_summary, is_context_overflow_message, is_policy_refusal_message,
-    is_retryable_status, parse_retry_after,
+    ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, classify_failover,
+    classify_http_error, classify_http_response, extract_error_summary,
+    is_context_overflow_message, is_policy_refusal_message, is_retryable_status, parse_retry_after,
+    unreachable_delay,
 };
 pub use router::{
     FallbackPolicy, FallbackProvider, ModelRouter, RoutedProvider, SwappableProvider,

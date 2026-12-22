@@ -5,6 +5,96 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 use vikram_loop::ProviderError;
 
+/// Default attempt budget for `RetryPolicy::resilient`.
+pub const DEFAULT_MAX_RETRIES: u32 = 10;
+/// Default first backoff delay for `RetryPolicy::resilient`.
+pub const BASE_DELAY_MS: u64 = 500;
+/// HTTP 529 (overloaded) responses are retried at most this many times.
+pub const MAX_OVERLOADED_RETRIES: u32 = 3;
+/// Request timeouts are retried at most this many times.
+pub const MAX_TIMEOUT_RETRIES: u32 = 3;
+/// Upper bound applied to any server-provided `Retry-After`.
+pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(15 * 60);
+/// Backoff cap for an unreachable-provider schedule.
+pub const UNREACHABLE_GAP_MAX: Duration = Duration::from_secs(30);
+/// Total wall time an unreachable-provider schedule may span.
+pub const UNREACHABLE_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// First delay of the unreachable-provider schedule (2s, doubling to 30s).
+pub const UNREACHABLE_BASE_DELAY: Duration = Duration::from_secs(2);
+
+/// Provider-failure taxonomy used to decide retry, auth refresh, request repair,
+/// or provider quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailoverReason {
+    Auth,
+    AuthPermanent,
+    Billing,
+    RateLimit,
+    Overloaded,
+    ServerError,
+    Timeout,
+    Transport,
+    ContextOverflow,
+    PayloadTooLarge,
+    ContentPolicy,
+    FormatError,
+    ModelNotFound,
+    Unknown,
+}
+
+impl FailoverReason {
+    /// Whether the same provider/key can succeed if retried unchanged.
+    pub fn same_provider_retry(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimit
+                | Self::Overloaded
+                | Self::ServerError
+                | Self::Timeout
+                | Self::Transport
+        )
+    }
+
+    /// Whether refreshing the credential (OAuth) before retrying can help.
+    pub fn auth_refresh(self) -> bool {
+        matches!(self, Self::Auth)
+    }
+
+    /// Whether resending the same request cannot possibly succeed.
+    pub fn resend_cannot_help(self) -> bool {
+        matches!(
+            self,
+            Self::Auth | Self::AuthPermanent | Self::Billing | Self::ContentPolicy
+        )
+    }
+
+    /// Whether the request body should be repaired before retrying.
+    pub fn repair_request(self) -> bool {
+        matches!(
+            self,
+            Self::ContextOverflow | Self::PayloadTooLarge | Self::FormatError
+        )
+    }
+
+    /// Whether the provider/key looks unusable and should be quarantined for failover.
+    pub fn quarantine_provider(self) -> bool {
+        matches!(
+            self,
+            Self::AuthPermanent | Self::Billing | Self::ModelNotFound
+        )
+    }
+}
+
+/// A classified provider failure: taxonomy reason, [`ProviderError`] mapping,
+/// retryability and server-supplied retry delay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedError {
+    pub reason: FailoverReason,
+    pub error: ProviderError,
+    pub retryable: bool,
+    pub retry_after: Option<Duration>,
+}
+
 /// Exponential-backoff retry configuration for provider HTTP stream setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {
@@ -34,11 +124,21 @@ impl RetryPolicy {
         }
     }
 
+    /// Resilient policy: 10 retries starting at 500ms with full bounded jitter.
+    pub fn resilient() -> Self {
+        Self {
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_delay: Duration::from_millis(BASE_DELAY_MS),
+            max_delay: Duration::from_secs(30),
+            jitter: true,
+        }
+    }
+
     /// Computes the backoff delay for zero-based `attempt`, honoring an explicit
     /// server-provided `Retry-After` duration when present.
     pub fn delay_for_attempt(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
         if let Some(ra) = retry_after {
-            return ra.min(self.max_delay);
+            return ra.min(self.max_delay).min(RETRY_AFTER_CAP);
         }
 
         let multiplier = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
@@ -222,6 +322,124 @@ pub fn classify_http_response(
     }
 }
 
+fn body_has_any(body: &str, needles: &[&str]) -> bool {
+    let lower = body.to_ascii_lowercase();
+    needles.iter().any(|needle| lower.contains(needle))
+}
+
+fn reason_from_status(status: StatusCode, body: &str) -> FailoverReason {
+    let code = status.as_u16();
+    if body_has_any(
+        body,
+        &[
+            "insufficient_quota",
+            "exceeded your current quota",
+            "billing",
+            "credit balance",
+            "payment required",
+            "spending limit",
+        ],
+    ) {
+        return FailoverReason::Billing;
+    }
+    if is_context_overflow_message(body) {
+        return FailoverReason::ContextOverflow;
+    }
+    if body_has_any(
+        body,
+        &[
+            "image too large",
+            "image_too_large",
+            "image exceeds",
+            "payload too large",
+            "request entity too large",
+        ],
+    ) {
+        return FailoverReason::PayloadTooLarge;
+    }
+    if is_policy_refusal_message(body)
+        || body_has_any(body, &["data policy", "guardrail", "provider policy"])
+    {
+        return FailoverReason::ContentPolicy;
+    }
+    if body_has_any(
+        body,
+        &[
+            "model_not_found",
+            "model not found",
+            "does not exist",
+            "unknown model",
+        ],
+    ) {
+        return FailoverReason::ModelNotFound;
+    }
+
+    match code {
+        401 => FailoverReason::Auth,
+        402 => FailoverReason::Billing,
+        403 => FailoverReason::AuthPermanent,
+        404 => FailoverReason::ModelNotFound,
+        408 => FailoverReason::Timeout,
+        409 | 422 => FailoverReason::FormatError,
+        413 => FailoverReason::PayloadTooLarge,
+        429 => FailoverReason::RateLimit,
+        451 => FailoverReason::ContentPolicy,
+        529 => FailoverReason::Overloaded,
+        500..=599 => FailoverReason::ServerError,
+        400 => FailoverReason::FormatError,
+        _ => FailoverReason::Unknown,
+    }
+}
+
+/// Classifies a provider failure into a [`FailoverReason`] with retry metadata.
+pub fn classify_failover(
+    status: StatusCode,
+    body: &str,
+    retry_after_header: Option<&str>,
+) -> ClassifiedError {
+    let retry_after = parse_retry_after(retry_after_header);
+    let summary = extract_error_summary(body);
+    let reason = reason_from_status(status, body);
+
+    if reason == FailoverReason::ContextOverflow {
+        return ClassifiedError {
+            reason,
+            error: ProviderError::ContextOverflow(format!("HTTP {status}: {summary}")),
+            retryable: false,
+            retry_after: None,
+        };
+    }
+    if matches!(
+        reason,
+        FailoverReason::Auth
+            | FailoverReason::AuthPermanent
+            | FailoverReason::Billing
+            | FailoverReason::ContentPolicy
+    ) {
+        return ClassifiedError {
+            reason,
+            error: ProviderError::Refused(format!("HTTP {status}: {summary}")),
+            retryable: false,
+            retry_after: None,
+        };
+    }
+
+    ClassifiedError {
+        reason,
+        error: ProviderError::Stream(format!("HTTP {status}: {summary}")),
+        retryable: reason.same_provider_retry(),
+        retry_after: retry_after.map(|ra| ra.min(RETRY_AFTER_CAP)),
+    }
+}
+
+/// Delay for attempt `attempt` of the unreachable-provider schedule: 2s doubling to 30s.
+pub fn unreachable_delay(attempt: u32) -> Duration {
+    let multiplier = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
+    UNREACHABLE_BASE_DELAY
+        .saturating_mul(multiplier)
+        .min(UNREACHABLE_GAP_MAX)
+}
+
 /// Classifies an HTTP error response directly into a [`ProviderError`].
 pub fn classify_http_error(
     status: StatusCode,
@@ -265,6 +483,9 @@ where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     let mut attempt = 0u32;
+    let mut overloaded_attempts = 0u32;
+    let mut timeout_attempts = 0u32;
+    let unreachable_started = std::time::Instant::now();
 
     loop {
         if cancel.is_cancelled() {
@@ -295,10 +516,21 @@ where
                     text = body_fut => text.unwrap_or_default(),
                 };
 
-                let classified =
-                    classify_http_response(status, &body, retry_after_header.as_deref());
+                let classified = classify_failover(status, &body, retry_after_header.as_deref());
 
-                if !classified.retryable || attempt >= policy.max_retries {
+                let capped_out = match classified.reason {
+                    FailoverReason::Overloaded => {
+                        overloaded_attempts += 1;
+                        overloaded_attempts > MAX_OVERLOADED_RETRIES
+                    }
+                    FailoverReason::Timeout => {
+                        timeout_attempts += 1;
+                        timeout_attempts > MAX_TIMEOUT_RETRIES
+                    }
+                    _ => false,
+                };
+
+                if !classified.retryable || attempt >= policy.max_retries || capped_out {
                     return Err(classified.error);
                 }
 
@@ -320,13 +552,23 @@ where
                 }
             }
             Err(err) => {
+                if err.is_timeout() {
+                    timeout_attempts += 1;
+                }
                 let retryable = err.is_connect() || err.is_timeout();
                 let msg = format!("HTTP transport error: {err}");
-                if !retryable || attempt >= policy.max_retries {
+                let window_exhausted =
+                    err.is_connect() && unreachable_started.elapsed() >= UNREACHABLE_WINDOW;
+                let capped_out = err.is_timeout() && timeout_attempts > MAX_TIMEOUT_RETRIES;
+                if !retryable || attempt >= policy.max_retries || window_exhausted || capped_out {
                     return Err(ProviderError::Stream(msg));
                 }
 
-                let delay = policy.delay_for_attempt(attempt, None);
+                let delay = if err.is_connect() && policy.max_retries > MAX_TIMEOUT_RETRIES {
+                    unreachable_delay(attempt)
+                } else {
+                    policy.delay_for_attempt(attempt, None)
+                };
                 tracing::debug!(
                     attempt,
                     delay_ms = delay.as_millis() as u64,
@@ -344,5 +586,135 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failover_reasons_cover_http_statuses_and_bodies() {
+        let cases = [
+            (
+                StatusCode::UNAUTHORIZED,
+                "invalid api key",
+                FailoverReason::Auth,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                FailoverReason::AuthPermanent,
+            ),
+            (StatusCode::PAYMENT_REQUIRED, "", FailoverReason::Billing),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "slow down",
+                FailoverReason::RateLimit,
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "You exceeded your current quota: insufficient_quota",
+                FailoverReason::Billing,
+            ),
+            (
+                StatusCode::from_u16(529).unwrap(),
+                "overloaded",
+                FailoverReason::Overloaded,
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "bad gateway",
+                FailoverReason::ServerError,
+            ),
+            (StatusCode::REQUEST_TIMEOUT, "", FailoverReason::Timeout),
+            (
+                StatusCode::BAD_REQUEST,
+                "maximum context length exceeded",
+                FailoverReason::ContextOverflow,
+            ),
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "image too large",
+                FailoverReason::PayloadTooLarge,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "blocked by content_policy",
+                FailoverReason::ContentPolicy,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"code":"model_not_found"}}"#,
+                FailoverReason::ModelNotFound,
+            ),
+        ];
+        for (status, body, want) in cases {
+            assert_eq!(
+                classify_failover(status, body, None).reason,
+                want,
+                "{status} {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_decisions_follow_reason() {
+        assert!(FailoverReason::RateLimit.same_provider_retry());
+        assert!(FailoverReason::Overloaded.same_provider_retry());
+        assert!(FailoverReason::Transport.same_provider_retry());
+        assert!(FailoverReason::Auth.auth_refresh());
+        assert!(FailoverReason::Billing.quarantine_provider());
+        assert!(FailoverReason::ModelNotFound.quarantine_provider());
+        assert!(FailoverReason::ContentPolicy.resend_cannot_help());
+        assert!(FailoverReason::ContextOverflow.repair_request());
+        assert!(!FailoverReason::FormatError.same_provider_retry());
+    }
+
+    #[test]
+    fn quota_429_is_not_retried_while_rate_limit_429_is() {
+        let quota = classify_failover(StatusCode::TOO_MANY_REQUESTS, "insufficient_quota", None);
+        assert!(!quota.retryable);
+        assert!(matches!(quota.error, ProviderError::Refused(_)));
+
+        let limit = classify_failover(StatusCode::TOO_MANY_REQUESTS, "slow down", Some("3"));
+        assert!(limit.retryable);
+        assert_eq!(limit.retry_after, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn retry_after_is_capped_at_fifteen_minutes() {
+        let policy = RetryPolicy::resilient();
+        let classified =
+            classify_failover(StatusCode::TOO_MANY_REQUESTS, "slow down", Some("86400"));
+        assert_eq!(classified.retry_after, Some(RETRY_AFTER_CAP));
+        assert_eq!(
+            policy.delay_for_attempt(0, Some(Duration::from_secs(86400))),
+            RETRY_AFTER_CAP.min(policy.max_delay)
+        );
+        let huge = RetryPolicy {
+            max_delay: Duration::from_secs(86400),
+            ..RetryPolicy::resilient()
+        };
+        assert_eq!(
+            huge.delay_for_attempt(0, Some(Duration::from_secs(86400))),
+            RETRY_AFTER_CAP
+        );
+    }
+
+    #[test]
+    fn unreachable_schedule_doubles_from_two_seconds_to_thirty() {
+        let delays: Vec<u64> = (0..6)
+            .map(|attempt| unreachable_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(delays, vec![2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn resilient_policy_uses_named_defaults() {
+        let policy = RetryPolicy::resilient();
+        assert_eq!(policy.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(policy.base_delay, Duration::from_millis(BASE_DELAY_MS));
+        assert!(policy.jitter);
     }
 }
