@@ -204,7 +204,7 @@ pub fn memory_files_block(home: &Path) -> Option<ChatMessage> {
     let read = |name: &str| {
         std::fs::read_to_string(dir.join(name))
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|s| vikram_kernel::redact_secrets(s.trim()))
             .filter(|s| !s.is_empty())
     };
     let user = read("USER.md");
@@ -588,6 +588,17 @@ mod tests {
         assert!(sa.contains("MEMORY.md"));
         assert!(sa.contains("Home is Pune."));
         assert!(sa.contains("```"));
+
+        // Secrets written into memory files must never reach the prompt.
+        let fake = format!("sk-ant-{}-leakykey123456", "api03");
+        std::fs::write(
+            dir.join("memories/MEMORY.md"),
+            format!("token {fake} for the API"),
+        )
+        .unwrap();
+        let leaked = serde_json::to_string(&memory_files_block(&dir).unwrap()).unwrap();
+        assert!(!leaked.contains(&fake));
+        assert!(leaked.contains("[REDACTED]"));
     }
 
     #[test]
