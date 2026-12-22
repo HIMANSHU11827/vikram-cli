@@ -1299,6 +1299,8 @@ pub struct VoiceSession<S = DeviceSource, R = VoiceRecognizer, Y = VoiceSynth, P
     player: P,
     /// Things worth telling the operator about this session's audio, said once.
     notes: Mutex<Vec<String>>,
+    /// Stale-turn firewall: output tagged with an older generation is never played.
+    firewall: crate::TurnFirewall,
 }
 
 impl VoiceSession {
@@ -1376,12 +1378,24 @@ where
             synth,
             player,
             notes: Mutex::new(Vec::new()),
+            firewall: crate::TurnFirewall::new(),
         }
     }
 
     /// Ask every stage of this session to stop what it is doing. Safe to call from any thread.
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// User barged in over the assistant: stop playback and invalidate the
+    /// current turn's generation so any late TTS chunk is dropped.
+    pub fn barge_in(&self) -> u64 {
+        self.cancel.cancel();
+        self.firewall.barge_in()
+    }
+
+    pub fn current_turn_generation(&self) -> u64 {
+        self.firewall.current()
     }
 
     /// The session's cancel token, for callers that wire their own interrupt sources (a signal
@@ -1804,19 +1818,21 @@ where
         Y: Sync,
     {
         if self.synth.raw_producer().is_some() && !self.player.reports_level() {
+            let generation = self.firewall.next_turn();
             while let Some(fragment) = next() {
                 let spoken = spoken_text(&fragment);
                 if spoken.is_empty() {
                     continue;
                 }
                 for piece in sentences(&spoken) {
-                    match self.try_raw_turn(&piece) {
-                        Some(turn) => turn?,
-                        None => {
-                            let wav = self.synth.synthesize_cancellable(&piece, &self.cancel)?;
-                            self.player.play_cancellable(&wav, &self.cancel)?;
-                        }
+                    if !self.firewall.accepts(generation) {
+                        return self.cancel.check();
                     }
+                    let wav = self.synth.synthesize_cancellable(&piece, &self.cancel)?;
+                    if !self.firewall.accepts(generation) {
+                        return self.cancel.check();
+                    }
+                    self.player.play_cancellable(&wav, &self.cancel)?;
                 }
             }
             return self.cancel.check();
