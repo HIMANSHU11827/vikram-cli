@@ -1272,12 +1272,23 @@ async fn drain_steers_into_transcript(
     session_id: &str,
     transcript: &mut Vec<ChatMessage>,
 ) -> Result<Vec<String>, LoopError> {
-    let items = store
-        .drain_inbox(session_id, Some(DeliveryMode::Steer))
-        .await?;
-    let mut drained = Vec::with_capacity(items.len());
-    for item in items {
+    const LEASE_MS: u64 = 30_000;
+    let claimant = format!("loop-turn:{session_id}");
+    let mut drained = Vec::new();
+    while let Some(item) = store
+        .claim_next_inbox_filtered(
+            session_id,
+            Some(DeliveryMode::Steer),
+            &claimant,
+            LEASE_MS,
+            now_ms(),
+        )
+        .await?
+    {
         transcript.push(ChatMessage::user(format!("[Steer]: {}", item.text)));
+        store
+            .settle_claimed_inbox(&item.id, &claimant, true)
+            .await?;
         drained.push(item.text);
     }
     Ok(drained)

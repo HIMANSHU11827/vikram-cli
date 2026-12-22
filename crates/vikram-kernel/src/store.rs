@@ -239,6 +239,7 @@ enum DbCommand {
     },
     ClaimNextInbox {
         session_id: String,
+        delivery_filter: Option<DeliveryMode>,
         claimant: String,
         ttl_ms: u64,
         now_ms: u64,
@@ -656,10 +657,24 @@ impl KernelStore {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<Option<InboxItem>, KernelError> {
+        self.claim_next_inbox_filtered(session_id, None, claimant, ttl_ms, now_ms)
+            .await
+    }
+
+    /// Like [`Self::claim_next_inbox`], restricted to one delivery mode when given.
+    pub async fn claim_next_inbox_filtered(
+        &self,
+        session_id: &str,
+        delivery_filter: Option<DeliveryMode>,
+        claimant: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<Option<InboxItem>, KernelError> {
         let session_id = session_id.to_owned();
         let claimant = claimant.to_owned();
         self.call(|reply| DbCommand::ClaimNextInbox {
             session_id,
+            delivery_filter,
             claimant,
             ttl_ms,
             now_ms,
@@ -1828,6 +1843,7 @@ fn handle_command(
 
         DbCommand::ClaimNextInbox {
             session_id,
+            delivery_filter,
             claimant,
             ttl_ms,
             now_ms,
@@ -1843,9 +1859,14 @@ fn handle_command(
                          WHERE session_id = ?1
                            AND (status = 'pending'
                                 OR (status = 'claimed' AND COALESCE(lease_expiry_ms, 0) <= ?2))
+                           AND (?3 IS NULL OR delivery = ?3)
                          ORDER BY created_ms ASC, rowid ASC
                          LIMIT 1",
-                        params![session_id, now_ms as i64],
+                        params![
+                            session_id,
+                            now_ms as i64,
+                            delivery_filter.map(|d| d.as_str())
+                        ],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                     )
                     .optional()?;

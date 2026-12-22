@@ -296,3 +296,42 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod inbox_filter_tests {
+    use crate::{DeliveryMode, KernelStore};
+
+    #[tokio::test]
+    async fn inbox_claim_filtered_by_delivery_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open(&dir.path().join("inbox-filter.db")).await.unwrap();
+        store
+            .enqueue_inbox("q-1", "ses-a", DeliveryMode::Queue, "queued", 10)
+            .await
+            .unwrap();
+        store
+            .enqueue_inbox("s-1", "ses-a", DeliveryMode::Steer, "steer me", 20)
+            .await
+            .unwrap();
+
+        let steer = store
+            .claim_next_inbox_filtered("ses-a", Some(DeliveryMode::Steer), "turn", 1000, 100)
+            .await
+            .unwrap()
+            .expect("steer claim skips the older queued item");
+        assert_eq!(steer.id, "s-1");
+        assert!(store
+            .claim_next_inbox_filtered("ses-a", Some(DeliveryMode::Steer), "turn", 1000, 100)
+            .await
+            .unwrap()
+            .is_none());
+
+        let queued = store
+            .claim_next_inbox_filtered("ses-a", Some(DeliveryMode::Queue), "other", 1000, 100)
+            .await
+            .unwrap()
+            .expect("queued item still there");
+        assert_eq!(queued.id, "q-1");
+        store.shutdown().await.unwrap();
+    }
+}
