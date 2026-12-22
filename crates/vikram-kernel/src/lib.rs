@@ -22,6 +22,7 @@ pub use protocol::{
 pub use redact::{redact_json_value, redact_secrets};
 pub use store::{
     AwakeableRecord, BlackboardTuple, InboxItem, KernelStore, LcmNodeRecord, SessionSummary,
+    TaskRecord,
     TranscriptEntry, TranscriptEntryKind,
 };
 pub use vikram_contracts::journal::{EffectEntry, EffectRegistration, EffectState};

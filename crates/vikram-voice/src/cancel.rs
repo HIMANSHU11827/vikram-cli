@@ -35,6 +35,39 @@ impl CancelToken {
     }
 }
 
+/// Stale-turn firewall (Qwen Audio Agent pattern): every assistant turn gets a
+/// generation number; a barge-in advances it. TTS chunks, playback receipts and
+/// transcript returns carry the generation they were produced for and are
+/// dropped once it is no longer current, so interrupted audio can never leak
+/// back into the conversation.
+#[derive(Clone, Debug, Default)]
+pub struct TurnFirewall(Arc<std::sync::atomic::AtomicU64>);
+
+impl TurnFirewall {
+    pub fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+
+    /// Start a new assistant turn and return its generation.
+    pub fn next_turn(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Advance the generation (barge-in). Everything older is now stale.
+    pub fn barge_in(&self) -> u64 {
+        self.next_turn()
+    }
+
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// True when output tagged with `generation` may still be played or shown.
+    pub fn accepts(&self, generation: u64) -> bool {
+        generation == self.current()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,5 +89,18 @@ mod tests {
         let twin = token.clone();
         twin.cancel();
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn barge_in_makes_previous_turn_stale_but_accepts_new_one() {
+        let firewall = TurnFirewall::new();
+        let first = firewall.next_turn();
+        assert!(firewall.accepts(first));
+        let second = firewall.barge_in();
+        assert!(!firewall.accepts(first), "old turn audio must be dropped");
+        assert!(firewall.accepts(second));
+        // Cloned handles share the generation, like the audio stages do.
+        firewall.clone().barge_in();
+        assert!(!firewall.accepts(second));
     }
 }

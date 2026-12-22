@@ -164,4 +164,135 @@ mod tests {
             assert!(raw.contains("[REDACTED]"));
         }
     }
+
+    #[tokio::test]
+    async fn ambient_signal_promoted_round_trips_and_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("bus-ambient.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let mut rx = bus.subscribe();
+
+        let published = bus
+            .publish(
+                "ses-ambient",
+                1,
+                EventMsg::AmbientSignalPromoted {
+                    signal_id: "sig-1".into(),
+                    source: "CiWebhook".into(),
+                    summary: "build failed on master".into(),
+                    urgency: 90,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rx.recv().await.unwrap(), published);
+        store.shutdown().await.unwrap();
+
+        let reopened = KernelStore::open(&db_path).await.unwrap();
+        let stored = reopened.list_events("ses-ambient", 0).await.unwrap();
+        assert_eq!(stored, vec![published]);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_records_persist_update_and_survive_reopen() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("tasks.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let task = crate::TaskRecord {
+            id: "task-1".into(),
+            session_id: Some("ses-1".into()),
+            title: "clean downloads".into(),
+            kind: "computer".into(),
+            state: "queued".into(),
+            progress: None,
+            result: None,
+            error: None,
+            created_ms: 10,
+            updated_ms: 10,
+        };
+        store.put_task(task.clone()).await.unwrap();
+        let mut running = task.clone();
+        running.state = "running".into();
+        running.progress = Some("step 1/3".into());
+        running.updated_ms = 20;
+        store.put_task(running.clone()).await.unwrap();
+
+        assert_eq!(store.get_task("task-1").await.unwrap(), Some(running.clone()));
+        assert_eq!(store.list_tasks(Some("ses-1"), Some("running")).await.unwrap(), vec![running.clone()]);
+        assert!(store.list_tasks(Some("ses-1"), Some("completed")).await.unwrap().is_empty());
+        store.shutdown().await.unwrap();
+
+        let reopened = KernelStore::open(&db_path).await.unwrap();
+        assert_eq!(reopened.get_task("task-1").await.unwrap(), Some(running));
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbox_claim_lease_prevents_double_claim_and_reclaims_on_expiry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open(&dir.path().join("inbox.db")).await.unwrap();
+        store
+            .enqueue_inbox("item-1", "ses-a", crate::DeliveryMode::Queue, "hello", 10)
+            .await
+            .unwrap();
+
+        // First claimant wins.
+        let claim = store
+            .claim_next_inbox("ses-a", "worker-1", 1000, 100)
+            .await
+            .unwrap()
+            .expect("first claim");
+        assert_eq!(claim.id, "item-1");
+        assert_eq!(claim.status, "claimed");
+
+        // Second claimant gets nothing while the lease is live.
+        assert!(store
+            .claim_next_inbox("ses-a", "worker-2", 1000, 200)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Only the claimant can settle; release puts it back to pending.
+        assert!(!store
+            .settle_claimed_inbox("item-1", "worker-2", true)
+            .await
+            .unwrap());
+        assert!(store
+            .settle_claimed_inbox("item-1", "worker-1", false)
+            .await
+            .unwrap());
+
+        // Re-claim, let the lease expire, and a different worker reclaims it.
+        let again = store
+            .claim_next_inbox("ses-a", "worker-1", 1000, 1000)
+            .await
+            .unwrap()
+            .expect("re-claimed");
+        assert_eq!(again.id, "item-1");
+        assert!(store
+            .claim_next_inbox("ses-a", "worker-2", 1000, 1500)
+            .await
+            .unwrap()
+            .is_none());
+        let reclaimed = store
+            .claim_next_inbox("ses-a", "worker-2", 1000, 2001)
+            .await
+            .unwrap()
+            .expect("lease expired, reclaimable");
+        assert!(store
+            .settle_claimed_inbox("item-1", "worker-2", true)
+            .await
+            .unwrap());
+        // Delivered items are never handed out again.
+        assert!(store
+            .claim_next_inbox("ses-a", "worker-1", 1000, 9999)
+            .await
+            .unwrap()
+            .is_none());
+
+        store.shutdown().await.unwrap();
+    }
 }

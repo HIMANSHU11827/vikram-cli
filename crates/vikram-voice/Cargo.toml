@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 thiserror.workspace = true
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 cpal = { version = "0.18", features = ["pipewire"] }
@@ -20,12 +21,14 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # Pure Rust on wgpu: Vulkan on this machine, and it falls back to CPU by itself when no GPU
 # device exists. `hub` adds model downloads; the CLI features of the crate stay off.
 wavo = { path = "../../vendor/wavo", default-features = false, features = ["hub"] }
-# The default local engine: Whistle for speech. Safe handle only — every `unsafe` call into
-# libcactus lives in `vikram-cactus-sys`, so this crate's `unsafe_code = "forbid"` still holds.
-vikram-cactus = { path = "../vikram-cactus" }
+# External Cactus plugin contract (JSON-RPC to `~/.vikram/plugins/cactus/vikram-cactus-plugin`).
+vikram-contracts.workspace = true
+vikram-events.workspace = true
+base64.workspace = true
 # The iGPU already in this build through wavo's wgpu: used for the once-per-take PCM resample
 # when a device opens, with the CPU path as the fallback everywhere.
 vikram-gpu = { path = "../vikram-gpu" }
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

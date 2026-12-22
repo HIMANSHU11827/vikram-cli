@@ -229,14 +229,46 @@ impl Player for CpalPlayer {
         cancel.check()?;
         let (samples, rate, channels) = decode_wav(wav)?;
         let mono = mix_to_mono(&samples, channels.max(1) as usize);
-        let device = open_output(self.device.as_deref())?;
-        let supported = device
-            .default_output_config()
-            .map_err(|err| VoiceError::NoDevice(format!("output device has no config: {err}")))?;
+        let mut offset = 0usize;
+        for attempt in 0..3 {
+            if offset >= mono.len() {
+                return Ok(());
+            }
+            match self.play_mono_slice(&mono[offset..], rate, cancel) {
+                Ok(()) => return Ok(()),
+                Err((err, played)) => {
+                    let is_device_swap = matches!(&err, VoiceError::NoDevice(msg) if msg.contains("default device changed"));
+                    if is_device_swap && attempt < 2 {
+                        offset = offset.saturating_add(played);
+                        std::thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CpalPlayer {
+    fn play_mono_slice(
+        &self,
+        mono: &[i16],
+        rate: u32,
+        cancel: &CancelToken,
+    ) -> std::result::Result<(), (VoiceError, usize)> {
+        let device = open_output(self.device.as_deref()).map_err(|e| (e, 0))?;
+        let supported = device.default_output_config().map_err(|err| {
+            (
+                VoiceError::NoDevice(format!("output device has no config: {err}")),
+                0,
+            )
+        })?;
         let device_rate = supported.sample_rate();
         let device_channels = supported.channels().max(1) as usize;
         let stream_config: cpal::StreamConfig = supported.into();
-        let frames = interleave_mono(&resample(&mono, rate, device_rate), device_channels);
+        let frames = interleave_mono(&resample(mono, rate, device_rate), device_channels);
         let done = Arc::new(AtomicBool::new(false));
         let level = self.level.clone();
         let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
@@ -285,33 +317,46 @@ impl Player for CpalPlayer {
                 None,
             ),
             other => {
-                return Err(VoiceError::NoDevice(format!(
-                    "device sample format {other:?} is not supported"
-                )));
+                return Err((
+                    VoiceError::NoDevice(format!(
+                        "device sample format {other:?} is not supported"
+                    )),
+                    0,
+                ));
             }
         };
-        let stream =
-            stream.map_err(|err| VoiceError::NoDevice(format!("open output stream: {err}")))?;
-        stream
-            .play()
-            .map_err(|err| VoiceError::NoDevice(format!("start output stream: {err}")))?;
+        let stream = stream.map_err(|err| {
+            (
+                VoiceError::NoDevice(format!("open output stream: {err}")),
+                0,
+            )
+        })?;
+        stream.play().map_err(|err| {
+            (
+                VoiceError::NoDevice(format!("start output stream: {err}")),
+                0,
+            )
+        })?;
 
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(timeout_secs);
         loop {
             if cancel.is_cancelled() {
                 drop(stream);
-                return Err(VoiceError::Cancelled);
+                return Err((VoiceError::Cancelled, 0));
             }
             if done.load(Ordering::SeqCst) {
                 return Ok(());
             }
             if let Ok(err) = err_rx.try_recv() {
-                return Err(VoiceError::NoDevice(format!(
-                    "output stream stopped: {err}"
-                )));
+                let played = (started.elapsed().as_secs_f64() * f64::from(rate)) as usize;
+                return Err((
+                    VoiceError::NoDevice(format!("output stream stopped: {err}")),
+                    played.min(mono.len()),
+                ));
             }
             if Instant::now() >= deadline {
-                return Err(VoiceError::Timeout(timeout_secs));
+                return Err((VoiceError::Timeout(timeout_secs), 0));
             }
             std::thread::sleep(POLL);
         }

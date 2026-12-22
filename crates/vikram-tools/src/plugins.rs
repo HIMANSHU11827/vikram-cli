@@ -59,6 +59,193 @@ impl HookPoint6 {
     }
 }
 
+/// Full 27-point lifecycle hook surface for runtime observability and policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HookPoint27 {
+    PreTurn,
+    PostTurn,
+    PreModel,
+    PostModel,
+    PreTool,
+    PostTool,
+    PreShell,
+    PostShell,
+    PreFileRead,
+    PostFileRead,
+    PreFileWrite,
+    PostFileWrite,
+    PrePlan,
+    PostPlan,
+    PreDelegate,
+    PostDelegate,
+    PreCompact,
+    PostCompact,
+    PreDream,
+    PostDream,
+    PreSkillCompile,
+    PostSkillCompile,
+    PreApproval,
+    PostApproval,
+    PreRewind,
+    PostRewind,
+    OnStall,
+}
+
+impl HookPoint27 {
+    /// All 27 lifecycle hook points in canonical order.
+    pub const ALL: [HookPoint27; 27] = [
+        Self::PreTurn,
+        Self::PostTurn,
+        Self::PreModel,
+        Self::PostModel,
+        Self::PreTool,
+        Self::PostTool,
+        Self::PreShell,
+        Self::PostShell,
+        Self::PreFileRead,
+        Self::PostFileRead,
+        Self::PreFileWrite,
+        Self::PostFileWrite,
+        Self::PrePlan,
+        Self::PostPlan,
+        Self::PreDelegate,
+        Self::PostDelegate,
+        Self::PreCompact,
+        Self::PostCompact,
+        Self::PreDream,
+        Self::PostDream,
+        Self::PreSkillCompile,
+        Self::PostSkillCompile,
+        Self::PreApproval,
+        Self::PostApproval,
+        Self::PreRewind,
+        Self::PostRewind,
+        Self::OnStall,
+    ];
+
+    /// Stable snake_case identifier for this hook point.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreTurn => "pre_turn",
+            Self::PostTurn => "post_turn",
+            Self::PreModel => "pre_model",
+            Self::PostModel => "post_model",
+            Self::PreTool => "pre_tool",
+            Self::PostTool => "post_tool",
+            Self::PreShell => "pre_shell",
+            Self::PostShell => "post_shell",
+            Self::PreFileRead => "pre_file_read",
+            Self::PostFileRead => "post_file_read",
+            Self::PreFileWrite => "pre_file_write",
+            Self::PostFileWrite => "post_file_write",
+            Self::PrePlan => "pre_plan",
+            Self::PostPlan => "post_plan",
+            Self::PreDelegate => "pre_delegate",
+            Self::PostDelegate => "post_delegate",
+            Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
+            Self::PreDream => "pre_dream",
+            Self::PostDream => "post_dream",
+            Self::PreSkillCompile => "pre_skill_compile",
+            Self::PostSkillCompile => "post_skill_compile",
+            Self::PreApproval => "pre_approval",
+            Self::PostApproval => "post_approval",
+            Self::PreRewind => "pre_rewind",
+            Self::PostRewind => "post_rewind",
+            Self::OnStall => "on_stall",
+        }
+    }
+
+    /// Maps this 27-point hook to its corresponding legacy 6-hook surface, if one exists.
+    pub fn to_legacy_6(&self) -> Option<HookPoint6> {
+        match self {
+            Self::PreTurn => Some(HookPoint6::PreRequest),
+            Self::PreTool => Some(HookPoint6::PreToolUse),
+            Self::PostTool => Some(HookPoint6::PostToolUse),
+            Self::PreCompact => Some(HookPoint6::PreCompact),
+            Self::PostCompact => Some(HookPoint6::PostCompact),
+            Self::PostTurn => Some(HookPoint6::Stop),
+            _ => None,
+        }
+    }
+
+    /// Numeric hook code for Wasm plugin dispatch (`100..=126`, disjoint from `HookPoint6` `0..=5`).
+    pub fn as_code(self) -> i32 {
+        match self {
+            Self::PreTurn => 100,
+            Self::PostTurn => 101,
+            Self::PreModel => 102,
+            Self::PostModel => 103,
+            Self::PreTool => 104,
+            Self::PostTool => 105,
+            Self::PreShell => 106,
+            Self::PostShell => 107,
+            Self::PreFileRead => 108,
+            Self::PostFileRead => 109,
+            Self::PreFileWrite => 110,
+            Self::PostFileWrite => 111,
+            Self::PrePlan => 112,
+            Self::PostPlan => 113,
+            Self::PreDelegate => 114,
+            Self::PostDelegate => 115,
+            Self::PreCompact => 116,
+            Self::PostCompact => 117,
+            Self::PreDream => 118,
+            Self::PostDream => 119,
+            Self::PreSkillCompile => 120,
+            Self::PostSkillCompile => 121,
+            Self::PreApproval => 122,
+            Self::PostApproval => 123,
+            Self::PreRewind => 124,
+            Self::PostRewind => 125,
+            Self::OnStall => 126,
+        }
+    }
+
+    /// Maps a tool name to its specialized pre-tool `HookPoint27`, if applicable.
+    pub fn for_pre_tool(tool_name: &str) -> Option<Self> {
+        match tool_name {
+            "shell.run" => Some(Self::PreShell),
+            "fs.read" => Some(Self::PreFileRead),
+            "fs.write" | "fs.edit" | "fs.patch" => Some(Self::PreFileWrite),
+            "plan.update" => Some(Self::PrePlan),
+            "skill.compile" => Some(Self::PreSkillCompile),
+            name if name.starts_with("subagent.") || name.starts_with("hive.") => {
+                Some(Self::PreDelegate)
+            }
+            _ => None,
+        }
+    }
+
+    /// Maps a tool name to its specialized post-tool `HookPoint27`, if applicable.
+    pub fn for_post_tool(tool_name: &str) -> Option<Self> {
+        match tool_name {
+            "shell.run" => Some(Self::PostShell),
+            "fs.read" => Some(Self::PostFileRead),
+            "fs.write" | "fs.edit" | "fs.patch" => Some(Self::PostFileWrite),
+            "plan.update" => Some(Self::PostPlan),
+            "skill.compile" => Some(Self::PostSkillCompile),
+            name if name.starts_with("subagent.") || name.starts_with("hive.") => {
+                Some(Self::PostDelegate)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<HookPoint6> for HookPoint27 {
+    fn from(hook: HookPoint6) -> Self {
+        match hook {
+            HookPoint6::PreRequest => Self::PreTurn,
+            HookPoint6::PreToolUse => Self::PreTool,
+            HookPoint6::PostToolUse => Self::PostTool,
+            HookPoint6::PreCompact => Self::PreCompact,
+            HookPoint6::PostCompact => Self::PostCompact,
+            HookPoint6::Stop => Self::PostTurn,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PluginError {
     #[error("invalid plugin manifest: {0}")]
@@ -94,6 +281,8 @@ pub struct PluginManifest {
     pub name: String,
     pub version: String,
     pub hooks: Vec<HookPoint6>,
+    #[serde(default)]
+    pub hooks_27: Vec<HookPoint27>,
     pub fuel_limit: u64,
     pub sha256: String,
     pub signature_hex: String,
@@ -112,13 +301,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Canonical byte sequence covered by `PluginManifest::signature_hex`.
 pub fn canonical_signing_bytes(manifest: &PluginManifest) -> Vec<u8> {
     let hooks_str: Vec<&str> = manifest.hooks.iter().map(|h| h.as_str()).collect();
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "name": manifest.name,
         "version": manifest.version,
         "hooks": hooks_str,
         "fuel_limit": manifest.fuel_limit,
         "sha256": manifest.sha256.to_ascii_lowercase(),
     });
+    if !manifest.hooks_27.is_empty()
+        && let Some(obj) = canonical.as_object_mut()
+    {
+        let hooks_27_str: Vec<&str> = manifest.hooks_27.iter().map(|h| h.as_str()).collect();
+        obj.insert("hooks_27".to_owned(), serde_json::json!(hooks_27_str));
+    }
     serde_json::to_vec(&canonical).unwrap_or_default()
 }
 
@@ -303,6 +498,56 @@ impl WasmPluginHost {
         }
     }
 
+    /// Dispatches a 27-point lifecycle hook to matching `hooks_27` Wasm plugins and,
+    /// when a legacy 6-hook mapping exists, also to matching legacy `HookPoint6` plugins.
+    pub fn dispatch_hook_27(
+        &self,
+        hook: HookPoint27,
+        payload: &serde_json::Value,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload_str = payload.to_string();
+        let mut annotations = Vec::new();
+        for plugin in self.catalog.plugins_for_hook_27(hook) {
+            let result = self
+                .execute_hook_27(&plugin, hook, &payload_str)
+                .map_err(|err| {
+                    LoopError::InvalidState(format!(
+                        "wasm plugin `{}` failed on hook_27 `{}`: {err}",
+                        plugin.manifest.name,
+                        hook.as_str()
+                    ))
+                })?;
+            match result.decision {
+                HookDecision::Allow => {}
+                HookDecision::Deny { reason } => {
+                    return Ok(vikram_loop::HookDecision::Deny(reason));
+                }
+                HookDecision::Annotate => {
+                    if !result.logs.is_empty() {
+                        annotations.extend(result.logs);
+                    }
+                }
+            }
+        }
+
+        if let Some(legacy) = hook.to_legacy_6() {
+            match self.run_hook(legacy, &payload_str)? {
+                vikram_loop::HookDecision::Continue => {}
+                vikram_loop::HookDecision::ModifyText(text) => annotations.push(text),
+                deny @ vikram_loop::HookDecision::Deny(_) => return Ok(deny),
+                other => return Ok(other),
+            }
+        }
+
+        if annotations.is_empty() {
+            Ok(vikram_loop::HookDecision::Continue)
+        } else {
+            Ok(vikram_loop::HookDecision::ModifyText(
+                annotations.join("\n"),
+            ))
+        }
+    }
+
     pub fn compile_verified(
         &self,
         manifest: PluginManifest,
@@ -326,7 +571,39 @@ impl WasmPluginHost {
         if !plugin.manifest.hooks.contains(&hook) {
             return Err(PluginError::HookNotDeclared(hook.as_str().to_owned()));
         }
+        self.execute_hook_code(
+            plugin,
+            hook.as_code(),
+            payload,
+            &["on_hook", "hook_decision"],
+        )
+    }
 
+    /// Executes a 27-point hook directly against a plugin declaring it in `manifest.hooks_27`.
+    pub fn execute_hook_27(
+        &self,
+        plugin: &LoadedPlugin,
+        hook: HookPoint27,
+        payload: &str,
+    ) -> Result<HookExecutionResult, PluginError> {
+        if !plugin.manifest.hooks_27.contains(&hook) {
+            return Err(PluginError::HookNotDeclared(hook.as_str().to_owned()));
+        }
+        self.execute_hook_code(
+            plugin,
+            hook.as_code(),
+            payload,
+            &["on_hook_27", "on_hook", "hook_decision"],
+        )
+    }
+
+    fn execute_hook_code(
+        &self,
+        plugin: &LoadedPlugin,
+        hook_code: i32,
+        payload: &str,
+        export_names: &[&str],
+    ) -> Result<HookExecutionResult, PluginError> {
         let mut store = Store::new(&self.engine, PluginHostState::default());
         store.set_fuel(plugin.manifest.fuel_limit)?;
 
@@ -356,17 +633,19 @@ impl WasmPluginHost {
 
         let instance = linker.instantiate_and_start(&mut store, &plugin.module)?;
 
-        let code: i32 =
-            if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), i32>(&store, "on_hook") {
+        let mut decision_code: Option<i32> = None;
+        for export_name in export_names {
+            if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), i32>(&store, export_name) {
                 let (ptr, len) = write_payload_if_supported(&instance, &mut store, payload);
-                func.call(&mut store, (hook.as_code(), ptr, len))?
-            } else if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "on_hook") {
-                func.call(&mut store, hook.as_code())?
-            } else if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "hook_decision") {
-                func.call(&mut store, hook.as_code())?
-            } else {
-                return Err(PluginError::MissingHookExport);
-            };
+                decision_code = Some(func.call(&mut store, (hook_code, ptr, len))?);
+                break;
+            }
+            if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, export_name) {
+                decision_code = Some(func.call(&mut store, hook_code)?);
+                break;
+            }
+        }
+        let code = decision_code.ok_or(PluginError::MissingHookExport)?;
 
         let fuel_remaining = store.get_fuel().unwrap_or(0);
         let fuel_consumed = plugin.manifest.fuel_limit.saturating_sub(fuel_remaining);
@@ -413,9 +692,13 @@ impl LoopHook for WasmPluginHost {
             "transcript_len": request.transcript.len(),
             "tools_count": request.tools.len(),
             "max_output_tokens": request.max_output_tokens,
-        })
-        .to_string();
-        self.run_hook(HookPoint6::PreRequest, &payload)
+        });
+        let primary = self.dispatch_hook_27(HookPoint27::PreTurn, &payload)?;
+        if matches!(primary, vikram_loop::HookDecision::Deny(_)) {
+            return Ok(primary);
+        }
+        let secondary = self.dispatch_hook_27(HookPoint27::PreModel, &payload)?;
+        Ok(merge_loop_decisions(primary, secondary))
     }
 
     async fn on_pre_tool_use(
@@ -429,9 +712,16 @@ impl LoopHook for WasmPluginHost {
             "call_id": call.id,
             "tool": call.name,
             "arguments": call.arguments,
-        })
-        .to_string();
-        self.run_hook(HookPoint6::PreToolUse, &payload)
+        });
+        let primary = self.dispatch_hook_27(HookPoint27::PreTool, &payload)?;
+        if matches!(primary, vikram_loop::HookDecision::Deny(_)) {
+            return Ok(primary);
+        }
+        if let Some(specialized) = HookPoint27::for_pre_tool(&call.name) {
+            let secondary = self.dispatch_hook_27(specialized, &payload)?;
+            return Ok(merge_loop_decisions(primary, secondary));
+        }
+        Ok(primary)
     }
 
     async fn on_post_tool_use(
@@ -448,9 +738,16 @@ impl LoopHook for WasmPluginHost {
             "is_error": output.is_error,
             "verified_pass": output.verified_pass,
             "text_len": output.text.len(),
-        })
-        .to_string();
-        self.run_hook(HookPoint6::PostToolUse, &payload)
+        });
+        let primary = self.dispatch_hook_27(HookPoint27::PostTool, &payload)?;
+        if matches!(primary, vikram_loop::HookDecision::Deny(_)) {
+            return Ok(primary);
+        }
+        if let Some(specialized) = HookPoint27::for_post_tool(&call.name) {
+            let secondary = self.dispatch_hook_27(specialized, &payload)?;
+            return Ok(merge_loop_decisions(primary, secondary));
+        }
+        Ok(primary)
     }
 
     async fn on_pre_compact(
@@ -462,9 +759,8 @@ impl LoopHook for WasmPluginHost {
             "hook": HookPoint6::PreCompact.as_str(),
             "session_id": session_id,
             "transcript_len": transcript.len(),
-        })
-        .to_string();
-        self.run_hook(HookPoint6::PreCompact, &payload)
+        });
+        self.dispatch_hook_27(HookPoint27::PreCompact, &payload)
     }
 
     async fn on_post_compact(
@@ -477,9 +773,8 @@ impl LoopHook for WasmPluginHost {
             "session_id": session_id,
             "node_id": node.node_id,
             "depth": node.depth,
-        })
-        .to_string();
-        self.run_hook(HookPoint6::PostCompact, &payload)
+        });
+        self.dispatch_hook_27(HookPoint27::PostCompact, &payload)
     }
 
     async fn on_stop(
@@ -510,6 +805,85 @@ impl LoopHook for WasmPluginHost {
         })
         .to_string();
         self.run_hook(HookPoint6::Stop, &payload)
+    }
+
+    async fn on_post_model(
+        &self,
+        session_id: &str,
+        step_num: u32,
+        assistant_text: &str,
+        tool_calls: &[ToolCall],
+        stop_reason: vikram_loop::StopReason,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::PostModel.as_str(),
+            "session_id": session_id,
+            "step_num": step_num,
+            "assistant_text_len": assistant_text.len(),
+            "tool_calls_count": tool_calls.len(),
+            "stop_reason": format!("{stop_reason:?}"),
+        });
+        self.dispatch_hook_27(HookPoint27::PostModel, &payload)
+    }
+
+    async fn on_pre_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        preview: &str,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::PreApproval.as_str(),
+            "session_id": session_id,
+            "tool": tool_name,
+            "preview": preview,
+        });
+        self.dispatch_hook_27(HookPoint27::PreApproval, &payload)
+    }
+
+    async fn on_post_approval(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        approved: bool,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::PostApproval.as_str(),
+            "session_id": session_id,
+            "tool": tool_name,
+            "approved": approved,
+        });
+        self.dispatch_hook_27(HookPoint27::PostApproval, &payload)
+    }
+
+    async fn on_stall(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint27::OnStall.as_str(),
+            "session_id": session_id,
+            "reason": reason,
+        });
+        self.dispatch_hook_27(HookPoint27::OnStall, &payload)
+    }
+}
+
+fn merge_loop_decisions(
+    primary: vikram_loop::HookDecision,
+    secondary: vikram_loop::HookDecision,
+) -> vikram_loop::HookDecision {
+    match (primary, secondary) {
+        (deny @ vikram_loop::HookDecision::Deny(_), _)
+        | (_, deny @ vikram_loop::HookDecision::Deny(_)) => deny,
+        (vikram_loop::HookDecision::ModifyText(a), vikram_loop::HookDecision::ModifyText(b)) => {
+            vikram_loop::HookDecision::ModifyText(format!("{a}\n{b}"))
+        }
+        (mod_text @ vikram_loop::HookDecision::ModifyText(_), _)
+        | (_, mod_text @ vikram_loop::HookDecision::ModifyText(_)) => mod_text,
+        (vikram_loop::HookDecision::Continue, other) => other,
+        (other, _) => other,
     }
 }
 
@@ -582,6 +956,15 @@ impl PluginCatalog {
             .load()
             .iter()
             .filter(|p| p.manifest.hooks.contains(&hook))
+            .cloned()
+            .collect()
+    }
+
+    pub fn plugins_for_hook_27(&self, hook: HookPoint27) -> Vec<LoadedPlugin> {
+        self.plugins
+            .load()
+            .iter()
+            .filter(|p| p.manifest.hooks_27.contains(&hook))
             .cloned()
             .collect()
     }
@@ -868,5 +1251,217 @@ fn strip_quotes(s: &str) -> String {
         trimmed[1..trimmed.len() - 1].to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn hook_point_27_all_len_and_unique_names() {
+        assert_eq!(HookPoint27::ALL.len(), 27);
+        let names: HashSet<&str> = HookPoint27::ALL.iter().map(|h| h.as_str()).collect();
+        assert_eq!(names.len(), 27);
+        for name in names {
+            assert!(!name.is_empty());
+        }
+    }
+
+    #[test]
+    fn hook_point_6_converts_to_hook_point_27() {
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PreRequest),
+            HookPoint27::PreTurn
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PreToolUse),
+            HookPoint27::PreTool
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PostToolUse),
+            HookPoint27::PostTool
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PreCompact),
+            HookPoint27::PreCompact
+        );
+        assert_eq!(
+            HookPoint27::from(HookPoint6::PostCompact),
+            HookPoint27::PostCompact
+        );
+        assert_eq!(HookPoint27::from(HookPoint6::Stop), HookPoint27::PostTurn);
+    }
+
+    #[test]
+    fn hook_point_27_to_legacy_6_round_trips_and_maps_others_to_none() {
+        let legacy_expected = [
+            (HookPoint27::PreTurn, HookPoint6::PreRequest),
+            (HookPoint27::PreTool, HookPoint6::PreToolUse),
+            (HookPoint27::PostTool, HookPoint6::PostToolUse),
+            (HookPoint27::PreCompact, HookPoint6::PreCompact),
+            (HookPoint27::PostCompact, HookPoint6::PostCompact),
+            (HookPoint27::PostTurn, HookPoint6::Stop),
+        ];
+        for (hp27, hp6) in legacy_expected {
+            assert_eq!(hp27.to_legacy_6(), Some(hp6));
+            assert_eq!(HookPoint27::from(hp6), hp27);
+        }
+
+        let legacy_count = HookPoint27::ALL
+            .iter()
+            .filter(|h| h.to_legacy_6().is_some())
+            .count();
+        assert_eq!(legacy_count, 6);
+
+        for hp27 in HookPoint27::ALL {
+            if !legacy_expected
+                .iter()
+                .any(|(expected, _)| *expected == hp27)
+            {
+                assert_eq!(hp27.to_legacy_6(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_hook_27_routes_legacy_hooks_and_skips_non_legacy() {
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let host = WasmPluginHost::new();
+
+        // Returns Allow (0) for PreToolUse (code 1) and Deny (1) for Stop (code 5).
+        let wat = br#"
+            (module
+                (func (export "on_hook") (param $hook i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $hook) (i32.const 5))
+                        (then (i32.const 1))
+                        (else (i32.const 0))
+                    )
+                )
+            )
+        "#;
+        let mut manifest = PluginManifest {
+            name: "hook27-test".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: vec![HookPoint6::PreToolUse, HookPoint6::Stop],
+            hooks_27: Vec::new(),
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        host.load_and_verify(manifest, wat, &verifying_key).unwrap();
+
+        let pre_tool = host
+            .dispatch_hook_27(HookPoint27::PreTool, &serde_json::json!({"tool": "bash"}))
+            .unwrap();
+        assert_eq!(pre_tool, vikram_loop::HookDecision::Continue);
+
+        let post_turn = host
+            .dispatch_hook_27(HookPoint27::PostTurn, &serde_json::json!({}))
+            .unwrap();
+        assert!(matches!(post_turn, vikram_loop::HookDecision::Deny(_)));
+
+        // Non-legacy hook points with no registered hooks_27 plugin continue cleanly.
+        let pre_shell = host
+            .dispatch_hook_27(HookPoint27::PreShell, &serde_json::json!({"cmd": "ls"}))
+            .unwrap();
+        assert_eq!(pre_shell, vikram_loop::HookDecision::Continue);
+    }
+
+    #[test]
+    fn dispatch_hook_27_executes_native_27_point_wasm_exports() {
+        let signing_key = SigningKey::from_bytes(&[12u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let host = WasmPluginHost::new();
+
+        // Returns Deny (1) for PreShell (code 106) and Allow (0) for OnStall (code 126).
+        let wat = br#"
+            (module
+                (func (export "on_hook_27") (param $hook i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $hook) (i32.const 106))
+                        (then (i32.const 1))
+                        (else (i32.const 0))
+                    )
+                )
+            )
+        "#;
+        let mut manifest = PluginManifest {
+            name: "native-hook27".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: Vec::new(),
+            hooks_27: vec![HookPoint27::PreShell, HookPoint27::OnStall],
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        host.load_and_verify(manifest, wat, &verifying_key).unwrap();
+
+        let pre_shell = host
+            .dispatch_hook_27(
+                HookPoint27::PreShell,
+                &serde_json::json!({"cmd": "rm -rf /"}),
+            )
+            .unwrap();
+        assert!(matches!(pre_shell, vikram_loop::HookDecision::Deny(_)));
+
+        let on_stall = host
+            .dispatch_hook_27(HookPoint27::OnStall, &serde_json::json!({"stalls": 2}))
+            .unwrap();
+        assert_eq!(on_stall, vikram_loop::HookDecision::Continue);
+    }
+
+    #[tokio::test]
+    async fn loop_hook_on_pre_tool_use_dispatches_specialized_pre_shell_hook_27() {
+        let signing_key = SigningKey::from_bytes(&[13u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let host = WasmPluginHost::new();
+
+        let wat = br#"
+            (module
+                (func (export "on_hook_27") (param $hook i32) (result i32)
+                    (if (result i32) (i32.eq (local.get $hook) (i32.const 106))
+                        (then (i32.const 1))
+                        (else (i32.const 0))
+                    )
+                )
+            )
+        "#;
+        let mut manifest = PluginManifest {
+            name: "shell-guard-27".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: Vec::new(),
+            hooks_27: vec![HookPoint27::PreShell],
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        host.load_and_verify(manifest, wat, &verifying_key).unwrap();
+
+        let mut shell_call = ToolCall {
+            id: "call-1".to_owned(),
+            name: "shell.run".to_owned(),
+            arguments: serde_json::json!({"command": "echo hi"}),
+        };
+        let decision = host
+            .on_pre_tool_use("sess-1", &mut shell_call)
+            .await
+            .unwrap();
+        assert!(matches!(decision, vikram_loop::HookDecision::Deny(_)));
+
+        let mut read_call = ToolCall {
+            id: "call-2".to_owned(),
+            name: "fs.read".to_owned(),
+            arguments: serde_json::json!({"path": "README.md"}),
+        };
+        let decision = host
+            .on_pre_tool_use("sess-1", &mut read_call)
+            .await
+            .unwrap();
+        assert_eq!(decision, vikram_loop::HookDecision::Continue);
     }
 }

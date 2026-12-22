@@ -14,6 +14,7 @@
 //! fallback tier, and an engine failure is recorded as a degrade note for `VoiceStatus`.
 
 use crate::cancel::CancelToken;
+use crate::echo::{DEFAULT_MIN_AVG_LOGPROB, is_low_confidence_transcript};
 use crate::engines::{
     CACTUS_DISABLED, CactusSpeechEngine, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_guard,
     cactus_weights,
@@ -236,7 +237,7 @@ pub fn resolve_model(config: &VoiceConfig) -> Result<PathBuf> {
 }
 
 /// Whether Cactus (Whistle) is effectively enabled for `voice`, taking into account
-/// [`VoiceConfig::cactus_enabled`] as well as an active [`vikram_cactus::CactusPluginConfig`]
+/// [`VoiceConfig::cactus_enabled`] as well as an active [`vikram_contracts::cactus_plugin::CactusPluginConfig`]
 /// with `"whistle"` enabled and ready on disk.
 pub fn effective_cactus_enabled(voice: &VoiceConfig, home: Option<&Path>) -> bool {
     effective_cactus_enabled_with(voice, home, crate::engines::cactus_whistle_ready)
@@ -250,9 +251,9 @@ fn effective_cactus_enabled_with(
     if voice.cactus_enabled {
         return true;
     }
-    let plugin = vikram_cactus::CactusPluginConfig::load_from_home(home);
+    let plugin = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home);
     plugin.is_active()
-        && plugin.is_model_enabled(vikram_cactus::ModelKind::Whistle.slug())
+        && plugin.is_model_enabled(vikram_contracts::cactus_plugin::ModelKind::Whistle.slug())
         && whistle_ready(voice)
 }
 
@@ -483,7 +484,11 @@ impl WavoRecognizer {
         let options = self.options();
         let model = self.ensure_loaded()?;
         let transcript = model.transcribe_with(audio, &options).map_err(wavo_error)?;
-        Ok(transcript.text.trim().to_owned())
+        let text = transcript.text.trim().to_owned();
+        if is_low_confidence_transcript(&text, transcript.avg_logprob, DEFAULT_MIN_AVG_LOGPROB) {
+            return Ok(String::new());
+        }
+        Ok(text)
     }
 
     /// A transcript with wavo's token starts, shaped as the `--json` object. `duration_ms` comes
@@ -1305,7 +1310,7 @@ mod tests {
     #[test]
     fn effective_asr_engine_prefers_cactus_when_plugin_active_and_whistle_ready() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let plugin = vikram_cactus::CactusPluginConfig::default();
+        let plugin = vikram_contracts::cactus_plugin::CactusPluginConfig::default();
         plugin.save_to_home(Some(dir.path())).expect("save");
 
         let voice = VoiceConfig {
@@ -1332,7 +1337,7 @@ mod tests {
     #[test]
     fn effective_asr_engine_respects_explicit_wavo_when_cactus_disabled() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let plugin = vikram_cactus::CactusPluginConfig::default();
+        let plugin = vikram_contracts::cactus_plugin::CactusPluginConfig::default();
         plugin.save_to_home(Some(dir.path())).expect("save");
 
         let forced_wavo = VoiceConfig {
@@ -1349,7 +1354,7 @@ mod tests {
     #[test]
     fn effective_asr_engine_respects_disabled_plugin_or_whistle() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut plugin = vikram_cactus::CactusPluginConfig::default();
+        let mut plugin = vikram_contracts::cactus_plugin::CactusPluginConfig::default();
         plugin.set_model_enabled("whistle", false);
         plugin.save_to_home(Some(dir.path())).expect("save");
 
@@ -1364,7 +1369,7 @@ mod tests {
             |_| true
         ));
 
-        let off_plugin = vikram_cactus::CactusPluginConfig {
+        let off_plugin = vikram_contracts::cactus_plugin::CactusPluginConfig {
             enabled: false,
             ..Default::default()
         };

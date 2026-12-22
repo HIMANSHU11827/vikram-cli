@@ -14,6 +14,36 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 pub const GRAPH_CHANNEL_CAPACITY: usize = 256;
+pub const DEFAULT_ACT_R_DECAY: f64 = 0.5;
+
+/// Compute ACT-R base-level activation score:
+/// `ln(max(access_count, 1)) - max(decay_d, 0.0) * ln(max(age_secs, 1.0))`.
+pub fn act_r_activation(access_count: u32, age_secs: f64, decay_d: f64) -> f64 {
+    let freq = (access_count.max(1) as f64).ln();
+    let decay = decay_d.max(0.0) * age_secs.max(1.0).ln();
+    freq - decay
+}
+
+/// Rank `(KgFact, access_count)` pairs in descending order of ACT-R
+/// base-level activation at `now_ms`, breaking ties by `confidence` desc and
+/// `valid_from_ms` desc.
+pub fn rank_by_act_r(items: Vec<(KgFact, u32)>, now_ms: u64, decay_d: f64) -> Vec<(KgFact, f64)> {
+    let mut scored: Vec<(KgFact, f64)> = items
+        .into_iter()
+        .map(|(fact, access_count)| {
+            let age_secs = now_ms.saturating_sub(fact.valid_from_ms) as f64 / 1000.0;
+            let score = act_r_activation(access_count, age_secs, decay_d);
+            (fact, score)
+        })
+        .collect();
+    scored.sort_by(|(a_fact, a_score), (b_fact, b_score)| {
+        b_score
+            .total_cmp(a_score)
+            .then_with(|| b_fact.confidence.total_cmp(&a_fact.confidence))
+            .then_with(|| b_fact.valid_from_ms.cmp(&a_fact.valid_from_ms))
+    });
+    scored
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KgFact {
@@ -107,6 +137,9 @@ enum GraphCmd {
         last_seq: u64,
         updated_ms: u64,
         reply: oneshot::Sender<Result<()>>,
+    },
+    LastDreamRunMs {
+        reply: oneshot::Sender<Result<Option<u64>>>,
     },
     RecordSkillTelemetry {
         skill_name: String,
@@ -431,6 +464,11 @@ impl BiTemporalStore {
         .await
     }
 
+    /// Return the most recent consolidation timestamp across all sessions, if any.
+    pub async fn last_dream_run_ms(&self) -> Result<Option<u64>> {
+        self.call(|reply| GraphCmd::LastDreamRunMs { reply }).await
+    }
+
     /// Record a skill invocation outcome durably and auto-quarantine when
     /// `failures > successes` after at least `MIN_RUNS_FOR_QUARANTINE` runs.
     pub async fn record_skill_telemetry(
@@ -647,6 +685,10 @@ fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
             reply,
         } => {
             let res = set_dream_watermark_sync(conn, &session_id, last_seq, updated_ms);
+            let _ = reply.send(res);
+        }
+        GraphCmd::LastDreamRunMs { reply } => {
+            let res = last_dream_run_ms_sync(conn);
             let _ = reply.send(res);
         }
         GraphCmd::RecordSkillTelemetry {
@@ -1104,6 +1146,13 @@ fn set_dream_watermark_sync(
         params![session_id, last_seq as i64, updated_ms as i64],
     )?;
     Ok(())
+}
+
+fn last_dream_run_ms_sync(conn: &Connection) -> Result<Option<u64>> {
+    let ts = conn.query_row("SELECT MAX(updated_ms) FROM dream_watermarks", [], |row| {
+        row.get::<_, Option<i64>>(0)
+    })?;
+    Ok(ts.map(|v| v.max(0) as u64))
 }
 
 fn record_skill_telemetry_tx(
@@ -1893,5 +1942,48 @@ mod tests {
         assert_eq!(history[0].scope, "global");
         assert_eq!(history[0].valid_to_ms, Some(600));
         reopened.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn act_r_activation_and_rank_prefer_higher_frequency_and_fresher_facts() {
+        // Higher access count yields higher activation at the same age.
+        let low_freq = act_r_activation(1, 60.0, DEFAULT_ACT_R_DECAY);
+        let high_freq = act_r_activation(10, 60.0, DEFAULT_ACT_R_DECAY);
+        assert!(high_freq > low_freq);
+
+        // Fresher timestamp (smaller age) yields higher activation at the same access count.
+        let stale = act_r_activation(3, 86_400.0, DEFAULT_ACT_R_DECAY);
+        let fresh = act_r_activation(3, 5.0, DEFAULT_ACT_R_DECAY);
+        assert!(fresh > stale);
+
+        let now_ms = 1_000_000;
+        let make_fact = |id: &str, valid_from_ms: u64, confidence: f64| KgFact {
+            id: id.to_owned(),
+            subject: "user".to_owned(),
+            predicate: "prefers".to_owned(),
+            object: id.to_owned(),
+            confidence,
+            valid_from_ms,
+            valid_to_ms: None,
+            tx_from_ms: valid_from_ms,
+            tx_to_ms: None,
+            source_uri: "test".to_owned(),
+            scope: "global".to_owned(),
+            expires_at_ms: None,
+        };
+
+        let stale_low = make_fact("stale-low", now_ms - 600_000, 0.9);
+        let fresh_low = make_fact("fresh-low", now_ms - 5_000, 0.9);
+        let fresh_high = make_fact("fresh-high", now_ms - 5_000, 0.9);
+
+        let ranked = rank_by_act_r(
+            vec![(stale_low, 1), (fresh_low, 1), (fresh_high, 8)],
+            now_ms,
+            DEFAULT_ACT_R_DECAY,
+        );
+        let ids: Vec<&str> = ranked.iter().map(|(f, _)| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["fresh-high", "fresh-low", "stale-low"]);
+        assert!(ranked[0].1 > ranked[1].1);
+        assert!(ranked[1].1 > ranked[2].1);
     }
 }

@@ -17,7 +17,6 @@ members = [
     "crates/vikram-store",
     "crates/vikram-runtime",
     "crates/vikram-tui",
-    "crates/vikram-cli",
     "crates/vikram-skills",
     "crates/vikram-mcp",
     "crates/vikram-evolution",
@@ -27,14 +26,51 @@ members = [
     "crates/vikram-acp",
     "crates/vikram-terminals",
     "crates/vikram-gateway",
+    "crates/vikram-events",
+    "crates/vikram-tasks",
     "crates/vikram-voice",
-    "crates/vikram-cactus",
-    "crates/vikram-cactus-sys",
     "crates/vikram-link",
     "crates/vikram-companion",
-    "crates/vikram-companion-overlay",
+    "crates/vikram-companion-v2",
+    "crates/vikram-companion-v2-overlay",
     "crates/vikram-gpu",
     "crates/vikram-desktop",
+    "crates/vikram-computer",
+]
+default-members = [
+    "crates/vikram-bench",
+    "crates/vikram-contracts",
+    "crates/vikram-policy",
+    "crates/vikram-kernel",
+    "crates/vikram-loop",
+    "crates/vikram-providers",
+    "crates/vikram-tools",
+    "crates/vikram-memory",
+    "crates/vikram-hive",
+    "crates/vikram-presence",
+    "crates/vikram-gateway-v2",
+    "crates/vikram-tui-v2",
+    "crates/vikram-os",
+    "crates/vikram-store",
+    "crates/vikram-runtime",
+    "crates/vikram-tui",
+    "crates/vikram-skills",
+    "crates/vikram-mcp",
+    "crates/vikram-evolution",
+    "crates/vikram-daemon",
+    "crates/vikram-sandbox",
+    "crates/vikram-codeindex",
+    "crates/vikram-acp",
+    "crates/vikram-terminals",
+    "crates/vikram-gateway",
+    "crates/vikram-events",
+    "crates/vikram-tasks",
+    "crates/vikram-voice",
+    "crates/vikram-link",
+    "crates/vikram-companion",
+    "crates/vikram-companion-v2",
+    "crates/vikram-companion-v2-overlay",
+    "crates/vikram-gpu",
 ]
 
 [workspace.package]
@@ -51,10 +87,12 @@ vikram-kernel = { path = "crates/vikram-kernel" }
 vikram-loop = { path = "crates/vikram-loop" }
 vikram-providers = { path = "crates/vikram-providers" }
 vikram-tools = { path = "crates/vikram-tools" }
+vikram-companion = { path = "crates/vikram-companion" }
 vikram-memory = { path = "crates/vikram-memory" }
 vikram-hive = { path = "crates/vikram-hive" }
 vikram-presence = { path = "crates/vikram-presence" }
 vikram-gateway-v2 = { path = "crates/vikram-gateway-v2" }
+vikram-os = { path = "crates/vikram-os" }
 vikram-tui-v2 = { path = "crates/vikram-tui-v2" }
 vikram-store = { path = "crates/vikram-store" }
 vikram-runtime = { path = "crates/vikram-runtime" }
@@ -68,8 +106,10 @@ vikram-codeindex = { path = "crates/vikram-codeindex" }
 vikram-acp = { path = "crates/vikram-acp" }
 vikram-terminals = { path = "crates/vikram-terminals" }
 vikram-gateway = { path = "crates/vikram-gateway" }
+vikram-events = { path = "crates/vikram-events" }
+vikram-computer = { path = "crates/vikram-computer" }
+vikram-tasks = { path = "crates/vikram-tasks" }
 vikram-voice = { path = "crates/vikram-voice" }
-vikram-cactus = { path = "crates/vikram-cactus" }
 vikram-link = { path = "crates/vikram-link" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -8,9 +8,11 @@
 pub mod bot;
 pub mod dag;
 pub mod hive;
+pub mod inbox;
 pub mod integrator;
 pub mod leases;
 pub mod process;
+pub mod read_cache;
 pub mod subagent;
 pub mod verifier;
 pub mod worktree;
@@ -78,12 +80,14 @@ pub use hive::{
     HiveDefinition, HiveMember, HiveMemberKind, HiveMessage, HiveMessageTool, HiveMissionReport,
     HiveOrchestrator, HiveRegistry, HiveStatusTool, HiveTaskReport, SubagentSpawnTool,
 };
+pub use inbox::{AgentInbox, AgentNewsItem, AgentNewsKind};
 pub use integrator::{CommandWorkspaceCheck, MergeOutcome, SerialMergeIntegrator, WorkspaceCheck};
 pub use leases::{PathLease, PathLeaseRegistry};
 pub use process::{
     BoundedCommandError, BoundedCommandOutput, DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_OUTPUT_BYTES,
     run_bounded_command,
 };
+pub use read_cache::{BlackboardReadCache, BlackboardReadCacheStats, READ_CACHE_SPACE};
 pub use subagent::{SubagentResult, SubagentRunner, SubagentSpec};
 pub use verifier::{AdversarialVerifier, LoopCritic, VERIFIER_READONLY_TOOLS, Verdict};
 pub use worktree::{GitWorktreeManager, WorktreeHandle};

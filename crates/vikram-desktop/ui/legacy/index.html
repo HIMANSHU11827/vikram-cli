@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Vikram</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="theme.css" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <header class="titlebar" data-tauri-drag-region>
+        <div class="titlebar-left" data-tauri-drag-region>
+          <button type="button" class="tb-btn tb-left" id="btn-sidebar" data-icon="panel-left" data-icon-size="13" title="Toggle sidebar" aria-label="Toggle sidebar"></button>
+          <span class="tb-brand"><span class="tb-brand-mark"></span>VIKRAM</span>
+        </div>
+        <div class="titlebar-main" data-tauri-drag-region>
+          <div class="tab-strip" id="tab-strip">
+            <button type="button" class="session-tab is-active" id="session-tab" title="New session">
+              <span class="tab-dot" data-icon="circle" data-icon-size="6"></span>
+              <span class="session-tab-label" id="session-tab-label">NEW SESSION</span>
+            </button>
+          </div>
+          <button type="button" class="tb-btn tb-new" id="btn-new-tab" data-icon="plus" data-icon-size="15" title="New session" aria-label="New session"></button>
+        </div>
+        <div class="titlebar-right">
+          <button type="button" class="tb-btn" id="btn-palette" data-icon="command" data-icon-size="13" title="Command palette (Ctrl+K)" aria-label="Command palette"></button>
+          <button type="button" class="tb-btn" id="btn-theme" data-icon="sun" data-icon-size="13" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
+          <button type="button" class="tb-btn" id="btn-settings" data-icon="settings" data-icon-size="13" title="Settings (Ctrl+,)" aria-label="Settings"></button>
+          <button type="button" class="tb-btn" id="btn-panel-right" data-icon="panel-right" data-icon-size="13" title="Toggle workspace panel (Ctrl+J)" aria-label="Toggle workspace panel"></button>
+        </div>
+      </header>
+
+      <div class="body">
+        <aside class="sidebar" id="sidebar">
+          <div class="sb-tabs" id="sb-tabs">
+            <button type="button" class="sb-tab is-active" data-tab="sessions">SESSIONS</button>
+            <button type="button" class="sb-tab" data-tab="bots">BOTS</button>
+          </div>
+
+          <div class="sb-scroll" id="sb-sessions">
+            <nav class="sb-nav" id="sb-nav">
+              <button type="button" class="nav-row" data-action="new-session">
+                <span class="nav-lead" data-icon="robot" data-icon-size="14"></span>
+                <span class="nav-label">New session</span>
+                <span class="keycaps"><kbd>Ctrl</kbd><kbd>N</kbd></span>
+              </button>
+              <button type="button" class="nav-row" data-action="view" data-view="capabilities">
+                <span class="nav-lead" data-icon="shapes" data-icon-size="16"></span>
+                <span class="nav-label">Capabilities</span>
+              </button>
+              <button type="button" class="nav-row" data-action="view" data-view="messaging">
+                <span class="nav-lead" data-icon="message-square" data-icon-size="15"></span>
+                <span class="nav-label">Messaging</span>
+              </button>
+              <button type="button" class="nav-row" data-action="view" data-view="inbox">
+                <span class="nav-lead" data-icon="inbox" data-icon-size="15"></span>
+                <span class="nav-label">Inbox</span>
+              </button>
+              <button type="button" class="nav-row" data-action="view" data-view="artifacts">
+                <span class="nav-lead" data-icon="files" data-icon-size="16"></span>
+                <span class="nav-label">Artifacts</span>
+              </button>
+              <button type="button" class="nav-row" data-action="view" data-view="cron">
+                <span class="nav-lead" data-icon="watch-smart" data-icon-size="16"></span>
+                <span class="nav-label">Scheduled jobs</span>
+              </button>
+            </nav>
+
+            <div class="sb-search">
+              <span class="search-lead" data-icon="search" data-icon-size="14"></span>
+              <input id="search-input" type="text" placeholder="Search sessions..." autocomplete="off" spellcheck="false" />
+            </div>
+
+            <div class="section-head" id="pinned-head">
+              <span class="section-lead" data-icon="dot-grid" data-icon-size="8"></span>
+              <span class="section-title">PINNED</span>
+            </div>
+            <div class="pin-empty" id="pin-empty">
+              <span class="pin-lead" data-icon="pin" data-icon-size="12"></span>
+              <span>Shift-click a chat to pin</span>
+            </div>
+            <div class="session-group" id="pinned-list"></div>
+
+            <div class="section-head section-sessions">
+              <span class="section-lead" data-icon="dot-grid" data-icon-size="8"></span>
+              <span class="section-title">SESSIONS</span>
+              <button type="button" class="section-tail section-filter-btn" id="btn-session-filter" data-icon="filter-lines" data-icon-size="12" title="Filter sessions" aria-label="Filter sessions"></button>
+            </div>
+            <div class="session-group" id="session-list"></div>
+
+            <div class="sb-spacer"></div>
+          </div>
+
+          <div class="sb-scroll sb-bots" id="sb-bots" hidden>
+            <div class="sb-bots-head">
+              <span class="sb-bots-heading">
+                <span class="sb-bots-bell" data-icon="bell-off" data-icon-size="12"></span>
+                <span class="sb-bots-title">BOTS</span>
+              </span>
+              <button type="button" class="sb-bots-add" id="btn-bot-add" data-icon="plus" data-icon-size="14" title="New bot" aria-label="New bot"></button>
+            </div>
+            <div class="sb-bots-list" id="sb-bots-list">
+              <div class="sb-empty">No bots.</div>
+            </div>
+          </div>
+
+          
+
+          <div class="sb-footer">
+            <button type="button" class="foot-home" id="foot-home" title="Home" aria-label="Home">
+              <img class="foot-home-robot" src="assets/figma-agent-robot.svg" alt="" draggable="false" />
+            </button>
+            <button type="button" class="foot-profile" id="foot-profile" title="Profiles / Bots" aria-label="Profiles / Bots"><span id="profile-initial">P</span></button>
+            <span class="foot-spacer"></span>
+            <button type="button" class="foot-btn foot-dim" id="foot-new" data-icon="plus" data-icon-size="14" title="New session" aria-label="New session"></button>
+            <button type="button" class="foot-btn foot-dim" id="foot-import" data-icon="cloud-download-badge" data-icon-size="12" title="Import session" aria-label="Import session"></button>
+            <button type="button" class="foot-btn" id="foot-more" data-icon="ellipsis" data-icon-size="11" title="All pages &amp; actions" aria-label="All pages and actions"></button>
+            <button type="button" class="foot-btn" id="foot-plug" data-icon="plug" data-icon-size="13" title="Connections" aria-label="Connections"></button>
+          </div>
+        </aside>
+
+        <main class="main" id="main">
+          <div class="stage" id="stage">
+            <section class="landing-view" id="landing-view">
+              <div class="landing-kicker"><span class="landing-kicker-dot"></span>LOCAL-FIRST AGENT WORKSPACE</div>
+              <div class="landing-hero">
+                <div class="landing-mark" aria-hidden="true">
+                  <svg width="38" height="38" viewBox="0 0 32 32" fill="none">
+                    <rect x="2" y="2" width="28" height="28" rx="8" stroke="currentColor" stroke-width="1.5" opacity="0.35"/>
+                    <path d="M9 10L16 23L23 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </div>
+                <h1 class="landing-title">VIKRAM</h1>
+              </div>
+              <p class="tagline">
+                <span class="tagline-line">Drop a file path, a traceback, or a rough idea. I'll investigate, suggest next steps, and keep</span>
+                <span class="tagline-line">things reversible.</span>
+              </p>
+              <div class="landing-quick" role="group" aria-label="Quick actions">
+                <button type="button" class="quick-chip" data-prompt="Explain this repository. Map the main crates, key modules, and how they fit together.">
+                  <span class="quick-chip-icon" data-icon="folder" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Explain this repo</span>
+                    <span class="quick-chip-desc">Map crates, modules and data flow</span>
+                  </span>
+                </button>
+                <button type="button" class="quick-chip" data-prompt="Debug this failure: help me reproduce it, find the root cause, and propose the smallest safe fix.">
+                  <span class="quick-chip-icon" data-icon="bug" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Debug a failure</span>
+                    <span class="quick-chip-desc">Reproduce, trace root cause, fix safely</span>
+                  </span>
+                </button>
+                <button type="button" class="quick-chip" data-prompt="Plan a new feature. List the steps, risks, and files to touch before writing any code.">
+                  <span class="quick-chip-icon" data-icon="list-checks" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Plan a feature</span>
+                    <span class="quick-chip-desc">Break work into steps and risks</span>
+                  </span>
+                </button>
+                <button type="button" class="quick-chip" data-prompt="Review my current changes for bugs, edge cases, and security issues.">
+                  <span class="quick-chip-icon" data-icon="shield" data-icon-size="16"></span>
+                  <span class="quick-chip-body">
+                    <span class="quick-chip-label">Review changes</span>
+                    <span class="quick-chip-desc">Check diffs for bugs and risk</span>
+                  </span>
+                </button>
+              </div>
+              <div class="landing-hints" aria-hidden="true">
+                <span class="hint"><kbd>Ctrl</kbd><kbd>K</kbd> Command palette</span>
+                <span class="hint"><kbd>Ctrl</kbd><kbd>N</kbd> New session</span>
+                <span class="hint"><kbd>Enter</kbd> Send</span>
+                <span class="hint"><kbd>Shift</kbd><kbd>Enter</kbd> New line</span>
+              </div>
+            </section>
+
+            <section class="chat-view" id="chat-view" hidden>
+              <div class="chat-scroll" id="chat-scroll"></div>
+            </section>
+
+            <section class="view-panel" id="view-panel" hidden></section>
+          </div>
+
+          <div class="composer-shell" id="composer-shell">
+            <div class="notice hidden" id="notice">
+              <span class="notice-icon" data-icon="activity" data-icon-size="15"></span>
+              <div class="notice-copy">
+                <span class="notice-strong" id="notice-title"></span><span class="notice-rest" id="notice-text"></span>
+              </div>
+            </div>
+
+            <div class="composer-attachments" id="composer-attachments" hidden></div>
+            <input type="file" id="attach-input" multiple hidden />
+
+            <div class="composer" id="composer">
+              <button type="button" class="c-plus" id="btn-attach" data-icon="plus" data-icon-size="16" title="Attach" aria-label="Attach"></button>
+              <textarea id="msg-input" class="c-input" rows="1" placeholder="What should we tackle?" autocomplete="off" spellcheck="false"></textarea>
+              <div class="model-wrap" id="model-wrap">
+                <button type="button" class="composer-select" id="model-btn" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="model-label"></span>
+                  <span class="select-chev" data-icon="chevron-down" data-icon-size="10"></span>
+                </button>
+                <div class="popover model-menu" id="model-menu" role="listbox" hidden></div>
+              </div>
+              <div class="reason-wrap" id="reason-wrap">
+                <button type="button" class="composer-select" id="reason-btn" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="reason-label">Off</span>
+                  <span class="select-chev" data-icon="chevron-down" data-icon-size="10"></span>
+                </button>
+                <div class="popover reason-menu" id="reason-menu" role="listbox" hidden></div>
+              </div>
+              <button type="button" class="c-mic" id="btn-mic" title="Voice input" aria-label="Voice input">
+                <span class="mic-lead" data-icon="mic" data-icon-size="13"></span>
+              </button>
+              <button type="button" class="send-btn" id="btn-send" title="Send (Enter)" aria-label="Send">
+                <span data-icon="arrow-up" data-icon-size="14"></span>
+              </button>
+              <button type="button" class="c-end" id="btn-end" data-icon="chevron-down" data-icon-size="10" title="More composer options" aria-label="More composer options"></button>
+            </div>
+          </div>
+        </main>
+
+        <aside class="right-panel" id="right-panel" hidden>
+          <div class="rp-head">WORKSPACE</div>
+          <div class="rp-body" id="rp-body"></div>
+        </aside>
+
+        <button type="button" class="side-rail" id="side-rail" title="Toggle workspace panel" aria-label="Toggle workspace panel">
+          <span class="side-rail-label">WORKSPACE</span>
+          <span class="side-rail-chev" data-icon="chevron-left" data-icon-size="10"></span>
+        </button>
+      </div>
+
+      <footer class="statusbar">
+        <div class="status-left">
+          <span class="status-item status-workspace">
+            <span class="status-lead" data-icon="folder" data-icon-size="12"></span>
+            <span id="st-workspace"></span>
+          </span>
+          <span class="status-item status-backend-dim" id="st-backend-item">
+            <span class="status-lead" data-icon="activity" data-icon-size="12"></span>
+            <span id="st-backend">Connecting</span>
+          </span>
+        </div>
+        <div class="status-right">
+          <span class="status-item status-cache" id="st-cache-item" title="Prompt cache status">
+            <span class="status-lead status-cache-icon" data-icon="sparkles" data-icon-size="12"></span>
+            <span id="st-cache">Cache cold</span>
+          </span>
+          <div class="status-item status-smart mode-wrap" id="mode-wrap">
+            <button type="button" class="status-mode-btn" id="st-mode-btn" aria-haspopup="listbox" aria-expanded="false" title="Permission mode">
+              <span class="status-lead status-shield" data-icon="shield" data-icon-size="16"></span>
+              <span id="st-mode"></span>
+            </button>
+            <div class="popover mode-menu" id="mode-menu" role="listbox" hidden></div>
+          </div>
+          <span class="status-item status-version">
+            <span class="status-lead status-hash" data-icon="hash" data-icon-size="12"></span>
+            <span class="status-accent" id="st-version"></span>
+            <span class="status-accent" id="st-update"></span>
+          </span>
+        </div>
+      </footer>
+    </div>
+
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
+    <div id="modal-root" class="modal-root" aria-hidden="true"></div>
+
+    <script src="web_shim.js"></script>
+    <script src="icons.js"></script>
+    <script src="kit.js"></script>
+    <script src="view-capabilities.js"></script>
+    <script src="view-messaging.js"></script>
+    <script src="view-inbox.js"></script>
+    <script src="view-artifacts.js"></script>
+    <script src="view-cron.js"></script>
+    <script src="view-session-import.js"></script>
+    <script src="view-profiles.js"></script>
+    <script src="view-agents.js"></script>
+    <script src="view-starmap.js"></script>
+    <script src="view-connections.js"></script>
+    <script src="view-webhooks.js"></script>
+    <script src="view-command-center.js"></script>
+    <script src="view-learning.js"></script>
+    <script src="view-library.js"></script>
+    <script src="view-routines.js"></script>
+    <script src="view-discovery.js"></script>
+    <script src="view-gateway.js"></script>
+    <script src="view-design-system.js"></script>
+    <script src="settings.js"></script>
+    <script src="palette.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

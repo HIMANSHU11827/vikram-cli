@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use vikram_cactus::{CactusMode, CactusPluginConfig, LIBRARY_ENV, resolve_engine_library};
+use vikram_contracts::cactus_plugin::{CactusMode, CactusPluginConfig, plugin_status};
 use vikram_gateway_v2::GatewayState;
 use vikram_hive::{
     BotListTool, BotRegistry, BotRunTool, HiveMessageTool, HiveRegistry, HiveStatusTool,
@@ -43,7 +43,10 @@ use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{
     MemoryAssertTool, MemoryForgetTool, MemorySearchTool, workspace_memory_scope,
 };
-use crate::runtime::{KernelBase, Result, stable_prefix_for};
+use crate::runtime::{
+    KernelBase, Result, companion_persona, extend_context_prefix, memory_files_block,
+    stable_prefix_for,
+};
 use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
 
@@ -328,6 +331,20 @@ impl VikramOsApp {
                 bus.clone(),
             )));
             registry.register_core(Arc::new(crate::companion_tools::ListCommitmentsTool));
+            registry.register_core(Arc::new(crate::companion_tools::StartFocusTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::StopFocusTool));
+            registry.register_core(Arc::new(crate::companion_tools::ScheduleJobTool));
+            registry.register_core(Arc::new(crate::companion_tools::ListJobsTool));
+            registry.register_core(Arc::new(crate::companion_tools::AboutCompanionTool));
+            registry.register_core(Arc::new(crate::companion_tools::SendAgentTool::new(
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(crate::companion_tools::StopAgentTool));
+            registry.register_core(Arc::new(crate::companion_tools::AgentReportTool));
+            registry.register_core(Arc::new(crate::companion_tools::SyncMemoryTool));
+            registry.register_core(Arc::new(crate::companion_tools::ExportDiagnosticsTool));
         }
         if let Some(provider) = &provider {
             registry.register_core(Arc::new(BotRunTool::new(
@@ -406,16 +423,17 @@ impl VikramOsApp {
 
         let forwarder_cancel = CancellationToken::new();
         let (coordinator, forwarder_join, cron_join) = if let Some(provider) = provider.clone() {
-            let mut stable_prefix = stable_prefix_for(&workspace_root);
-            stable_prefix.extend(load_instruction_ladder(&workspace_root));
-            if let Some(mem_msg) = &memory_prefix {
-                stable_prefix.push(mem_msg.clone());
-            }
-            if let Some(skills_msg) = format_skills_prefix(&skills) {
-                stable_prefix.push(skills_msg);
-            }
-            if let Some(mcp_msg) = format_mcp_prefix(&mcp.statuses) {
-                stable_prefix.push(mcp_msg);
+            let persona = companion_persona(home_dir.as_deref());
+            let mut stable_prefix = stable_prefix_for(&workspace_root, Some(&persona));
+            extend_context_prefix(
+                &mut stable_prefix,
+                load_instruction_ladder(&workspace_root),
+                memory_prefix.as_ref(),
+                format_skills_prefix(&skills),
+                format_mcp_prefix(&mcp.statuses),
+            );
+            if let Some(mem_files) = home_dir.as_deref().and_then(memory_files_block) {
+                stable_prefix.push(mem_files);
             }
 
             let policy = attach_opt_in_critic(policy, sandbox_profile);
@@ -554,6 +572,7 @@ impl VikramOsApp {
             Arc::clone(&dream_scheduler),
             store.clone(),
             memory.clone(),
+            Arc::clone(&plugin_host),
             bus.clone(),
             forwarder_cancel.clone(),
         );
@@ -655,17 +674,19 @@ impl VikramOsApp {
         system_override: Option<Vec<ChatMessage>>,
     ) -> Result<SessionCoordinator> {
         let provider = self.require_provider()?;
-        let mut stable_prefix =
-            system_override.unwrap_or_else(|| stable_prefix_for(&self.workspace_root));
-        stable_prefix.extend(load_instruction_ladder(&self.workspace_root));
-        if let Some(mem_msg) = &self.memory_prefix {
-            stable_prefix.push(mem_msg.clone());
-        }
-        if let Some(skills_msg) = format_skills_prefix(&self.skills) {
-            stable_prefix.push(skills_msg);
-        }
-        if let Some(mcp_msg) = format_mcp_prefix(&self.mcp.statuses) {
-            stable_prefix.push(mcp_msg);
+        let mut stable_prefix = system_override.unwrap_or_else(|| {
+            let persona = companion_persona(vikram_home_dir().as_deref());
+            stable_prefix_for(&self.workspace_root, Some(&persona))
+        });
+        extend_context_prefix(
+            &mut stable_prefix,
+            load_instruction_ladder(&self.workspace_root),
+            self.memory_prefix.as_ref(),
+            format_skills_prefix(&self.skills),
+            format_mcp_prefix(&self.mcp.statuses),
+        );
+        if let Some(mem_files) = vikram_home_dir().as_deref().and_then(memory_files_block) {
+            stable_prefix.push(mem_files);
         }
 
         let mut policy = attach_opt_in_critic(policy, self.sandbox_profile);
@@ -774,6 +795,7 @@ fn spawn_dream_listener(
     scheduler: Arc<DreamScheduler>,
     store: KernelStore,
     memory: MemoryFabric,
+    plugin_host: Arc<WasmPluginHost>,
     bus: EventBus,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -803,13 +825,31 @@ fn spawn_dream_listener(
             let session_id = event.session_id.clone();
             let store = store.clone();
             let memory = memory.clone();
+            let plugin_host = Arc::clone(&plugin_host);
             DreamScheduler::schedule(&scheduler, session_id.clone(), move |sid: String| {
                 let store = store.clone();
                 let memory = memory.clone();
+                let plugin_host = Arc::clone(&plugin_host);
                 async move {
+                    let pre_payload = serde_json::json!({ "session_id": sid });
+                    if let Ok(vikram_loop::HookDecision::Deny(reason)) = plugin_host
+                        .dispatch_hook_27(vikram_tools::HookPoint27::PreDream, &pre_payload)
+                    {
+                        tracing::debug!(session_id = %sid, %reason, "dream skipped by plugin");
+                        return;
+                    }
                     let now = vikram_kernel::now_ms();
                     match memory.dream(&store, &sid, now).await {
                         Ok(report) => {
+                            let post_payload = serde_json::json!({
+                                "session_id": sid,
+                                "facts_consolidated": report.facts_consolidated,
+                                "gathered_events": report.gathered_events,
+                            });
+                            let _ = plugin_host.dispatch_hook_27(
+                                vikram_tools::HookPoint27::PostDream,
+                                &post_payload,
+                            );
                             tracing::debug!(
                                 session_id = %sid,
                                 facts_consolidated = report.facts_consolidated,
@@ -1084,13 +1124,10 @@ fn bootstrap_cactus_plugin(home_dir: Option<&Path>) {
     if !cfg.is_active() {
         return;
     }
-    let user_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let lib_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
-    let engine_ready =
-        resolve_engine_library(user_home.as_deref(), lib_override.as_deref()).is_ready();
+    let engine_ready = plugin_status()
+        .ok()
+        .and_then(|st| st.get("engine")?.get("ready")?.as_bool())
+        .unwrap_or(false);
 
     if cfg.mode == CactusMode::OnDemand && engine_ready {
         return;

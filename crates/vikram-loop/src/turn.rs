@@ -5,15 +5,21 @@ use crate::LoopError;
 use crate::context::{
     AdaptiveCompaction, ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget,
 };
+use crate::decider::{DecisionContext, DecisionQuestion, FastDecider, LocalHeuristicDecider};
 use crate::intent::classify_intent;
 use crate::locks::{FileStampTracker, PathLockTable};
+use crate::lookahead::{
+    LookaheadStep, LookaheadVerdict, OutputAnomaly, classify_output_anomalies,
+    evaluate_two_step_branch,
+};
 use crate::policy::{
     CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain, StopDecision,
     TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
 };
-use crate::provider::{ChatMessage, Provider, ProviderError, Role, StopReason};
+use crate::provider::{ChatMessage, Provider, ProviderError, Role, StopReason, ToolCall};
+use crate::stall::{StallMonitor, TurnTelemetry, is_mutating_edit_tool, is_verify_tool};
 use crate::step::{StepOutcome, StepParams, run_step};
-use crate::tool::{SessionApprovals, ToolRegistry};
+use crate::tool::{SessionApprovals, ToolEffectClass, ToolRegistry};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,6 +110,10 @@ pub struct TurnResult {
     pub transcript: Vec<ChatMessage>,
     pub safety: SafetyTelemetry,
     pub verification_provenance: Option<VerificationProvenance>,
+    pub telemetry: TurnTelemetry,
+    pub output_anomalies: Vec<OutputAnomaly>,
+    pub lookahead_warnings: Vec<String>,
+    pub needs_replan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +198,9 @@ pub async fn run_turn_with_approvals(
     state.policy.apply_intent(intent);
 
     let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
+    let mut stall_monitor = StallMonitor::default();
+    let mut telemetry = TurnTelemetry::default();
+    let mut lookahead_warnings: Vec<String> = Vec::new();
 
     ctx.bus
         .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
@@ -465,6 +478,47 @@ pub async fn run_turn_with_approvals(
                 for res in &step_out.tool_results {
                     state.record_edited_paths(&res.output.edited_paths);
                 }
+                collect_lookahead_warnings(
+                    &step_out.tool_calls,
+                    &ctx.registry,
+                    telemetry.tool_failures,
+                    &mut lookahead_warnings,
+                );
+                for (call, res) in step_out.tool_calls.iter().zip(step_out.tool_results.iter()) {
+                    telemetry.record_call();
+                    let is_error = res.output.is_error;
+                    if is_error {
+                        telemetry.record_failure();
+                    }
+                    let is_mutating_edit = is_mutating_edit_tool(&call.name);
+                    let is_verify =
+                        is_verify_tool(&call.name, &call.arguments, res.output.verified_pass);
+                    if let Some(reason) = stall_monitor.observe_tool_call(
+                        &call.name,
+                        &call.arguments,
+                        is_error,
+                        is_mutating_edit,
+                        is_verify,
+                    ) {
+                        telemetry.record_intervention();
+                        transcript.push(StallMonitor::escalation_message(&reason));
+                        let reason_label = format!("{reason:?}");
+                        for hook in &ctx.config.hooks {
+                            match hook.on_stall(&ctx.session_id, &reason_label).await? {
+                                HookDecision::Continue | HookDecision::ForceContinue(_) => {}
+                                HookDecision::ModifyText(note) if !note.trim().is_empty() => {
+                                    transcript.push(ChatMessage::user(note));
+                                }
+                                HookDecision::ModifyText(_) => {}
+                                HookDecision::Deny(deny_reason) => {
+                                    return Err(LoopError::InvalidState(format!(
+                                        "on_stall hook aborted turn: {deny_reason}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
                 if !step_out.assistant_text.is_empty() {
                     state.last_assistant_text = step_out.assistant_text.clone();
                 }
@@ -613,6 +667,29 @@ pub async fn run_turn_with_approvals(
         )
         .await?;
 
+    let output_anomalies = if matches!(outcome, TurnOutcome::Completed) {
+        classify_output_anomalies(&state.last_assistant_text)
+    } else {
+        Vec::new()
+    };
+
+    let decider = LocalHeuristicDecider;
+    let decision_ctx = DecisionContext {
+        recent_errors: telemetry.tool_failures,
+        consecutive_stalls: telemetry.stall_interventions,
+        unverified_edits: state.edited_paths.len(),
+        screen_changed: None,
+        action_destructive: false,
+        text: state.last_assistant_text.clone(),
+    };
+    let needs_replan = decider
+        .decide(&[DecisionQuestion::needs_replan()], &decision_ctx)
+        .await
+        .into_iter()
+        .next()
+        .and_then(|ans| ans.predicate)
+        .unwrap_or(false);
+
     Ok(TurnResult {
         outcome,
         usage: state.cumulative_usage,
@@ -622,7 +699,62 @@ pub async fn run_turn_with_approvals(
         transcript: transcript.clone(),
         safety: SafetyTelemetry::from_policy(&state.policy),
         verification_provenance: state.policy.verification_provenance.clone(),
+        telemetry,
+        output_anomalies,
+        lookahead_warnings,
+        needs_replan,
     })
+}
+
+fn collect_lookahead_warnings(
+    tool_calls: &[ToolCall],
+    registry: &ToolRegistry,
+    recent_failures: u32,
+    out: &mut Vec<String>,
+) {
+    if tool_calls.is_empty() {
+        return;
+    }
+
+    let steps: Vec<LookaheadStep> = tool_calls
+        .iter()
+        .map(|call| {
+            let is_mutating = is_mutating_edit_tool(&call.name)
+                || registry.get(&call.name).is_some_and(|tool| {
+                    tool.effect_class(&call.arguments) == ToolEffectClass::Mutating
+                });
+            let target_path = call
+                .arguments
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            LookaheadStep {
+                tool_name: call.name.clone(),
+                is_mutating,
+                target_path,
+                has_rollback_snapshot: false,
+            }
+        })
+        .collect();
+
+    let mut record_verdict = |verdict: LookaheadVerdict| match verdict {
+        LookaheadVerdict::Warn(msg) | LookaheadVerdict::RequireVerification(msg) => {
+            out.push(msg);
+        }
+        LookaheadVerdict::Proceed => {}
+    };
+
+    if steps.len() == 1 {
+        record_verdict(evaluate_two_step_branch(&steps[0], None, recent_failures));
+    } else {
+        for pair in steps.windows(2) {
+            record_verdict(evaluate_two_step_branch(
+                &pair[0],
+                Some(&pair[1]),
+                recent_failures,
+            ));
+        }
+    }
 }
 
 async fn evaluate_step_transition(
@@ -1421,5 +1553,361 @@ mod tests {
                 .as_deref()
                 .is_some_and(|plan| plan.contains("New step"))
         );
+    }
+
+    struct FlakyTestTool {
+        remaining_failures: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for FlakyTestTool {
+        fn name(&self) -> &str {
+            "test.flaky"
+        }
+
+        fn description(&self) -> &str {
+            "Test tool that fails a fixed number of times before succeeding"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> crate::tool::ToolEffectClass {
+            crate::tool::ToolEffectClass::PureRead
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tool::ToolContext,
+        ) -> Result<ToolOutput, crate::tool::ToolError> {
+            let prev =
+                self.remaining_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                        if v > 0 { Some(v - 1) } else { None }
+                    });
+            if prev.is_ok() {
+                Ok(ToolOutput::error("simulated failure"))
+            } else {
+                Ok(ToolOutput::ok("recovered"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_telemetry_tracks_calls_failures_and_stall_interventions() {
+        use crate::provider::{ProviderEvent, ScriptedProvider, ScriptedResponse, ToolCall};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(FlakyTestTool {
+            remaining_failures: AtomicUsize::new(3),
+        }));
+
+        let assembler = ContextAssembler::new(vec![ChatMessage::system("test system")]);
+        let mut cache_guard = PromptCacheGuard::new();
+        let lcm = LcmManager::default();
+        let locks = Arc::new(PathLockTable::new());
+        let stamps = Arc::new(FileStampTracker::new());
+        let now = now_ms();
+        let lease = CapabilityLease::new_root(
+            now,
+            now + 3_600_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+
+        let failing_call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "test.flaky".into(),
+            arguments: serde_json::json!({"target": "same"}),
+        };
+
+        let provider = ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(failing_call("c1")),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(failing_call("c2")),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(failing_call("c3")),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "c4".into(),
+                    name: "test.flaky".into(),
+                    arguments: serde_json::json!({"target": "different"}),
+                }),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("Done.".into()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+        ]);
+
+        let mut transcript = vec![ChatMessage::user("run flaky tool")];
+        let res = run_turn(
+            TurnContext {
+                session_id: "ses-telemetry".into(),
+                epoch: 1,
+                starting_step_seq: 0,
+                workspace_root: dir.path().to_path_buf(),
+                provider: &provider,
+                registry,
+                assembler: &assembler,
+                cache_guard: &mut cache_guard,
+                lcm: &lcm,
+                store,
+                bus,
+                belief,
+                locks,
+                stamps,
+                lease,
+                cancel: CancellationToken::new(),
+                config: TurnPolicyConfig::default(),
+                verify_runner: None,
+                auto_compact_override: None,
+            },
+            &mut transcript,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.outcome, TurnOutcome::Completed);
+        assert_eq!(res.telemetry.tool_calls, 4);
+        assert_eq!(res.telemetry.tool_failures, 3);
+        assert_eq!(res.telemetry.stall_interventions, 1);
+    }
+
+    #[tokio::test]
+    async fn completed_turn_captures_output_anomalies_for_secret_pattern() {
+        use crate::provider::{ProviderEvent, ScriptedProvider, ScriptedResponse};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let assembler = ContextAssembler::new(vec![ChatMessage::system("test system")]);
+        let mut cache_guard = PromptCacheGuard::new();
+        let lcm = LcmManager::default();
+        let locks = Arc::new(PathLockTable::new());
+        let stamps = Arc::new(FileStampTracker::new());
+        let now = now_ms();
+        let lease = CapabilityLease::new_root(
+            now,
+            now + 3_600_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+
+        let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Here is the token: ghp_1234567890abcdefghijklmnop".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ])]);
+
+        let mut transcript = vec![ChatMessage::user("print token")];
+        let res = run_turn(
+            TurnContext {
+                session_id: "ses-anomaly".into(),
+                epoch: 1,
+                starting_step_seq: 0,
+                workspace_root: dir.path().to_path_buf(),
+                provider: &provider,
+                registry,
+                assembler: &assembler,
+                cache_guard: &mut cache_guard,
+                lcm: &lcm,
+                store,
+                bus,
+                belief,
+                locks,
+                stamps,
+                lease,
+                cancel: CancellationToken::new(),
+                config: TurnPolicyConfig::default(),
+                verify_runner: None,
+                auto_compact_override: None,
+            },
+            &mut transcript,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.outcome, TurnOutcome::Completed);
+        assert_eq!(res.output_anomalies.len(), 1);
+        assert_eq!(
+            res.output_anomalies[0].kind,
+            crate::lookahead::AnomalyKind::GitHubToken
+        );
+        assert_eq!(res.output_anomalies[0].label, "github_token");
+        assert_eq!(res.output_anomalies[0].line, 1);
+    }
+
+    struct MutatingTestTool;
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for MutatingTestTool {
+        fn name(&self) -> &str {
+            "test.mutate"
+        }
+
+        fn description(&self) -> &str {
+            "Test mutating tool"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object" })
+        }
+
+        fn effect_class(&self, _input: &serde_json::Value) -> crate::tool::ToolEffectClass {
+            crate::tool::ToolEffectClass::Mutating
+        }
+
+        fn conflict_key(&self, input: &serde_json::Value) -> Option<String> {
+            input
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tool::ToolContext,
+        ) -> Result<ToolOutput, crate::tool::ToolError> {
+            Ok(ToolOutput::ok("mutated"))
+        }
+    }
+
+    #[tokio::test]
+    async fn step_with_two_mutating_tool_calls_populates_lookahead_warnings() {
+        use crate::permissions::PermissionPosture;
+        use crate::provider::{ProviderEvent, ScriptedProvider, ScriptedResponse, ToolCall};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(MutatingTestTool));
+
+        let assembler = ContextAssembler::new(vec![ChatMessage::system("test system")]);
+        let mut cache_guard = PromptCacheGuard::new();
+        let lcm = LcmManager::default();
+        let locks = Arc::new(PathLockTable::new());
+        let stamps = Arc::new(FileStampTracker::new());
+        let now = now_ms();
+        let lease = CapabilityLease::new_root(
+            now,
+            now + 3_600_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+
+        let provider = ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "m1".into(),
+                    name: "test.mutate".into(),
+                    arguments: serde_json::json!({ "path": "a.txt" }),
+                }),
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "m2".into(),
+                    name: "test.mutate".into(),
+                    arguments: serde_json::json!({ "path": "b.txt" }),
+                }),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("done".into()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+        ]);
+
+        let config = TurnPolicyConfig {
+            permissions: PermissionPosture::Auto,
+            ..TurnPolicyConfig::default()
+        };
+
+        let mut transcript = vec![ChatMessage::user("mutate two files")];
+        let res = run_turn(
+            TurnContext {
+                session_id: "ses-lookahead".into(),
+                epoch: 1,
+                starting_step_seq: 0,
+                workspace_root: dir.path().to_path_buf(),
+                provider: &provider,
+                registry,
+                assembler: &assembler,
+                cache_guard: &mut cache_guard,
+                lcm: &lcm,
+                store,
+                bus,
+                belief,
+                locks,
+                stamps,
+                lease,
+                cancel: CancellationToken::new(),
+                config,
+                verify_runner: None,
+                auto_compact_override: None,
+            },
+            &mut transcript,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.outcome, TurnOutcome::Completed);
+        assert_eq!(res.lookahead_warnings.len(), 1);
+        assert!(res.lookahead_warnings[0].contains("test.mutate"));
     }
 }

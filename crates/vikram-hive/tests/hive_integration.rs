@@ -17,9 +17,9 @@ use vikram_kernel::{
     CapabilityLease, EventBus, KernelStore, SharedBeliefStore, TokenUsage, TurnOutcome, now_ms,
 };
 use vikram_loop::{
-    CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream, ScriptedProvider,
-    ScriptedResponse, StopReason, Tool, ToolCall, ToolContext, ToolEffectClass, ToolRegistry,
-    locks::FileStampTracker, locks::PathLockTable,
+    ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream,
+    ScriptedProvider, ScriptedResponse, StopReason, Tool, ToolCall, ToolContext, ToolEffectClass,
+    ToolRegistry, locks::FileStampTracker, locks::PathLockTable,
 };
 use vikram_sandbox::SandboxProfile;
 use vikram_tools::{FsReadTool, FsWriteTool};
@@ -1924,6 +1924,126 @@ async fn subagent_worktree_maps_subdir_parent_lease_and_lives_outside_dot_git() 
         .await
         .unwrap_err();
     assert!(matches!(escape_err, HiveError::Kernel(_)));
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_rejects_zero_delegation_depth() {
+    let dir = init_temp_git_repo();
+    let repo_root = dir.path();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = tool_registry_fs();
+    let provider = ScriptedProvider::new(vec![]);
+
+    let now = now_ms();
+    let zero_depth_lease = CapabilityLease::new_root(
+        now,
+        now + 600_000,
+        None,
+        vec![repo_root.to_path_buf()],
+        false,
+        0,
+    );
+    let spec = SubagentSpec {
+        name: "depth-exhausted".to_owned(),
+        objective: "Should fail before execution".to_owned(),
+        model_hint: None,
+        allowed_tools: None,
+        writable_roots: vec![],
+        use_worktree: false,
+        max_steps: 2,
+    };
+
+    let err = SubagentRunner
+        .run(
+            &spec,
+            &zero_depth_lease,
+            repo_root,
+            &provider,
+            registry,
+            store.clone(),
+            bus,
+            belief,
+            SandboxProfile::Off,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HiveError::Kernel(vikram_kernel::KernelError::InvalidCapability(_))
+    ));
+    assert!(provider.recorded_requests().is_empty());
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_with_parent_prefix_uses_fork_cache_aligned_prefix() {
+    let dir = init_temp_git_repo();
+    let repo_root = dir.path();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = tool_registry_fs();
+    let parent_lease = root_lease(repo_root);
+
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+        ProviderEvent::TextDelta("done".to_owned()),
+        ProviderEvent::Finished {
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+        },
+    ])]);
+
+    let parent_prefix = vec![
+        ChatMessage::system("Parent system prompt"),
+        ChatMessage::user("Shared repo summary"),
+        ChatMessage::assistant("Understood"),
+    ];
+    let spec = SubagentSpec {
+        name: "prefix-worker".to_owned(),
+        objective: "Inspect README.md".to_owned(),
+        model_hint: None,
+        allowed_tools: Some(HashSet::from(["fs.read".to_owned()])),
+        writable_roots: vec![],
+        use_worktree: false,
+        max_steps: 2,
+    };
+
+    let res = SubagentRunner
+        .run_with_prefix(
+            &spec,
+            &parent_lease,
+            repo_root,
+            &provider,
+            registry,
+            store.clone(),
+            bus,
+            belief,
+            SandboxProfile::Off,
+            CancellationToken::new(),
+            Some(parent_prefix.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+
+    let recorded = provider.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].prefix.is_empty());
+    assert_eq!(recorded[0].transcript.len(), parent_prefix.len() + 1);
+    assert_eq!(
+        &recorded[0].transcript[..parent_prefix.len()],
+        &parent_prefix
+    );
+    assert_eq!(
+        recorded[0].transcript.last().unwrap(),
+        &ChatMessage::user("Inspect README.md")
+    );
 
     store.shutdown().await.unwrap();
 }

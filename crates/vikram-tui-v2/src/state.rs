@@ -1,5 +1,6 @@
 //! Application state machine, transcript rows, prompt composer, and event/belief reducers.
 
+use crate::clipboard::ClipboardImage;
 use crate::keymap::{ESC_INTERRUPT_TIMEOUT, KeyAction, KeyContext, LEADER_TIMEOUT, map_key_event};
 use crate::media_stream::{MediaStreamRequest, StreamFrame};
 use crate::render::SidebarHitTarget;
@@ -424,7 +425,7 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/attach",
         aliases: &[],
-        detail: "Attach an image to the next prompt (/attach <path> | clear)",
+        detail: "Attach an image to the next prompt (/attach <path> | remove <n> | clear)",
     },
     SlashCommandSpec {
         name: "/video",
@@ -435,6 +436,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/undo",
         aliases: &[],
         detail: "Restore a pre-mutation file checkpoint",
+    },
+    SlashCommandSpec {
+        name: "/rewind",
+        aliases: &[],
+        detail: "Browse and restore pre-turn workspace checkpoints",
     },
     SlashCommandSpec {
         name: "/usage",
@@ -452,6 +458,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         detail: "Inspect or search persistent memory (/memory [query])",
     },
     SlashCommandSpec {
+        name: "/dream",
+        aliases: &[],
+        detail: "Inspect sleep-time memory consolidation and compiled skills status",
+    },
+    SlashCommandSpec {
         name: "/approvals",
         aliases: &["/allow"],
         detail: "List or revoke permanent tool approvals (/approvals [clear|revoke <tool>])",
@@ -465,6 +476,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/copy",
         aliases: &["/copy-last", "/copylast"],
         detail: "Copy last response or transcript (/copy [all])",
+    },
+    SlashCommandSpec {
+        name: "/paste",
+        aliases: &[],
+        detail: "Paste image or text from clipboard",
     },
     SlashCommandSpec {
         name: "/mouse",
@@ -795,6 +811,70 @@ impl PromptState {
 
     pub fn move_end(&mut self) {
         self.cursor_col = self.lines[self.cursor_row].chars().count();
+        self.refresh_autocomplete();
+    }
+
+    /// Delete from the start of the current line up to the cursor (`Ctrl+U`).
+    pub fn kill_to_line_start(&mut self) {
+        if self.cursor_col > 0 {
+            let line = &mut self.lines[self.cursor_row];
+            let byte_idx = char_to_byte_idx(line, self.cursor_col);
+            line.drain(..byte_idx);
+            self.cursor_col = 0;
+            self.refresh_autocomplete();
+        }
+    }
+
+    /// Delete from the cursor to the end of the current line (`Ctrl+K`).
+    pub fn kill_to_line_end(&mut self) {
+        let line = &mut self.lines[self.cursor_row];
+        let byte_idx = char_to_byte_idx(line, self.cursor_col);
+        if byte_idx < line.len() {
+            line.truncate(byte_idx);
+            self.refresh_autocomplete();
+        }
+    }
+
+    /// Delete one word backward from the cursor, joining lines at column 0 (`Alt+Backspace`).
+    pub fn delete_word_back(&mut self) {
+        if self.cursor_col > 0 {
+            let line = &mut self.lines[self.cursor_row];
+            let new_col = word_left_col(line, self.cursor_col);
+            let start_byte = char_to_byte_idx(line, new_col);
+            let end_byte = char_to_byte_idx(line, self.cursor_col);
+            line.replace_range(start_byte..end_byte, "");
+            self.cursor_col = new_col;
+            self.refresh_autocomplete();
+        } else if self.cursor_row > 0 {
+            let removed = self.lines.remove(self.cursor_row);
+            self.cursor_row -= 1;
+            let prev_len = self.lines[self.cursor_row].chars().count();
+            self.lines[self.cursor_row].push_str(&removed);
+            self.cursor_col = prev_len;
+            self.refresh_autocomplete();
+        }
+    }
+
+    /// Move cursor one word left (`Alt+Left`).
+    pub fn move_word_left(&mut self) {
+        if self.cursor_col > 0 {
+            self.cursor_col = word_left_col(&self.lines[self.cursor_row], self.cursor_col);
+        } else if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            self.cursor_col = self.lines[self.cursor_row].chars().count();
+        }
+        self.refresh_autocomplete();
+    }
+
+    /// Move cursor one word right (`Alt+Right`).
+    pub fn move_word_right(&mut self) {
+        let len = self.lines[self.cursor_row].chars().count();
+        if self.cursor_col < len {
+            self.cursor_col = word_right_col(&self.lines[self.cursor_row], self.cursor_col);
+        } else if self.cursor_row + 1 < self.lines.len() {
+            self.cursor_row += 1;
+            self.cursor_col = 0;
+        }
         self.refresh_autocomplete();
     }
 
@@ -1305,6 +1385,7 @@ pub enum PaletteCommand {
     ToggleSidebar,
     ToggleThinking,
     CopyLastResponse,
+    PasteClipboard,
     MoveToBackground,
     ExportTranscript,
     ModelInfo,
@@ -1344,6 +1425,7 @@ impl PaletteCommand {
             PaletteCommand::ToggleSidebar,
             PaletteCommand::ToggleThinking,
             PaletteCommand::CopyLastResponse,
+            PaletteCommand::PasteClipboard,
             PaletteCommand::MoveToBackground,
             PaletteCommand::ExportTranscript,
             PaletteCommand::ModelInfo,
@@ -1383,6 +1465,7 @@ impl PaletteCommand {
             Self::ToggleSidebar => "Toggle sidebar",
             Self::ToggleThinking => "Toggle thinking blocks",
             Self::CopyLastResponse => "Copy last response",
+            Self::PasteClipboard => "Paste from clipboard",
             Self::MoveToBackground => "Move running task to background",
             Self::ExportTranscript => "Export transcript to Markdown",
             Self::ModelInfo => "Show model & provider info",
@@ -1422,6 +1505,7 @@ impl PaletteCommand {
             Self::ToggleSidebar => "<leader>b",
             Self::ToggleThinking => "ctrl+o",
             Self::CopyLastResponse => "<leader>y",
+            Self::PasteClipboard => "ctrl+v",
             Self::MoveToBackground => "ctrl+b",
             Self::ExportTranscript => "/export",
             Self::ModelInfo => "<leader>m",
@@ -1780,6 +1864,7 @@ pub struct TuiState {
     pub pending_checkpoint_restore: Option<String>,
     pub pending_usage_refresh: bool,
     pub pending_tickets_refresh: bool,
+    pub pending_dream_refresh: bool,
     pub pending_images: Vec<(String, vikram_kernel::ImageAttachment)>,
     pub pending_approvals_op: Option<PendingApprovalsOp>,
     pub pending_task_op: Option<PendingTaskOp>,
@@ -1903,6 +1988,7 @@ impl TuiState {
             pending_checkpoint_restore: None,
             pending_usage_refresh: false,
             pending_tickets_refresh: false,
+            pending_dream_refresh: false,
             pending_images: Vec::new(),
             pending_approvals_op: None,
             pending_task_op: None,
@@ -3155,6 +3241,9 @@ impl TuiState {
             KeyAction::CopyLastResponse => {
                 self.copy_last_response_or_all(false, now);
             }
+            KeyAction::PasteClipboard => {
+                self.paste_from_clipboard_at(now);
+            }
             KeyAction::MoveToBackground => {
                 ops.extend(self.move_active_to_background_or_shell(now));
             }
@@ -3538,7 +3627,22 @@ impl TuiState {
                         input.pop();
                     }
                     Some(_) => {}
-                    None => self.prompt.backspace(),
+                    None => {
+                        if self.prompt.is_empty()
+                            && !self.pending_images.is_empty()
+                            && !self.prompt.shell_mode
+                        {
+                            if let Some((name, _)) = self.pending_images.pop() {
+                                self.toasts.push(
+                                    ToastLevel::Info,
+                                    format!("Removed attachment: {name}"),
+                                    now,
+                                );
+                            }
+                        } else {
+                            self.prompt.backspace();
+                        }
+                    }
                 }
             }
             KeyAction::Delete => {
@@ -3605,6 +3709,31 @@ impl TuiState {
             }
             KeyAction::MoveEnd => {
                 self.prompt.move_end();
+            }
+            KeyAction::KillToLineStart => {
+                if self.dialog.is_none() {
+                    self.prompt.kill_to_line_start();
+                }
+            }
+            KeyAction::KillToLineEnd => {
+                if self.dialog.is_none() {
+                    self.prompt.kill_to_line_end();
+                }
+            }
+            KeyAction::DeleteWordBack => {
+                if self.dialog.is_none() {
+                    self.prompt.delete_word_back();
+                }
+            }
+            KeyAction::MoveWordLeft => {
+                if self.dialog.is_none() {
+                    self.prompt.move_word_left();
+                }
+            }
+            KeyAction::MoveWordRight => {
+                if self.dialog.is_none() {
+                    self.prompt.move_word_right();
+                }
             }
             KeyAction::PermissionPrevPill => {
                 if let Some(perm) = self.pending_approval.as_mut() {
@@ -3861,10 +3990,44 @@ impl TuiState {
 
         match mouse.kind {
             MouseEventKind::ScrollUp => {
+                if self.dialog.is_some() {
+                    let step = if matches!(
+                        self.dialog,
+                        Some(
+                            DialogState::DiffViewer { .. }
+                                | DialogState::DoctorPanel { .. }
+                                | DialogState::RuntimeInspector { .. }
+                                | DialogState::HiveChat { .. }
+                        )
+                    ) {
+                        -3
+                    } else {
+                        -1
+                    };
+                    self.move_dialog_selection(step);
+                    return true;
+                }
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(3);
                 true
             }
             MouseEventKind::ScrollDown => {
+                if self.dialog.is_some() {
+                    let step = if matches!(
+                        self.dialog,
+                        Some(
+                            DialogState::DiffViewer { .. }
+                                | DialogState::DoctorPanel { .. }
+                                | DialogState::RuntimeInspector { .. }
+                                | DialogState::HiveChat { .. }
+                        )
+                    ) {
+                        3
+                    } else {
+                        1
+                    };
+                    self.move_dialog_selection(step);
+                    return true;
+                }
                 let prev = self.scroll_from_bottom;
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(3);
                 self.scroll_from_bottom != prev
@@ -4233,6 +4396,48 @@ impl TuiState {
         self.transcript
             .push(TranscriptRow::SystemNotice { text, is_error });
         self.save_active_tab();
+    }
+
+    /// Inspect `.vikram/memory` for consolidated `MEMORY.md` lines and compiled skills.
+    pub(crate) fn dream_workspace_status(&self) -> (Option<usize>, Vec<String>) {
+        let mem_dir = self.workspace_root.join(".vikram").join("memory");
+        let memory_lines = std::fs::read_to_string(mem_dir.join("MEMORY.md"))
+            .ok()
+            .map(|content| content.lines().count());
+
+        let mut compiled_skills = Vec::new();
+        let skills_dir = mem_dir.join("skills");
+        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && path.join("SKILL.md").is_file()
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    compiled_skills.push(name.to_owned());
+                }
+            }
+        }
+        compiled_skills.sort();
+        (memory_lines, compiled_skills)
+    }
+
+    fn dream_workspace_status_summary(&self) -> String {
+        let (memory_lines, compiled_skills) = self.dream_workspace_status();
+        let mem_part = match memory_lines {
+            Some(lines) => format!("MEMORY.md ({lines} lines)"),
+            None => "MEMORY.md (none)".to_owned(),
+        };
+        let skills_part = if compiled_skills.is_empty() {
+            "0 compiled skills".to_owned()
+        } else {
+            format!(
+                "{} compiled skill(s): {}",
+                compiled_skills.len(),
+                compiled_skills.join(", ")
+            )
+        };
+        format!("Dreamer consolidation status: {mem_part}, {skills_part}.")
     }
 
     fn export_active_transcript(&mut self, now: Instant) {
@@ -5563,7 +5768,7 @@ impl TuiState {
                 self.pending_diff_refresh = true;
                 Some(vec![])
             }
-            "/undo" => {
+            "/undo" | "/rewind" => {
                 self.pending_checkpoints_refresh = true;
                 Some(vec![])
             }
@@ -5577,6 +5782,11 @@ impl TuiState {
             }
             "/memory" => {
                 self.pending_memory_query = Some(arg.trim().to_owned());
+                Some(vec![])
+            }
+            "/dream" => {
+                self.pending_dream_refresh = true;
+                self.push_notice(self.dream_workspace_status_summary(), false);
                 Some(vec![])
             }
             "/approvals" => {
@@ -5674,6 +5884,10 @@ impl TuiState {
             "/copy" => {
                 let copy_all = arg.eq_ignore_ascii_case("all");
                 self.copy_last_response_or_all(copy_all, now);
+                Some(vec![])
+            }
+            "/paste" => {
+                self.paste_from_clipboard_at(now);
                 Some(vec![])
             }
             "/mouse" => {
@@ -5788,7 +6002,7 @@ impl TuiState {
                 if trimmed.is_empty() {
                     self.toasts.push(
                         ToastLevel::Warning,
-                        "Usage: /attach <path> | /attach clear",
+                        "Usage: /attach <path> | /attach remove <index> | /attach clear",
                         now,
                     );
                 } else if trimmed.eq_ignore_ascii_case("clear") {
@@ -5800,7 +6014,38 @@ impl TuiState {
                         now,
                     );
                 } else {
-                    self.attach_image_file(trimmed, now);
+                    let mut parts = trimmed.split_whitespace();
+                    if parts
+                        .next()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("remove"))
+                    {
+                        let idx_str = parts.next().unwrap_or("");
+                        if parts.next().is_some() || idx_str.is_empty() {
+                            self.toasts.push(
+                                ToastLevel::Warning,
+                                "Usage: /attach remove <1-based-index>",
+                                now,
+                            );
+                        } else if let Ok(one_based) = idx_str.parse::<usize>()
+                            && one_based >= 1
+                            && one_based <= self.pending_images.len()
+                        {
+                            let (name, _) = self.pending_images.remove(one_based - 1);
+                            self.toasts.push(
+                                ToastLevel::Info,
+                                format!("Removed attachment: {name}"),
+                                now,
+                            );
+                        } else {
+                            self.toasts.push(
+                                ToastLevel::Warning,
+                                format!("Invalid attachment index: {idx_str}"),
+                                now,
+                            );
+                        }
+                    } else {
+                        self.attach_image_file(trimmed, now);
+                    }
                 }
                 Some(vec![])
             }
@@ -6199,29 +6444,130 @@ impl TuiState {
         }
     }
 
-    fn attach_image_file(&mut self, raw_path: &str, now: Instant) {
-        let Some(path) = self.resolve_media_path(raw_path, now) else {
-            return;
+    /// Handle bracketed paste: stage dropped image files, reference dropped non-image files,
+    /// or fall through to text paste in the composer.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.handle_paste_at(text, Instant::now());
+    }
+
+    pub(crate) fn handle_paste_at(&mut self, text: &str, now: Instant) {
+        let candidates = parse_dropped_paths(text);
+        if !candidates.is_empty() {
+            let resolved: Vec<PathBuf> = candidates
+                .into_iter()
+                .map(|p| {
+                    if p.is_relative() {
+                        self.workspace_root.join(&p)
+                    } else {
+                        p
+                    }
+                })
+                .collect();
+            if resolved.iter().all(|p| p.is_file()) {
+                for path in &resolved {
+                    if let Some(media_type) = image_media_type_for_path(path) {
+                        self.stage_image_file(path, media_type, now);
+                    } else {
+                        let display_path = path.strip_prefix(&self.workspace_root).unwrap_or(path);
+                        let mention = format!("@{} ", display_path.display());
+                        self.prompt.insert_text_str(&mention);
+                        self.toasts.push(
+                            ToastLevel::Info,
+                            format!("Referenced @{}", display_path.display()),
+                            now,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        self.prompt.handle_paste(text);
+    }
+
+    /// Read image or text from the system clipboard and apply it to the composer.
+    pub fn paste_from_clipboard(&mut self) {
+        self.paste_from_clipboard_at(Instant::now());
+    }
+
+    fn paste_from_clipboard_at(&mut self, now: Instant) {
+        let img = crate::clipboard::read_clipboard_image();
+        let text = if img.is_none() {
+            crate::clipboard::read_clipboard_text()
+        } else {
+            None
         };
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        let media_type = match ext.as_deref() {
-            Some("png") => "image/png",
-            Some("jpg") | Some("jpeg") => "image/jpeg",
-            Some("webp") => "image/webp",
-            Some("gif") => "image/gif",
-            _ => {
+        self.paste_clipboard_content_at(img, text, now);
+    }
+
+    /// Testable clipboard paste handler taking pre-read image/text payloads.
+    pub fn paste_clipboard_content(&mut self, img: Option<ClipboardImage>, text: Option<String>) {
+        self.paste_clipboard_content_at(img, text, Instant::now());
+    }
+
+    fn paste_clipboard_content_at(
+        &mut self,
+        img: Option<ClipboardImage>,
+        text: Option<String>,
+        now: Instant,
+    ) {
+        if let Some(image) = img {
+            if image.bytes.is_empty()
+                || image.bytes.len() > crate::clipboard::MAX_CLIPBOARD_IMAGE_BYTES
+            {
                 self.toasts.push(
                     ToastLevel::Warning,
-                    "Unsupported image format (use png, jpg, jpeg, webp, or gif)",
+                    "Clipboard image is empty or exceeds 20 MiB limit",
                     now,
                 );
                 return;
             }
+            let mut idx = self.pending_images.len() + 1;
+            while self
+                .pending_images
+                .iter()
+                .any(|(name, _)| name.starts_with(&format!("clipboard-{idx}.")))
+            {
+                idx += 1;
+            }
+            let filename = format!("clipboard-{idx}.{}", image.extension);
+            let data_base64 = crate::clipboard::base64_encode(&image.bytes);
+            self.pending_images.push((
+                filename.clone(),
+                vikram_kernel::ImageAttachment {
+                    media_type: image.media_type,
+                    data_base64,
+                    label: Some(filename.clone()),
+                },
+            ));
+            self.toasts
+                .push(ToastLevel::Success, format!("Pasted image {filename}"), now);
+            return;
+        }
+        if let Some(t) = text.filter(|s| !s.is_empty()) {
+            self.handle_paste_at(&t, now);
+        } else {
+            self.toasts
+                .push(ToastLevel::Info, "Clipboard is empty", now);
+        }
+    }
+
+    fn attach_image_file(&mut self, raw_path: &str, now: Instant) {
+        let Some(path) = self.resolve_media_path(raw_path, now) else {
+            return;
         };
-        let bytes = match std::fs::read(&path) {
+        let Some(media_type) = image_media_type_for_path(&path) else {
+            self.toasts.push(
+                ToastLevel::Warning,
+                "Unsupported image format (use png, jpg, jpeg, webp, or gif)",
+                now,
+            );
+            return;
+        };
+        self.stage_image_file(&path, media_type, now);
+    }
+
+    fn stage_image_file(&mut self, path: &Path, media_type: &str, now: Instant) {
+        let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(err) => {
                 self.toasts.push(
@@ -6236,6 +6582,14 @@ impl TuiState {
             self.toasts.push(
                 ToastLevel::Warning,
                 format!("Image file is empty: {}", path.display()),
+                now,
+            );
+            return;
+        }
+        if bytes.len() > crate::clipboard::MAX_CLIPBOARD_IMAGE_BYTES {
+            self.toasts.push(
+                ToastLevel::Warning,
+                format!("Image exceeds 20 MiB limit: {}", path.display()),
                 now,
             );
             return;
@@ -6832,6 +7186,10 @@ impl TuiState {
                     }
                     PaletteCommand::CopyLastResponse => {
                         self.copy_last_response_or_all(false, now);
+                        vec![]
+                    }
+                    PaletteCommand::PasteClipboard => {
+                        self.paste_from_clipboard_at(now);
                         vec![]
                     }
                     PaletteCommand::MoveToBackground => {
@@ -7433,7 +7791,9 @@ fn apply_event_to_tab_fields(
         EventMsg::EntityActivity(_)
         | EventMsg::RegistryChanged { .. }
         | EventMsg::LiveViewportUpdated { .. }
-        | EventMsg::LiveViewportClosed => None,
+        | EventMsg::LiveViewportClosed
+        | EventMsg::AmbientSignalPromoted { .. }
+        | EventMsg::TaskUpdated { .. } => None,
     }
 }
 
@@ -7589,6 +7949,148 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(byte_idx, _)| byte_idx)
         .unwrap_or(s.len())
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn word_left_col(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = col.min(chars.len());
+    while i > 0 && !is_word_char(chars[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && is_word_char(chars[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+fn word_right_col(line: &str, col: usize) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = col.min(chars.len());
+    while i < chars.len() && !is_word_char(chars[i]) {
+        i += 1;
+    }
+    while i < chars.len() && is_word_char(chars[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn image_media_type_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(s: &str) -> String {
+    let raw = s.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse one or more dropped file paths or `file://` URIs from a terminal paste payload.
+pub fn parse_dropped_paths(raw: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut chars = raw.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+
+        let mut token = String::new();
+        match ch {
+            '\'' => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    token.push(c);
+                }
+            }
+            '"' => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\'
+                        && let Some(&next) = chars.peek()
+                        && (next == '"' || next == '\\')
+                    {
+                        token.push(next);
+                        chars.next();
+                        continue;
+                    }
+                    token.push(c);
+                }
+            }
+            _ => {
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    chars.next();
+                    if c == '\\' {
+                        if let Some(next) = chars.next() {
+                            token.push(next);
+                        }
+                    } else {
+                        token.push(c);
+                    }
+                }
+            }
+        }
+
+        let normalized = if let Some(rest) = token.strip_prefix("file://localhost") {
+            percent_decode_utf8(rest)
+        } else if let Some(rest) = token.strip_prefix("file://") {
+            percent_decode_utf8(rest)
+        } else {
+            token
+        };
+
+        if !normalized.is_empty() {
+            paths.push(PathBuf::from(normalized));
+        }
+    }
+
+    paths
 }
 
 #[cfg(test)]

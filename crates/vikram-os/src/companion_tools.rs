@@ -73,6 +73,63 @@ impl Tool for DrawTool {
                     "description": "Sequence of visual beats, each with optional say/label and ring/arrow/box/points",
                     "items": { "type": "object" }
                 },
+                "card": {
+                    "type": "object",
+                    "description": "Optional visual diagram/explanation card alongside the drawing",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "items": { "type": "array", "items": { "type": "string" } }
+                    }
+                },
+                "model3d": {
+                    "type": "array",
+                    "description": "Optional animated 3D model parts: [{shape: sphere|torus|cylinder|cone|box, at:[x,y,z], size:[sx,sy,sz], rot:[rx,ry,rz], tone: teal|sky|lime|amber|lilac|coral|white, glass: bool, label: string, motion:{do: spin|orbit|slide|pulse, axis: x|y|z, secs: number}}]",
+                    "items": { "type": "object" }
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional title for a 2D chart card (bars, plots, flow, table, or timeline)"
+                },
+                "bars": {
+                    "type": "array",
+                    "description": "Bar chart items: [{label: string, value: number, unit?: string, tone?: teal|sky|lime|amber|lilac|coral|white}]",
+                    "items": { "type": "object" }
+                },
+                "plots": {
+                    "type": "array",
+                    "description": "Line graph series: [{points: [[x,y]] or [{x,y}], label?: string, tone?: string}]",
+                    "items": { "type": "object" }
+                },
+                "nodes": {
+                    "type": "array",
+                    "description": "Flow diagram nodes: [{id: string, label?: string, x?: number, y?: number, tone?: string}]",
+                    "items": { "type": "object" }
+                },
+                "links": {
+                    "type": "array",
+                    "description": "Flow diagram edges: [{from: string, to: string, label?: string}]",
+                    "items": { "type": "object" }
+                },
+                "columns": {
+                    "type": "array",
+                    "description": "Table column headers",
+                    "items": { "type": "string" }
+                },
+                "rows": {
+                    "type": "array",
+                    "description": "Table rows (array of string arrays)",
+                    "items": { "type": "array", "items": { "type": "string" } }
+                },
+                "events": {
+                    "type": "array",
+                    "description": "Timeline events: [{when: string, title: string, detail?: string, tone?: string}]",
+                    "items": { "type": "object" }
+                },
+                "countries": {
+                    "type": "array",
+                    "description": "World/country map highlights: country names or [{name: string, label?: string, tone?: string}]",
+                    "items": {}
+                },
                 "label": {
                     "type": "string",
                     "description": "Optional short caption shown near the drawn marks"
@@ -102,8 +159,45 @@ impl Tool for DrawTool {
             || input.get("arrow").is_some()
             || input.get("box").is_some()
             || input.get("rect").is_some()
+            || input.get("card").is_some()
+            || input
+                .get("model3d")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("parts3d")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
             || input
                 .get("beats")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("bars")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("plots")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("nodes")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("events")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("countries")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || input
+                .get("places")
                 .and_then(|v| v.as_array())
                 .is_some_and(|a| !a.is_empty());
         if !has_shape {
@@ -811,6 +905,544 @@ impl Tool for ListCommitmentsTool {
             })
             .collect();
         Ok(ToolOutput::ok(lines.join("\n")))
+    }
+}
+
+/// Starts a timed focus block (`start_focus`) that watches for distracting windows.
+pub struct StartFocusTool {
+    bus: EventBus,
+}
+
+impl StartFocusTool {
+    pub fn new(bus: EventBus) -> Self {
+        Self { bus }
+    }
+}
+
+#[async_trait]
+impl Tool for StartFocusTool {
+    fn name(&self) -> &str {
+        "start_focus"
+    }
+
+    fn description(&self) -> &str {
+        "Start a timed focus block (5-240 minutes) with a goal; the companion gently nudges if you drift to a distraction."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "goal": { "type": "string", "description": "What you are focusing on" },
+                "minutes": { "type": "integer", "description": "Duration in minutes (default 25)" }
+            },
+            "required": ["goal"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let goal = input
+            .get("goal")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`goal` is required".to_owned()))?;
+        let minutes = input.get("minutes").and_then(|v| v.as_u64()).unwrap_or(25);
+        let session = crate::companion_habits::FocusSession::start(
+            goal,
+            minutes,
+            crate::companion_habits::now_unix_ms(),
+        );
+        let path = vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.clone())
+            .join("companion")
+            .join("focus.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&session).unwrap_or_default(),
+        );
+        let _ = &self.bus;
+        Ok(ToolOutput::ok(format!(
+            "Focus started for {minutes}m: {}",
+            session.goal
+        )))
+    }
+}
+
+/// Ends the active focus block (`stop_focus`).
+pub struct StopFocusTool;
+
+#[async_trait]
+impl Tool for StopFocusTool {
+    fn name(&self) -> &str {
+        "stop_focus"
+    }
+
+    fn description(&self) -> &str {
+        "Stop the active focus block."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let path = vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.clone())
+            .join("companion")
+            .join("focus.json");
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+            Ok(ToolOutput::ok("Focus mode stopped."))
+        } else {
+            Ok(ToolOutput::ok("No focus block was running."))
+        }
+    }
+}
+
+/// Schedules a recurring background companion job (`schedule_job`).
+pub struct ScheduleJobTool;
+
+#[async_trait]
+impl Tool for ScheduleJobTool {
+    fn name(&self) -> &str {
+        "schedule_job"
+    }
+
+    fn description(&self) -> &str {
+        "Schedule a recurring background companion job (e.g. 'every weekday at 8am, summarize tech news')."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string" },
+                "cadence": { "type": "string", "description": "Human-readable schedule such as 'daily 08:00'" }
+            },
+            "required": ["prompt", "cadence"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("companion_jobs".to_owned())
+    }
+
+    async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let prompt = input
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`prompt` is required".to_owned()))?;
+        let cadence = input
+            .get("cadence")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`cadence` is required".to_owned()))?;
+        let path = crate::companion_habits::jobs_file_path();
+        let mut jobs = crate::companion_habits::load_jobs(&path);
+        let now = crate::companion_habits::now_unix_ms();
+        let id = format!("job_{}", jobs.len() + 1);
+        jobs.push(crate::companion_habits::ScheduledJob {
+            id: id.clone(),
+            prompt: prompt.to_owned(),
+            cadence: cadence.to_owned(),
+            enabled: true,
+            next_run_ms: now + 3_600_000,
+            last_run_ms: None,
+        });
+        crate::companion_habits::save_jobs(&path, &jobs).map_err(ToolError::ExecutionFailed)?;
+        Ok(ToolOutput::ok(format!("Scheduled {id}: {prompt} ({cadence})")))
+    }
+}
+
+/// Lists scheduled companion jobs (`list_jobs`).
+pub struct ListJobsTool;
+
+#[async_trait]
+impl Tool for ListJobsTool {
+    fn name(&self) -> &str {
+        "list_jobs"
+    }
+
+    fn description(&self) -> &str {
+        "List scheduled recurring companion jobs."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let jobs = crate::companion_habits::load_jobs(&crate::companion_habits::jobs_file_path());
+        if jobs.is_empty() {
+            return Ok(ToolOutput::ok("No scheduled jobs."));
+        }
+        let lines: Vec<String> = jobs
+            .into_iter()
+            .map(|j| {
+                let state = if j.enabled { "on" } else { "paused" };
+                format!("{} [{state}] {} ({})", j.id, j.prompt, j.cadence)
+            })
+            .collect();
+        Ok(ToolOutput::ok(lines.join("\n")))
+    }
+}
+
+/// Explains Vikram Companion v2 capabilities on demand (`about_roamies`).
+pub struct AboutCompanionTool;
+
+#[async_trait]
+impl Tool for AboutCompanionTool {
+    fn name(&self) -> &str {
+        "about_roamies"
+    }
+
+    fn description(&self) -> &str {
+        "Explain Vikram Companion v2's modes (cursor, docked, notch), voice, screen drawing, focus mode, and background agents."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok(
+            "Vikram Companion v2 (pure Rust): supports `--mode cursor|docked|notch`, click orb/notch to open Ask Bar, Shift+drag to draw teal pen marks, voice EOT/duplex + prose-only TTS, `draw` screen ink, `plan_steps` & Research Cards, `start_focus`/`schedule_job` habits, `HANDS_OFF` computer-use guard, and background agents in the top-right Agent Home corner.",
+        ))
+    }
+}
+
+/// Spawns/tracks a background companion agent entry (`send_agent`).
+pub struct SendAgentTool {
+    bus: EventBus,
+}
+
+impl SendAgentTool {
+    pub fn new(bus: EventBus) -> Self {
+        Self { bus }
+    }
+}
+
+#[async_trait]
+impl Tool for SendAgentTool {
+    fn name(&self) -> &str {
+        "send_agent"
+    }
+
+    fn description(&self) -> &str {
+        "Queue a background agent task and show it in the Agent Home corner."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Short agent label" },
+                "task": { "type": "string", "description": "Instructions for the background agent" }
+            },
+            "required": ["task"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("companion_agents".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let task = input
+            .get("task")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`task` is required".to_owned()))?;
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Agent");
+        let id = format!("agent_{}", crate::companion_habits::now_unix_ms() % 100_000);
+        let path = vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.clone())
+            .join("companion")
+            .join("agents.json");
+        let mut list: Vec<Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        list.push(json!({ "id": id, "name": name, "task": task, "status": "running" }));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, serde_json::to_string_pretty(&list).unwrap_or_default());
+        let _ = &self.bus;
+        Ok(ToolOutput::ok(format!("Started background agent {id} ({name}): {task}")))
+    }
+}
+
+/// Stops a background companion agent (`stop_agent`).
+pub struct StopAgentTool;
+
+#[async_trait]
+impl Tool for StopAgentTool {
+    fn name(&self) -> &str {
+        "stop_agent"
+    }
+
+    fn description(&self) -> &str {
+        "Stop a running background companion agent by id."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("companion_agents".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let id = input
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`id` is required".to_owned()))?;
+        let path = vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.clone())
+            .join("companion")
+            .join("agents.json");
+        let mut list: Vec<Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for item in &mut list {
+            if item.get("id").and_then(Value::as_str) == Some(id) {
+                item["status"] = json!("stopped");
+            }
+        }
+        let _ = std::fs::write(&path, serde_json::to_string_pretty(&list).unwrap_or_default());
+        Ok(ToolOutput::ok(format!("Stopped agent {id}.")))
+    }
+}
+
+/// Reports background companion agents (`agent_report`).
+pub struct AgentReportTool;
+
+#[async_trait]
+impl Tool for AgentReportTool {
+    fn name(&self) -> &str {
+        "agent_report"
+    }
+
+    fn description(&self) -> &str {
+        "List background companion agents and their status."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let path = vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.clone())
+            .join("companion")
+            .join("agents.json");
+        let list: Vec<Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if list.is_empty() {
+            return Ok(ToolOutput::ok("No background companion agents recorded."));
+        }
+        let lines: Vec<String> = list
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} [{}] {}: {}",
+                    a.get("id").and_then(Value::as_str).unwrap_or("?"),
+                    a.get("status").and_then(Value::as_str).unwrap_or("?"),
+                    a.get("name").and_then(Value::as_str).unwrap_or("Agent"),
+                    a.get("task").and_then(Value::as_str).unwrap_or("")
+                )
+            })
+            .collect();
+        Ok(ToolOutput::ok(lines.join("\n")))
+    }
+}
+
+/// Syncs companion commitments & reminders via a shared folder (`sync_memory`).
+pub struct SyncMemoryTool;
+
+#[async_trait]
+impl Tool for SyncMemoryTool {
+    fn name(&self) -> &str {
+        "sync_memory"
+    }
+
+    fn description(&self) -> &str {
+        "Sync companion commitments/reminders through a user-chosen synced folder."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "folder": { "type": "string", "description": "Path to synced folder (e.g. ~/Dropbox or ~/Sync)" }
+            },
+            "required": ["folder"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("companion_sync".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let folder = input
+            .get("folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`folder` is required".into()))?;
+        let sync_path = std::path::PathBuf::from(folder);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let device_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "linux".into());
+        let state_path = vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.clone())
+            .join("companion")
+            .join("sync_state.json");
+        let mut local: crate::companion_sync::DeviceSyncFile = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let (updated, deleted) =
+            crate::companion_sync::sync_folder(&sync_path, &device_id, &mut local, now_ms)
+                .map_err(ToolError::ExecutionFailed)?;
+        if let Some(parent) = state_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &state_path,
+            serde_json::to_string_pretty(&local).unwrap_or_default(),
+        );
+        Ok(ToolOutput::ok(format!(
+            "Synced with {}: {updated} updated, {deleted} deleted.",
+            sync_path.display()
+        )))
+    }
+}
+
+/// Writes a scrubbed diagnostic log file (`export_diagnostics`).
+pub struct ExportDiagnosticsTool;
+
+#[async_trait]
+impl Tool for ExportDiagnosticsTool {
+    fn name(&self) -> &str {
+        "export_diagnostics"
+    }
+
+    fn description(&self) -> &str {
+        "Export a scrubbed diagnostics log file (secrets and home paths redacted)."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("companion_diagnostics".to_owned())
+    }
+
+    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let base = vikram_home_dir().unwrap_or_else(|| ctx.workspace_root.clone());
+        let diag_dir = base.join("companion");
+        let os_info = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        let report = crate::companion_diagnostics::build_report(
+            env!("CARGO_PKG_VERSION"),
+            &[("System", &os_info)],
+            std::env::var("HOME").ok().as_deref(),
+            std::env::var("USER").ok().as_deref(),
+        );
+        let path = crate::companion_diagnostics::write_diagnostics_file(&diag_dir, &report)
+            .map_err(ToolError::ExecutionFailed)?;
+        Ok(ToolOutput::ok(format!(
+            "Wrote scrubbed diagnostics report to {}",
+            path.display()
+        )))
     }
 }
 

@@ -3,7 +3,7 @@
 use crate::LoopError;
 use crate::context::VolatileContext;
 use crate::permissions::PermissionPosture;
-use crate::provider::{ChatMessage, CompletionRequest, ToolCall};
+use crate::provider::{ChatMessage, CompletionRequest, StopReason, ToolCall};
 use crate::streaming_executor::{ExecutedToolResult, canonical_json, sha256_hex};
 use crate::tool::ToolOutput;
 use async_trait::async_trait;
@@ -29,6 +29,17 @@ pub trait LoopHook: Send + Sync {
         _session_id: &str,
         _step_num: u32,
         _request: &mut CompletionRequest,
+    ) -> Result<HookDecision, LoopError> {
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_post_model(
+        &self,
+        _session_id: &str,
+        _step_num: u32,
+        _assistant_text: &str,
+        _tool_calls: &[ToolCall],
+        _stop_reason: StopReason,
     ) -> Result<HookDecision, LoopError> {
         Ok(HookDecision::Continue)
     }
@@ -87,6 +98,28 @@ pub trait LoopHook: Send + Sync {
     ) -> Result<HookDecision, LoopError> {
         let _ = stop_hook_active;
         self.on_stop(session_id, assistant_text, state).await
+    }
+
+    async fn on_pre_approval(
+        &self,
+        _session_id: &str,
+        _tool_name: &str,
+        _preview: &str,
+    ) -> Result<HookDecision, LoopError> {
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_post_approval(
+        &self,
+        _session_id: &str,
+        _tool_name: &str,
+        _approved: bool,
+    ) -> Result<HookDecision, LoopError> {
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_stall(&self, _session_id: &str, _reason: &str) -> Result<HookDecision, LoopError> {
+        Ok(HookDecision::Continue)
     }
 
     /// Optional sections contributing to the step-1 `[Session Resume]` block.

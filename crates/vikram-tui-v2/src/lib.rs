@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod inspector;
 pub mod keymap;
 pub mod media_stream;
+pub mod onboarding;
 pub mod plasma;
 pub mod render;
 pub mod spinner;
@@ -12,20 +13,25 @@ pub mod state;
 pub mod theme;
 pub mod viewport_gfx;
 
-pub use clipboard::{copy_to_clipboard, osc52_sequence};
+pub use clipboard::{ClipboardImage, copy_to_clipboard, osc52_sequence};
 pub use doctor::{TuiDoctorCheck, TuiDoctorProvider, TuiDoctorStatus};
 pub use inspector::{
     TuiRuntimeInspectorEntry, TuiRuntimeInspectorProvider, TuiRuntimeInspectorSnapshot,
     TuiRuntimeInspectorStatus, TuiRuntimeSurface,
 };
 pub use keymap::KeyAction;
+pub use onboarding::{
+    ConfinementOption, OnboardingState, PermissionOption, PermissionsOnboardingState,
+    render_onboarding, render_permissions_onboarding, run_confinement_onboarding_tui,
+    run_permissions_onboarding_tui,
+};
 pub use plasma::PlasmaIndicator;
 pub use render::SidebarHitTarget;
 pub use spinner::{CLAUDE_SPINNER_FRAMES, CLAUDE_SPINNER_INTERVAL_MS, ClaudeSpinner};
 pub use state::{
     LiveViewportFrame, LiveViewportKind, PendingApprovalsOp, PendingTaskOp, Route, TabSnapshot,
     TextSelection, TuiCheckpointItem, TuiPermissionPosture, TuiReasoningMode, TuiState,
-    TuiTaskItem, WorkspaceEntity,
+    TuiTaskItem, WorkspaceEntity, parse_dropped_paths,
 };
 pub use theme::{ThemeName, ThemePalette};
 pub use viewport_gfx::{ViewportGraphics, ViewportSlot};
@@ -701,7 +707,7 @@ async fn run_tui_loop(
                         state.handle_key(key, width)
                     }
                     CrosstermEvent::Paste(text) => {
-                        state.prompt.handle_paste(&text);
+                        state.handle_paste(&text);
                         dirty = true;
                         Vec::new()
                     }
@@ -1039,6 +1045,12 @@ async fn process_pending_store_ops(
 
     if let Some(query) = state.pending_memory_query.take() {
         push_memory_summary_from_workspace(state, &query).await;
+        changed = true;
+    }
+
+    if state.pending_dream_refresh {
+        state.pending_dream_refresh = false;
+        push_dream_status_from_store(state, store).await?;
         changed = true;
     }
 
@@ -1825,6 +1837,60 @@ pub(crate) async fn push_usage_summary_from_store(
         "Token Usage",
         "type to filter · enter close · esc close",
         "No token usage recorded yet.",
+        items,
+        true,
+    );
+    Ok(())
+}
+
+pub(crate) async fn push_dream_status_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<(), TuiError> {
+    let sessions = store.list_sessions(100).await?;
+    let (memory_lines, compiled_skills) = state.dream_workspace_status();
+
+    let mut items = vec![
+        state::ActionPaletteItem {
+            label: "Recorded episodes".to_owned(),
+            detail: format!("{} session(s) in kernel store", sessions.len()),
+            action: state::PaletteAction::Close,
+        },
+        state::ActionPaletteItem {
+            label: "Consolidated memory".to_owned(),
+            detail: match memory_lines {
+                Some(lines) => format!("MEMORY.md ({lines} lines)"),
+                None => "Not yet consolidated (.vikram/memory/MEMORY.md missing)".to_owned(),
+            },
+            action: state::PaletteAction::Close,
+        },
+        state::ActionPaletteItem {
+            label: "Compiled skills".to_owned(),
+            detail: if compiled_skills.is_empty() {
+                "0 compiled skills".to_owned()
+            } else {
+                format!(
+                    "{} skill(s): {}",
+                    compiled_skills.len(),
+                    compiled_skills.join(", ")
+                )
+            },
+            action: state::PaletteAction::Close,
+        },
+    ];
+
+    for skill in &compiled_skills {
+        items.push(state::ActionPaletteItem {
+            label: skill.clone(),
+            detail: format!("compiled skill (.vikram/memory/skills/{skill}/SKILL.md)"),
+            action: state::PaletteAction::Close,
+        });
+    }
+
+    state.open_action_palette(
+        "Dreamer Consolidation Status",
+        "type to filter · enter close · esc close",
+        "No Dreamer status recorded yet.",
         items,
         true,
     );
@@ -5893,6 +5959,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rewind_slash_command_autocompletes_and_opens_checkpoint_picker() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Typing `/rew` surfaces `/rewind` in prompt autocomplete.
+        for ch in "/rew".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        let ac = state.prompt.autocomplete.as_ref().expect("autocomplete");
+        assert!(
+            ac.items.iter().any(|item| item.label == "/rewind"
+                && item.detail == "Browse and restore pre-turn workspace checkpoints"),
+            "expected `/rewind` in autocomplete: {:?}",
+            ac.items
+        );
+
+        // Complete the command and submit when no checkpoints exist -> friendly notice.
+        for ch in "ind".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(state.dialog.is_none());
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::SystemNotice { text, .. } if text.contains("No file checkpoints recorded yet"))
+        }));
+
+        // Record a checkpoint and invoke `/rewind` -> opens `CheckpointPicker`.
+        let cas_uri = store.put_artifact(b"fn before() {}\n").await.unwrap();
+        let mut ckpt = BlackboardTuple {
+            id: "ckpt-rewind-1".into(),
+            space: "checkpoints".into(),
+            kind: "file_snapshot".into(),
+            payload: Default::default(),
+            owner: "ses-test".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 1000,
+        };
+        ckpt.payload["id"] = "ckpt-rewind-1".into();
+        ckpt.payload["action"] = "edit".into();
+        ckpt.payload["path"] = "src/lib.rs".into();
+        ckpt.payload["existed_before"] = true.into();
+        ckpt.payload["cas_uri"] = cas_uri.into();
+        ckpt.payload["byte_len"] = 15u64.into();
+        ckpt.payload["created_ms"] = 1000u64.into();
+        store.put_tuple(ckpt).await.unwrap();
+
+        for ch in "/rewind".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(matches!(
+            state.dialog,
+            Some(state::DialogState::CheckpointPicker { ref items, selected: 0 })
+                if items.len() == 1 && items[0].id == "ckpt-rewind-1"
+        ));
+    }
+
+    #[tokio::test]
     async fn usage_and_tickets_slash_commands_query_kernel_store() {
         let dir = TempDir::new().expect("tempdir");
         let store = KernelStore::open_in_memory().await.unwrap();
@@ -7988,6 +8115,331 @@ And a compact summary:
         assert_eq!(
             state.pending_runtime_inspector_op,
             Some(PendingRuntimeInspectorOp::Load)
+        );
+    }
+
+    #[test]
+    fn select_supported_image_mime_handles_priority_and_aliases() {
+        use crate::clipboard::select_supported_image_mime;
+
+        assert_eq!(
+            select_supported_image_mime("TIMESTAMP\nTARGETS\ntext/plain\nimage/png\nimage/jpeg"),
+            Some(("image/png", "png"))
+        );
+        assert_eq!(
+            select_supported_image_mime("image/jpeg\nimage/webp"),
+            Some(("image/jpeg", "jpg"))
+        );
+        assert_eq!(
+            select_supported_image_mime("image/jpg"),
+            Some(("image/jpeg", "jpg"))
+        );
+        assert_eq!(
+            select_supported_image_mime("image/webp"),
+            Some(("image/webp", "webp"))
+        );
+        assert_eq!(
+            select_supported_image_mime("image/gif"),
+            Some(("image/gif", "gif"))
+        );
+        assert_eq!(select_supported_image_mime("text/plain\nUTF8_STRING"), None);
+    }
+
+    #[test]
+    fn parse_dropped_paths_handles_uris_quotes_escapes_and_multi() {
+        assert_eq!(
+            parse_dropped_paths("file:///tmp/My%20Shot%20%F0%9F%A6%80.png"),
+            vec![PathBuf::from("/tmp/My Shot 🦀.png")]
+        );
+        assert_eq!(
+            parse_dropped_paths("file://localhost/tmp/a%20b.png\r\nfile:///tmp/c.rs"),
+            vec![PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/c.rs")]
+        );
+        assert_eq!(
+            parse_dropped_paths("'/tmp/single space.png' \"/tmp/double space.rs\""),
+            vec![
+                PathBuf::from("/tmp/single space.png"),
+                PathBuf::from("/tmp/double space.rs")
+            ]
+        );
+        assert_eq!(
+            parse_dropped_paths("/tmp/My\\ Shot.png /tmp/plain.rs"),
+            vec![
+                PathBuf::from("/tmp/My Shot.png"),
+                PathBuf::from("/tmp/plain.rs")
+            ]
+        );
+        assert!(parse_dropped_paths("   \n\t  ").is_empty());
+    }
+
+    #[test]
+    fn handle_paste_stages_dropped_image_mentions_file_and_falls_back_for_text() {
+        let dir = TempDir::new().expect("tempdir");
+        let img_path = dir.path().join("shot.png");
+        let rs_path = dir.path().join("src").join("main.rs");
+        std::fs::create_dir_all(rs_path.parent().unwrap()).expect("mkdir");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").expect("write png");
+        std::fs::write(&rs_path, "fn main() {}\n").expect("write rs");
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let uri_payload = format!("file://{} {}", img_path.display(), "src/main.rs");
+        state.handle_paste(&uri_payload);
+
+        assert_eq!(state.pending_images.len(), 1);
+        assert_eq!(state.pending_images[0].0, "shot.png");
+        assert_eq!(state.pending_images[0].1.media_type, "image/png");
+        assert_eq!(state.prompt.lines, vec!["@src/main.rs ".to_string()]);
+
+        // Non-file text falls through to normal text paste.
+        state.handle_paste("hello world");
+        assert_eq!(
+            state.prompt.lines,
+            vec!["@src/main.rs hello world".to_string()]
+        );
+    }
+
+    #[test]
+    fn paste_clipboard_content_prefers_image_then_text_else_empty_toast() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        state.paste_clipboard_content(
+            Some(ClipboardImage {
+                media_type: "image/png".to_owned(),
+                extension: "png".to_owned(),
+                bytes: vec![1, 2, 3, 4],
+            }),
+            Some("ignored text".to_owned()),
+        );
+        assert_eq!(state.pending_images.len(), 1);
+        assert_eq!(state.pending_images[0].0, "clipboard-1.png");
+        assert!(state.prompt.is_empty());
+
+        state.paste_clipboard_content(None, Some("pasted text".to_owned()));
+        assert_eq!(state.prompt.lines, vec!["pasted text".to_string()]);
+
+        state.paste_clipboard_content(None, None);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Clipboard is empty")
+        );
+    }
+
+    #[test]
+    fn backspace_removes_image_chip_when_empty_and_attach_remove_works() {
+        let dir = TempDir::new().expect("tempdir");
+        let img1 = dir.path().join("one.png");
+        let img2 = dir.path().join("two.jpg");
+        std::fs::write(&img1, b"pngbytes").expect("write one");
+        std::fs::write(&img2, b"jpgbytes").expect("write two");
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.handle_paste(&format!("{} {}", img1.display(), img2.display()));
+        assert_eq!(state.pending_images.len(), 2);
+
+        // `/attach remove 1` removes the first attachment (`one.png`).
+        for ch in "/attach remove 1".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(state.pending_images.len(), 1);
+        assert_eq!(state.pending_images[0].0, "two.jpg");
+
+        // Backspace on empty non-shell composer pops the remaining attachment (`two.jpg`).
+        assert!(state.prompt.is_empty());
+        state.handle_key(key(KeyCode::Backspace), 100);
+        assert!(state.pending_images.is_empty());
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Removed attachment: two.jpg")
+        );
+    }
+
+    #[test]
+    fn readline_editing_and_word_navigation_respect_utf8_boundaries() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let alt = |code: KeyCode| KeyEvent::new(code, KeyModifiers::ALT);
+
+        state.handle_paste("héllo 🦀 world");
+        // Move to start (`Ctrl+A`), then right one word (`Alt+Right`) -> after "héllo".
+        state.handle_key(ctrl('a'), 100);
+        assert_eq!(state.prompt.cursor_col, 0);
+        state.handle_key(alt(KeyCode::Right), 100);
+        assert_eq!(state.prompt.cursor_col, 5);
+
+        // Move to end (`Ctrl+E`), then left one word (`Alt+Left`) -> start of "world".
+        state.handle_key(ctrl('e'), 100);
+        assert_eq!(state.prompt.cursor_col, "héllo 🦀 world".chars().count());
+        state.handle_key(alt(KeyCode::Left), 100);
+        assert_eq!(state.prompt.cursor_col, "héllo 🦀 ".chars().count());
+
+        // `Ctrl+K` kills to end of line ("world").
+        state.handle_key(ctrl('k'), 100);
+        assert_eq!(state.prompt.lines, vec!["héllo 🦀 ".to_string()]);
+
+        // `Alt+Backspace` deletes " 🦀 " ->Wait: skips " 🦀 ", deletes "héllo".
+        // Let's test on "alpha beta" for clear word-back + Ctrl+U checks.
+        state.handle_key(ctrl('u'), 100);
+        assert_eq!(state.prompt.lines, vec![String::new()]);
+        state.handle_paste("alpha beta");
+        state.handle_key(alt(KeyCode::Backspace), 100);
+        assert_eq!(state.prompt.lines, vec!["alpha ".to_string()]);
+        state.handle_key(ctrl('u'), 100);
+        assert_eq!(state.prompt.lines, vec![String::new()]);
+    }
+
+    #[test]
+    fn copy_slash_command_and_palette_copy_last_assistant_response() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::TextDelta {
+                text: "First reply".into(),
+            },
+        ));
+        state.transcript.push(state::TranscriptRow::AssistantText {
+            text: "Latest reply".into(),
+            model: String::new(),
+            finished: true,
+        });
+
+        for ch in "/copy".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            state.pending_clipboard_copy.as_deref(),
+            Some("Latest reply")
+        );
+    }
+
+    #[test]
+    fn modal_mouse_wheel_scrolls_modal_without_scrolling_background_transcript() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.scroll_from_bottom = 4;
+
+        let scroll_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        let scroll_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // CommandPalette open: wheel moves selection, background scroll stays 4.
+        state.handle_key(ctrl('p'), 120);
+        assert!(state.handle_mouse_with_size(scroll_down, 120, 40));
+        assert_eq!(state.scroll_from_bottom, 4);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::CommandPalette { selected: 1, .. })
+        ));
+        assert!(state.handle_mouse_with_size(scroll_up, 120, 40));
+        assert_eq!(state.scroll_from_bottom, 4);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::CommandPalette { selected: 0, .. })
+        ));
+
+        // DiffViewer open: wheel scrolls diff lines without touching background scroll.
+        state.dialog = Some(DialogState::DiffViewer {
+            title: "Git diff".to_owned(),
+            lines: (0..20).map(|i| format!("+line {i}")).collect(),
+            scroll: 0,
+        });
+        assert!(state.handle_mouse_with_size(scroll_down, 120, 40));
+        assert_eq!(state.scroll_from_bottom, 4);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::DiffViewer { scroll: 3, .. })
+        ));
+        assert!(state.handle_mouse_with_size(scroll_up, 120, 40));
+        assert_eq!(state.scroll_from_bottom, 4);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::DiffViewer { scroll: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn dream_slash_command_autocompletes_and_dispatches_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let mem_dir = dir.path().join(".vikram").join("memory");
+        std::fs::create_dir_all(mem_dir.join("skills").join("cargo-check")).unwrap();
+        std::fs::write(
+            mem_dir.join("MEMORY.md"),
+            "# Memory\nConsolidated fact 1\nConsolidated fact 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_dir.join("skills").join("cargo-check").join("SKILL.md"),
+            "# cargo-check\n",
+        )
+        .unwrap();
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Typing `/dre` surfaces `/dream` in prompt autocomplete.
+        for ch in "/dre".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        let ac = state.prompt.autocomplete.as_ref().expect("autocomplete");
+        assert!(
+            ac.items.iter().any(|item| item.label == "/dream"
+                && item.detail
+                    == "Inspect sleep-time memory consolidation and compiled skills status"),
+            "expected `/dream` in autocomplete: {:?}",
+            ac.items
+        );
+
+        // Complete `/dream` and dispatch without a store attached -> clean system notice.
+        for ch in "am".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.pending_dream_refresh);
+        assert!(state.transcript.iter().any(|row| {
+            matches!(
+                row,
+                TranscriptRow::SystemNotice { text, is_error: false }
+                    if text.contains("Dreamer consolidation status:")
+                        && text.contains("MEMORY.md (3 lines)")
+                        && text.contains("1 compiled skill(s): cargo-check")
+            )
+        }));
+
+        // Processing pending store ops with a KernelStore opens the status palette cleanly.
+        let store = KernelStore::open_in_memory().await.unwrap();
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(!state.pending_dream_refresh);
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let items = state.filtered_action_items();
+        assert!(items.iter().any(|item| item.label == "Recorded episodes"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "Consolidated memory" && item.detail.contains("3 lines"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "cargo-check" && item.detail.contains("compiled skill"))
         );
     }
 }

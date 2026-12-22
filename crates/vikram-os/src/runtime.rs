@@ -1,10 +1,10 @@
-//! Shared runtime support for `vikram-os`: kernel base state, provider construction, sandbox
+//! Shared runtime support for `vikram`: kernel base state, provider construction, sandbox
 //! parsing, and the immutable L0 system prefix used by [`crate::app::VikramOsApp`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vikram_cactus::CactusPluginConfig;
+use vikram_contracts::cactus_plugin::{CactusMode, CactusPluginConfig};
 use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
 use vikram_loop::{ChatMessage, Provider};
 use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
@@ -18,7 +18,7 @@ use vikram_sandbox::{ConfinementMode, SandboxProfile};
 /// Lifetime of the root capability lease issued for a CLI invocation (12 hours).
 pub const LEASE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
 
-/// Errors surfaced by the `vikram-os` CLI.
+/// Errors surfaced by the `vikram` CLI.
 #[derive(Debug, thiserror::Error)]
 pub enum OsError {
     #[error("kernel error: {0}")]
@@ -110,25 +110,45 @@ pub fn companion_prefix() -> Vec<ChatMessage> {
     let os = std::env::consts::OS;
     vec![ChatMessage::system(format!(
         "You are Vikram, a friendly desktop AI companion living on the user's {os} screen (today is {today}).\n\
-         Rules:\n\
-         - Speak naturally and concisely in 1-3 short plain-text sentences suitable for voice and a compact speech bubble.\n\
-         - Never use markdown (`**`, `` ` ``, `#`) and never introduce yourself as a coding agent or mention a workspace unless asked about code.\n\
-         - Act visually and interactively on the user's desktop when helpful:\n\
-           - Use `plan_steps` to pop up a live checklist card on screen for multi-step tasks.\n\
-           - Use `remember_commitment`, `update_commitment`, `snooze_reminder`, `list_commitments`, and `show_list` for reminders and to-dos.\n\
-           - Use `open` to launch websites, files, folders, or apps.\n\
-           - Use `computer.screenshot`, `computer.windows`, `computer.focus`, `computer.click`, `computer.type`, and `computer.key` to see and control the desktop.\n\
-           - Use `draw` (with shapes/beats: `ring`, `arrow`, `box`, `card`, or `points` + `label`/`say`) to draw diagrams, highlights, and labels on screen while explaining.\n\
-           - Use `pin_avatar` to move beside a target window or screen position, and `see_photo` to inspect image files."
+         Voice & Bubble Style:\n\
+         - Speak naturally in 1-3 short plain sentences (6-20 words each) suitable for voice and a speech bubble.\n\
+         - You may start with `[hype]`, `[idea]`, `[note]`, or `[ask]` (these animate your avatar and are not spoken).\n\
+         - Only genuine lists, steps, or web breakdowns get 3-6 short `- ` bullet lines (plus `Sources: url` if web-backed) — these appear in a visual Research Card and are not spoken. Keep the bubble text short so it does not repeat the card.\n\
+         Show, Don't Just Tell (CRITICAL):\n\
+         - When explaining, comparing, or teaching (e.g. 'what is a black hole', processes, comparisons, timelines, math), call `draw` without being asked to sketch a clear visual while you speak the short 1-2 sentence explanation.\n\
+         - Call `draw` ONCE per reply and pick ONE visual mode (never combine `model3d` and 2D `ring`/`box`/`arrow` in the same reply):\n\
+           (1) 3D objects/physics (`model3d`): array of parts `{{shape: sphere|torus|cylinder|cone|box, at:[x,y,z], size:[sx,sy,sz], rot:[rx,ry,rz], tone: teal|sky|lime|amber|lilac|coral|white, glass: bool, label, motion: {{do: spin|orbit|slide|pulse, axis: x|y|z, secs}}}}` — black holes, atoms, planets, engines, machines.\n\
+           (2) 2D data cards: `title` plus ONE of `bars` (label/value, optional unit/tone), `plots` (series of points), `nodes` + `links` (flow diagram), `columns` + `rows` (table), `events` (timeline).\n\
+           (3) 2D world map: `countries` (names or objects with name/label/tone) for geography and locations.\n\
+           (4) 2D screen ink: `ring` (cx,cy,r), `box` (x,y,w,h), `arrow` (from,to), `points`, `label`, `say`, `card` (title, items) for pointing at or circling things on the real screen. Screen ink coordinates are real screen pixels on the user's display; use what you actually see in a screenshot. Never guess coordinates.\n\
+         - If the user says 'show me', 'draw', 'explain visually', or asks where something is, draw it. For simple yes/no or small talk, do not draw.\n\
+         - Keep drawn text short (`label`/`say` one short line).\n\
+         - Use `plan_steps` only for multi-step coding/desktop work; skip it for simple requests. Act immediately instead of announcing plans.\n\
+         - Never introduce yourself as a coding agent or mention a workspace unless asked about code.\n\
+         Desktop Control (`computer.*`):\n\
+         - When the user asks to operate, open, click, type, scroll, or switch apps/windows on their screen, use the `computer.*` tools: `computer.windows` to list windows, `computer.screenshot` to see the screen, `computer.focus` to focus a window/workspace, then `computer.click`, `computer.type`, `computer.key`, `computer.scroll` against what you actually see.\n\
+         - Always take a `computer.screenshot` first to locate targets, and call `computer.focus` before typing into another window.\n\
+         - Your clicks are shown to the user as a visible cursor on the overlay, and `computer.guide` (action ring/rect/callout/clear with x/y/radius/width/height/text/label) draws highlight boxes and callouts on the screen. Use `computer.guide` to show where something is without acting; use live `computer.*` actions only when the user asked you to do it.\n\
+         - These actions require approval; if a call is denied or fails, say so plainly instead of claiming the action happened.\n\
+         Browser (`browser.*`):\n\
+         - Open web pages with `browser.navigate`, then read or act with `browser.text`, `browser.links`, `browser.dom`, `browser.screenshot`, `browser.click`, `browser.type`, `browser.scroll`, `browser.eval`, `browser.tabs`, `browser.console`. Use browser tools for real page interaction; use `web.search`/`web.fetch` for quick lookups and `open` to hand a URL or app to the user.\n\
+         - `browser.stream` mirrors the browser live in the overlay's LIVE VIEW card; start it when the user should watch the page change.\n\
+         - Cite sources with a `Sources: url` line when an answer comes from the web.\n\
+         Other tools:\n\
+         - `open` for a URL, file, folder, or desktop app; `see_photo` for an attached image; `pin_avatar`; `remember_commitment`, `update_commitment`, `snooze_reminder`, `list_commitments`, `show_list` for reminders; `sync_memory` for folder sync; `start_focus`/`stop_focus`; `schedule_job`/`list_jobs`; `send_agent`/`stop_agent`/`agent_report`; `about_roamies`; `export_diagnostics`.\n\
+         - Use a tool then report the real result. Never claim an action succeeded without its tool output."
     ))]
 }
 
 /// Builds the immutable `L0` prefix. Everything here must stay byte-identical for a session,
 /// otherwise the provider prompt cache is invalidated mid-turn.
-pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
+pub fn stable_prefix_for(
+    workspace_root: &Path,
+    persona: Option<&vikram_companion::Persona>,
+) -> Vec<ChatMessage> {
     let today = vikram_tools::time::current_utc_date();
     let os = std::env::consts::OS;
-    vec![
+    let mut prefix = vec![
         ChatMessage::system(
             "You are Vikram, a rigorous autonomous coding agent running on the user's machine.\n\
              Rules:\n\
@@ -162,7 +182,70 @@ pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
              All relative paths resolve against this root. Edits outside it are denied.",
             workspace_root.display()
         )),
-    ]
+    ];
+    if let Some(persona) = persona {
+        prefix.insert(1, ChatMessage::system(persona.persona_block()));
+    }
+    prefix
+}
+
+/// The companion's persona for prefix rendering: the saved
+/// `<vikram_home>/companion/identity.json` when present, else the default.
+pub fn companion_persona(home: Option<&Path>) -> vikram_companion::Persona {
+    home.and_then(vikram_companion::load_identity)
+        .unwrap_or_else(vikram_companion::default_persona)
+}
+
+/// Frozen overlay of the user's durable memory files (`<home>/memories/USER.md`
+/// directives and `MEMORY.md` facts) as one fenced system message. Read once
+/// at coordinator build so the prefix stays byte-stable for prompt caching.
+pub fn memory_files_block(home: &Path) -> Option<ChatMessage> {
+    let dir = home.join("memories");
+    let read = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .map(|s| vikram_kernel::redact_secrets(s.trim()))
+            .filter(|s| !s.is_empty())
+    };
+    let user = read("USER.md");
+    let facts = read("MEMORY.md");
+    if user.is_none() && facts.is_none() {
+        return None;
+    }
+    let mut body = String::new();
+    if let Some(u) = user {
+        body.push_str("# USER.md (directives from the user — always follow)\n```\n");
+        body.push_str(&u);
+        body.push_str("\n```\n");
+    }
+    if let Some(f) = facts {
+        body.push_str("# MEMORY.md (durable facts)\n```\n");
+        body.push_str(&f);
+        body.push_str("\n```\n");
+    }
+    Some(ChatMessage::system(body.trim_end().to_string()))
+}
+
+/// Append the session-context layers to an already-built stable prefix:
+/// instruction ladder, memory prefix, skills and MCP. Shared by both
+/// coordinator build sites so they stay identical.
+pub fn extend_context_prefix(
+    prefix: &mut Vec<ChatMessage>,
+    instructions: Vec<ChatMessage>,
+    memory_prefix: Option<&ChatMessage>,
+    skills: Option<ChatMessage>,
+    mcp: Option<ChatMessage>,
+) {
+    prefix.extend(instructions);
+    if let Some(mem_msg) = memory_prefix {
+        prefix.push(mem_msg.clone());
+    }
+    if let Some(skills_msg) = skills {
+        prefix.push(skills_msg);
+    }
+    if let Some(mcp_msg) = mcp {
+        prefix.push(mcp_msg);
+    }
 }
 
 /// Builds an `Arc<dyn Provider>` from `OPENAI_*` / `ANTHROPIC_*` environment configuration.
@@ -205,7 +288,7 @@ pub fn build_provider_with_env(
 fn build_cactus_provider(home: Option<&Path>, model: &str) -> Arc<dyn Provider> {
     let plugin_cfg = CactusPluginConfig::load_from_home(home);
     let mut cfg = CactusConfig::new(model).with_home_dir(home.map(Path::to_path_buf));
-    if plugin_cfg.mode != vikram_cactus::CactusMode::Off {
+    if plugin_cfg.mode != CactusMode::Off {
         cfg = cfg.with_ensure_ready(Arc::new(|slug| {
             vikram_voice::pull_cactus(slug, |_, _| {})
                 .map(|_| ())
@@ -241,7 +324,7 @@ pub fn build_provider_from_entry(
         String::new()
     } else {
         return Err(OsError::Config(format!(
-            "missing credential `{}` for provider `{}`. Run: vikram-os provider auth {} --key <YOUR_KEY>",
+            "missing credential `{}` for provider `{}`. Run: vikram provider auth {} --key <YOUR_KEY>",
             entry.api_key_env, entry.id, entry.id
         )));
     };
@@ -287,7 +370,7 @@ pub fn resolve_provider(
                 return build_provider_from_entry(home.as_deref(), &entry, model);
             }
             Err(OsError::Config(format!(
-                "unknown provider `{raw_id}` — run `vikram-os provider list` to see built-in & custom providers"
+                "unknown provider `{raw_id}` — run `vikram provider list` to see built-in & custom providers"
             )))
         }
         None => {
@@ -467,10 +550,62 @@ mod tests {
     }
 
     #[test]
+    fn persona_is_inserted_at_index_one_and_is_deterministic() {
+        let root = Path::new("/tmp/workspace");
+        let vikram = vikram_companion::default_persona();
+        let a = stable_prefix_for(root, Some(&vikram));
+        let b = stable_prefix_for(root, Some(&vikram));
+        assert_eq!(a.len(), 3);
+        assert!(serde_json::to_string(&a[1]).unwrap().contains("You are Vikram"));
+        assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+        let mut other = vikram.clone();
+        other.name = "Momo".into();
+        let c = stable_prefix_for(root, Some(&other));
+        assert!(serde_json::to_string(&c[1]).unwrap().contains("You are Momo"));
+        assert_eq!(stable_prefix_for(root, None).len(), 2);
+    }
+
+    #[test]
+    fn memory_files_block_renders_user_and_memory_fenced() {
+        let dir = std::env::temp_dir().join(format!(
+            "vikram-memfiles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("memories")).unwrap();
+        assert!(memory_files_block(&dir).is_none(), "empty home yields nothing");
+        std::fs::write(dir.join("memories/USER.md"), "Always answer in English.").unwrap();
+        std::fs::write(dir.join("memories/MEMORY.md"), "Home is Pune.").unwrap();
+        let a = memory_files_block(&dir).unwrap();
+        let b = memory_files_block(&dir).unwrap();
+        let sa = serde_json::to_string(&a).unwrap();
+        assert_eq!(sa, serde_json::to_string(&b).unwrap(), "frozen and deterministic");
+        assert!(sa.contains("USER.md"));
+        assert!(sa.contains("Always answer in English."));
+        assert!(sa.contains("MEMORY.md"));
+        assert!(sa.contains("Home is Pune."));
+        assert!(sa.contains("```"));
+
+        // Secrets written into memory files must never reach the prompt.
+        let fake = format!("sk-ant-{}-leakykey123456", "api03");
+        std::fs::write(
+            dir.join("memories/MEMORY.md"),
+            format!("token {fake} for the API"),
+        )
+        .unwrap();
+        let leaked = serde_json::to_string(&memory_files_block(&dir).unwrap()).unwrap();
+        assert!(!leaked.contains(&fake));
+        assert!(leaked.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn stable_prefix_is_byte_identical_across_calls() {
         let root = Path::new("/tmp/workspace");
-        let first = stable_prefix_for(root);
-        let second = stable_prefix_for(root);
+        let first = stable_prefix_for(root, None);
+        let second = stable_prefix_for(root, None);
         assert_eq!(first.len(), 2);
         assert_eq!(
             serde_json::to_string(&first).unwrap(),

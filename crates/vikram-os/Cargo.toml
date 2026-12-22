@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "vikram-os"
+name = "vikram"
 path = "src/main.rs"
 
 [dependencies]
@@ -22,7 +22,10 @@ vikram-gateway-v2.workspace = true
 vikram-tui-v2.workspace = true
 vikram-sandbox.workspace = true
 vikram-voice.workspace = true
-vikram-cactus.workspace = true
+vikram-companion.workspace = true
+vikram-events.workspace = true
+vikram-tasks.workspace = true
+vikram-contracts.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true

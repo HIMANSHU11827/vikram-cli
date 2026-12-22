@@ -111,6 +111,18 @@ impl ChatMessage {
     }
 }
 
+/// Preserves `parent_messages` verbatim as an immutable leading prefix (for KV-cache alignment)
+/// and appends a single trailing user message with `subagent_objective`.
+pub fn fork_cache_aligned_prefix(
+    parent_messages: &[ChatMessage],
+    subagent_objective: &str,
+) -> Vec<ChatMessage> {
+    let mut forked = Vec::with_capacity(parent_messages.len() + 1);
+    forked.extend_from_slice(parent_messages);
+    forked.push(ChatMessage::user(subagent_objective));
+    forked
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -478,5 +490,21 @@ mod tests {
         assert!(handle.next().await.is_none());
         drop(handle);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fork_cache_aligned_prefix_preserves_parent_verbatim_and_appends_objective() {
+        let parent = vec![
+            super::ChatMessage::system("system prompt"),
+            super::ChatMessage::user("parent task"),
+            super::ChatMessage::assistant("working on it"),
+        ];
+        let forked = super::fork_cache_aligned_prefix(&parent, "inspect module X");
+        assert_eq!(forked.len(), parent.len() + 1);
+        assert_eq!(&forked[..parent.len()], parent.as_slice());
+        assert_eq!(
+            forked.last(),
+            Some(&super::ChatMessage::user("inspect module X"))
+        );
     }
 }

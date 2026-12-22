@@ -1,0 +1,18 @@
+[package]
+name = "vikram-companion-v2"
+description = "Next-gen pure-Rust hybrid renderer for Vikram Companion v2: LED-matrix orb/cursor/minis + tiny-skia glass cards, notch capsule, ask-bar, agent-home, and animated teal ink."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tiny-skia = "0.11"
+fontdue = "0.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"

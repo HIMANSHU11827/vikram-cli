@@ -835,86 +835,118 @@ async fn execute_task(
                     Err(err) => ToolOutput::error(err.to_string()),
                 }
             } else {
-                match resolve_tool_approval(
-                    &call,
-                    &preview,
-                    &session_id,
-                    epoch,
-                    &store,
-                    &bus,
-                    &belief,
-                    &approvals,
-                    &task_cancel,
-                    &mut claim,
-                )
-                .await
-                {
-                    Ok(Some(approved_out)) => approved_out,
-                    Ok(None) => {
-                        let mut approved_ctx = ctx.clone();
-                        approved_ctx.pre_approved = true;
-                        match run_with_cancel(&*tool, &call, approved_ctx, &task_cancel).await {
-                            Ok(out) => out,
-                            Err(ToolError::Cancelled) => {
-                                if is_shell
-                                    && !parent_cancel.is_cancelled()
-                                    && !shell_abort.is_cancelled()
-                                {
-                                    shell_abort.cancel();
-                                }
-                                if let Some(key) = effect_key.as_deref() {
-                                    return abort_started_effect(
+                let mut pre_approval_denied: Option<String> = None;
+                for hook in &hooks {
+                    if let Ok(HookDecision::Deny(reason)) = hook
+                        .on_pre_approval(&session_id, &call.name, &preview)
+                        .await
+                    {
+                        pre_approval_denied = Some(reason);
+                        break;
+                    }
+                }
+                if let Some(reason) = pre_approval_denied {
+                    ToolOutput::error(format!("approval denied by hook: {reason}"))
+                } else {
+                    match resolve_tool_approval(
+                        &call,
+                        &preview,
+                        &session_id,
+                        epoch,
+                        &store,
+                        &bus,
+                        &belief,
+                        &approvals,
+                        &task_cancel,
+                        &mut claim,
+                    )
+                    .await
+                    {
+                        Ok(Some(approved_out)) => {
+                            for hook in &hooks {
+                                let _ = hook.on_post_approval(&session_id, &call.name, false).await;
+                            }
+                            approved_out
+                        }
+                        Ok(None) => {
+                            for hook in &hooks {
+                                let _ = hook.on_post_approval(&session_id, &call.name, true).await;
+                            }
+                            let mut approved_ctx = ctx.clone();
+                            approved_ctx.pre_approved = true;
+                            match run_with_cancel(&*tool, &call, approved_ctx, &task_cancel).await {
+                                Ok(out) => out,
+                                Err(ToolError::Cancelled) => {
+                                    if is_shell
+                                        && !parent_cancel.is_cancelled()
+                                        && !shell_abort.is_cancelled()
+                                    {
+                                        shell_abort.cancel();
+                                    }
+                                    if let Some(key) = effect_key.as_deref() {
+                                        return abort_started_effect(
+                                            &call,
+                                            &session_id,
+                                            epoch,
+                                            &bus,
+                                            &store,
+                                            step_seq,
+                                            key,
+                                            "cancelled during execution",
+                                        )
+                                        .await;
+                                    }
+                                    return abort_result(
                                         &call,
                                         &session_id,
                                         epoch,
                                         &bus,
-                                        &store,
-                                        step_seq,
-                                        key,
                                         "cancelled during execution",
                                     )
                                     .await;
                                 }
-                                return abort_result(
+                                Err(err) => ToolOutput::error(err.to_string()),
+                            }
+                        }
+                        Err(ApprovalOutcome::Cancelled) => {
+                            for hook in &hooks {
+                                let _ = hook.on_post_approval(&session_id, &call.name, false).await;
+                            }
+                            if is_shell
+                                && !parent_cancel.is_cancelled()
+                                && !shell_abort.is_cancelled()
+                            {
+                                shell_abort.cancel();
+                            }
+                            if let Some(key) = effect_key.as_deref() {
+                                return abort_started_effect(
                                     &call,
                                     &session_id,
                                     epoch,
                                     &bus,
-                                    "cancelled during execution",
+                                    &store,
+                                    step_seq,
+                                    key,
+                                    "cancelled while awaiting approval",
                                 )
                                 .await;
                             }
-                            Err(err) => ToolOutput::error(err.to_string()),
-                        }
-                    }
-                    Err(ApprovalOutcome::Cancelled) => {
-                        if is_shell && !parent_cancel.is_cancelled() && !shell_abort.is_cancelled()
-                        {
-                            shell_abort.cancel();
-                        }
-                        if let Some(key) = effect_key.as_deref() {
-                            return abort_started_effect(
+                            return abort_result(
                                 &call,
                                 &session_id,
                                 epoch,
                                 &bus,
-                                &store,
-                                step_seq,
-                                key,
                                 "cancelled while awaiting approval",
                             )
                             .await;
                         }
-                        return abort_result(
-                            &call,
-                            &session_id,
-                            epoch,
-                            &bus,
-                            "cancelled while awaiting approval",
-                        )
-                        .await;
+                        Err(ApprovalOutcome::Failed(msg)) => {
+                            for hook in &hooks {
+                                let _ = hook.on_post_approval(&session_id, &call.name, false).await;
+                            }
+                            ToolOutput::error(msg)
+                        }
                     }
-                    Err(ApprovalOutcome::Failed(msg)) => ToolOutput::error(msg),
                 }
             }
         }

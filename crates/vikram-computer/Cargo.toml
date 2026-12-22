@@ -1,0 +1,16 @@
+[package]
+name = "vikram-computer"
+description = "Freefall computer-use patterns: capture, accessibility, input, safety, browser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
+vikram-contracts = { path = "../vikram-contracts" }
+vikram-events = { path = "../vikram-events" }

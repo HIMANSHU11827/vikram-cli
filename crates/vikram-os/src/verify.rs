@@ -148,7 +148,7 @@ impl VerifyRunner for CargoCheckRunner {
 }
 
 /// Verification runner that executes one operator-supplied shell command
-/// (`vikram-os run --verify-command <CMD>`) instead of the built-in checkers.
+/// (`vikram run --verify-command <CMD>`) instead of the built-in checkers.
 #[derive(Debug, Clone)]
 pub struct CommandVerifyRunner {
     command: String,

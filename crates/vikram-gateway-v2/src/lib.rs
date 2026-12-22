@@ -5,6 +5,7 @@ pub mod acp;
 pub mod adapters;
 pub mod channels;
 pub mod server;
+pub mod web_api;
 pub mod web_ui;
 
 pub use acp::{AcpHandler, AcpSession};
@@ -15,7 +16,7 @@ pub use channels::{
 };
 pub use server::{
     A2aTaskState, A2aTaskStatus, GatewayAuth, GatewayConfig, GatewayHandle, GatewayServer,
-    GatewayState,
+    GatewayState, McpPool, PooledMcpServer,
 };
 
 use thiserror::Error;

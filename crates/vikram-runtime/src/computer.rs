@@ -35,9 +35,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use vikram_cactus::{
-    Availability, Cactus, CactusError, ModelKind, models_root, resolve_model, weights_env,
-};
+use vikram_contracts::cactus_plugin;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
 use crate::tools::{
@@ -820,45 +818,45 @@ fn mirage_weights() -> Result<PathBuf, String> {
             dirs.push(dir);
         }
     };
-    if let Some(dir) = std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV) {
+    if let Some(dir) = std::env::var_os(cactus_plugin::DEFAULT_DIR_ENV) {
         push(PathBuf::from(dir));
     }
-    if let Some(root) = models_root(std::env::var_os("HOME").map(PathBuf::from).as_deref()) {
-        push(root);
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        push(home.join(".cache").join("cactus").join("models"));
     }
 
-    let override_file = std::env::var_os(weights_env(ModelKind::Mirage)).map(PathBuf::from);
+    let override_file = std::env::var_os(cactus_plugin::ModelKind::Mirage.weights_env()).map(PathBuf::from);
     mirage_weights_in(&dirs, override_file.as_deref())
 }
 
 /// The search itself, with its inputs passed in so a test never has to mutate the environment.
 fn mirage_weights_in(dirs: &[PathBuf], override_file: Option<&Path>) -> Result<PathBuf, String> {
-    match resolve_model(ModelKind::Mirage, dirs, override_file) {
-        Availability::Ready(file) => Ok(file.path),
-        Availability::Missing(reason) => Err(format!(
-            "computer.look needs the Cactus Mirage vision model: {reason}"
-        )),
+    if let Some(ov) = override_file {
+        if ov.is_file() {
+            return Ok(ov.to_path_buf());
+        }
+        return Err(format!(
+            "computer.look needs the Cactus Mirage vision model: {} not found",
+            ov.display()
+        ));
     }
+    for dir in dirs {
+        let candidate = dir.join("mirage.cact");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(
+        "computer.look needs the Cactus Mirage vision model: mirage.cact not found; run `cactus download mirage` or `vikram voice model pull mirage`"
+            .to_owned(),
+    )
 }
 
-/// Load Mirage over one frame and return its JSON record.
-fn describe_frame(weights: &Path, frame: &RgbFrame) -> Result<String, String> {
-    let engine = Cactus::open(weights, LOOK_THREADS).map_err(|error| match error {
-        CactusError::Busy { loaded } => format!(
-            "Cactus Mirage cannot load: the engine is already open from {} and the C ABI keeps one \
-             model per process; retry once that model is released",
-            loaded.display()
-        ),
-        other => format!("Cactus Mirage cannot open {}: {other}", weights.display()),
-    })?;
-    // Mirage is CPU-only and its cost grows with the pixel count, so a capture larger than a
-    // desktop frame is shrunk on the iGPU first when one is available; `None` means "describe
-    // the original", which is also every answer on a machine without a GPU.
+/// Load Mirage over one frame via the external Cactus plugin and return its JSON record.
+fn describe_frame(_weights: &Path, frame: &RgbFrame) -> Result<String, String> {
     let shrunk = gpu_preshrunk(frame);
     let frame = shrunk.as_ref().unwrap_or(frame);
-    engine
-        .describe(&frame.rgb, frame.width, frame.height)
-        .map_err(describe_failure)
+    cactus_plugin::describe_rgb(&frame.rgb, frame.width, frame.height, LOOK_THREADS)
 }
 
 /// The integer factor [`gpu_preshrunk`] would downscale by, or `None` when the frame is already
@@ -929,16 +927,15 @@ fn gpu_preshrunk(frame: &RgbFrame) -> Option<RgbFrame> {
 /// needs, which the wrapper currently treats as fatal; every measured Mirage record is larger than
 /// 4096 (5.7 KB for a 1920x1080 desktop). Nothing is wrong with the model or the frame, so the
 /// message names the one constant that fixes it rather than blaming the image.
-fn describe_failure(error: CactusError) -> String {
-    match &error {
-        CactusError::Engine { reason, .. } if reason.contains("output buffer is too small") => {
-            format!(
-                "Cactus Mirage needs a larger output buffer than the 4096 bytes vikram-cactus \
-                 allocates first ({reason}), and that wrapper treats the answer as fatal; raising \
-                 its INITIAL_CAPACITY in crates/vikram-cactus/src/cactus.rs is the fix"
-            )
-        }
-        _ => format!("Cactus Mirage could not describe the frame: {error}"),
+fn describe_failure(error: &str) -> String {
+    if error.contains("output buffer is too small") {
+        format!(
+            "Cactus Mirage needs a larger output buffer than the 4096 bytes vikram-cactus \
+             allocates first ({error}), and that wrapper treats the answer as fatal; raising \
+             its INITIAL_CAPACITY in vikram-cactus/src/cactus.rs is the fix"
+        )
+    } else {
+        format!("Cactus Mirage could not describe the frame: {error}")
     }
 }
 
@@ -2905,13 +2902,7 @@ mod tests {
 
     #[test]
     fn a_full_buffer_is_reported_as_the_wrapper_limit_not_a_model_failure() {
-        let error = CactusError::Engine {
-            call: "cactus_describe",
-            code: -1,
-            reason: "output buffer is too small: 5708 bytes needed".to_string(),
-        };
-
-        let text = describe_failure(error);
+        let text = describe_failure("cactus_describe failed with -1: output buffer is too small: 5708 bytes needed");
 
         assert!(text.contains("5708"), "{text}");
         assert!(text.contains("INITIAL_CAPACITY"), "{text}");
@@ -2920,13 +2911,7 @@ mod tests {
 
     #[test]
     fn any_other_engine_answering_badly_keeps_the_engine_message() {
-        let error = CactusError::Engine {
-            call: "cactus_describe",
-            code: -7,
-            reason: "the frame is not one of ours".to_string(),
-        };
-
-        let text = describe_failure(error);
+        let text = describe_failure("cactus_describe failed with -7: the frame is not one of ours");
 
         assert!(text.contains("the frame is not one of ours"), "{text}");
         assert!(text.contains("-7"), "{text}");

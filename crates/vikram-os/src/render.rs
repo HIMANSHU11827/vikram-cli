@@ -139,7 +139,9 @@ impl EventRenderer {
             | EventMsg::EntityActivity(_)
             | EventMsg::RegistryChanged { .. }
             | EventMsg::LiveViewportUpdated { .. }
-            | EventMsg::LiveViewportClosed => false,
+            | EventMsg::LiveViewportClosed
+            | EventMsg::AmbientSignalPromoted { .. }
+            | EventMsg::TaskUpdated { .. } => false,
         }
     }
 }
@@ -150,6 +152,9 @@ fn outcome_line(outcome: &TurnOutcome, usage: &TokenUsage) -> String {
         TurnOutcome::BudgetExhausted { reason } => format!("turn budget exhausted: {reason}"),
         TurnOutcome::Cancelled => "turn cancelled".to_owned(),
         TurnOutcome::Refused => "turn refused by provider policy".to_owned(),
+        TurnOutcome::Failed { error } if error.contains("no internet access") => {
+            format!("turn failed: {error} (check your internet connection and try again)")
+        }
         TurnOutcome::Failed { error } => format!("turn failed: {error}"),
     };
     format!(

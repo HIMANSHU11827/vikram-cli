@@ -17,7 +17,8 @@ use vikram_kernel::{
 };
 use vikram_loop::{
     ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PermissionPosture,
-    PromptCacheGuard, Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
+    PromptCacheGuard, Provider, ToolRegistry, TurnContext, TurnPolicyConfig,
+    fork_cache_aligned_prefix, run_turn,
 };
 use vikram_sandbox::SandboxProfile;
 
@@ -64,6 +65,45 @@ impl SubagentRunner {
         sandbox_profile: SandboxProfile,
         cancel: CancellationToken,
     ) -> Result<SubagentResult> {
+        self.run_with_prefix(
+            spec,
+            parent_lease,
+            repo_root,
+            provider,
+            registry,
+            store,
+            bus,
+            belief_store,
+            sandbox_profile,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    /// Executes one ephemeral subagent with an optional cache-aligned parent message prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_prefix(
+        &self,
+        spec: &SubagentSpec,
+        parent_lease: &CapabilityLease,
+        repo_root: &Path,
+        provider: &dyn Provider,
+        registry: Arc<ToolRegistry>,
+        store: KernelStore,
+        bus: EventBus,
+        belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
+        cancel: CancellationToken,
+        parent_prefix: Option<Vec<ChatMessage>>,
+    ) -> Result<SubagentResult> {
+        if parent_lease.max_delegation_depth == 0 {
+            return Err(HiveError::Kernel(
+                vikram_kernel::KernelError::InvalidCapability(
+                    "subagent delegation depth exhausted (max_delegation_depth == 0)".to_owned(),
+                ),
+            ));
+        }
         let model_note = spec
             .model_hint
             .as_deref()
@@ -79,6 +119,7 @@ impl SubagentRunner {
             agent_name: &spec.name,
             system_prompt: &system_prompt,
             user_prompt: &spec.objective,
+            parent_prefix,
             allowed_tools: spec.allowed_tools.as_ref(),
             writable_roots: &spec.writable_roots,
             allow_network: parent_lease.allow_network,
@@ -103,6 +144,7 @@ pub(crate) struct AgentTurnRequest<'a> {
     pub agent_name: &'a str,
     pub system_prompt: &'a str,
     pub user_prompt: &'a str,
+    pub parent_prefix: Option<Vec<ChatMessage>>,
     pub allowed_tools: Option<&'a HashSet<String>>,
     pub writable_roots: &'a [PathBuf],
     pub allow_network: bool,
@@ -123,6 +165,13 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
     if req.agent_name.trim().is_empty() {
         return Err(HiveError::InvalidInput(
             "agent name must not be empty".to_owned(),
+        ));
+    }
+    if req.parent_lease.max_delegation_depth == 0 {
+        return Err(HiveError::Kernel(
+            vikram_kernel::KernelError::InvalidCapability(
+                "subagent delegation depth exhausted (max_delegation_depth == 0)".to_owned(),
+            ),
         ));
     }
 
@@ -176,10 +225,18 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
         worktree_handle = Some(handle);
     }
 
-    let assembler = ContextAssembler::new(vec![ChatMessage::system(req.system_prompt.to_owned())]);
+    let (assembler, mut transcript) = match req.parent_prefix {
+        Some(prefix) => (
+            ContextAssembler::new(Vec::new()),
+            fork_cache_aligned_prefix(&prefix, req.user_prompt),
+        ),
+        None => (
+            ContextAssembler::new(vec![ChatMessage::system(req.system_prompt.to_owned())]),
+            vec![ChatMessage::user(req.user_prompt.to_owned())],
+        ),
+    };
     let mut cache_guard = PromptCacheGuard::new();
     let lcm = LcmManager::default();
-    let mut transcript = vec![ChatMessage::user(req.user_prompt.to_owned())];
 
     let config = TurnPolicyConfig {
         max_steps: req.max_steps.max(1),

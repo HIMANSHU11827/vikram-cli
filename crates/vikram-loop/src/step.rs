@@ -296,6 +296,23 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
         }
     });
 
+    for hook in params.hooks {
+        if let HookDecision::Deny(reason) = hook
+            .on_post_model(
+                params.session_id,
+                params.step_num,
+                &assistant_text,
+                &tool_calls,
+                resolved_stop,
+            )
+            .await?
+        {
+            return Err(LoopError::InvalidState(format!(
+                "post_model hook denied: {reason}"
+            )));
+        }
+    }
+
     if !matches!(
         resolved_stop,
         StopReason::ContextOverflow | StopReason::Refused

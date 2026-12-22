@@ -1,4 +1,4 @@
-//! Subcommand implementations for the `vikram-os` binary.
+//! Subcommand implementations for the `vikram` binary.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -17,7 +17,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use vikram_gateway_v2::{AcpHandler, GatewayAuth, GatewayServer, GatewayState};
+use vikram_gateway_v2::{AcpHandler, GatewayAuth, GatewayServer, GatewayState, PooledMcpServer};
 use vikram_hive::{
     BotDefinition, BotRegistry, BotRunner, HiveDefinition, HiveMember, HiveMemberKind,
     HiveOrchestrator, HiveRegistry, HiveTask, SubagentRunner, SubagentSpec, TaskGraph, Verdict,
@@ -53,7 +53,7 @@ use vikram_tui_v2::{
 use crate::app::VikramOsApp;
 use crate::cron::{CronRegistry, dispatch_job};
 use crate::extensions::{discover_skills, load_verified_plugins};
-use crate::mcp_client::load_mcp_configs;
+use crate::mcp_client::{McpServerStatus, load_mcp_configs};
 use crate::render::{EventPump, EventRenderer};
 use crate::runtime::{OsError, Result};
 use crate::settings;
@@ -134,7 +134,7 @@ pub async fn doctor_with_options(app: &VikramOsApp, fix: bool) -> Result<()> {
 
 /// Prints the `doctor` report including any pre-applied fix actions.
 pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Result<()> {
-    println!("vikram-os doctor");
+    println!("vikram doctor");
     println!("────────────────────────────────────────────────────────────");
 
     for action in pre_fixes {
@@ -255,7 +255,21 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
         short(&memfs_head),
         app.memory_dir().display()
     );
+    println!(
+        "dreamer       : {}",
+        dreamer_diagnostic(&app.store, &fabric).await
+    );
     fabric.shutdown().await?;
+
+    // Desktop binary & workspace Git snapshot store
+    println!(
+        "desktop       : {}",
+        format_desktop_binary_diagnostic(find_desktop_binary().as_deref())
+    );
+    println!(
+        "snapshots     : {}",
+        snapshot_store_diagnostic(&app.data_dir)
+    );
 
     println!("────────────────────────────────────────────────────────────");
 
@@ -267,6 +281,46 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
     }
     println!("status        : OK");
     Ok(())
+}
+
+fn format_dreamer_health(summary: &vikram_memory::DreamerHealthSummary) -> String {
+    let last_run = summary
+        .last_run_ms
+        .map(|ms| format!("{ms}ms"))
+        .unwrap_or_else(|| "never".to_owned());
+    format!(
+        "{} episode(s) ({} consolidated, {} pending), {} compiled skill(s), last_run={}",
+        summary.total_episodes,
+        summary.consolidated_count,
+        summary.pending_count,
+        summary.compiled_skills,
+        last_run,
+    )
+}
+
+async fn dreamer_diagnostic(store: &KernelStore, fabric: &MemoryFabric) -> String {
+    match vikram_memory::summarize_health(store, &fabric.graph, &fabric.memfs).await {
+        Ok(summary) => format_dreamer_health(&summary),
+        Err(err) => format!("unavailable ({err})"),
+    }
+}
+
+fn format_desktop_binary_diagnostic(bin: Option<&Path>) -> String {
+    match bin {
+        Some(path) => format!("available ({})", path.display()),
+        None => "missing (build with `cargo build -p vikram-desktop`)".to_owned(),
+    }
+}
+
+fn snapshot_store_diagnostic(data_dir: &Path) -> String {
+    let path = snapshots_path(data_dir);
+    if !path.exists() {
+        return format!("0 snapshot(s) ({} not present)", path.display());
+    }
+    match load_snapshot_records(&path) {
+        Ok(records) => format!("{} snapshot(s) ({})", records.len(), path.display()),
+        Err(err) => format!("error ({err})"),
+    }
 }
 
 fn on(flag: bool) -> &'static str {
@@ -1408,7 +1462,7 @@ pub async fn resolve_run_session(
     Ok(session.unwrap_or_else(|| new_session_id("run")))
 }
 
-/// Output format for one `vikram-os run` invocation.
+/// Output format for one `vikram run` invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum RunOutputFormat {
     /// Human-readable streamed text (default).
@@ -1451,7 +1505,7 @@ pub fn resolve_run_output_format(
     }
 }
 
-/// Options for one `vikram-os run` invocation.
+/// Options for one `vikram run` invocation.
 pub struct RunOptions<'a> {
     pub prompt: &'a str,
     pub images: &'a [ImageAttachment],
@@ -1529,7 +1583,7 @@ impl LoopHook for RunTelemetryCollector {
     }
 }
 
-/// Final result of one `vikram-os run` invocation.
+/// Final result of one `vikram run` invocation.
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub session_id: String,
@@ -1589,7 +1643,7 @@ impl RunReport {
     }
 }
 
-/// Final result of one `vikram-os run` invocation.
+/// Final result of one `vikram run` invocation.
 #[derive(Debug, Clone, Default)]
 pub struct RunResult {
     /// The final report (identical payload to `--output-format json`).
@@ -1661,6 +1715,19 @@ pub async fn run_app_companion_prompt(
     .await
 }
 
+fn should_capture_turn_snapshot(tool_calls: u32) -> bool {
+    tool_calls > 0
+}
+
+fn format_run_snapshot_label(session_id: &str) -> String {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        "run".to_owned()
+    } else {
+        format!("run:{trimmed}")
+    }
+}
+
 async fn run_app_prompt_into(
     app: &VikramOsApp,
     opts: RunOptions<'_>,
@@ -1689,6 +1756,7 @@ async fn run_app_prompt_into(
         RunOutputFormat::Text | RunOutputFormat::Json => None,
     };
     let mut timed_out = false;
+    let mut tool_calls: u32 = 0;
 
     let op = if opts.images.is_empty() {
         Op::UserPrompt {
@@ -1744,6 +1812,10 @@ async fn run_app_prompt_into(
                         break;
                     }
                     EventMsg::StopVetoed { reason, .. } => telemetry.record_veto(reason),
+                    EventMsg::ToolCallCompleted { .. } => {
+                        tool_calls = tool_calls.saturating_add(1);
+                        renderer.render(&event);
+                    }
                     _ => {
                         renderer.render(&event);
                     }
@@ -1756,6 +1828,17 @@ async fn run_app_prompt_into(
     coord.shutdown().await;
     report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
     persist_session_report(app, &report).await?;
+
+    if !timed_out
+        && matches!(report.outcome, Some(TurnOutcome::Completed))
+        && should_capture_turn_snapshot(tool_calls)
+    {
+        let _ = capture_turn_snapshot_record(
+            &app.workspace_root,
+            &app.data_dir,
+            &format_run_snapshot_label(&session_id),
+        );
+    }
 
     if let Some(mut emitter) = emitter {
         let status = TerminalStatus::for_outcome(report.outcome.as_ref(), timed_out);
@@ -1784,7 +1867,7 @@ async fn persist_session_report(app: &VikramOsApp, report: &RunReport) -> Result
                 "artifact_uri": artifact_uri,
                 "saved_ms": saved_ms,
             }),
-            owner: "vikram-os".to_owned(),
+            owner: "vikram".to_owned(),
             expires_ms: NEVER_EXPIRES_MS,
             created_ms: saved_ms,
         })
@@ -1917,7 +2000,7 @@ pub async fn chat(
     let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root);
 
     println!(
-        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /hives  /status  /help  /quit",
+        "vikram chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /hives  /status  /help  /quit",
         app.workspace_root.display()
     );
 
@@ -1942,7 +2025,7 @@ pub async fn chat(
                     "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model [id] | /provider [id] [model] | /connect [id] | /bots | /hives | /status | /quit"
                 );
                 println!(
-                    "provider setup: `vikram-os provider list|add|auth|use|models` — or `/connect <id>` here to paste an API key"
+                    "provider setup: `vikram provider list|add|auth|use|models` — or `/connect <id>` here to paste an API key"
                 );
             }
             _ if line == "/model"
@@ -1970,7 +2053,7 @@ pub async fn chat(
                                 .and_then(|v| v.as_str().map(str::to_owned))
                                 .unwrap_or_else(|| "(default)".to_owned());
                             println!(
-                                "active provider: {pid}\nactive model: {model}\n(switch model: /model <id>   ·   list models: vikram-os provider models)"
+                                "active provider: {pid}\nactive model: {model}\n(switch model: /model <id>   ·   list models: vikram provider models)"
                             );
                         } else if let Some(sw) = swappable.as_deref() {
                             let pid = match active_id {
@@ -2398,7 +2481,7 @@ fn print_subagent_result(result: &vikram_hive::SubagentResult) {
 pub async fn bot_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {
-        println!("no bots defined. create one with: vikram-os bot create <name> ...");
+        println!("no bots defined. create one with: vikram bot create <name> ...");
         return Ok(());
     }
     if json {
@@ -2545,7 +2628,7 @@ pub async fn bot_run(
 pub async fn hive_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     let hives = HiveRegistry::new(rt.store.clone()).list_hives().await?;
     if hives.is_empty() {
-        println!("no hives defined. create one with: vikram-os hive create <name> --member ...");
+        println!("no hives defined. create one with: vikram hive create <name> --member ...");
         return Ok(());
     }
     if json {
@@ -2721,7 +2804,7 @@ pub async fn hive_lounge(rt: &VikramOsApp, name: &str) -> Result<()> {
     let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
     if bots.is_empty() {
         return Err(OsError::Config(
-            "no bots defined. create one with: vikram-os bot create <name> ...".to_owned(),
+            "no bots defined. create one with: vikram bot create <name> ...".to_owned(),
         ));
     }
     let hive_name = if name.is_empty() { "bot-lounge" } else { name };
@@ -3512,7 +3595,24 @@ async fn ensure_clean_git_worktree(root: &Path, sandbox_profile: SandboxProfile)
 
 /// Runs one 4-phase sleep-time consolidation cycle over Plane 3 memory.
 pub async fn dream(app: &VikramOsApp, session: &str) -> Result<()> {
+    let pre_payload = serde_json::json!({ "session_id": session });
+    if let Ok(vikram_loop::HookDecision::Deny(reason)) = app
+        .plugin_host
+        .dispatch_hook_27(vikram_tools::HookPoint27::PreDream, &pre_payload)
+    {
+        return Err(OsError::Config(format!(
+            "dream blocked by plugin: {reason}"
+        )));
+    }
     let report = app.memory.dream(&app.store, session, now_ms()).await?;
+    let post_payload = serde_json::json!({
+        "session_id": session,
+        "facts_consolidated": report.facts_consolidated,
+        "gathered_events": report.gathered_events,
+    });
+    let _ = app
+        .plugin_host
+        .dispatch_hook_27(vikram_tools::HookPoint27::PostDream, &post_payload);
     println!("dream cycle for session `{session}`");
     println!("  oriented files      : {}", report.oriented_files);
     println!("  gathered events     : {}", report.gathered_events);
@@ -3529,7 +3629,20 @@ pub async fn dream(app: &VikramOsApp, session: &str) -> Result<()> {
 // serve / acp
 // ---------------------------------------------------------------------------
 
-fn gateway_state_with_token(
+fn build_pooled_mcp_servers(statuses: &[McpServerStatus]) -> Vec<PooledMcpServer> {
+    statuses
+        .iter()
+        .map(|status| PooledMcpServer {
+            name: status.name.clone(),
+            transport: status.transport_kind.to_owned(),
+            healthy: status.error.is_none(),
+            tool_count: status.tool_count,
+            last_ping_ms: None,
+        })
+        .collect()
+}
+
+pub fn gateway_state_with_token(
     app: &VikramOsApp,
     token: Option<String>,
 ) -> (GatewayState, Option<String>) {
@@ -3538,7 +3651,15 @@ fn gateway_state_with_token(
             .ok()
             .filter(|t| !t.trim().is_empty())
     });
-    let state = app.gateway_state.clone();
+    let mcp_pool = Arc::new(tokio::sync::RwLock::new(build_pooled_mcp_servers(
+        &app.mcp.statuses,
+    )));
+    let computer = Arc::new(vikram_tools::ComputerController::new(Some(app.bus.clone())));
+    let state = app
+        .gateway_state
+        .clone()
+        .with_mcp_pool(mcp_pool)
+        .with_computer(computer);
     match provided {
         Some(bearer) => (
             state.with_auth(GatewayAuth {
@@ -3577,10 +3698,7 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
     );
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let handle = GatewayServer::bind(addr, state).await?;
-    println!(
-        "vikram-os gateway listening on http://{}",
-        handle.local_addr()
-    );
+    println!("vikram gateway listening on http://{}", handle.local_addr());
     if let Some(generated) = &generated_token {
         println!("  bearer token (generated for this run, keep secret): {generated}");
     }
@@ -3619,15 +3737,19 @@ pub async fn web(
         presence_cancel.clone(),
     );
     let handle = GatewayServer::bind(bind, state).await?;
-    let url = format!("http://{}/", handle.local_addr());
-    println!("vikram-os web UI listening on {url}");
+    let base_url = format!("http://{}/", handle.local_addr());
+    let launch_url = match &generated_token {
+        Some(tok) => format!("{base_url}?token={tok}"),
+        None => base_url.clone(),
+    };
+    println!("vikram web UI listening on {base_url}");
     if let Some(generated) = &generated_token {
         println!("  bearer token (generated for this run, paste into the UI): {generated}");
     }
 
     if open_browser {
         let _ = std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(&launch_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -3639,6 +3761,114 @@ pub async fn web(
     handle.shutdown().await;
     presence_cancel.cancel();
     let _ = presence_pump.await;
+    Ok(())
+}
+
+fn find_binary(base_name: &str) -> Option<PathBuf> {
+    let bin_name = format!("{base_name}{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(&bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    which(&bin_name)
+}
+
+fn find_desktop_binary() -> Option<PathBuf> {
+    find_binary("vikram-desktop")
+}
+
+/// Locates `vikram-desktop` next to the current executable or on `PATH` and spawns it detached.
+fn build_desktop_binary(workspace_root: &Path) -> Result<std::path::PathBuf> {
+    let manifest_dir = find_workspace_root(workspace_root).ok_or_else(|| {
+        OsError::Config(
+            "cannot locate vikram-cli Cargo workspace to compile `vikram-desktop`; use `vikram web` for the Web App instead"
+                .to_owned(),
+        )
+    })?;
+    println!(
+        "building native vikram-desktop binary from {}...",
+        manifest_dir.display()
+    );
+    let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--release", "-p", "vikram-desktop"]);
+    sandbox
+        .wrap_command_enforced(&mut cmd, &manifest_dir)
+        .map_err(|err| OsError::Config(format!("failed to prepare desktop build: {err}")))?;
+    cmd.current_dir(&manifest_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(OsError::Config(format!(
+            "`cargo build --release -p vikram-desktop` failed with status {status}"
+        )));
+    }
+    let built = manifest_dir
+        .join("target")
+        .join("release")
+        .join(format!("vikram-desktop{}", std::env::consts::EXE_SUFFIX));
+    if built.is_file() {
+        Ok(built)
+    } else {
+        find_desktop_binary().ok_or_else(|| {
+            OsError::Config("vikram-desktop build completed but binary was not found".to_owned())
+        })
+    }
+}
+
+fn find_workspace_root(start: &Path) -> Option<std::path::PathBuf> {
+    let mut dir = start.canonicalize().ok()?;
+    loop {
+        if dir
+            .join("crates")
+            .join("vikram-desktop")
+            .join("Cargo.toml")
+            .is_file()
+        {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+pub fn desktop(workspace_root: &Path, build: bool) -> Result<()> {
+    let bin = if build {
+        build_desktop_binary(workspace_root)?
+    } else {
+        find_desktop_binary().ok_or_else(|| {
+            OsError::Config(
+                "vikram-desktop binary is not built yet; use `vikram web` for the Web App (default) or run `vikram desktop --build` to compile the native desktop binary"
+                    .to_owned(),
+            )
+        })?
+    };
+
+    let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, Vec::new());
+    let mut cmd = std::process::Command::new(&bin);
+    sandbox
+        .wrap_command_enforced(&mut cmd, workspace_root)
+        .map_err(|err| {
+            OsError::Config(format!("failed to prepare vikram-desktop launch: {err}"))
+        })?;
+    // Configure stdio after wrap_command_enforced so wrapping does not drop detached handles.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let child = cmd.spawn()?;
+    println!(
+        "vikram-desktop launched (pid {}) from {}",
+        child.id(),
+        bin.display()
+    );
     Ok(())
 }
 
@@ -3680,6 +3910,19 @@ pub async fn presence(
         };
         match app.reflex.evaluate(event) {
             vikram_presence::ReflexAction::PromoteSignal(signal) => {
+                let _ = app
+                    .bus
+                    .publish(
+                        session,
+                        0,
+                        vikram_kernel::EventMsg::AmbientSignalPromoted {
+                            signal_id: signal.id.clone(),
+                            source: format!("{:?}", signal.source),
+                            summary: signal.summary.clone(),
+                            urgency: signal.urgency,
+                        },
+                    )
+                    .await;
                 let belief = app.belief.load();
                 let flow = app.gum.snapshot().await;
                 println!(
@@ -4145,6 +4388,7 @@ pub fn plugins_init(rt: &VikramOsApp, name: &str, hooks: &str, global: bool) -> 
         name: safe_name.clone(),
         version: "0.1.0".to_owned(),
         hooks: parsed_hooks,
+        hooks_27: Vec::new(),
         fuel_limit: 50_000,
         sha256: digest,
         signature_hex: String::new(),
@@ -4644,7 +4888,7 @@ pub fn provider_use(id: &str, model: Option<&str>) -> Result<()> {
     );
     if entry.requires_key() && resolve_secret_for_env(Some(&home), &entry.api_key_env).is_none() {
         println!(
-            "note: `{}` is not set yet; run: vikram-os provider auth {} --key <YOUR_KEY>",
+            "note: `{}` is not set yet; run: vikram provider auth {} --key <YOUR_KEY>",
             entry.api_key_env, entry.id
         );
     }
@@ -4888,6 +5132,196 @@ pub async fn undo(runtime: &VikramOsApp, id: Option<&str>, list: bool, limit: us
     Ok(())
 }
 
+/// Persisted record of a captured whole-turn workspace Git tree snapshot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSnapshotRecord {
+    pub tree_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_ms: u64,
+}
+
+fn snapshots_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("snapshots.json")
+}
+
+fn load_snapshot_records(path: &Path) -> Result<Vec<WorkspaceSnapshotRecord>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw)
+        .map_err(|e| OsError::Config(format!("failed to parse {}: {e}", path.display())))
+}
+
+fn append_snapshot_record(path: &Path, record: WorkspaceSnapshotRecord) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut records = load_snapshot_records(path)?;
+    records.push(record);
+    let json = serde_json::to_string_pretty(&records)
+        .map_err(|e| OsError::Config(format!("failed to serialize snapshots: {e}")))?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+fn build_snapshot_record(tree_sha: String, raw_label: &str) -> WorkspaceSnapshotRecord {
+    let trimmed = raw_label.trim();
+    let label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    WorkspaceSnapshotRecord {
+        tree_sha,
+        label,
+        created_ms: now_ms(),
+    }
+}
+
+fn block_on_snapshot<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| OsError::Config(format!("failed to build snapshot runtime: {e}")))?;
+            Ok(rt.block_on(fut))
+        })
+        .join()
+        .map_err(|_| OsError::Config("snapshot worker thread panicked".to_owned()))?
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| OsError::Config(format!("failed to build snapshot runtime: {e}")))?;
+        Ok(rt.block_on(fut))
+    }
+}
+
+/// Captures a whole-turn Git tree snapshot of `workspace` and persists it in `data_dir`.
+///
+/// Returns `Ok(None)` when `workspace` is not a Git repository.
+pub fn capture_turn_snapshot_record(
+    workspace: &Path,
+    data_dir: &Path,
+    label: &str,
+) -> Result<Option<WorkspaceSnapshotRecord>> {
+    if !workspace.join(".git").exists() {
+        return Ok(None);
+    }
+
+    let workspace_owned = workspace.to_path_buf();
+    let tree_sha = match block_on_snapshot(async move {
+        vikram_tools::git_snapshot::capture_workspace_tree(&workspace_owned).await
+    })? {
+        Ok(sha) => sha,
+        Err(err) if err.contains("not a git repository") => return Ok(None),
+        Err(err) => return Err(OsError::Config(err)),
+    };
+
+    let record = build_snapshot_record(tree_sha, label);
+    append_snapshot_record(&snapshots_path(data_dir), record.clone())?;
+    Ok(Some(record))
+}
+
+/// Lists, captures, diffs, or restores whole-turn workspace Git tree snapshots.
+pub async fn rewind(
+    runtime: &VikramOsApp,
+    list: bool,
+    capture: Option<&str>,
+    restore: Option<&str>,
+    diff: Option<(&str, &str)>,
+) -> Result<()> {
+    let index_path = snapshots_path(&runtime.data_dir);
+
+    if list {
+        let records = load_snapshot_records(&index_path)?;
+        if records.is_empty() {
+            println!("no workspace snapshots recorded yet.");
+            return Ok(());
+        }
+        for rec in records {
+            let label = rec.label.as_deref().unwrap_or("-");
+            println!("{}  {}  {}", rec.tree_sha, rec.created_ms, label);
+        }
+        return Ok(());
+    }
+
+    if let Some(raw_label) = capture {
+        let tree_sha = vikram_tools::git_snapshot::capture_workspace_tree(&runtime.workspace_root)
+            .await
+            .map_err(OsError::Config)?;
+        let record = build_snapshot_record(tree_sha, raw_label);
+        let tree_sha = record.tree_sha.clone();
+        let label = record.label.clone();
+        append_snapshot_record(&index_path, record)?;
+        match label {
+            Some(l) => println!("captured workspace snapshot {tree_sha} ({l})"),
+            None => println!("captured workspace snapshot {tree_sha}"),
+        }
+        return Ok(());
+    }
+
+    if let Some(tree_sha) = restore {
+        let trimmed = tree_sha.trim();
+        if trimmed.is_empty() {
+            return Err(OsError::Config(
+                "`--restore` tree sha must not be empty".to_owned(),
+            ));
+        }
+        let pre_payload = serde_json::json!({ "tree_sha": trimmed });
+        if let Ok(vikram_loop::HookDecision::Deny(reason)) = runtime
+            .plugin_host
+            .dispatch_hook_27(vikram_tools::HookPoint27::PreRewind, &pre_payload)
+        {
+            return Err(OsError::Config(format!(
+                "rewind blocked by plugin: {reason}"
+            )));
+        }
+        vikram_tools::git_snapshot::restore_workspace_tree(&runtime.workspace_root, trimmed)
+            .await
+            .map_err(OsError::Config)?;
+        let _ = runtime
+            .plugin_host
+            .dispatch_hook_27(vikram_tools::HookPoint27::PostRewind, &pre_payload);
+        println!("restored workspace to snapshot {trimmed}");
+        return Ok(());
+    }
+
+    if let Some((from_sha, to_sha)) = diff {
+        let from_trimmed = from_sha.trim();
+        let to_trimmed = to_sha.trim();
+        if from_trimmed.is_empty() || to_trimmed.is_empty() {
+            return Err(OsError::Config(
+                "`--diff` requires non-empty <from_sha> and <to_sha>".to_owned(),
+            ));
+        }
+        let stat = vikram_tools::git_snapshot::diff_workspace_trees(
+            &runtime.workspace_root,
+            from_trimmed,
+            to_trimmed,
+        )
+        .await
+        .map_err(OsError::Config)?;
+        if stat.is_empty() {
+            println!("no changes between {from_trimmed} and {to_trimmed}");
+        } else {
+            println!("{stat}");
+        }
+        return Ok(());
+    }
+
+    Err(OsError::Config(
+        "specify one of --list, --capture [label], --restore <tree_sha>, or --diff <from_sha> <to_sha>"
+            .to_owned(),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // init / completions / memory / approvals
 // ---------------------------------------------------------------------------
@@ -4943,14 +5377,14 @@ pub fn init(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Generates shell completion scripts for `vikram-os` into `writer`, ignoring `BrokenPipe`.
+/// Generates shell completion scripts for `vikram` into `writer`, ignoring `BrokenPipe`.
 pub fn write_completions(
     shell: clap_complete::Shell,
     cmd: &mut clap::Command,
     writer: &mut dyn std::io::Write,
 ) -> Result<()> {
     let mut buf = Vec::new();
-    clap_complete::generate(shell, cmd, "vikram-os", &mut buf);
+    clap_complete::generate(shell, cmd, "vikram", &mut buf);
     match writer.write_all(&buf).and_then(|()| writer.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -4958,7 +5392,7 @@ pub fn write_completions(
     }
 }
 
-/// Prints shell completion scripts to stdout for `vikram-os`.
+/// Prints shell completion scripts to stdout for `vikram`.
 pub fn completions(shell: clap_complete::Shell, cmd: &mut clap::Command) {
     let mut stdout = std::io::stdout().lock();
     if let Err(err) = write_completions(shell, cmd, &mut stdout) {
@@ -5766,18 +6200,22 @@ pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<(
     Ok(())
 }
 
-/// Locate the `vikram-companion-overlay` binary next to the current executable,
-/// falling back to `PATH` lookup.
+/// Locate the `vikram-companion-v2-overlay` binary next to the current executable,
+/// falling back to `vikram-companion-overlay` or `PATH` lookup.
 fn companion_overlay_bin() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        let v2 = dir.join("vikram-companion-v2-overlay");
+        if v2.is_file() {
+            return v2;
+        }
         let candidate = dir.join("vikram-companion-overlay");
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("vikram-companion-overlay")
+    PathBuf::from("vikram-companion-v2-overlay")
 }
 
 /// Speak one chunk via `VoiceSession::speak` on a blocking thread, returning ownership
@@ -5834,17 +6272,237 @@ async fn capture_companion_screen(app: &VikramOsApp) -> Option<vikram_kernel::Im
     })
 }
 
+/// Result of one companion turn: what was actually sent to TTS (for echo suppression)
+/// and a failure string, if the turn did not complete normally.
+struct CompanionTurnReply {
+    spoken: String,
+    failure: Option<String>,
+}
+
+/// Layout-only/empty replies are normal when the model emits only a visual `draw`
+/// or formatting; skipping them is not a voice configuration problem.
+fn is_benign_tts_skip(err: &vikram_voice::VoiceError) -> bool {
+    match err {
+        vikram_voice::VoiceError::Config(message) => {
+            message.contains("nothing but layout in it") || message.contains("empty reply")
+        }
+        _ => false,
+    }
+}
+
+fn is_network_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("no internet access")
+        || lower.contains("http transport error")
+        || lower.contains("connection timed out")
+        || lower.contains("could not connect")
+}
+
+fn append_spoken_chunk(spoken: &mut String, chunk: &str) {
+    let piece = chunk.trim();
+    if piece.is_empty() {
+        return;
+    }
+    if !spoken.is_empty() {
+        spoken.push(' ');
+    }
+    spoken.push_str(piece);
+}
+
+async fn speak_companion_notice(
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &mut vikram_voice::DuplexController,
+    text: &str,
+) -> String {
+    let Some(session) = session_slot.take() else {
+        return String::new();
+    };
+    if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+        let _ = duplex.start_speaking();
+    }
+    let (returned_session, res) = speak_companion_chunk(session, text.to_owned()).await;
+    *session_slot = Some(returned_session);
+    match res {
+        Ok(()) => text.to_owned(),
+        Err(err) => {
+            if !matches!(err, vikram_voice::VoiceError::Cancelled) && !is_benign_tts_skip(&err) {
+                eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+            }
+            String::new()
+        }
+    }
+}
+
+fn companion_question_prompt(question: &str, choices: &[String]) -> String {
+    let mut prompt = question.trim().to_owned();
+    let choices: Vec<&str> = choices
+        .iter()
+        .map(|choice| choice.trim())
+        .filter(|choice| !choice.is_empty())
+        .collect();
+    if choices.is_empty() {
+        return prompt;
+    }
+    if !prompt.is_empty() && !prompt.ends_with(['?', '.', '!']) {
+        prompt.push('.');
+    }
+    if !prompt.is_empty() {
+        prompt.push(' ');
+    }
+    prompt.push_str("Choices: ");
+    prompt.push_str(&choices.join(", or "));
+    prompt.push('.');
+    prompt
+}
+
+/// Listen for a spoken answer to a pending `ask.user` prompt until a complete utterance,
+/// the overlay answering first, cancellation, or `deadline`. Returns the answer text, or
+/// `None` when the pending question disappeared or listening could not continue.
+async fn listen_for_question_answer(
+    app: &VikramOsApp,
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &mut vikram_voice::DuplexController,
+    request_id: &str,
+    echo_context: &str,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    let eot = vikram_voice::EotPredictor::default();
+    let mut pending_utterance = String::new();
+    let mut speech_ms: u64 = 0;
+    let mut silence_ms: u64 = 0;
+    duplex.start_listening();
+
+    while std::time::Instant::now() < deadline {
+        if !app.pending_questions.is_pending(request_id) {
+            return None;
+        }
+        let mut active_session = session_slot.take()?;
+        let listen_out = tokio::task::spawn_blocking(move || {
+            let res = active_session.listen_once();
+            (active_session, res)
+        })
+        .await;
+        let (returned_session, listen_res) = match listen_out {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("voice listen task failed: {err}");
+                return None;
+            }
+        };
+        *session_slot = Some(returned_session);
+        if !app.pending_questions.is_pending(request_id) {
+            return None;
+        }
+
+        let filtering = |text: &str| {
+            vikram_voice::is_stt_silence_hallucination(text)
+                || (!echo_context.is_empty()
+                    && vikram_voice::is_tts_echo_default(text, echo_context))
+        };
+
+        match listen_res {
+            Ok(Some(segment)) => {
+                let trimmed = segment.trim();
+                if !trimmed.is_empty() {
+                    if filtering(trimmed) {
+                        if !pending_utterance.is_empty() {
+                            silence_ms =
+                                silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                        }
+                        continue;
+                    }
+                    if !pending_utterance.is_empty() {
+                        pending_utterance.push(' ');
+                    }
+                    pending_utterance.push_str(trimmed);
+                    speech_ms = speech_ms.saturating_add(
+                        (trimmed.split_whitespace().count() as u64 * 300)
+                            .max(eot.config().min_speech_ms),
+                    );
+                    silence_ms = eot.config().normal_silence_ms;
+                } else if !pending_utterance.is_empty() {
+                    silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                } else {
+                    continue;
+                }
+            }
+            Ok(None) => {
+                if !pending_utterance.is_empty() {
+                    silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                } else {
+                    continue;
+                }
+            }
+            Err(vikram_voice::VoiceError::Cancelled) => return None,
+            Err(err) => {
+                eprintln!("voice listen paused ({err}); run `vikram voice status` for details");
+                return None;
+            }
+        }
+
+        match eot.evaluate(&pending_utterance, speech_ms, silence_ms) {
+            vikram_voice::EotVerdict::Hold => continue,
+            vikram_voice::EotVerdict::EndpointReady
+            | vikram_voice::EotVerdict::FastEndpointReady => {
+                let utterance = std::mem::take(&mut pending_utterance);
+                speech_ms = 0;
+                silence_ms = 0;
+                if filtering(&utterance) {
+                    continue;
+                }
+                return Some(utterance);
+            }
+        }
+    }
+    None
+}
+
 async fn dispatch_companion_utterance(
     app: &VikramOsApp,
     session_slot: &mut Option<vikram_voice::VoiceSession>,
     duplex: &mut vikram_voice::DuplexController,
+    turn_session_id: &str,
     utterance: &str,
-) {
+    live_on: bool,
+    live_ending: bool,
+) -> CompanionTurnReply {
     let mut bus_rx = app.bus.subscribe();
-    let turn_session_id = new_session_id("companion");
-    let mut chunker = vikram_voice::TtsChunker::new();
+    let turn_session_id = turn_session_id.to_owned();
+    let mut reply_stream = vikram_voice::ReplyStream::new();
+    let mut splitter = vikram_voice::SpeechSplitter::new();
     let mut pending_chunks: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut tts_warned = false;
+    let mut spoken_reply = String::new();
+    let mut active_chunk: Option<String> = None;
+
+    vikram_voice::play_chime(vikram_voice::SfxKind::Listen, 0.18);
+    let routed_kinds: Vec<&'static str> = vikram_loop::roamies_route::job_kinds(utterance)
+        .into_iter()
+        .map(|k| k.as_str())
+        .collect();
+    let live_state = crate::companion_prompt::build_live_state(&routed_kinds);
+
+    let now_secs = (crate::companion_habits::now_unix_ms() / 1000) as i64;
+    let marker = vikram_providers::vikram_home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("companion")
+        .join("briefing_day");
+    let brief = crate::companion_habits::take_morning_briefing(now_secs, &marker, &[]);
+    let mut effective_prompt = String::new();
+    let live_ctx = crate::companion_live::live_line(live_on, live_ending);
+    if !live_ctx.is_empty() {
+        effective_prompt.push_str(&live_ctx);
+        effective_prompt.push('\n');
+    }
+    if !live_state.is_empty() {
+        effective_prompt.push_str(&live_state);
+        effective_prompt.push('\n');
+    }
+    if let Some(b) = brief {
+        effective_prompt.push_str(&b);
+        effective_prompt.push('\n');
+    }
+    effective_prompt.push_str(utterance);
 
     let mut attached_images = Vec::new();
     if utterance_wants_screen(utterance)
@@ -5856,7 +6514,7 @@ async fn dispatch_companion_utterance(
     let prompt_fut = run_app_companion_prompt(
         app,
         RunOptions {
-            prompt: utterance,
+            prompt: &effective_prompt,
             images: &attached_images,
             max_steps: 24,
             session_id: turn_session_id.clone(),
@@ -5889,6 +6547,7 @@ async fn dispatch_companion_utterance(
             if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
                 let _ = duplex.start_speaking();
             }
+            active_chunk = Some(chunk.clone());
             active_speak = Some(Box::pin(speak_companion_chunk(session, chunk)));
         }
 
@@ -5900,10 +6559,89 @@ async fn dispatch_companion_utterance(
             recv = bus_rx.recv() => {
                 if let Ok(event) = recv
                     && event.session_id == turn_session_id
-                    && let EventMsg::TextDelta { text } = &event.msg
                 {
-                    for chunk in chunker.push_delta(text) {
-                        pending_chunks.push_back(chunk);
+                    match &event.msg {
+                        EventMsg::TextDelta { text } => {
+                            for item in reply_stream.push(text) {
+                                if let vikram_voice::ReplyChunk::Text(visible) = item {
+                                    for sentence in splitter.push(&visible) {
+                                        pending_chunks.push_back(sentence);
+                                    }
+                                }
+                            }
+                        }
+                        EventMsg::AskUserRequested {
+                            request_id,
+                            question,
+                            choices,
+                        } if app.pending_questions.is_pending(request_id) => {
+                            let deadline =
+                                std::time::Instant::now() + Duration::from_secs(280);
+                            if let Some(fut) = active_speak.take() {
+                                let (returned_session, res) = fut.await;
+                                *session_slot = Some(returned_session);
+                                match res {
+                                    Ok(()) => {
+                                        if let Some(chunk) = active_chunk.take() {
+                                            append_spoken_chunk(&mut spoken_reply, &chunk);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        active_chunk = None;
+                                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                                            && !is_benign_tts_skip(&err)
+                                            && !tts_warned
+                                        {
+                                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                                            tts_warned = true;
+                                        }
+                                    }
+                                }
+                            }
+                            pending_chunks.clear();
+                            reply_stream = vikram_voice::ReplyStream::new();
+                            splitter = vikram_voice::SpeechSplitter::new();
+
+                            let prompt = companion_question_prompt(question, choices);
+                            let echo_context = spoken_reply.clone();
+                            if !prompt.is_empty()
+                                && let Some(session) = session_slot.take()
+                            {
+                                if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+                                    let _ = duplex.start_speaking();
+                                }
+                                let (returned_session, res) =
+                                    speak_companion_chunk(session, prompt.clone()).await;
+                                *session_slot = Some(returned_session);
+                                match res {
+                                    Ok(()) => append_spoken_chunk(&mut spoken_reply, &prompt),
+                                    Err(err) => {
+                                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                                            && !is_benign_tts_skip(&err)
+                                            && !tts_warned
+                                        {
+                                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                                            tts_warned = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(answer) = listen_for_question_answer(
+                                app,
+                                session_slot,
+                                duplex,
+                                request_id,
+                                &echo_context,
+                                deadline,
+                            )
+                            .await
+                            {
+                                println!("you: {answer}");
+                                app.pending_questions.answer(request_id, answer);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5916,12 +6654,21 @@ async fn dispatch_companion_utterance(
                 active_speak = None;
                 let (returned_session, res) = speak_out;
                 *session_slot = Some(returned_session);
-                if let Err(err) = res
-                    && !matches!(err, vikram_voice::VoiceError::Cancelled)
-                    && !tts_warned
-                {
-                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-                    tts_warned = true;
+                match res {
+                    Ok(()) => {
+                        if let Some(chunk) = active_chunk.take() {
+                            append_spoken_chunk(&mut spoken_reply, &chunk);
+                        }
+                    }
+                    Err(err) => {
+                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                            && !is_benign_tts_skip(&err)
+                            && !tts_warned
+                        {
+                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                            tts_warned = true;
+                        }
+                    }
                 }
             }
         }
@@ -5931,24 +6678,44 @@ async fn dispatch_companion_utterance(
         if event.session_id == turn_session_id
             && let EventMsg::TextDelta { text } = &event.msg
         {
-            for chunk in chunker.push_delta(text) {
-                pending_chunks.push_back(chunk);
+            for item in reply_stream.push(text) {
+                if let vikram_voice::ReplyChunk::Text(visible) = item {
+                    for sentence in splitter.push(&visible) {
+                        pending_chunks.push_back(sentence);
+                    }
+                }
             }
         }
     }
-    if let Some(tail) = chunker.flush() {
-        pending_chunks.push_back(tail);
+    for item in reply_stream.flush() {
+        if let vikram_voice::ReplyChunk::Text(visible) = item {
+            for sentence in splitter.push(&visible) {
+                pending_chunks.push_back(sentence);
+            }
+        }
+    }
+    for sentence in splitter.flush() {
+        pending_chunks.push_back(sentence);
     }
 
     if let Some(fut) = active_speak.take() {
         let (returned_session, res) = fut.await;
         *session_slot = Some(returned_session);
-        if let Err(err) = res
-            && !matches!(err, vikram_voice::VoiceError::Cancelled)
-            && !tts_warned
-        {
-            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-            tts_warned = true;
+        match res {
+            Ok(()) => {
+                if let Some(chunk) = active_chunk.take() {
+                    append_spoken_chunk(&mut spoken_reply, &chunk);
+                }
+            }
+            Err(err) => {
+                if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                    && !is_benign_tts_skip(&err)
+                    && !tts_warned
+                {
+                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                    tts_warned = true;
+                }
+            }
         }
     }
 
@@ -5959,32 +6726,108 @@ async fn dispatch_companion_utterance(
         if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
             let _ = duplex.start_speaking();
         }
-        let (returned_session, res) = speak_companion_chunk(session, chunk).await;
+        let (returned_session, res) = speak_companion_chunk(session, chunk.clone()).await;
         *session_slot = Some(returned_session);
-        if let Err(err) = res {
-            if !matches!(err, vikram_voice::VoiceError::Cancelled) && !tts_warned {
-                eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+        match res {
+            Ok(()) => append_spoken_chunk(&mut spoken_reply, &chunk),
+            Err(err) => {
+                if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                    && !is_benign_tts_skip(&err)
+                    && !tts_warned
+                {
+                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                }
+                break;
             }
-            break;
         }
     }
 
-    if let Some(Err(err)) = prompt_result {
-        eprintln!("companion prompt error: {err}");
+    let failure = match &prompt_result {
+        Some(Ok(result)) => match &result.report.outcome {
+            Some(TurnOutcome::Failed { error }) => Some(error.clone()),
+            _ if result.timed_out => Some("companion prompt timed out".to_owned()),
+            _ => None,
+        },
+        Some(Err(err)) => Some(err.to_string()),
+        None => Some("companion prompt ended without a result".to_owned()),
+    };
+
+    if let Some(error) = &failure {
+        vikram_voice::play_chime(vikram_voice::SfxKind::Error, 0.18);
+        eprintln!("companion prompt error: {error}");
+    } else {
+        vikram_voice::play_chime(vikram_voice::SfxKind::Done, 0.16);
+    }
+
+    CompanionTurnReply {
+        spoken: spoken_reply,
+        failure,
+    }
+}
+
+fn remember_spoken(recent: &mut Vec<String>, spoken: &str) {
+    let trimmed = spoken.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    recent.push(trimmed.to_owned());
+    if recent.len() > 4 {
+        let overflow = recent.len() - 4;
+        recent.drain(..overflow);
     }
 }
 
 /// Run the live voice capture/EOT/TTS loop while the companion overlay is open.
 async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::VoiceSession) {
+    const OFFLINE_NOTICE: &str =
+        "I can't reach the internet right now. I'll retry when the connection comes back.";
+    const NETWORK_RETRY_DELAYS: [Duration; 4] = [
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(16),
+    ];
+
+    let timing = std::env::var_os("VIKRAM_COMPANION_TIMING").is_some();
+    let conversation_session = new_session_id("companion");
     let eot = vikram_voice::EotPredictor::default();
     let mut duplex = vikram_voice::DuplexController::new(vikram_voice::BargeGate::new(
         0.02,
         Duration::from_millis(300),
     ));
     let mut session_slot = Some(session);
+    if let Some(mut active) = session_slot.take() {
+        let warm_started = std::time::Instant::now();
+        match tokio::task::spawn_blocking(move || {
+            let res = active.prewarm();
+            (active, res)
+        })
+        .await
+        {
+            Ok((returned, Ok(()))) => {
+                session_slot = Some(returned);
+                if timing {
+                    eprintln!(
+                        "companion timing: voice warm-up {:.2}s",
+                        warm_started.elapsed().as_secs_f32()
+                    );
+                }
+            }
+            Ok((returned, Err(err))) => {
+                eprintln!("voice warm-up warning: {err}");
+                session_slot = Some(returned);
+            }
+            Err(err) => {
+                eprintln!("voice warm-up task failed: {err}");
+                return;
+            }
+        }
+    }
     let mut pending_utterance = String::new();
     let mut speech_ms: u64 = 0;
     let mut silence_ms: u64 = 0;
+    let mut live_on = false;
+    let mut recent_spoken: Vec<String> = Vec::new();
 
     loop {
         duplex.start_listening();
@@ -6010,6 +6853,16 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
             Ok(Some(segment)) => {
                 let trimmed = segment.trim();
                 if !trimmed.is_empty() {
+                    let is_echo = recent_spoken
+                        .iter()
+                        .any(|spoken| vikram_voice::is_tts_echo_default(trimmed, spoken));
+                    if vikram_voice::is_stt_silence_hallucination(trimmed) || is_echo {
+                        if !pending_utterance.is_empty() {
+                            silence_ms =
+                                silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                        }
+                        continue;
+                    }
                     if !pending_utterance.is_empty() {
                         pending_utterance.push(' ');
                     }
@@ -6046,9 +6899,86 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                 let utterance = std::mem::take(&mut pending_utterance);
                 speech_ms = 0;
                 silence_ms = 0;
+                let is_echo = recent_spoken
+                    .iter()
+                    .any(|spoken| vikram_voice::is_tts_echo_default(&utterance, spoken));
+                if vikram_voice::is_stt_silence_hallucination(&utterance) || is_echo {
+                    continue;
+                }
                 duplex.start_thinking();
                 println!("you: {utterance}");
-                dispatch_companion_utterance(app, &mut session_slot, &mut duplex, &utterance).await;
+                if crate::companion_live::wants_live(&utterance) {
+                    live_on = true;
+                }
+                let live_ending = live_on && crate::companion_live::says_goodbye(&utterance);
+                let turn_started = std::time::Instant::now();
+                let mut reply = dispatch_companion_utterance(
+                    app,
+                    &mut session_slot,
+                    &mut duplex,
+                    &conversation_session,
+                    &utterance,
+                    live_on,
+                    live_ending,
+                )
+                .await;
+                if timing {
+                    eprintln!(
+                        "companion timing: turn total {:.2}s",
+                        turn_started.elapsed().as_secs_f32()
+                    );
+                }
+
+                if let Some(error) = reply.failure.as_deref()
+                    && is_network_failure(error)
+                    && reply.spoken.is_empty()
+                {
+                    eprintln!("companion offline: {error}; retrying automatically");
+                    let notice =
+                        speak_companion_notice(&mut session_slot, &mut duplex, OFFLINE_NOTICE)
+                            .await;
+                    remember_spoken(&mut recent_spoken, &notice);
+
+                    for delay in NETWORK_RETRY_DELAYS {
+                        tokio::time::sleep(delay).await;
+                        eprintln!("companion offline: retrying request");
+                        reply = dispatch_companion_utterance(
+                            app,
+                            &mut session_slot,
+                            &mut duplex,
+                            &conversation_session,
+                            &utterance,
+                            live_on,
+                            live_ending,
+                        )
+                        .await;
+                        if !reply.spoken.is_empty() {
+                            remember_spoken(&mut recent_spoken, &reply.spoken);
+                        }
+                        let still_offline =
+                            reply.failure.as_deref().is_some_and(is_network_failure)
+                                && reply.spoken.is_empty();
+                        if !still_offline {
+                            break;
+                        }
+                    }
+                    if reply.failure.as_deref().is_some_and(is_network_failure)
+                        && reply.spoken.is_empty()
+                    {
+                        eprintln!(
+                            "companion offline: giving up after {} automatic retries",
+                            NETWORK_RETRY_DELAYS.len()
+                        );
+                    }
+                } else if !reply.spoken.is_empty() {
+                    remember_spoken(&mut recent_spoken, &reply.spoken);
+                }
+
+                if live_ending {
+                    live_on = false;
+                }
+                // Let speaker/room echo decay before reopening the mic.
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
         }
     }
@@ -6218,63 +7148,61 @@ fn user_home_dir_for_cactus() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn cactus_model_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(env_dir) =
-        std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV).filter(|v| !v.is_empty())
-    {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    if let Some(root) = vikram_cactus::models_root(user_home_dir_for_cactus().as_deref())
-        && !dirs.contains(&root)
-    {
-        dirs.push(root);
-    }
-    dirs
-}
+fn user_home_dir_for_cactus_unused() {}
 
 /// Show Cactus plugin configuration, engine readiness, and per-model status.
 pub async fn cactus_status() -> Result<()> {
     let vikram_home = vikram_home_dir();
-    let cfg = vikram_cactus::CactusPluginConfig::load_from_home(vikram_home.as_deref());
-    let user_home = user_home_dir_for_cactus();
-    let lib_override = std::env::var_os(vikram_cactus::LIBRARY_ENV).map(PathBuf::from);
-    let dirs = cactus_model_dirs();
+    let cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(vikram_home.as_deref());
+    let plugin_bin = vikram_contracts::cactus_plugin::resolve_plugin_bin();
 
+    println!(
+        "plugin:             {}",
+        plugin_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "missing (~/.vikram/plugins/cactus/vikram-cactus-plugin)".to_owned())
+    );
     println!("enabled:            {}", cfg.enabled);
     println!("mode:               {}", cfg.mode.as_str());
     println!("active:             {}", cfg.is_active());
     println!("default_text_model: {}", cfg.default_text_model);
     println!("threads:            {}", cfg.threads);
-    match vikram_cactus::resolve_engine_library(user_home.as_deref(), lib_override.as_deref()) {
-        vikram_cactus::Availability::Ready(path) => {
-            println!("engine:             ready ({})", path.display());
+    match vikram_contracts::cactus_plugin::plugin_status() {
+        Ok(st) => {
+            if st
+                .get("engine")
+                .and_then(|e| e.get("ready"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                let p = st["engine"]["path"].as_str().unwrap_or("");
+                println!("engine:             ready ({p})");
+            } else {
+                let r = st["engine"]["reason"].as_str().unwrap_or("missing");
+                println!("engine:             missing ({r})");
+            }
+            for kind in vikram_contracts::cactus_plugin::ModelKind::ALL {
+                let slug = kind.slug();
+                let enabled = cfg.is_model_enabled(slug);
+                let m = &st["models"][slug];
+                let download_state = if m["ready"].as_bool() == Some(true) {
+                    let path = m["path"].as_str().unwrap_or("");
+                    let size = m["bytes"].as_u64().unwrap_or(0);
+                    format!("downloaded ({path}, {:.1} MB)", size as f64 / 1_000_000.0)
+                } else {
+                    "not downloaded".to_owned()
+                };
+                println!(
+                    "model {:<12}  {}  {}",
+                    format!("{slug}:"),
+                    if enabled { "on " } else { "off" },
+                    download_state
+                );
+            }
         }
-        vikram_cactus::Availability::Missing(reason) => {
-            println!("engine:             missing ({reason})");
-        }
-    }
-    for kind in vikram_cactus::ModelKind::ALL {
-        let enabled = cfg.is_model_enabled(kind.slug());
-        let override_file = std::env::var_os(vikram_cactus::weights_env(kind)).map(PathBuf::from);
-        let download_state =
-            match vikram_cactus::resolve_model(kind, &dirs, override_file.as_deref()) {
-                vikram_cactus::Availability::Ready(file) => {
-                    let size = std::fs::metadata(&file.path).map(|m| m.len()).unwrap_or(0);
-                    format!(
-                        "downloaded ({}, {:.1} MB)",
-                        file.path.display(),
-                        size as f64 / 1_000_000.0
-                    )
-                }
-                vikram_cactus::Availability::Missing(_) => "not downloaded".to_owned(),
-            };
-        println!(
-            "model {:<12}  {}  {}",
-            format!("{}:", kind.slug()),
-            if enabled { "on " } else { "off" },
-            download_state
-        );
+        Err(err) => println!("engine:             plugin unavailable ({err})"),
     }
     Ok(())
 }
@@ -6282,7 +7210,8 @@ pub async fn cactus_status() -> Result<()> {
 /// Enable or disable the Cactus plugin and persist `cactus.json`.
 pub async fn cactus_set_enabled(enabled: bool) -> Result<()> {
     let home = vikram_home_dir();
-    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     cfg.enabled = enabled;
     let path = cfg
         .save_to_home(home.as_deref())
@@ -6297,13 +7226,14 @@ pub async fn cactus_set_enabled(enabled: bool) -> Result<()> {
 
 /// Set Cactus download/loading mode (`on_demand`, `all`, `off`) and persist `cactus.json`.
 pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
-    let mode = vikram_cactus::CactusMode::parse(raw_mode).ok_or_else(|| {
+    let mode = vikram_contracts::cactus_plugin::CactusMode::parse(raw_mode).ok_or_else(|| {
         OsError::Config(format!(
             "invalid cactus mode `{raw_mode}` (expected: on_demand | all | off)"
         ))
     })?;
     let home = vikram_home_dir();
-    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     cfg.mode = mode;
     let path = cfg
         .save_to_home(home.as_deref())
@@ -6314,7 +7244,7 @@ pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
         path.display()
     );
 
-    if mode == vikram_cactus::CactusMode::All && cfg.enabled {
+    if mode == vikram_contracts::cactus_plugin::CactusMode::All && cfg.enabled {
         let slugs = cfg.enabled_model_slugs();
         if !slugs.is_empty() {
             let pull_res =
@@ -6342,13 +7272,14 @@ pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
 /// Toggle one or all Cactus models on/off and persist `cactus.json`.
 pub async fn cactus_set_model(on: bool, slug: Option<&str>, all: bool) -> Result<()> {
     let home = vikram_home_dir();
-    let mut cfg = vikram_cactus::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     let target_label = if all || slug.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")) {
         cfg.set_all_models(on);
         "all".to_owned()
     } else if let Some(raw_slug) = slug {
         let normalized = raw_slug.trim().to_ascii_lowercase();
-        let known = vikram_cactus::ModelKind::ALL
+        let known = vikram_contracts::cactus_plugin::ModelKind::ALL
             .iter()
             .any(|k| k.slug() == normalized);
         if !known {
@@ -6911,5 +7842,223 @@ mod tests {
         assert_eq!(expanded, "Review src/main.rs carefully.");
         assert!(expand_chat_custom_command("/unknown hi", &cmds).is_none());
         assert!(expand_chat_custom_command("/reviewing hi", &cmds).is_none());
+    }
+
+    #[test]
+    fn snapshot_records_persist_and_reload_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = snapshots_path(dir.path());
+        assert!(load_snapshot_records(&path).unwrap().is_empty());
+
+        let first = WorkspaceSnapshotRecord {
+            tree_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            label: Some("before-refactor".to_owned()),
+            created_ms: 1_700_000_000_001,
+        };
+        let second = WorkspaceSnapshotRecord {
+            tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+            label: None,
+            created_ms: 1_700_000_000_002,
+        };
+
+        append_snapshot_record(&path, first.clone()).unwrap();
+        append_snapshot_record(&path, second.clone()).unwrap();
+
+        let loaded = load_snapshot_records(&path).unwrap();
+        assert_eq!(loaded, vec![first, second]);
+    }
+
+    #[test]
+    fn doctor_diagnostics_report_desktop_binary_and_snapshot_count() {
+        let missing = format_desktop_binary_diagnostic(None);
+        assert!(missing.contains("missing"), "{missing}");
+        assert!(missing.contains("vikram-desktop"), "{missing}");
+
+        let bin_path = PathBuf::from("/usr/local/bin/vikram-desktop");
+        let available = format_desktop_binary_diagnostic(Some(&bin_path));
+        assert!(available.contains("available"), "{available}");
+        assert!(available.contains("vikram-desktop"), "{available}");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let absent = snapshot_store_diagnostic(dir.path());
+        assert!(absent.starts_with("0 snapshot(s)"), "{absent}");
+        assert!(absent.contains("not present"), "{absent}");
+
+        let path = snapshots_path(dir.path());
+        append_snapshot_record(
+            &path,
+            WorkspaceSnapshotRecord {
+                tree_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                label: Some("snap-1".to_owned()),
+                created_ms: 1_700_000_000_001,
+            },
+        )
+        .unwrap();
+        append_snapshot_record(
+            &path,
+            WorkspaceSnapshotRecord {
+                tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                label: None,
+                created_ms: 1_700_000_000_002,
+            },
+        )
+        .unwrap();
+
+        let present = snapshot_store_diagnostic(dir.path());
+        assert!(present.starts_with("2 snapshot(s)"), "{present}");
+        assert!(present.contains("snapshots.json"), "{present}");
+    }
+
+    #[test]
+    fn format_dreamer_health_formats_empty_and_populated_summaries() {
+        let empty = vikram_memory::DreamerHealthSummary::default();
+        let formatted_empty = format_dreamer_health(&empty);
+        assert!(
+            formatted_empty.contains("0 episode(s)"),
+            "{formatted_empty}"
+        );
+        assert!(
+            formatted_empty.contains("0 consolidated"),
+            "{formatted_empty}"
+        );
+        assert!(formatted_empty.contains("0 pending"), "{formatted_empty}");
+        assert!(
+            formatted_empty.contains("0 compiled skill(s)"),
+            "{formatted_empty}"
+        );
+        assert!(
+            formatted_empty.contains("last_run=never"),
+            "{formatted_empty}"
+        );
+
+        let populated = vikram_memory::DreamerHealthSummary {
+            total_episodes: 5,
+            consolidated_count: 3,
+            pending_count: 2,
+            compiled_skills: 1,
+            last_run_ms: Some(1_700_000_000_123),
+        };
+        let formatted_populated = format_dreamer_health(&populated);
+        assert!(
+            formatted_populated.contains("5 episode(s) (3 consolidated, 2 pending)"),
+            "{formatted_populated}"
+        );
+        assert!(
+            formatted_populated.contains("1 compiled skill(s)"),
+            "{formatted_populated}"
+        );
+        assert!(
+            formatted_populated.contains("last_run=1700000000123ms"),
+            "{formatted_populated}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dreamer_diagnostic_summarizes_in_memory_store_and_fabric() {
+        let memfs_dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let fabric = MemoryFabric::open_in_memory(memfs_dir.path())
+            .await
+            .unwrap();
+        let diag = dreamer_diagnostic(&store, &fabric).await;
+        assert!(diag.contains("0 episode(s)"), "{diag}");
+        assert!(diag.contains("last_run=never"), "{diag}");
+        fabric.shutdown().await.unwrap();
+    }
+
+    fn run_sandboxed_git(repo_root: &Path, args: &[&str]) {
+        let ws_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, false, Vec::new());
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(&ws_canon);
+        sandbox.wrap_command_enforced(&mut cmd, &ws_canon).unwrap();
+        sandbox.apply_scrubbed_env(&mut cmd, &ws_canon);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn capture_turn_snapshot_record_handles_non_repo_and_persists_git_repo() {
+        let non_repo = tempfile::TempDir::new().unwrap();
+        let data_dir = tempfile::TempDir::new().unwrap();
+        assert!(
+            capture_turn_snapshot_record(non_repo.path(), data_dir.path(), "turn-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!snapshots_path(data_dir.path()).exists());
+
+        let repo = tempfile::TempDir::new().unwrap();
+        run_sandboxed_git(repo.path(), &["init"]);
+        run_sandboxed_git(repo.path(), &["config", "user.email", "test@example.com"]);
+        run_sandboxed_git(repo.path(), &["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+        run_sandboxed_git(repo.path(), &["add", "README.md"]);
+        run_sandboxed_git(repo.path(), &["commit", "-m", "init"]);
+
+        let record = capture_turn_snapshot_record(repo.path(), data_dir.path(), "  turn-1  ")
+            .unwrap()
+            .expect("git repo should yield snapshot record");
+        assert!(record.tree_sha.len() == 40 || record.tree_sha.len() == 64);
+        assert_eq!(record.label.as_deref(), Some("turn-1"));
+
+        let loaded = load_snapshot_records(&snapshots_path(data_dir.path())).unwrap();
+        assert_eq!(loaded, vec![record]);
+    }
+
+    #[test]
+    fn run_snapshot_helpers_gate_on_tool_calls_and_format_label() {
+        assert!(!should_capture_turn_snapshot(0));
+        assert!(should_capture_turn_snapshot(1));
+        assert!(should_capture_turn_snapshot(5));
+
+        assert_eq!(format_run_snapshot_label("ses-123"), "run:ses-123");
+        assert_eq!(format_run_snapshot_label("  ses-abc  "), "run:ses-abc");
+        assert_eq!(format_run_snapshot_label("   "), "run");
+    }
+
+    #[test]
+    fn build_pooled_mcp_servers_maps_healthy_and_failed_statuses() {
+        assert!(build_pooled_mcp_servers(&[]).is_empty());
+
+        let statuses = vec![
+            McpServerStatus {
+                name: "filesystem".to_owned(),
+                transport_kind: "stdio",
+                tool_count: 4,
+                error: None,
+            },
+            McpServerStatus {
+                name: "github".to_owned(),
+                transport_kind: "http",
+                tool_count: 0,
+                error: Some("connection refused".to_owned()),
+            },
+        ];
+
+        assert_eq!(
+            build_pooled_mcp_servers(&statuses),
+            vec![
+                PooledMcpServer {
+                    name: "filesystem".to_owned(),
+                    transport: "stdio".to_owned(),
+                    healthy: true,
+                    tool_count: 4,
+                    last_ping_ms: None,
+                },
+                PooledMcpServer {
+                    name: "github".to_owned(),
+                    transport: "http".to_owned(),
+                    healthy: false,
+                    tool_count: 0,
+                    last_ping_ms: None,
+                },
+            ]
+        );
     }
 }

@@ -5,6 +5,7 @@ use crate::adapters::{
     verify_generic_webhook, verify_slack_webhook, verify_telegram_webhook,
 };
 use crate::channels::{ChannelRouter, InboundMessage, NodeRegistry};
+use crate::web_api;
 use crate::web_ui;
 use crate::{GatewayError, Result};
 use bytes::Bytes;
@@ -21,23 +22,25 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+use vikram_hive::AgentInbox;
 use vikram_kernel::{
-    CapabilityLease, DeliveryMode, Event, EventBus, EventMsg, KernelError, KernelStore, Op,
-    SharedBeliefStore, Submission, TurnOutcome, now_ms,
+    BlackboardTuple, CapabilityLease, DeliveryMode, Event, EventBus, EventMsg, KernelError,
+    KernelStore, Op, SharedBeliefStore, Submission, TurnOutcome, classify_session_entity, now_ms,
 };
 use vikram_loop::{
     FileStampTracker, PathLockTable, ToolContext, ToolEffectClass, ToolError, ToolRegistry,
 };
+use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -90,6 +93,17 @@ pub struct A2aTaskStatus {
     pub updated_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PooledMcpServer {
+    pub name: String,
+    pub transport: String,
+    pub healthy: bool,
+    pub tool_count: usize,
+    pub last_ping_ms: Option<u64>,
+}
+
+pub type McpPool = Arc<RwLock<Vec<PooledMcpServer>>>;
+
 /// Shared state passed to `GatewayServer::bind`.
 #[derive(Clone)]
 pub struct GatewayState {
@@ -105,7 +119,10 @@ pub struct GatewayState {
     pub channel_router: Arc<ChannelRouter>,
     pub node_registry: Arc<NodeRegistry>,
     pub mcp_lease: Option<CapabilityLease>,
+    pub mcp_pool: McpPool,
     pub webhook_secrets: WebhookSecrets,
+    pub guide_computer: Option<Arc<ComputerController>>,
+    pub agent_inbox: Arc<RwLock<AgentInbox>>,
 }
 
 impl GatewayState {
@@ -131,7 +148,10 @@ impl GatewayState {
             channel_router: Arc::new(ChannelRouter::default()),
             node_registry: Arc::new(NodeRegistry::new()),
             mcp_lease: None,
+            mcp_pool: Arc::new(RwLock::new(Vec::new())),
             webhook_secrets: WebhookSecrets::from_env(),
+            guide_computer: None,
+            agent_inbox: Arc::new(RwLock::new(AgentInbox::new(now_ms()))),
         }
     }
 
@@ -170,8 +190,23 @@ impl GatewayState {
         self
     }
 
+    pub fn with_mcp_pool(mut self, mcp_pool: McpPool) -> Self {
+        self.mcp_pool = mcp_pool;
+        self
+    }
+
     pub fn with_webhook_secrets(mut self, secrets: WebhookSecrets) -> Self {
         self.webhook_secrets = secrets;
+        self
+    }
+
+    pub fn with_computer(mut self, computer: Arc<ComputerController>) -> Self {
+        self.guide_computer = Some(computer);
+        self
+    }
+
+    pub fn with_agent_inbox(mut self, agent_inbox: Arc<RwLock<AgentInbox>>) -> Self {
+        self.agent_inbox = agent_inbox;
         self
     }
 }
@@ -354,13 +389,16 @@ async fn handle_http_request(
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
 
-    let is_public = matches!(
-        (&method, path.as_str()),
-        (&Method::GET, "/")
-            | (&Method::GET, "/web")
-            | (&Method::GET, "/health")
-            | (&Method::GET, "/.well-known/agent-card.json")
-    );
+    let is_static_web_get = method == Method::GET && !is_reserved_api_path(&path);
+    let is_public = is_static_web_get
+        || matches!(
+            (&method, path.as_str()),
+            (&Method::GET, "/")
+                | (&Method::GET, "/web")
+                | (&Method::GET, "/web/")
+                | (&Method::GET, "/health")
+                | (&Method::GET, "/.well-known/agent-card.json")
+        );
     let is_webhook = matches!(
         (&method, path.as_str()),
         (&Method::POST, "/webhooks/telegram")
@@ -383,10 +421,46 @@ async fn handle_http_request(
     }
 
     let resp = match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/web") => handle_web_ui(),
+        (Method::GET, "/") | (Method::GET, "/web") | (Method::GET, "/web/") => {
+            handle_web_ui().await
+        }
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
         (Method::GET, "/v2/sessions") => handle_sessions(&ctx, is_owner).await,
+        (Method::GET, "/v2/agents") => handle_agents(&ctx, is_owner).await,
+        (Method::GET, "/v2/status") => handle_status(&ctx, is_owner).await,
+        (Method::GET, "/v2/bots") => {
+            handle_tuple_space(&ctx, is_owner, "bots", "bots", false).await
+        }
+        (Method::GET, "/v2/hives") => {
+            handle_tuple_space(&ctx, is_owner, "hives", "hives", false).await
+        }
+        (Method::GET, "/v2/cron") => {
+            handle_tuple_space(&ctx, is_owner, "cron_jobs", "jobs", true).await
+        }
+        (Method::GET, "/v2/approvals") => {
+            handle_tuple_space(&ctx, is_owner, "approval_rules", "rules", false).await
+        }
+        (Method::GET, "/v2/memory") => {
+            handle_tuple_space(&ctx, is_owner, "memory", "memory", true).await
+        }
+        (Method::GET, "/v2/tasks") => {
+            handle_tuple_space(&ctx, is_owner, "tasks", "tasks", true).await
+        }
+        (Method::GET, "/v2/dreamer") => handle_dreamer(&ctx, is_owner).await,
+        (Method::GET, "/v2/skills") => {
+            handle_tuple_space(&ctx, is_owner, "skills", "skills", true).await
+        }
+        (Method::GET, "/v2/tools") => {
+            handle_tuple_space(&ctx, is_owner, "tools", "tools", true).await
+        }
+        (Method::GET, "/v2/runtime/skills") => handle_skills_merged(&ctx, is_owner).await,
+        (Method::GET, "/v2/runtime/tools") => handle_tools_merged(&ctx, is_owner).await,
+        (Method::GET, "/v2/mcp/pool") => handle_mcp_pool(&ctx, is_owner).await,
+        (Method::GET, "/v2/guide") => handle_guide_get(&ctx, is_owner).await,
+        (Method::POST, "/v2/guide") => handle_guide_post(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/inbox") => handle_inbox_get(&ctx, is_owner).await,
+        (Method::POST, "/v2/inbox/ack") => handle_inbox_ack(req, &ctx, is_owner).await,
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
         (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
@@ -409,6 +483,92 @@ async fn handle_http_request(
         }
         (Method::POST, "/webhooks/generic") => {
             handle_webhook(WebhookPlatform::Generic, req, &ctx).await
+        }
+        (Method::GET, "/v2/workspace/files") => {
+            handle_workspace_files(query.as_deref(), &ctx, is_owner).await
+        }
+        (Method::GET, "/v2/workspace/file") => {
+            handle_workspace_read_file(query.as_deref(), &ctx, is_owner).await
+        }
+        (Method::GET, "/v2/workspace/git") => handle_workspace_git(&ctx, is_owner).await,
+        (Method::POST, "/v2/workspace/shell") => handle_workspace_shell(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/artifacts") => handle_artifacts_list(&ctx, is_owner).await,
+        (Method::GET, "/v2/artifact") => {
+            handle_workspace_read_file(query.as_deref(), &ctx, is_owner).await
+        }
+        (Method::GET, "/v2/config") => handle_config_get(is_owner),
+        (Method::POST, "/v2/config/update") => handle_config_update(req, is_owner).await,
+        (Method::POST, "/v2/config/provider") => handle_config_provider(req, is_owner).await,
+        (Method::GET, "/v2/models") => handle_models_list(is_owner),
+        (Method::GET, "/v2/env") => handle_env_list(is_owner),
+        (Method::POST, "/v2/env/set") => handle_env_set(req, is_owner).await,
+        (Method::GET, "/v2/mcp/config") => handle_mcp_config_list(is_owner),
+        (Method::POST, "/v2/mcp/config/save") => handle_mcp_config_save(req, is_owner).await,
+        (Method::POST, "/v2/mcp/config/toggle") => handle_mcp_config_toggle(req, is_owner).await,
+        (Method::POST, "/v2/mcp/config/remove") => handle_mcp_config_remove(req, is_owner).await,
+        (Method::GET, "/v2/skills/detail") => {
+            handle_skill_detail(query.as_deref(), is_owner)
+        }
+        (Method::POST, "/v2/skills/create") => handle_skill_create(req, is_owner).await,
+        (Method::POST, "/v2/skills/rename") => handle_skill_rename(req, is_owner).await,
+        (Method::POST, "/v2/skills/delete") => handle_skill_delete(req, is_owner).await,
+        (Method::POST, "/v2/skills/import") => handle_skill_import(req, is_owner).await,
+        (Method::POST, "/v2/skills/toggle") => handle_skill_toggle(req, is_owner).await,
+        (Method::POST, "/v2/tools/toggle") => handle_tool_toggle(req, is_owner).await,
+        (Method::GET, "/v2/plugins") => handle_plugins_list(is_owner),
+        (Method::POST, "/v2/plugins/install") => handle_plugin_install(req, is_owner).await,
+        (Method::POST, "/v2/plugins/uninstall") => handle_plugin_uninstall(req, is_owner).await,
+        (Method::POST, "/v2/plugins/toggle") => handle_plugin_toggle(req, is_owner).await,
+        (Method::GET, "/v2/triggers") => handle_triggers_list(&ctx, is_owner).await,
+        (Method::POST, "/v2/triggers/fire") => handle_trigger_fire(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/hives/run") => handle_hive_run(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/hives/run/get") => {
+            handle_hive_run_get(query.as_deref(), &ctx, is_owner).await
+        }
+        (Method::POST, "/v2/feedback") => handle_feedback_save(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/verify_command") => handle_verify_command_set(req, is_owner).await,
+        (Method::GET, "/v2/imports") => handle_imports_list(is_owner),
+        (Method::GET, "/v2/platforms") => handle_platforms_list(is_owner),
+        (Method::POST, "/v2/platforms/toggle") => handle_platform_toggle(req, is_owner).await,
+        (Method::POST, "/v2/platforms/credential") => handle_platform_credential(req, is_owner).await,
+        (Method::GET, "/v2/cron/get") => handle_cron_get(query.as_deref(), &ctx, is_owner).await,
+        (Method::GET, "/v2/cron/history") => {
+            handle_cron_history(query.as_deref(), &ctx, is_owner).await
+        }
+        (Method::POST, "/v2/cron/update") => handle_cron_update(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/cron/run") => handle_cron_run(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/bots/update") => handle_bot_update(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/hives/remove_member") => {
+            handle_hive_remove_member(req, &ctx, is_owner).await
+        }
+        (Method::POST, "/v2/sessions/meta") => handle_session_meta(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/sessions/archived") => handle_sessions_archived(&ctx, is_owner).await,
+        (Method::POST, "/v2/memory/save") => handle_memory_save(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/memory/delete") => handle_memory_delete(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/tasks/complete") => handle_task_complete(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/cron/create") => handle_cron_create(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/cron/toggle") => handle_cron_toggle(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/cron/delete") => handle_cron_delete(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/bots/create") => handle_bot_create(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/bots/delete") => handle_bot_delete(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/hives/create") => handle_hive_create(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/hives/delete") => handle_hive_delete(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/approvals/rule/add") => {
+            handle_approval_rule_add(req, &ctx, is_owner).await
+        }
+        (Method::POST, "/v2/approvals/rule/remove") => {
+            handle_approval_rule_remove(req, &ctx, is_owner).await
+        }
+        (Method::GET, p) if p.starts_with("/v2/sessions/") => {
+            let sid = p.trim_start_matches("/v2/sessions/");
+            handle_session_get(sid, &ctx, is_owner).await
+        }
+        (Method::DELETE, p) if p.starts_with("/v2/sessions/") => {
+            let sid = p.trim_start_matches("/v2/sessions/");
+            handle_session_delete(sid, &ctx, is_owner).await
+        }
+        (Method::GET, asset_path) if !is_reserved_api_path(asset_path) => {
+            handle_web_asset(asset_path).await
         }
         _ => json_response(
             StatusCode::NOT_FOUND,
@@ -569,8 +729,112 @@ fn require_json_content_type<B>(req: &Request<B>) -> std::result::Result<(), (St
     }
 }
 
-fn handle_web_ui() -> Response<GatewayBody> {
-    html_response(StatusCode::OK, web_ui::INDEX_HTML)
+fn is_reserved_api_path(path: &str) -> bool {
+    path == "/v2"
+        || path.starts_with("/v2/")
+        || path.starts_with("/health")
+        || path.starts_with("/rpc")
+        || path.starts_with("/mcp")
+        || path == "/webhooks"
+        || path.starts_with("/webhooks/")
+        || path == "/a2a"
+        || path.starts_with("/a2a/")
+        || path.starts_with("/.well-known/")
+}
+
+fn resolve_ui_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("VIKRAM_WEB_UI_DIR") {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let cwd_ui = PathBuf::from("./crates/vikram-desktop/ui");
+    if cwd_ui.is_dir() {
+        return Some(cwd_ui);
+    }
+    let manifest_ui = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../vikram-desktop/ui"));
+    if manifest_ui.is_dir() {
+        return Some(manifest_ui);
+    }
+    None
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn not_found_response(path: &str) -> Response<GatewayBody> {
+    json_response(
+        StatusCode::NOT_FOUND,
+        &json!({ "error": format!("route `{path}` not found") }),
+    )
+}
+
+async fn handle_web_ui() -> Response<GatewayBody> {
+    let Some(ui_root) = resolve_ui_root() else {
+        return html_response(StatusCode::OK, web_ui::INDEX_HTML);
+    };
+    let index_path = ui_root.join("index.html");
+    match tokio::fs::read(&index_path).await {
+        Ok(bytes) => bytes_response(StatusCode::OK, "text/html; charset=utf-8", bytes),
+        Err(_) => not_found_response("/"),
+    }
+}
+
+async fn handle_web_asset(request_path: &str) -> Response<GatewayBody> {
+    let rel_path = request_path
+        .strip_prefix("/web/")
+        .or_else(|| request_path.strip_prefix('/'))
+        .unwrap_or(request_path);
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains("..")
+        || Path::new(rel_path).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return not_found_response(request_path);
+    }
+
+    let Some(ui_root) = resolve_ui_root() else {
+        return not_found_response(request_path);
+    };
+    let Ok(canon_root) = tokio::fs::canonicalize(&ui_root).await else {
+        return not_found_response(request_path);
+    };
+    let Ok(canon_file) = tokio::fs::canonicalize(canon_root.join(rel_path)).await else {
+        return not_found_response(request_path);
+    };
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return not_found_response(request_path);
+    }
+
+    match tokio::fs::read(&canon_file).await {
+        Ok(bytes) => bytes_response(StatusCode::OK, content_type_for_path(&canon_file), bytes),
+        Err(_) => not_found_response(request_path),
+    }
 }
 
 async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
@@ -582,6 +846,1723 @@ async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<Gatewa
     }
     match ctx.state.store.list_sessions(50).await {
         Ok(sessions) => json_response(StatusCode::OK, &json!({ "sessions": sessions })),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_agents(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let (sessions, tuples) = match tokio::try_join!(
+        ctx.state.store.list_sessions(200),
+        ctx.state.store.query_tuples("agents", None, now_ms()),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    let mut seen_ids = HashSet::new();
+    let mut agents = Vec::new();
+
+    for s in sessions {
+        if s.session_id.starts_with("subagent-") || s.session_id.starts_with("verifier-") {
+            let (_, _, display_name) = classify_session_entity(&s.session_id);
+            seen_ids.insert(s.session_id.clone());
+            agents.push(json!({
+                "id": s.session_id,
+                "name": display_name,
+                "session_id": s.session_id,
+                "event_count": s.event_count,
+                "last_ts_ms": s.last_ts_ms,
+                "preview": s.preview,
+            }));
+        }
+    }
+
+    for tuple in tuples {
+        if tuple.payload.get("deleted").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let key = tuple
+            .payload
+            .get("session_id")
+            .or_else(|| tuple.payload.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or(&tuple.id);
+        if seen_ids.insert(key.to_owned()) {
+            agents.push(tuple.payload);
+        }
+    }
+
+    json_response(StatusCode::OK, &json!({ "agents": agents }))
+}
+
+async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let belief_version = ctx.state.belief.load().version;
+    let (sessions, bots, hives) = match tokio::try_join!(
+        ctx.state.store.list_sessions(1000),
+        ctx.state.store.query_tuples("bots", None, now_ms()),
+        ctx.state.store.query_tuples("hives", None, now_ms()),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    let cfg = web_api::config_get_value();
+    let cfg_model = cfg.get("model").and_then(Value::as_str).unwrap_or("default");
+    let cfg_mode = cfg.get("permission_mode").and_then(Value::as_str).unwrap_or("code");
+    let mut payload = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": cfg_model,
+        "mode": cfg_mode,
+        "workspace": ctx.state.workspace_root.to_string_lossy(),
+        "belief_version": belief_version,
+        "active_session_count": sessions.len(),
+        "bot_count": bots.len(),
+        "hive_count": hives.len(),
+        "mcp_pool_count": ctx.state.mcp_pool.read().await.len(),
+        "untold_inbox": ctx.state.agent_inbox.read().await.untold_news().len(),
+    });
+    if let Some(computer) = &ctx.state.guide_computer {
+        payload["guide_overlays"] = json!(computer.guide_overlays().shapes.len());
+    }
+    json_response(StatusCode::OK, &payload)
+}
+
+async fn handle_dreamer(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let now = now_ms();
+    let (sessions, skills, dreamer_tuples) = match tokio::try_join!(
+        ctx.state.store.list_sessions(1000),
+        ctx.state.store.query_tuples("skills", None, now),
+        ctx.state.store.query_tuples("dreamer", None, now),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    let total_episodes = sessions.len();
+    let compiled_skills = skills
+        .into_iter()
+        .filter(|t| t.payload.get("deleted").and_then(Value::as_bool) != Some(true))
+        .count();
+    let consolidated_count = dreamer_tuples
+        .into_iter()
+        .filter(|t| {
+            t.payload.get("deleted").and_then(Value::as_bool) != Some(true)
+                && (t.payload.get("consolidated").and_then(Value::as_bool) == Some(true)
+                    || t.payload.get("status").and_then(Value::as_str) == Some("consolidated"))
+        })
+        .count()
+        .min(total_episodes);
+    let pending_count = total_episodes.saturating_sub(consolidated_count);
+
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "total_episodes": total_episodes,
+            "pending_count": pending_count,
+            "consolidated_count": consolidated_count,
+            "compiled_skills": compiled_skills,
+        }),
+    )
+}
+
+async fn handle_mcp_pool(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let servers = ctx.state.mcp_pool.read().await.clone();
+    json_response(StatusCode::OK, &json!({ "servers": servers }))
+}
+
+#[derive(Debug, Deserialize)]
+struct GuideUpdateRequest {
+    #[serde(default)]
+    mode: Option<ComputerControlMode>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn handle_guide_get(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let Some(computer) = &ctx.state.guide_computer else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "computer controller not configured" }),
+        );
+    };
+    let overlays = computer.guide_overlays();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "mode": computer.mode(),
+            "overlays": overlays.shapes,
+            "updated_ms": overlays.updated_ms,
+        }),
+    )
+}
+
+async fn handle_guide_post(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let Some(computer) = &ctx.state.guide_computer else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "computer controller not configured" }),
+        );
+    };
+    let body =
+        match read_json_body::<GuideUpdateRequest>(req, ctx.state.config.max_body_bytes).await {
+            Ok(body) => body,
+            Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+        };
+    if body.mode.is_none() && body.action.is_none() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "expected `mode` or `action` in request body" }),
+        );
+    }
+    if let Some(action) = body.action.as_deref() {
+        if action != "clear" {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": format!("unsupported guide action `{action}`") }),
+            );
+        }
+        computer.apply_guide_action(GuideOverlayShape::Clear);
+    }
+    if let Some(mode) = body.mode {
+        computer.set_mode(mode);
+    }
+    let overlays = computer.guide_overlays();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "mode": computer.mode(),
+            "overlays": overlays.shapes,
+            "updated_ms": overlays.updated_ms,
+        }),
+    )
+}
+
+async fn handle_session_get(
+    session_id: &str,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "empty session id" }));
+    }
+    let events = match ctx.state.store.list_events(sid, 0).await {
+        Ok(ev) => ev,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+    let mut rows = Vec::new();
+    let mut assistant_buf = String::new();
+    let mut reasoning_buf = String::new();
+    let flush_assistant = |rows: &mut Vec<Value>, a: &mut String, r: &mut String| {
+        if !r.is_empty() {
+            rows.push(json!({ "role": "reasoning", "text": std::mem::take(r) }));
+        }
+        if !a.is_empty() {
+            rows.push(json!({ "role": "assistant", "text": std::mem::take(a) }));
+        }
+    };
+    for ev in &events {
+        let Ok(v) = serde_json::to_value(&ev.msg) else {
+            continue;
+        };
+        let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "user_message" | "user_prompt" => {
+                flush_assistant(&mut rows, &mut assistant_buf, &mut reasoning_buf);
+                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                    rows.push(json!({ "role": "user", "text": t }));
+                }
+            }
+            "thinking_delta" => {
+                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                    reasoning_buf.push_str(t);
+                }
+            }
+            "text_delta" => {
+                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                    assistant_buf.push_str(t);
+                }
+            }
+            "tool_call_started" => {
+                flush_assistant(&mut rows, &mut assistant_buf, &mut reasoning_buf);
+                let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                rows.push(json!({ "role": "tool", "name": tool, "text": format!("Running {tool}...") }));
+            }
+            "tool_call_completed" => {
+                let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                rows.push(json!({ "role": "tool", "name": tool, "text": if ok { format!("{tool} completed") } else { format!("{tool} failed") } }));
+            }
+            "error" => {
+                flush_assistant(&mut rows, &mut assistant_buf, &mut reasoning_buf);
+                let msg = v.get("message").and_then(Value::as_str).unwrap_or("error");
+                rows.push(json!({ "role": "status", "text": msg }));
+            }
+            _ => {}
+        }
+    }
+    flush_assistant(&mut rows, &mut assistant_buf, &mut reasoning_buf);
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "sessionId": sid,
+            "title": sid,
+            "rows": rows,
+        }),
+    )
+}
+
+async fn handle_session_delete(
+    session_id: &str,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    match ctx.state.store.delete_session(session_id.trim()).await {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+fn query_param(query: Option<&str>, key: &str) -> String {
+    let Some(q) = query else {
+        return String::new();
+    };
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == key {
+            return percent_decode_str(v);
+        }
+    }
+    String::new()
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let mut out = Vec::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_workspace_subpath(root: &Path, rel: &str) -> Option<PathBuf> {
+    let clean = rel.trim().trim_start_matches('/');
+    let target = if clean.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(clean)
+    };
+    let canon_root = root.canonicalize().ok()?;
+    let canon_target = target.canonicalize().ok()?;
+    if canon_target.starts_with(&canon_root) {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
+async fn handle_workspace_files(
+    query: Option<&str>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let dir = query_param(query, "dir");
+    let Some(target) = resolve_workspace_subpath(&ctx.state.workspace_root, &dir) else {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid directory" }));
+    };
+    let mut rd = match tokio::fs::read_dir(&target).await {
+        Ok(r) => r,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+    let canon_root = ctx
+        .state
+        .workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| ctx.state.workspace_root.clone());
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entries.len() >= 500 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".git") {
+            continue;
+        }
+        let meta = entry.metadata().await.ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size = meta.as_ref().map_or(0, |m| m.len());
+        let rel = entry
+            .path()
+            .strip_prefix(&canon_root)
+            .unwrap_or(&entry.path())
+            .to_string_lossy()
+            .into_owned();
+        entries.push(json!({
+            "name": name,
+            "path": rel,
+            "isDir": is_dir,
+            "size": size,
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let ad = a["isDir"].as_bool().unwrap_or(false);
+        let bd = b["isDir"].as_bool().unwrap_or(false);
+        bd.cmp(&ad).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+    json_response(StatusCode::OK, &json!({ "files": entries }))
+}
+
+async fn handle_workspace_read_file(
+    query: Option<&str>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let rel = query_param(query, "path");
+    let Some(target) = resolve_workspace_subpath(&ctx.state.workspace_root, &rel) else {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid file path" }));
+    };
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let capped = if bytes.len() > 262_144 {
+                &bytes[..262_144]
+            } else {
+                &bytes[..]
+            };
+            let content = String::from_utf8_lossy(capped).into_owned();
+            json_response(StatusCode::OK, &json!({ "path": rel, "content": content }))
+        }
+        Err(err) => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_workspace_git(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let root = &ctx.state.workspace_root;
+    let branch_out = tokio::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(root)
+        .output()
+        .await
+        .ok();
+    let branch = branch_out
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let status_out = tokio::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .await
+        .ok();
+    let files: Vec<Value> = status_out
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|line| {
+                    if line.len() < 4 {
+                        return None;
+                    }
+                    Some(json!({
+                        "status": line[..2].trim(),
+                        "path": line[3..].trim(),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let diff_out = tokio::process::Command::new("git")
+        .args(["diff", "--stat"])
+        .current_dir(root)
+        .output()
+        .await
+        .ok();
+    let diff = diff_out
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "branch": branch,
+            "clean": files.is_empty(),
+            "files": files,
+            "diff": diff,
+        }),
+    )
+}
+
+async fn put_space_tuple(
+    store: &KernelStore,
+    space: &str,
+    kind: &str,
+    id: String,
+    payload: Value,
+) -> std::result::Result<(), String> {
+    let now = now_ms();
+    store
+        .put_tuple(BlackboardTuple {
+            id,
+            space: space.to_owned(),
+            kind: kind.to_owned(),
+            payload,
+            owner: "web".to_owned(),
+            expires_ms: now.saturating_add(365 * 24 * 3600 * 1000),
+            created_ms: now,
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn read_json_body_owner(
+    req: Request<Incoming>,
+    is_owner: bool,
+) -> std::result::Result<Value, Response<GatewayBody>> {
+    if !is_owner {
+        return Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        ));
+    }
+    read_json_body::<Value>(req, MAX_REQUEST_BODY_BYTES)
+        .await
+        .map_err(|(status, msg)| json_response(status, &json!({ "error": msg })))
+}
+
+async fn handle_skills_merged(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("skills", None, now_ms())
+        .await
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut skills = Vec::new();
+    for t in tuples {
+        if t.payload.get("deleted").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let name = t
+            .payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&t.id)
+            .to_owned();
+        if seen.insert(name) {
+            skills.push(t.payload);
+        }
+    }
+    for disk in web_api::disk_skills_list() {
+        let name = disk
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !name.is_empty() && seen.insert(name) {
+            skills.push(disk);
+        }
+    }
+    json_response(StatusCode::OK, &json!({ "skills": skills }))
+}
+
+async fn handle_tools_merged(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let cfg = web_api::config_get_value();
+    let disabled: HashSet<String> = cfg
+        .get("disabled_tools")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("tools", None, now_ms())
+        .await
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut tools = Vec::new();
+    for t in tuples {
+        if t.payload.get("deleted").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let name = t
+            .payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&t.id)
+            .to_owned();
+        if seen.insert(name) {
+            tools.push(t.payload);
+        }
+    }
+    for (name, tool) in ctx.state.registry.named_tools() {
+        if seen.insert(name.clone()) {
+            let desc = tool.description().to_owned();
+            let enabled = !disabled.contains(&name);
+            tools.push(json!({
+                "name": name,
+                "desc": desc,
+                "description": desc,
+                "enabled": enabled,
+                "source": "runtime",
+            }));
+        }
+    }
+    json_response(StatusCode::OK, &json!({ "tools": tools }))
+}
+
+async fn handle_workspace_shell(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("").trim();
+    if command.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "command is empty" }));
+    }
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", command]).current_dir(&ctx.state.workspace_root);
+    match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let code = out.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": out.status.success(),
+                    "exitCode": code,
+                    "code": code,
+                    "stdout": stdout.chars().take(65536).collect::<String>(),
+                    "stderr": stderr.chars().take(65536).collect::<String>(),
+                    "timedOut": false,
+                }),
+            )
+        }
+        Ok(Err(e)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "exitCode": -1, "stdout": "", "stderr": e.to_string(), "timedOut": false }),
+        ),
+        Err(_) => json_response(
+            StatusCode::OK,
+            &json!({ "ok": false, "exitCode": -1, "stdout": "", "stderr": "Command timed out after 15s", "timedOut": true }),
+        ),
+    }
+}
+
+fn require_owner_resp(is_owner: bool) -> Option<Response<GatewayBody>> {
+    if is_owner {
+        None
+    } else {
+        Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        ))
+    }
+}
+
+fn handle_config_get(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &web_api::config_get_value())
+}
+
+async fn handle_config_update(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let patch = body.get("patch").unwrap_or(&body);
+    match web_api::config_update_patch(patch) {
+        Ok(updated) => json_response(StatusCode::OK, &updated),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_config_provider(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut patch = serde_json::Map::new();
+    for key in ["provider", "model", "base_url", "api_key_env"] {
+        if let Some(v) = body.get(key)
+            && !v.is_null()
+        {
+            patch.insert(key.to_owned(), v.clone());
+        }
+    }
+    match web_api::config_update_patch(&Value::Object(patch)) {
+        Ok(updated) => json_response(StatusCode::OK, &updated),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_models_list(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &json!({ "models": web_api::models_list() }))
+}
+
+fn handle_env_list(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &json!({ "env": web_api::env_list_keys() }))
+}
+
+async fn handle_env_set(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let value = body.get("value").and_then(Value::as_str).unwrap_or("");
+    match web_api::env_set_key(name, value) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_mcp_config_list(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &json!({ "servers": web_api::mcp_config_list() }))
+}
+
+async fn handle_mcp_config_save(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let input = body.get("input").unwrap_or(&body);
+    match web_api::mcp_config_save(input) {
+        Ok(item) => json_response(StatusCode::OK, &item),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_mcp_config_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    match web_api::mcp_config_set_enabled(name, enabled) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_mcp_config_remove(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    match web_api::mcp_config_remove(name) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_skill_detail(query: Option<&str>, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let name = query_param(query, "name");
+    match web_api::disk_skill_get(&name) {
+        Some(detail) => json_response(StatusCode::OK, &detail),
+        None => json_response(StatusCode::NOT_FOUND, &json!({ "error": "skill not found" })),
+    }
+}
+
+async fn handle_skill_create(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let desc = body.get("description").or_else(|| body.get("desc")).and_then(Value::as_str).unwrap_or("");
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    match web_api::disk_skill_create(name, desc, content) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true, "name": name })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_skill_rename(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let new_name = body.get("newName").or_else(|| body.get("new_name")).and_then(Value::as_str).unwrap_or("");
+    match web_api::disk_skill_rename(name, new_name) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_skill_delete(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    match web_api::disk_skill_delete(name) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_skill_import(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = body
+        .get("path")
+        .or_else(|| body.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match web_api::disk_skill_import(path) {
+        Ok(v) => json_response(StatusCode::OK, &v),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_plugin_install(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+    match web_api::disk_plugin_install(path) {
+        Ok(id) => json_response(StatusCode::OK, &json!({ "id": id })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_plugin_uninstall(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    match web_api::disk_plugin_uninstall(id) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_triggers_list(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("triggers", None, now_ms())
+        .await
+        .unwrap_or_default();
+    let list: Vec<Value> = tuples.into_iter().map(|t| t.payload).collect();
+    json_response(StatusCode::OK, &json!({ "triggers": list }))
+}
+
+async fn handle_trigger_fire(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("manual");
+    let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
+    let id = format!("trig-{}", Uuid::new_v4());
+    let payload = json!({ "id": id, "name": name, "detail": detail, "fired_ms": now_ms() });
+    let _ = web_api::upsert_tuple(&ctx.state.store, "triggers", "triggers", id, payload.clone()).await;
+    json_response(StatusCode::OK, &payload)
+}
+
+async fn handle_hive_run(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let run_id = format!("hiverun-{}", Uuid::new_v4());
+    let roster = body.get("roster").or_else(|| body.get("name")).and_then(Value::as_str).unwrap_or("default");
+    let message = body.get("message").and_then(Value::as_str).unwrap_or("");
+    let payload = json!({
+        "runId": run_id,
+        "roster": roster,
+        "message": message,
+        "status": "started",
+        "ts_ms": now_ms(),
+    });
+    let _ = web_api::upsert_tuple(&ctx.state.store, "hive_runs", "runs", run_id, payload.clone()).await;
+    json_response(StatusCode::OK, &payload)
+}
+
+async fn handle_hive_run_get(
+    query: Option<&str>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let run = query_param(query, "run");
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("hive_runs", None, now_ms())
+        .await
+        .unwrap_or_default();
+    if let Some(t) = tuples.into_iter().find(|t| t.id == run || t.payload.get("runId").and_then(Value::as_str) == Some(run.as_str())) {
+        json_response(StatusCode::OK, &t.payload)
+    } else {
+        json_response(StatusCode::NOT_FOUND, &json!({ "error": "hive run not found" }))
+    }
+}
+
+async fn handle_feedback_save(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let text = body.get("feedback").or_else(|| body.get("text")).and_then(Value::as_str).unwrap_or("");
+    let id = format!("fb-{}", Uuid::new_v4());
+    let payload = json!({
+        "id": id,
+        "key": format!("feedback.{}", now_ms()),
+        "scope": "user",
+        "value": text,
+        "ts_ms": now_ms(),
+    });
+    let _ = web_api::upsert_tuple(&ctx.state.store, "memory", "memory", id, payload.clone()).await;
+    json_response(StatusCode::OK, &payload)
+}
+
+async fn handle_verify_command_set(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let cmd = body.get("command").and_then(Value::as_str).unwrap_or("");
+    let patch = json!({ "verify_command": cmd });
+    match web_api::config_update_patch(&patch) {
+        Ok(_) => json_response(StatusCode::OK, &json!({ "ok": true, "command": cmd })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_imports_list(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &json!({ "imports": web_api::discover_local_imports() }))
+}
+
+async fn handle_skill_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    match web_api::toggle_disabled_list("disabled_skills", name, enabled) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_tool_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    match web_api::toggle_disabled_list("disabled_tools", name, enabled) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_plugins_list(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &json!({ "plugins": web_api::disk_plugins_list() }))
+}
+
+async fn handle_plugin_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    match web_api::toggle_disabled_list("disabled_plugins", id, enabled) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_platforms_list(is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(StatusCode::OK, &json!({ "platforms": web_api::gateway_platforms_list() }))
+}
+
+async fn handle_platform_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let platform = body.get("platform").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let patch = json!({ "gateways": { platform: { "enabled": enabled } } });
+    match web_api::config_update_patch(&patch) {
+        Ok(_) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_platform_credential(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let key = body.get("field").or_else(|| body.get("key")).or_else(|| body.get("envKey")).and_then(Value::as_str).unwrap_or("");
+    let val = body.get("value").and_then(Value::as_str).unwrap_or("");
+    match web_api::env_set_key(key, val) {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+async fn handle_cron_get(
+    query: Option<&str>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let needle = query_param(query, "needle");
+    let tuples = ctx.state.store.query_tuples("cron_jobs", None, now_ms()).await.unwrap_or_default();
+    if let Some(t) = tuples.into_iter().find(|t| {
+        t.id == needle
+            || t.payload.get("id").and_then(Value::as_str) == Some(needle.as_str())
+            || t.payload.get("name").and_then(Value::as_str) == Some(needle.as_str())
+    }) {
+        json_response(StatusCode::OK, &t.payload)
+    } else {
+        json_response(StatusCode::NOT_FOUND, &json!({ "error": "cron job not found" }))
+    }
+}
+
+async fn handle_cron_history(
+    query: Option<&str>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let needle = query_param(query, "needle");
+    let tuples = ctx.state.store.query_tuples("cron_history", None, now_ms()).await.unwrap_or_default();
+    let rows: Vec<Value> = tuples
+        .into_iter()
+        .map(|t| t.payload)
+        .filter(|p| needle.is_empty() || p.get("jobId").and_then(Value::as_str) == Some(needle.as_str()))
+        .collect();
+    json_response(StatusCode::OK, &json!({ "history": rows }))
+}
+
+async fn handle_cron_update(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let needle = body.get("needle").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("");
+    let tuples = ctx.state.store.query_tuples("cron_jobs", None, now_ms()).await.unwrap_or_default();
+    if let Some(t) = tuples.into_iter().find(|t| t.id == needle || t.payload.get("id").and_then(Value::as_str) == Some(needle)) {
+        let mut payload = t.payload;
+        if let Some(obj) = payload.as_object_mut() {
+            for k in ["name", "schedule", "prompt", "enabled"] {
+                if let Some(v) = body.get(k)
+                    && !v.is_null()
+                {
+                    obj.insert(k.to_owned(), v.clone());
+                }
+            }
+        }
+        let _ = web_api::upsert_tuple(&ctx.state.store, "cron_jobs", "jobs", t.id, payload.clone()).await;
+        json_response(StatusCode::OK, &payload)
+    } else {
+        json_response(StatusCode::NOT_FOUND, &json!({ "error": "cron job not found" }))
+    }
+}
+
+async fn handle_cron_run(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let needle = body.get("needle").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("");
+    let run_id = format!("cronrun-{}", Uuid::new_v4());
+    let entry = json!({
+        "id": run_id,
+        "jobId": needle,
+        "status": "triggered",
+        "ts_ms": now_ms(),
+    });
+    let _ = web_api::upsert_tuple(&ctx.state.store, "cron_history", "history", run_id, entry.clone()).await;
+    json_response(StatusCode::OK, &entry)
+}
+
+async fn handle_bot_update(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("botId").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("");
+    let tuples = ctx.state.store.query_tuples("bots", None, now_ms()).await.unwrap_or_default();
+    if let Some(t) = tuples.into_iter().find(|t| t.id == id || t.payload.get("id").and_then(Value::as_str) == Some(id)) {
+        let mut payload = t.payload;
+        if let Some(obj) = payload.as_object_mut() {
+            for k in ["name", "role", "soul", "state", "activity"] {
+                if let Some(v) = body.get(k)
+                    && !v.is_null()
+                {
+                    obj.insert(k.to_owned(), v.clone());
+                }
+            }
+        }
+        let _ = web_api::upsert_tuple(&ctx.state.store, "bots", "bots", t.id, payload.clone()).await;
+        json_response(StatusCode::OK, &payload)
+    } else {
+        json_response(StatusCode::NOT_FOUND, &json!({ "error": "bot not found" }))
+    }
+}
+
+async fn handle_hive_remove_member(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let member = body.get("member").and_then(Value::as_str).unwrap_or("");
+    let tuples = ctx.state.store.query_tuples("hives", None, now_ms()).await.unwrap_or_default();
+    if let Some(t) = tuples.into_iter().find(|t| t.id == format!("hive-{name}") || t.payload.get("name").and_then(Value::as_str) == Some(name)) {
+        let mut payload = t.payload;
+        if let Some(arr) = payload.get_mut("members").and_then(Value::as_array_mut) {
+            arr.retain(|m| m.as_str() != Some(member));
+        }
+        let _ = web_api::upsert_tuple(&ctx.state.store, "hives", "hives", t.id, payload.clone()).await;
+        json_response(StatusCode::OK, &payload)
+    } else {
+        json_response(StatusCode::NOT_FOUND, &json!({ "error": "hive not found" }))
+    }
+}
+
+async fn handle_session_meta(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sid = body.get("sessionId").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    if sid.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "sessionId required" }));
+    }
+    let id = format!("smeta-{sid}");
+    let existing = ctx.state.store.query_tuples("session_meta", None, now_ms()).await.unwrap_or_default()
+        .into_iter()
+        .find(|t| t.id == id)
+        .map(|t| t.payload)
+        .unwrap_or_else(|| json!({ "sessionId": sid }));
+    let mut obj = existing.as_object().cloned().unwrap_or_default();
+    for k in ["title", "archived"] {
+        if let Some(v) = body.get(k)
+            && !v.is_null()
+        {
+            obj.insert(k.to_owned(), v.clone());
+        }
+    }
+    let payload = Value::Object(obj);
+    let _ = web_api::upsert_tuple(&ctx.state.store, "session_meta", "meta", id, payload.clone()).await;
+    json_response(StatusCode::OK, &payload)
+}
+
+async fn handle_sessions_archived(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    let tuples = ctx.state.store.query_tuples("session_meta", None, now_ms()).await.unwrap_or_default();
+    let archived: Vec<Value> = tuples
+        .into_iter()
+        .map(|t| t.payload)
+        .filter(|p| p.get("archived").and_then(Value::as_bool) == Some(true))
+        .map(|p| {
+            let sid = p.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "id": sid,
+                "title": p.get("title").and_then(Value::as_str).unwrap_or(sid),
+            })
+        })
+        .collect();
+    json_response(StatusCode::OK, &json!({ "sessions": archived }))
+}
+
+async fn handle_artifacts_list(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let mut out = Vec::new();
+    let root = &ctx.state.workspace_root;
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    if let Ok(mut rd) = tokio::fs::read_dir(root).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if out.len() >= 200 {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            if meta.is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(&canon_root)
+                    .unwrap_or(&entry.path())
+                    .to_string_lossy()
+                    .into_owned();
+                let ext = entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let kind = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
+                    "image"
+                } else {
+                    "file"
+                };
+                out.push(json!({
+                    "name": name,
+                    "path": rel,
+                    "kind": kind,
+                    "size": meta.len(),
+                }));
+            }
+        }
+    }
+    json_response(StatusCode::OK, &json!({ "artifacts": out }))
+}
+
+async fn handle_memory_save(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let key = body.get("key").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    if key.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "memory key is required" }));
+    }
+    let scope = body.get("scope").and_then(Value::as_str).unwrap_or("user");
+    let value = body.get("value").and_then(Value::as_str).unwrap_or("");
+    let id = format!("mem-{key}");
+    let payload = json!({
+        "id": id,
+        "key": key,
+        "scope": scope,
+        "value": value,
+        "updated_ms": now_ms(),
+    });
+    match put_space_tuple(&ctx.state.store, "memory", "memory", id, payload.clone()).await {
+        Ok(()) => json_response(StatusCode::OK, &payload),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    }
+}
+
+async fn handle_memory_delete(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let key = body.get("key").and_then(Value::as_str).unwrap_or("").trim();
+    let id = if key.starts_with("mem-") {
+        key.to_owned()
+    } else {
+        format!("mem-{key}")
+    };
+    let _ = ctx.state.store.delete_tuple(&id).await;
+    let _ = ctx.state.store.delete_tuple(key).await;
+    json_response(StatusCode::OK, &json!({ "ok": true }))
+}
+
+async fn handle_task_complete(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    if id.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "task id required" }));
+    }
+    let payload = json!({ "id": id, "status": "completed", "completed": true, "updated_ms": now_ms() });
+    match put_space_tuple(&ctx.state.store, "tasks", "tasks", id, payload).await {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    }
+}
+
+async fn handle_cron_create(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = format!("cron-{}", Uuid::new_v4());
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("Scheduled job");
+    let schedule = body.get("schedule").and_then(Value::as_str).unwrap_or("0 9 * * *");
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let payload = json!({
+        "id": id,
+        "name": name,
+        "schedule": schedule,
+        "prompt": prompt,
+        "enabled": enabled,
+        "created_ms": now_ms(),
+    });
+    match put_space_tuple(&ctx.state.store, "cron_jobs", "jobs", id, payload.clone()).await {
+        Ok(()) => json_response(StatusCode::OK, &payload),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    }
+}
+
+async fn handle_cron_toggle(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    if let Ok(tuples) = ctx.state.store.query_tuples("cron_jobs", None, now_ms()).await
+        && let Some(t) = tuples.into_iter().find(|t| t.id == id || t.payload.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    {
+        let mut payload = t.payload;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("enabled".to_owned(), Value::Bool(enabled));
+        }
+        let _ = put_space_tuple(&ctx.state.store, "cron_jobs", "jobs", t.id, payload).await;
+    }
+    json_response(StatusCode::OK, &json!({ "ok": true }))
+}
+
+async fn handle_cron_delete(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let _ = ctx.state.store.delete_tuple(id).await;
+    json_response(StatusCode::OK, &json!({ "ok": true }))
+}
+
+async fn handle_bot_create(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("Bot").trim();
+    let role = body.get("role").and_then(Value::as_str).unwrap_or("assistant");
+    let id = format!("bot-{}", Uuid::new_v4());
+    let payload = json!({
+        "id": id,
+        "name": name,
+        "role": role,
+        "activity": "standby",
+        "active": false,
+    });
+    match put_space_tuple(&ctx.state.store, "bots", "bots", id, payload.clone()).await {
+        Ok(()) => json_response(StatusCode::OK, &payload),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    }
+}
+
+async fn handle_bot_delete(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("botId").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("").trim();
+    let _ = ctx.state.store.delete_tuple(id).await;
+    json_response(StatusCode::OK, &json!({ "ok": true }))
+}
+
+async fn handle_hive_create(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("hive").trim();
+    let id = format!("hive-{name}");
+    let payload = json!({
+        "id": id,
+        "name": name,
+        "members": body.get("members").cloned().unwrap_or_else(|| json!([])),
+        "active": false,
+    });
+    match put_space_tuple(&ctx.state.store, "hives", "hives", id, payload.clone()).await {
+        Ok(()) => json_response(StatusCode::OK, &payload),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    }
+}
+
+async fn handle_hive_delete(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let name = body.get("name").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("").trim();
+    let _ = ctx.state.store.delete_tuple(&format!("hive-{name}")).await;
+    let _ = ctx.state.store.delete_tuple(name).await;
+    json_response(StatusCode::OK, &json!({ "ok": true }))
+}
+
+async fn handle_approval_rule_add(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = format!("rule-{}", Uuid::new_v4());
+    let payload = json!({
+        "id": id,
+        "verb": body.get("verb").and_then(Value::as_str).unwrap_or("*"),
+        "resource": body.get("resource").and_then(Value::as_str).unwrap_or("*"),
+        "created_ms": now_ms(),
+    });
+    match put_space_tuple(&ctx.state.store, "approval_rules", "rules", id, payload.clone()).await {
+        Ok(()) => json_response(StatusCode::OK, &payload),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    }
+}
+
+async fn handle_approval_rule_remove(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let _ = ctx.state.store.delete_tuple(id).await;
+    json_response(StatusCode::OK, &json!({ "ok": true }))
+}
+
+async fn handle_inbox_get(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let inbox = ctx.state.agent_inbox.read().await;
+    let untold = inbox.untold_news();
+    let total = inbox.items().len();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "untold": untold,
+            "total": total,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxAckRequest {
+    ids: Vec<String>,
+}
+
+async fn handle_inbox_ack(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let body = match read_json_body::<InboxAckRequest>(req, ctx.state.config.max_body_bytes).await {
+        Ok(body) => body,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+    let mut inbox = ctx.state.agent_inbox.write().await;
+    let id_refs: Vec<&str> = body.ids.iter().map(String::as_str).collect();
+    inbox.mark_told(&id_refs);
+    let remaining = inbox.untold_news().len();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "acked": body.ids.len(),
+            "untold_remaining": remaining,
+        }),
+    )
+}
+
+async fn handle_tuple_space(
+    ctx: &ServerContext,
+    is_owner: bool,
+    space: &str,
+    response_key: &str,
+    exclude_deleted: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    match ctx.state.store.query_tuples(space, None, now_ms()).await {
+        Ok(tuples) => {
+            let items: Vec<Value> = tuples
+                .into_iter()
+                .map(|t| t.payload)
+                .filter(|payload| {
+                    !exclude_deleted
+                        || payload.get("deleted").and_then(Value::as_bool) != Some(true)
+                })
+                .collect();
+            let mut body = serde_json::Map::new();
+            body.insert(response_key.to_owned(), Value::Array(items));
+            json_response(StatusCode::OK, &Value::Object(body))
+        }
         Err(err) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": err.to_string() }),
@@ -1570,6 +3551,21 @@ fn html_response(status: StatusCode, html: &'static str) -> Response<GatewayBody
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(body)
+        .expect("valid static response headers")
+}
+
+fn bytes_response(
+    status: StatusCode,
+    content_type: &'static str,
+    bytes: Vec<u8>,
+) -> Response<GatewayBody> {
+    let body = Full::new(Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
         .body(body)
         .expect("valid static response headers")
 }

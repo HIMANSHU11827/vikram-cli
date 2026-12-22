@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use vikram_cactus::{
-    Availability, Cactus, CactusMode, CactusPluginConfig, DEFAULT_DIR_ENV, LIBRARY_ENV, ModelKind,
-    Route, models_root, resolve_engine_library, resolve_model, weights_env,
+use vikram_contracts::cactus_plugin::{
+    self, CactusMode, CactusPluginConfig, DEFAULT_DIR_ENV, ModelKind,
 };
 use vikram_kernel::TokenUsage;
 use vikram_loop::{
@@ -178,7 +177,7 @@ impl Provider for CactusProvider {
                 }
                 let (system_prompt, input_prompt) =
                     format_prompt_with_vision(&req, &vision_descriptions);
-                let weights = resolve_weights_for_request(
+                let _weights = resolve_weights_for_request(
                     &requested_model,
                     known_kind,
                     mode,
@@ -187,18 +186,17 @@ impl Provider for CactusProvider {
                 if cancel_clone.is_cancelled() {
                     return Err(ProviderError::Cancelled);
                 }
-                let engine = Cactus::open_model(&weights, threads)
-                    .map_err(|err| ProviderError::Stream(format!("cactus open failed: {err}")))?;
-                let raw = engine
-                    .complete_prompt(
-                        &system_prompt,
-                        &input_prompt,
-                        tools_json.as_deref(),
-                        max_tokens,
-                    )
-                    .map_err(|err| {
-                        ProviderError::Stream(format!("cactus complete failed: {err}"))
-                    })?;
+                let raw = cactus_plugin::complete_prompt(
+                    &requested_model,
+                    &system_prompt,
+                    &input_prompt,
+                    tools_json.as_deref(),
+                    max_tokens,
+                    threads,
+                )
+                .map_err(|err| {
+                    ProviderError::Stream(format!("cactus complete failed: {err}"))
+                })?;
                 Ok(raw)
             })
             .await;
@@ -243,7 +241,7 @@ fn model_search_dirs() -> Vec<PathBuf> {
     if let Some(env_dir) = std::env::var_os(DEFAULT_DIR_ENV).filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(env_dir));
     }
-    if let Some(root) = models_root(user_home_dir().as_deref())
+    if let Some(root) = user_home_dir().map(|h| h.join(".cache").join("cactus").join("models"))
         && !dirs.contains(&root)
     {
         dirs.push(root);
@@ -266,12 +264,13 @@ fn resolve_weights_for_request(
     mode: CactusMode,
     ensure_ready: Option<&EnsureReadyFn>,
 ) -> Result<PathBuf, ProviderError> {
-    let user_home = user_home_dir();
-    let lib_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
-    let mut engine_ready = resolve_engine_library(user_home.as_deref(), lib_override.as_deref());
+    let mut engine_ready = cactus_plugin::plugin_status()
+        .ok()
+        .and_then(|st| st.get("engine")?.get("ready")?.as_bool())
+        .unwrap_or(false);
     let mut weights_ready = resolve_model_path(requested_model, known_kind);
 
-    if (!engine_ready.is_ready() || weights_ready.is_err())
+    if (!engine_ready || weights_ready.is_err())
         && mode != CactusMode::Off
         && let Some(ensure_fn) = ensure_ready
     {
@@ -280,14 +279,18 @@ fn resolve_weights_for_request(
             .unwrap_or_else(|| ModelKind::Needle3.slug());
         ensure_fn(slug)
             .map_err(|err| ProviderError::Stream(format!("cactus on-demand pull failed: {err}")))?;
-        engine_ready = resolve_engine_library(user_home.as_deref(), lib_override.as_deref());
+        engine_ready = cactus_plugin::plugin_status()
+            .ok()
+            .and_then(|st| st.get("engine")?.get("ready")?.as_bool())
+            .unwrap_or(false);
         weights_ready = resolve_model_path(requested_model, known_kind);
     }
 
-    if let Availability::Missing(reason) = engine_ready {
-        return Err(ProviderError::Stream(format!(
-            "cactus engine not ready: {reason}"
-        )));
+    if !engine_ready {
+        return Err(ProviderError::Stream(
+            "cactus engine not ready in external plugin (~/.vikram/plugins/cactus/vikram-cactus-plugin)"
+                .to_owned(),
+        ));
     }
 
     weights_ready
@@ -299,11 +302,21 @@ fn resolve_model_path(
 ) -> Result<PathBuf, ProviderError> {
     let dirs = model_search_dirs();
     if let Some(kind) = known_kind {
-        let override_file = std::env::var_os(weights_env(kind)).map(PathBuf::from);
-        return match resolve_model(kind, &dirs, override_file.as_deref()) {
-            Availability::Ready(file) => Ok(file.path),
-            Availability::Missing(reason) => Err(ProviderError::Stream(reason)),
-        };
+        let override_file = std::env::var_os(kind.weights_env()).map(PathBuf::from);
+        if let Some(ov) = override_file {
+            if ov.is_file() {
+                return Ok(ov);
+            }
+            return Err(ProviderError::Stream(format!("{} not found", ov.display())));
+        }
+        let fname = format!("{}.cact", kind.slug());
+        for dir in &dirs {
+            let p = dir.join(&fname);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        return Err(ProviderError::Stream(format!("{fname} is not downloaded")));
     }
 
     let direct = Path::new(requested_model);
@@ -374,7 +387,7 @@ fn describe_request_images(
         decoded_per_message.push(imgs);
     }
 
-    let mirage_weights = resolve_weights_for_request(
+    let _mirage_weights = resolve_weights_for_request(
         ModelKind::Mirage.slug(),
         Some(ModelKind::Mirage),
         mode,
@@ -383,8 +396,6 @@ fn describe_request_images(
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
     }
-    let mirage = Cactus::open_model(&mirage_weights, threads)
-        .map_err(|err| ProviderError::Stream(format!("cactus mirage open failed: {err}")))?;
 
     let mut descriptions = Vec::with_capacity(decoded_per_message.len());
     for imgs in decoded_per_message {
@@ -393,7 +404,7 @@ fn describe_request_images(
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
-            let desc = mirage.describe(&rgb, width, height).map_err(|err| {
+            let desc = cactus_plugin::describe_rgb(&rgb, width, height, threads).map_err(|err| {
                 ProviderError::Stream(format!("cactus mirage describe failed: {err}"))
             })?;
             msg_descs.push(desc.trim().to_owned());
@@ -501,26 +512,30 @@ pub fn parse_completion_events(raw: &str) -> Vec<ProviderEvent> {
     let trimmed = raw.trim();
     let usage = TokenUsage::default();
 
-    if let Ok(route) = Route::from_json(trimmed)
-        && !route.calls.is_empty()
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(calls) = val.get("function_calls").and_then(Value::as_array)
+        && !calls.is_empty()
     {
-        let mut events: Vec<ProviderEvent> = route
-            .calls
-            .into_iter()
+        let mut events: Vec<ProviderEvent> = calls
+            .iter()
             .enumerate()
-            .map(|(idx, call)| {
-                ProviderEvent::ToolCallComplete(ToolCall {
+            .filter_map(|(idx, call)| {
+                let name = call.get("name").and_then(Value::as_str)?.to_owned();
+                let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
+                Some(ProviderEvent::ToolCallComplete(ToolCall {
                     id: format!("cactus_call_{idx}"),
-                    name: call.name,
-                    arguments: call.arguments,
-                })
+                    name,
+                    arguments,
+                }))
             })
             .collect();
-        events.push(ProviderEvent::Finished {
-            stop_reason: StopReason::ToolUse,
-            usage,
-        });
-        return events;
+        if !events.is_empty() {
+            events.push(ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage,
+            });
+            return events;
+        }
     }
 
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {

@@ -20,6 +20,15 @@ pub enum PetMood {
     Sleeping,
 }
 
+/// A screen point the companion is pointing at while it waits for the user to
+/// confirm (Roamies' ask-about-an-area: point first, act only after the click).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointTarget {
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+}
+
 /// Complete renderable frame produced by `PetStateMachine`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PetFrame {
@@ -29,6 +38,10 @@ pub struct PetFrame {
     pub active_sessions: usize,
     pub pending_approvals: usize,
     pub speech_bubble: Option<String>,
+    #[serde(default)]
+    pub point_target: Option<PointTarget>,
+    #[serde(default)]
+    pub answer_card: Option<String>,
     pub version: u64,
 }
 
@@ -41,6 +54,8 @@ pub struct PetStateMachine {
     last_talker_state: TalkerState,
     last_gate: Option<GateDecision>,
     stream_buffer: String,
+    pending_point: Option<PointTarget>,
+    answer_card: Option<String>,
 }
 
 impl PetStateMachine {
@@ -220,14 +235,45 @@ impl PetStateMachine {
             active_sessions,
             pending_approvals,
             speech_bubble,
+            point_target: None,
+            answer_card: None,
             version: belief.version,
         }
+    }
+
+    /// Point at a screen target and wait: sets the pointer state without acting.
+    pub fn point_and_wait(&mut self, target: PointTarget, belief: &BeliefSnapshot) -> PetFrame {
+        self.pending_point = Some(target);
+        let mut frame = Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
+        frame.point_target = self.pending_point.clone();
+        frame.answer_card = self.answer_card.clone();
+        frame
+    }
+
+    /// The user confirmed the pointed target; returns it and clears the wait.
+    pub fn confirm_point(&mut self) -> Option<PointTarget> {
+        self.pending_point.take()
+    }
+
+    /// Show an answer card beside the companion's work.
+    pub fn show_answer_card(&mut self, text: impl AsRef<str>, belief: &BeliefSnapshot) -> PetFrame {
+        self.answer_card = Some(truncate_text(text.as_ref(), MAX_STREAM_BUFFER_CHARS * 2));
+        let mut frame = Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
+        frame.point_target = self.pending_point.clone();
+        frame.answer_card = self.answer_card.clone();
+        frame
+    }
+
+    pub fn clear_answer_card(&mut self) {
+        self.answer_card = None;
     }
 
     /// Fold an incoming kernel `EventMsg` alongside the latest `BeliefSnapshot` into a `PetFrame`.
     pub fn on_event(&mut self, event: &EventMsg, belief: &BeliefSnapshot) -> PetFrame {
         let mut frame =
             Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
+        frame.point_target = self.pending_point.clone();
+        frame.answer_card = self.answer_card.clone();
 
         match event {
             EventMsg::TurnStarted | EventMsg::StepStarted { .. } => {
@@ -348,6 +394,18 @@ impl PetStateMachine {
                 frame.mood = PetMood::Alert;
                 frame.animation = "error_blink".to_owned();
                 frame.speech_bubble = Some(truncate_text(message, 120));
+            }
+            EventMsg::AmbientSignalPromoted { summary, .. } => {
+                frame.mood = PetMood::Alert;
+                frame.animation = "notify".to_owned();
+                frame.speech_bubble = Some(truncate_text(summary, 120));
+            }
+            EventMsg::TaskUpdated { title, state, .. } => {
+                frame.badge = Some(format!("task:{state}"));
+                if state != "completed" && state != "cancelled" {
+                    frame.mood = PetMood::Thinking;
+                }
+                frame.speech_bubble = Some(truncate_text(&format!("{title} — {state}"), 120));
             }
         }
 

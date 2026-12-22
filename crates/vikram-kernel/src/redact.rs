@@ -159,6 +159,15 @@ pub(crate) fn redact_event_msg(msg: &mut EventMsg) {
         EventMsg::AwakeableSuspended { label, .. } => {
             *label = redact_secrets(label);
         }
+        EventMsg::AmbientSignalPromoted { summary, .. } => {
+            *summary = redact_secrets(summary);
+        }
+        EventMsg::TaskUpdated { title, error, .. } => {
+            *title = redact_secrets(title);
+            if let Some(err) = error {
+                *err = redact_secrets(err);
+            }
+        }
         EventMsg::StopVetoed { reason, .. } => {
             *reason = redact_secrets(reason);
         }

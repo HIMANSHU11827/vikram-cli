@@ -1,4 +1,4 @@
-//! End-to-end tests for the `vikram-os` binary and its runtime wiring.
+//! End-to-end tests for the `vikram` binary and its runtime wiring.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,7 +14,7 @@ use vikram_os::render::EventRenderer;
 use vikram_os::runtime::stable_prefix_for;
 use vikram_sandbox::SandboxProfile;
 
-const BIN: &str = env!("CARGO_BIN_EXE_vikram-os");
+const BIN: &str = env!("CARGO_BIN_EXE_vikram");
 
 #[test]
 fn renderer_signals_turn_finished_so_run_loop_can_exit() {
@@ -86,8 +86,8 @@ async fn runtime_exposes_core_tools_and_scoped_lease() {
     assert!(!app.root_lease.allows_write(&PathBuf::from("/etc/passwd")));
 
     // The L0 prefix must be stable across calls.
-    let first = stable_prefix_for(&app.workspace_root);
-    let second = stable_prefix_for(&app.workspace_root);
+    let first = stable_prefix_for(&app.workspace_root, None);
+    let second = stable_prefix_for(&app.workspace_root, None);
     assert_eq!(
         serde_json::to_string(&first).unwrap(),
         serde_json::to_string(&second).unwrap()
@@ -323,7 +323,7 @@ async fn sessions_export_writes_canonical_redacted_bundle() {
                 "artifact_uri": artifact_uri,
                 "saved_ms": 15,
             }),
-            owner: "vikram-os".into(),
+            owner: "vikram".into(),
             expires_ms: i64::MAX as u64,
             created_ms: 15,
         })
@@ -400,7 +400,7 @@ async fn sessions_export_reports_duplicate_report_index_entries() {
                     "artifact_uri": artifact_uri,
                     "saved_ms": created_ms,
                 }),
-                owner: "vikram-os".into(),
+                owner: "vikram".into(),
                 expires_ms: i64::MAX as u64,
                 created_ms,
             })
@@ -705,7 +705,7 @@ fn unknown_subcommand_and_bad_sandbox_are_rejected() {
 
 #[test]
 fn prefix_messages_are_system_role() {
-    let prefix = stable_prefix_for(std::path::Path::new("/workspace"));
+    let prefix = stable_prefix_for(std::path::Path::new("/workspace"), None);
     assert!(
         prefix
             .iter()
@@ -789,7 +789,7 @@ fn cli_completions_bash_generates_script() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("vikram-os"), "{stdout}");
+    assert!(stdout.contains("vikram"), "{stdout}");
     assert!(stdout.contains("completions"), "{stdout}");
 }
 
@@ -1352,7 +1352,7 @@ fn completions_helper_writes_output_and_ignores_broken_pipe() {
         }
     }
 
-    let mut cmd = clap::Command::new("vikram-os")
+    let mut cmd = clap::Command::new("vikram")
         .subcommand(clap::Command::new("web"))
         .subcommand(clap::Command::new("doctor"));
 
@@ -1360,7 +1360,7 @@ fn completions_helper_writes_output_and_ignores_broken_pipe() {
     vikram_os::commands::write_completions(clap_complete::Shell::Bash, &mut cmd, &mut out)
         .expect("write_completions succeeds");
     let script = String::from_utf8(out).expect("utf8 completion script");
-    assert!(script.contains("vikram-os"), "{script}");
+    assert!(script.contains("vikram"), "{script}");
     assert!(script.contains("web"), "{script}");
 
     let mut broken = BrokenPipeWriter;
@@ -1369,12 +1369,12 @@ fn completions_helper_writes_output_and_ignores_broken_pipe() {
 }
 
 #[tokio::test]
-async fn doctor_registers_81_core_tools_including_computer_focus_and_browser_stream() {
+async fn doctor_registers_82_core_tools_including_computer_focus_and_browser_stream() {
     let dir = tempfile::TempDir::new().unwrap();
     let empty_home = dir.path().join("empty-vikram-home");
     std::fs::create_dir_all(&empty_home).unwrap();
 
-    // Runtime check: code_mode = false registers 81 core tools including the new ones.
+    // Runtime check: code_mode = false registers 82 core tools including the new ones.
     let app = vikram_os::VikramOsApp::open_kernel_only(
         dir.path(),
         dir.path().join(".vikram-rt"),
@@ -1389,8 +1389,9 @@ async fn doctor_registers_81_core_tools_including_computer_focus_and_browser_str
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(tool_names.len(), 81, "tools: {tool_names:?}");
+    assert_eq!(tool_names.len(), 82, "tools: {tool_names:?}");
     assert!(tool_names.iter().any(|n| n == "computer.focus"));
+    assert!(tool_names.iter().any(|n| n == "computer.guide"));
     assert!(tool_names.iter().any(|n| n == "browser.stream"));
     assert!(tool_names.iter().any(|n| n == "skill.delete"));
     assert!(tool_names.iter().any(|n| n == "ticket.delete"));
@@ -1419,7 +1420,7 @@ async fn doctor_registers_81_core_tools_including_computer_focus_and_browser_str
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("core tools    : 81 ["), "{stdout}");
+    assert!(stdout.contains("core tools    : 82 ["), "{stdout}");
     assert!(stdout.contains("computer.focus"), "{stdout}");
     assert!(stdout.contains("browser.stream"), "{stdout}");
 }

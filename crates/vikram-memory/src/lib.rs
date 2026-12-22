@@ -2,19 +2,34 @@
 //! Knowledge Graph (`BiTemporalStore`), Git-backed context repository (`MemFs`),
 //! 4-Phase Sleep-Time `Dreamer`, and Eval-Gated Procedural `SkillCompiler`.
 
+pub mod commitments;
+pub mod facts;
 pub mod dreamer;
+pub mod folding;
+pub mod redaction;
 pub mod graph;
 pub mod memfs;
 pub mod skill_compiler;
 
-pub use dreamer::{DreamReport, Dreamer, MAX_MEMORY_LINES, prune_memory_lines, scrub_secrets};
-pub use graph::{BiTemporalStore, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport, SkillTelemetryRow};
+pub use dreamer::{
+    DreamReport, Dreamer, DreamerHealthSummary, MAX_MEMORY_LINES, prune_memory_lines,
+    scrub_secrets, summarize_health,
+};
+pub use graph::{
+    BiTemporalStore, DEFAULT_ACT_R_DECAY, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport,
+    SkillTelemetryRow, act_r_activation, rank_by_act_r,
+};
+pub use commitments::CommitmentStore;
+pub use facts::{Fact, FactStore, InMemoryFactStore};
+pub use folding::{FoldedSummary, fold_turns};
+pub use redaction::{is_secret, redact_text};
 pub use memfs::{GitCommit, MemFs};
 pub use skill_compiler::{
     CandidateSkill, DEFAULT_MIN_PASS_RATE, EvalCaseResult, HoldoutCase, MIN_RUNS_FOR_QUARANTINE,
-    QUARANTINE_SUCCESS_THRESHOLD, ReplaySkillEvaluator, SkillCompiler, SkillDecision,
-    SkillEvaluator, SkillTelemetry, SkillTelemetryEntry, TELEMETRY_WINDOW_SIZE,
-    get_skill_telemetry, is_skill_quarantined, record_skill_telemetry,
+    QUARANTINE_SUCCESS_THRESHOLD, ReplaySkillEvaluator, SandboxedSkillEvalCase,
+    SandboxedSkillEvaluator, SkillCompiler, SkillDecision, SkillEvaluator, SkillTelemetry,
+    SkillTelemetryEntry, TELEMETRY_WINDOW_SIZE, get_skill_telemetry, is_skill_quarantined,
+    record_skill_telemetry,
 };
 
 use sha2::{Digest, Sha256};

@@ -2192,7 +2192,7 @@ async fn web_ui_served_at_root_and_web_path() {
     let base = format!("http://{}", handle.local_addr());
     let client = test_http_client();
 
-    for path in ["/", "/web"] {
+    for path in ["/", "/web", "/web/"] {
         let resp = client.get(format!("{base}{path}")).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(
@@ -2204,10 +2204,68 @@ async fn web_ui_served_at_root_and_web_path() {
             "text/html; charset=utf-8"
         );
         let body = resp.text().await.unwrap();
-        assert!(body.contains("VIKRAM-OS"), "missing VIKRAM-OS in {path}");
-        assert!(body.contains("/v2/events"), "missing /v2/events in {path}");
-        assert!(body.contains("/v2/submit"), "missing /v2/submit in {path}");
+        assert!(
+            body.contains("<title>Vikram</title>"),
+            "missing <title>Vikram</title> in {path}"
+        );
+        assert!(body.contains("styles.css"), "missing styles.css in {path}");
+        assert!(body.contains("theme.css"), "missing theme.css in {path}");
+        assert!(body.contains("app.js"), "missing app.js in {path}");
     }
+
+    for (asset_path, expected_ct) in [
+        ("/styles.css", "text/css"),
+        ("/theme.css", "text/css"),
+        ("/app.js", "application/javascript"),
+        ("/web/styles.css", "text/css"),
+        ("/web/theme.css", "text/css"),
+        ("/web/app.js", "application/javascript"),
+    ] {
+        let resp = client
+            .get(format!("{base}{asset_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "for {asset_path}");
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            ct.starts_with(expected_ct),
+            "expected {expected_ct} for {asset_path}, got {ct}"
+        );
+    }
+
+    // Traversal must not leak repo files (raw TCP so URL normalization doesn't strip `..`).
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /../Cargo.toml HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                handle.local_addr()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw_resp = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut raw_resp)
+        .await
+        .unwrap();
+    let status_line = raw_resp.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains("404") || status_line.contains("400"),
+        "expected 404 or 400 for traversal, got: {status_line}"
+    );
+    assert!(
+        !raw_resp.contains("[workspace]") && !raw_resp.contains("[package]"),
+        "traversal leaked Cargo.toml!"
+    );
 
     handle.shutdown().await;
     state.store.shutdown().await.unwrap();
@@ -2598,5 +2656,1097 @@ async fn sse_without_session_filter_requires_bearer_auth() {
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
 
     handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_state_endpoints_return_blackboard_tuples_and_enforce_bearer_auth() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let unauth_base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+    let now = now_ms();
+    let expires_ms = now + 3_600_000;
+
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "bot-1".to_owned(),
+            space: "bots".to_owned(),
+            kind: "bot".to_owned(),
+            payload: json!({ "id": "bot-1", "name": "planner", "status": "idle" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "hive-1".to_owned(),
+            space: "hives".to_owned(),
+            kind: "hive".to_owned(),
+            payload: json!({ "id": "hive-1", "goal": "ship v3", "status": "active" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "cron-active".to_owned(),
+            space: "cron_jobs".to_owned(),
+            kind: "cron_job".to_owned(),
+            payload: json!({ "id": "cron-active", "schedule": "0 * * * *", "deleted": false }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "cron-deleted".to_owned(),
+            space: "cron_jobs".to_owned(),
+            kind: "cron_job".to_owned(),
+            payload: json!({ "id": "cron-deleted", "schedule": "*/5 * * * *", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "rule-1".to_owned(),
+            space: "approval_rules".to_owned(),
+            kind: "approval_rule".to_owned(),
+            payload: json!({ "id": "rule-1", "tool": "shell.exec", "decision": "ask" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/bots", "/v2/hives", "/v2/cron", "/v2/approvals"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("state-secret-1".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/bots", "/v2/hives", "/v2/cron", "/v2/approvals"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // With Bearer token -> seeded payloads returned, soft-deleted cron job excluded.
+    let bots_resp = client
+        .get(format!("{base}/v2/bots"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bots_resp.status(), reqwest::StatusCode::OK);
+    let bots_json: Value = bots_resp.json().await.unwrap();
+    assert_eq!(
+        bots_json["bots"],
+        json!([{ "id": "bot-1", "name": "planner", "status": "idle" }])
+    );
+
+    let hives_resp = client
+        .get(format!("{base}/v2/hives"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hives_resp.status(), reqwest::StatusCode::OK);
+    let hives_json: Value = hives_resp.json().await.unwrap();
+    assert_eq!(
+        hives_json["hives"],
+        json!([{ "id": "hive-1", "goal": "ship v3", "status": "active" }])
+    );
+
+    let cron_resp = client
+        .get(format!("{base}/v2/cron"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cron_resp.status(), reqwest::StatusCode::OK);
+    let cron_json: Value = cron_resp.json().await.unwrap();
+    assert_eq!(
+        cron_json["jobs"],
+        json!([{ "id": "cron-active", "schedule": "0 * * * *", "deleted": false }])
+    );
+
+    let approvals_resp = client
+        .get(format!("{base}/v2/approvals"))
+        .bearer_auth("state-secret-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approvals_resp.status(), reqwest::StatusCode::OK);
+    let approvals_json: Value = approvals_resp.json().await.unwrap();
+    assert_eq!(
+        approvals_json["rules"],
+        json!([{ "id": "rule-1", "tool": "shell.exec", "decision": "ask" }])
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_agents_and_status_endpoints_require_auth_and_return_expected_shapes() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/agents", "/v2/status"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("agents-status-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/agents", "/v2/status"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // Empty store -> clean empty list for /v2/agents and zero counts for /v2/status.
+    let agents_empty: Value = client
+        .get(format!("{base}/v2/agents"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agents_empty, json!({ "agents": [] }));
+
+    let status_empty: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_empty["ok"], Value::Bool(true));
+    assert!(
+        status_empty["version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "expected non-empty version: {status_empty}"
+    );
+    assert!(status_empty["belief_version"].is_u64());
+    assert_eq!(status_empty["active_session_count"], json!(0));
+    assert_eq!(status_empty["bot_count"], json!(0));
+    assert_eq!(status_empty["hive_count"], json!(0));
+    assert_eq!(status_empty["mcp_pool_count"], json!(0));
+
+    // Seed a normal session, a subagent session, a bot tuple, and a hive tuple.
+    state
+        .bus
+        .publish(
+            "ses-main-1",
+            1,
+            EventMsg::TextDelta {
+                text: "main session".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .bus
+        .publish(
+            "subagent-researcher-deadbeef",
+            1,
+            EventMsg::TextDelta {
+                text: "subagent working".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let now = now_ms();
+    let expires_ms = now + 60_000;
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "bot-status-1".to_owned(),
+            space: "bots".to_owned(),
+            kind: "bot_definition".to_owned(),
+            payload: json!({ "id": "bot-status-1", "name": "reviewer" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "hive-status-1".to_owned(),
+            space: "hives".to_owned(),
+            kind: "hive_definition".to_owned(),
+            payload: json!({ "id": "hive-status-1", "goal": "audit" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let agents_populated: Value = client
+        .get(format!("{base}/v2/agents"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agents = agents_populated["agents"].as_array().unwrap();
+    assert_eq!(
+        agents.len(),
+        1,
+        "expected only subagent session: {agents_populated}"
+    );
+    assert_eq!(agents[0]["id"], json!("subagent-researcher-deadbeef"));
+    assert_eq!(
+        agents[0]["session_id"],
+        json!("subagent-researcher-deadbeef")
+    );
+    assert_eq!(agents[0]["name"], json!("researcher"));
+
+    let status_populated: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("agents-status-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_populated["ok"], Value::Bool(true));
+    assert_eq!(status_populated["active_session_count"], json!(2));
+    assert_eq!(status_populated["bot_count"], json!(1));
+    assert_eq!(status_populated["hive_count"], json!(1));
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_memory_and_tasks_endpoints_require_auth_and_filter_deleted() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/memory", "/v2/tasks"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("memory-tasks-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/memory", "/v2/tasks"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // Empty store -> clean empty lists.
+    let memory_empty: Value = client
+        .get(format!("{base}/v2/memory"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(memory_empty, json!({ "memory": [] }));
+
+    let tasks_empty: Value = client
+        .get(format!("{base}/v2/tasks"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tasks_empty, json!({ "tasks": [] }));
+
+    // Seed active and soft-deleted memory and task tuples.
+    let now = now_ms();
+    let expires_ms = now + 60_000;
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "mem-active".to_owned(),
+            space: "memory".to_owned(),
+            kind: "memory_entry".to_owned(),
+            payload: json!({ "id": "mem-active", "key": "user_pref", "value": "concise" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "mem-deleted".to_owned(),
+            space: "memory".to_owned(),
+            kind: "memory_entry".to_owned(),
+            payload: json!({ "id": "mem-deleted", "key": "old_pref", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "task-active".to_owned(),
+            space: "tasks".to_owned(),
+            kind: "task_item".to_owned(),
+            payload: json!({ "id": "task-active", "title": "ship v2", "status": "open" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "task-deleted".to_owned(),
+            space: "tasks".to_owned(),
+            kind: "task_item".to_owned(),
+            payload: json!({ "id": "task-deleted", "title": "obsolete", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let memory_populated: Value = client
+        .get(format!("{base}/v2/memory"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        memory_populated,
+        json!({ "memory": [{ "id": "mem-active", "key": "user_pref", "value": "concise" }] })
+    );
+
+    let tasks_populated: Value = client
+        .get(format!("{base}/v2/tasks"))
+        .bearer_auth("memory-tasks-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks_populated,
+        json!({ "tasks": [{ "id": "task-active", "title": "ship v2", "status": "open" }] })
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_dreamer_skills_and_tools_endpoints_require_auth_and_return_expected_shapes() {
+    use vikram_kernel::BlackboardTuple;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    for path in ["/v2/dreamer", "/v2/skills", "/v2/tools"] {
+        let resp = client
+            .get(format!("{unauth_base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should reject unauthenticated loopback"
+        );
+    }
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("dreamer-skills-tools-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    for path in ["/v2/dreamer", "/v2/skills", "/v2/tools"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path} should return 401 without Authorization header"
+        );
+    }
+
+    // Empty store -> zero counts for /v2/dreamer and empty lists for /v2/skills and /v2/tools.
+    let dreamer_empty: Value = client
+        .get(format!("{base}/v2/dreamer"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dreamer_empty,
+        json!({
+            "ok": true,
+            "total_episodes": 0,
+            "pending_count": 0,
+            "consolidated_count": 0,
+            "compiled_skills": 0,
+        })
+    );
+
+    let skills_empty: Value = client
+        .get(format!("{base}/v2/skills"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(skills_empty, json!({ "skills": [] }));
+
+    let tools_empty: Value = client
+        .get(format!("{base}/v2/tools"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tools_empty, json!({ "tools": [] }));
+
+    // Seed two sessions, one consolidated dreamer tuple, active & deleted skills, and active & deleted tools.
+    for sid in ["ses-dream-1", "ses-dream-2"] {
+        state
+            .bus
+            .publish(
+                sid,
+                1,
+                EventMsg::TextDelta {
+                    text: format!("episode {sid}"),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let now = now_ms();
+    let expires_ms = now + 60_000;
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "dream-1".to_owned(),
+            space: "dreamer".to_owned(),
+            kind: "episode".to_owned(),
+            payload: json!({ "session_id": "ses-dream-1", "status": "consolidated" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "skill-active".to_owned(),
+            space: "skills".to_owned(),
+            kind: "skill_entry".to_owned(),
+            payload: json!({ "id": "skill-active", "name": "rust-audit" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "skill-deleted".to_owned(),
+            space: "skills".to_owned(),
+            kind: "skill_entry".to_owned(),
+            payload: json!({ "id": "skill-deleted", "name": "old-skill", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "tool-active".to_owned(),
+            space: "tools".to_owned(),
+            kind: "tool_entry".to_owned(),
+            payload: json!({ "id": "tool-active", "name": "cargo.test" }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .put_tuple(BlackboardTuple {
+            id: "tool-deleted".to_owned(),
+            space: "tools".to_owned(),
+            kind: "tool_entry".to_owned(),
+            payload: json!({ "id": "tool-deleted", "name": "old.tool", "deleted": true }),
+            owner: "gateway".to_owned(),
+            expires_ms,
+            created_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let dreamer_populated: Value = client
+        .get(format!("{base}/v2/dreamer"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dreamer_populated,
+        json!({
+            "ok": true,
+            "total_episodes": 2,
+            "pending_count": 1,
+            "consolidated_count": 1,
+            "compiled_skills": 1,
+        })
+    );
+
+    let skills_populated: Value = client
+        .get(format!("{base}/v2/skills"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        skills_populated,
+        json!({ "skills": [{ "id": "skill-active", "name": "rust-audit" }] })
+    );
+
+    let tools_populated: Value = client
+        .get(format!("{base}/v2/tools"))
+        .bearer_auth("dreamer-skills-tools-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tools_populated,
+        json!({ "tools": [{ "id": "tool-active", "name": "cargo.test" }] })
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_mcp_pool_endpoint_requires_auth_and_returns_expected_shape() {
+    use vikram_gateway_v2::PooledMcpServer;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    // Unauthenticated loopback must still be rejected for owner-only state endpoints.
+    let resp = client
+        .get(format!("{unauth_base}/v2/mcp/pool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("mcp-pool-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Without Authorization header -> 401.
+    let resp = client
+        .get(format!("{base}/v2/mcp/pool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Empty pool -> 200 OK with empty servers array.
+    let empty_body: Value = client
+        .get(format!("{base}/v2/mcp/pool"))
+        .bearer_auth("mcp-pool-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_body, json!({ "servers": [] }));
+
+    // Seed pooled MCP servers -> 200 OK with expected JSON shape.
+    {
+        let mut pool = state.mcp_pool.write().await;
+        pool.push(PooledMcpServer {
+            name: "filesystem".to_owned(),
+            transport: "stdio".to_owned(),
+            healthy: true,
+            tool_count: 4,
+            last_ping_ms: Some(1_700_000_000_000),
+        });
+        pool.push(PooledMcpServer {
+            name: "github".to_owned(),
+            transport: "http".to_owned(),
+            healthy: false,
+            tool_count: 0,
+            last_ping_ms: None,
+        });
+    }
+
+    let populated_body: Value = client
+        .get(format!("{base}/v2/mcp/pool"))
+        .bearer_auth("mcp-pool-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        populated_body,
+        json!({
+            "servers": [
+                {
+                    "name": "filesystem",
+                    "transport": "stdio",
+                    "healthy": true,
+                    "tool_count": 4,
+                    "last_ping_ms": 1_700_000_000_000u64,
+                },
+                {
+                    "name": "github",
+                    "transport": "http",
+                    "healthy": false,
+                    "tool_count": 0,
+                    "last_ping_ms": null,
+                }
+            ]
+        })
+    );
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_guide_endpoint_requires_auth_and_manages_mode_and_overlays() {
+    use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape};
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    let resp = client
+        .get(format!("{unauth_base}/v2/guide"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    // Without computer controller configured -> 503.
+    let no_comp_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("guide-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let no_comp_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), no_comp_state)
+        .await
+        .unwrap();
+    let no_comp_base = format!("http://{}", no_comp_handle.local_addr());
+    let resp = client
+        .get(format!("{no_comp_base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    no_comp_handle.shutdown().await;
+
+    // With computer controller wired.
+    let computer = Arc::new(ComputerController::new(None));
+    computer.apply_guide_action(GuideOverlayShape::Ring {
+        x: 100,
+        y: 200,
+        radius: 24,
+        label: Some("Click here".to_owned()),
+    });
+
+    let authed_state = state
+        .clone()
+        .with_computer(Arc::clone(&computer))
+        .with_auth(GatewayAuth {
+            bearer_token: Some("guide-secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    let body: Value = client
+        .get(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["mode"], json!("drive"));
+    assert_eq!(body["overlays"].as_array().unwrap().len(), 1);
+
+    // /v2/status includes guide_overlays count.
+    let status_body: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_body["guide_overlays"], json!(1));
+
+    // POST /v2/guide switches mode to guide.
+    let post_mode: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "mode": "guide" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_mode["mode"], json!("guide"));
+    assert_eq!(computer.mode(), ComputerControlMode::Guide);
+
+    // POST /v2/guide clears overlays.
+    let post_clear: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "clear" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_clear["overlays"], json!([]));
+    assert!(computer.guide_overlays().shapes.is_empty());
+
+    // Invalid action -> 400.
+    let bad_resp = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "unknown" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_inbox_endpoint_lists_untold_and_acknowledges_ids() {
+    use tokio::sync::RwLock;
+    use vikram_hive::{AgentInbox, AgentNewsItem, AgentNewsKind};
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let unauth_base = format!("http://{}", handle.local_addr());
+
+    let resp = client
+        .get(format!("{unauth_base}/v2/inbox"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    let mut inbox = AgentInbox::new(1_000);
+    inbox.push(AgentNewsItem {
+        id: "n1".to_owned(),
+        title: "Build check".to_owned(),
+        role: "verifier".to_owned(),
+        kind: AgentNewsKind::Done,
+        summary: "All checks passed".to_owned(),
+        files: vec!["src/lib.rs".to_owned()],
+        question: None,
+        told: false,
+        timestamp_ms: 2_000,
+    });
+    inbox.push(AgentNewsItem {
+        id: "n2".to_owned(),
+        title: "Deploy gate".to_owned(),
+        role: "ops".to_owned(),
+        kind: AgentNewsKind::WaitingApproval,
+        summary: "Ready for approval".to_owned(),
+        files: vec![],
+        question: Some("Proceed?".to_owned()),
+        told: false,
+        timestamp_ms: 3_000,
+    });
+    let inbox = Arc::new(RwLock::new(inbox));
+
+    let authed_state = state
+        .clone()
+        .with_agent_inbox(Arc::clone(&inbox))
+        .with_auth(GatewayAuth {
+            bearer_token: Some("inbox-secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    let body: Value = client
+        .get(format!("{base}/v2/inbox"))
+        .bearer_auth("inbox-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["total"], json!(2));
+    let untold = body["untold"].as_array().unwrap();
+    assert_eq!(untold.len(), 2);
+    // WaitingApproval sorts first.
+    assert_eq!(untold[0]["id"], json!("n2"));
+    assert_eq!(untold[1]["id"], json!("n1"));
+
+    // /v2/status includes untold_inbox count.
+    let status_body: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("inbox-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_body["untold_inbox"], json!(2));
+
+    // POST /v2/inbox/ack marks n2 as told.
+    let ack_body: Value = client
+        .post(format!("{base}/v2/inbox/ack"))
+        .bearer_auth("inbox-secret")
+        .json(&json!({ "ids": ["n2"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack_body["ok"], json!(true));
+    assert_eq!(ack_body["acked"], json!(1));
+    assert_eq!(ack_body["untold_remaining"], json!(1));
+
+    let after_body: Value = client
+        .get(format!("{base}/v2/inbox"))
+        .bearer_auth("inbox-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_body["total"], json!(2));
+    assert_eq!(after_body["untold"].as_array().unwrap().len(), 1);
+    assert_eq!(after_body["untold"][0]["id"], json!("n1"));
+
+    authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();
 }

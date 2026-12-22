@@ -1,4 +1,4 @@
-//! `vikram-os` entry point: unified CLI and 4-Plane daemon for VIKRAM-OS v2.
+//! `vikram` entry point: unified CLI and 4-Plane daemon for VIKRAM-OS v2.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use vikram_sandbox::ConfinementMode;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "vikram-os",
+    name = "vikram",
     version,
     about = "VIKRAM-OS v2 — durable Rust coding agent, bots, hives, memory, and gateway",
     long_about = None
@@ -69,6 +69,10 @@ struct Cli {
     /// Override the provider API base URL (e.g. http://127.0.0.1:8080/v1).
     #[arg(long, global = true)]
     base_url: Option<String>,
+
+    /// Attach to a running Gateway v2 instance by URL (e.g. http://127.0.0.1:7720).
+    #[arg(long, value_name = "URL")]
+    attach: Option<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -220,13 +224,23 @@ enum Command {
         open: bool,
     },
 
+    /// Launch the Vikram Desktop GUI (or open the Web App with `--web`, or compile with `--build`).
+    Desktop {
+        /// Compile `vikram-desktop` release binary on demand before launching.
+        #[arg(long)]
+        build: bool,
+        /// Open the default Vikram Web App (`vikram web`) instead of native desktop.
+        #[arg(long)]
+        web: bool,
+    },
+
     /// Launch the desktop companion overlay with live voice capture and TTS.
     Companion {
         /// Placement mode (`docked` or `cursor`).
         #[arg(long, default_value = "docked")]
         mode: String,
 
-        /// Drawn body form (`sphere` or `cursor`).
+        /// Drawn body form (`sphere`, `blob`, or `cursor`).
         #[arg(long, default_value = "sphere")]
         form: String,
 
@@ -298,6 +312,27 @@ enum Command {
         limit: usize,
     },
 
+    /// List, capture, diff, or restore whole-turn workspace Git tree snapshots.
+    #[command(group(
+        clap::ArgGroup::new("rewind_action")
+            .args(["list", "capture", "restore", "diff"])
+            .required(true)
+    ))]
+    Rewind {
+        /// List captured workspace Git tree snapshots from snapshots.json.
+        #[arg(long)]
+        list: bool,
+        /// Capture a new workspace Git tree snapshot with an optional label.
+        #[arg(long, value_name = "LABEL", num_args = 0..=1, default_missing_value = "")]
+        capture: Option<String>,
+        /// Restore the workspace to a captured Git tree SHA.
+        #[arg(long, value_name = "TREE_SHA")]
+        restore: Option<String>,
+        /// Print changed files between two captured Git tree SHAs.
+        #[arg(long, num_args = 2, value_names = ["FROM_SHA", "TO_SHA"])]
+        diff: Option<Vec<String>>,
+    },
+
     /// Run first-time setup: choose the confinement mode and permission posture (asked once,
     /// saved to config.json; change either later with `config set`).
     Setup,
@@ -308,7 +343,7 @@ enum Command {
         dir: Option<PathBuf>,
     },
 
-    /// Generate shell completion scripts for vikram-os.
+    /// Generate shell completion scripts for vikram.
     Completions {
         /// Target shell (bash, zsh, fish, elvish, powershell).
         shell: clap_complete::Shell,
@@ -915,6 +950,20 @@ fn main() {
 }
 
 async fn async_main(cli: Cli) {
+    if let Some(attach_url) = cli.attach.as_deref() {
+        if let Some(cmd) = &cli.command
+            && !matches!(cmd, Command::Tui)
+        {
+            exit_with(vikram_os::OsError::Config(
+                "--attach cannot be combined with subcommands".to_owned(),
+            ));
+        }
+        if let Err(err) = vikram_os::attach::attach_and_report(attach_url).await {
+            exit_with(err);
+        }
+        return;
+    }
+
     let data_dir = cli
         .data_dir
         .clone()
@@ -1380,6 +1429,40 @@ async fn async_main(cli: Cli) {
         Command::Completions { shell } => {
             commands::completions(shell, &mut Cli::command());
         }
+        Command::Desktop { build, web } => {
+            if web {
+                let (provider, _, _) = match resolve_provider(
+                    cli.provider.as_deref(),
+                    cli.model.as_deref(),
+                    cli.base_url.as_deref(),
+                ) {
+                    Ok(v) => v,
+                    Err(err) => exit_with(err),
+                };
+                let app = match VikramOsApp::open_with_options(
+                    &cli.workspace,
+                    &data_dir,
+                    provider,
+                    sandbox,
+                    cli.allow_code_mode,
+                    base_policy.clone(),
+                    Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
+                )
+                .await
+                {
+                    Ok(app) => app,
+                    Err(err) => exit_with(err),
+                };
+                let bind: std::net::SocketAddr = "127.0.0.1:4096".parse().expect("loopback addr");
+                let res = commands::web(&app, bind, None, true).await;
+                app.shutdown().await;
+                if let Err(err) = res {
+                    exit_with(err);
+                }
+            } else if let Err(err) = commands::desktop(&cli.workspace, build) {
+                exit_with(err);
+            }
+        }
         Command::Memory { cmd } => {
             let res = match cmd {
                 MemoryCommand::List { json } => commands::memory_list(&data_dir, json).await,
@@ -1740,6 +1823,25 @@ async fn async_main(cli: Cli) {
                     Command::Undo { id, list, limit } => {
                         commands::undo(&app, id.as_deref(), list, limit).await
                     }
+                    Command::Rewind {
+                        list,
+                        capture,
+                        restore,
+                        diff,
+                    } => {
+                        let diff_pair = diff.as_deref().and_then(|v| match v {
+                            [from, to] => Some((from.as_str(), to.as_str())),
+                            _ => None,
+                        });
+                        commands::rewind(
+                            &app,
+                            list,
+                            capture.as_deref(),
+                            restore.as_deref(),
+                            diff_pair,
+                        )
+                        .await
+                    }
                     Command::Voice {
                         action: VoiceAction::Listen { max_ms, run },
                     } => commands::voice_listen(&app, max_ms, run).await,
@@ -1759,6 +1861,7 @@ async fn async_main(cli: Cli) {
                     | Command::Chat { .. }
                     | Command::Serve { .. }
                     | Command::Web { .. }
+                    | Command::Desktop { .. }
                     | Command::Companion { .. }
                     | Command::Acp
                     | Command::Cactus { .. } => unreachable!(),
@@ -1826,7 +1929,7 @@ mod tests {
     #[test]
     fn run_parses_session_continue_files_json_and_verify_command() {
         let cli = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "run",
             "summarize",
             "--session",
@@ -1866,7 +1969,7 @@ mod tests {
 
     #[test]
     fn run_parses_output_format_and_keeps_json_as_an_alias() {
-        let cli = Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "stream-json"])
+        let cli = Cli::try_parse_from(["vikram", "run", "hi", "--output-format", "stream-json"])
             .expect("output format should parse");
         let Some(Command::Run {
             output_format,
@@ -1880,7 +1983,7 @@ mod tests {
         assert!(!json);
 
         let cli =
-            Cli::try_parse_from(["vikram-os", "run", "hi", "--json"]).expect("--json should parse");
+            Cli::try_parse_from(["vikram", "run", "hi", "--json"]).expect("--json should parse");
         let Some(Command::Run {
             output_format,
             json,
@@ -1896,7 +1999,7 @@ mod tests {
             commands::RunOutputFormat::Json
         );
 
-        Cli::try_parse_from(["vikram-os", "run", "hi", "--output-format", "yaml"])
+        Cli::try_parse_from(["vikram", "run", "hi", "--output-format", "yaml"])
             .expect_err("unknown output formats must be rejected");
     }
 
@@ -1973,7 +2076,7 @@ mod tests {
     #[test]
     fn run_rejects_no_verify_with_verify_command() {
         let err = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "run",
             "hi",
             "--no-verify",
@@ -2007,7 +2110,7 @@ mod tests {
 
     #[test]
     fn sandbox_rules_and_env_parse() {
-        let rules = Cli::try_parse_from(["vikram-os", "sandbox", "rules"]).expect("rules parse");
+        let rules = Cli::try_parse_from(["vikram", "sandbox", "rules"]).expect("rules parse");
         assert!(matches!(
             rules.command,
             Some(Command::Sandbox {
@@ -2016,7 +2119,7 @@ mod tests {
         ));
 
         let env = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "--sandbox",
             "build",
             "--workspace",
@@ -2037,7 +2140,7 @@ mod tests {
 
     #[test]
     fn sessions_commands_parse() {
-        let list = Cli::try_parse_from(["vikram-os", "sessions", "list"]).expect("list parse");
+        let list = Cli::try_parse_from(["vikram", "sessions", "list"]).expect("list parse");
         match list.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::List { limit, json },
@@ -2048,7 +2151,7 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let list_limit = Cli::try_parse_from(["vikram-os", "sessions", "list", "--limit", "5"])
+        let list_limit = Cli::try_parse_from(["vikram", "sessions", "list", "--limit", "5"])
             .expect("list --limit parse");
         match list_limit.command {
             Some(Command::Sessions {
@@ -2061,7 +2164,7 @@ mod tests {
         }
 
         let show =
-            Cli::try_parse_from(["vikram-os", "sessions", "show", "ses-123"]).expect("show parse");
+            Cli::try_parse_from(["vikram", "sessions", "show", "ses-123"]).expect("show parse");
         match show.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Show { id },
@@ -2069,8 +2172,8 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let delete = Cli::try_parse_from(["vikram-os", "sessions", "delete", "ses-123"])
-            .expect("delete parse");
+        let delete =
+            Cli::try_parse_from(["vikram", "sessions", "delete", "ses-123"]).expect("delete parse");
         match delete.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Delete { id },
@@ -2078,8 +2181,8 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let rewind = Cli::try_parse_from(["vikram-os", "sessions", "rewind", "ses-123"])
-            .expect("rewind parse");
+        let rewind =
+            Cli::try_parse_from(["vikram", "sessions", "rewind", "ses-123"]).expect("rewind parse");
         match rewind.command {
             Some(Command::Sessions {
                 cmd: SessionsCommand::Rewind { id, step },
@@ -2091,7 +2194,7 @@ mod tests {
         }
 
         let rewind_step =
-            Cli::try_parse_from(["vikram-os", "sessions", "rewind", "ses-123", "--step", "7"])
+            Cli::try_parse_from(["vikram", "sessions", "rewind", "ses-123", "--step", "7"])
                 .expect("rewind --step parse");
         match rewind_step.command {
             Some(Command::Sessions {
@@ -2103,7 +2206,7 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let branch = Cli::try_parse_from(["vikram-os", "sessions", "branch", "ses-123", "ses-new"])
+        let branch = Cli::try_parse_from(["vikram", "sessions", "branch", "ses-123", "ses-new"])
             .expect("branch parse");
         match branch.command {
             Some(Command::Sessions {
@@ -2122,7 +2225,7 @@ mod tests {
         }
 
         let branch_from = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "sessions",
             "branch",
             "ses-123",
@@ -2150,7 +2253,7 @@ mod tests {
 
     #[test]
     fn sessions_report_subcommand_parses() {
-        let parsed = Cli::try_parse_from(["vikram-os", "sessions", "report", "ses-123"])
+        let parsed = Cli::try_parse_from(["vikram", "sessions", "report", "ses-123"])
             .expect("sessions report parse");
         match parsed.command {
             Some(Command::Sessions {
@@ -2163,7 +2266,7 @@ mod tests {
     #[test]
     fn sessions_export_subcommand_parses() {
         let parsed = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "sessions",
             "export",
             "ses-123",
@@ -2181,23 +2284,23 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         assert!(
-            Cli::try_parse_from(["vikram-os", "sessions", "export", "ses-123"]).is_err(),
+            Cli::try_parse_from(["vikram", "sessions", "export", "ses-123"]).is_err(),
             "--output must be required"
         );
     }
 
     #[test]
     fn profile_flag_parses_globally_before_and_after_subcommand() {
-        let before = Cli::try_parse_from(["vikram-os", "--profile", "work", "doctor"])
+        let before = Cli::try_parse_from(["vikram", "--profile", "work", "doctor"])
             .expect("profile before subcommand");
         assert_eq!(before.profile.as_deref(), Some("work"));
 
-        let after = Cli::try_parse_from(["vikram-os", "doctor", "--profile", "work"])
+        let after = Cli::try_parse_from(["vikram", "doctor", "--profile", "work"])
             .expect("profile after subcommand");
         assert_eq!(after.profile.as_deref(), Some("work"));
 
         let nested = Cli::try_parse_from([
-            "vikram-os",
+            "vikram",
             "config",
             "get",
             "confinement",
@@ -2206,6 +2309,120 @@ mod tests {
         ])
         .expect("profile after nested subcommand");
         assert_eq!(nested.profile.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn desktop_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "desktop"]).expect("desktop should parse");
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Desktop {
+                build: false,
+                web: false
+            })
+        ));
+        let build_parsed =
+            Cli::try_parse_from(["vikram", "desktop", "--build"]).expect("desktop --build");
+        assert!(matches!(
+            build_parsed.command,
+            Some(Command::Desktop {
+                build: true,
+                web: false
+            })
+        ));
+        let web_parsed =
+            Cli::try_parse_from(["vikram", "desktop", "--web"]).expect("desktop --web");
+        assert!(matches!(
+            web_parsed.command,
+            Some(Command::Desktop {
+                build: false,
+                web: true
+            })
+        ));
+    }
+
+    #[test]
+    fn rewind_list_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--list"])
+            .expect("rewind --list should parse");
+        match parsed.command {
+            Some(Command::Rewind {
+                list,
+                capture,
+                restore,
+                diff,
+            }) => {
+                assert!(list);
+                assert!(capture.is_none());
+                assert!(restore.is_none());
+                assert!(diff.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewind_capture_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--capture"])
+            .expect("rewind --capture should parse");
+        match parsed.command {
+            Some(Command::Rewind {
+                list,
+                capture,
+                restore,
+                diff,
+            }) => {
+                assert!(!list);
+                assert_eq!(capture.as_deref(), Some(""));
+                assert!(restore.is_none());
+                assert!(diff.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let labeled = Cli::try_parse_from(["vikram", "rewind", "--capture", "before-refactor"])
+            .expect("rewind --capture with label should parse");
+        match labeled.command {
+            Some(Command::Rewind { capture, .. }) => {
+                assert_eq!(capture.as_deref(), Some("before-refactor"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewind_restore_subcommand_parses() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--restore", sha])
+            .expect("rewind --restore should parse");
+        match parsed.command {
+            Some(Command::Rewind {
+                list,
+                capture,
+                restore,
+                diff,
+            }) => {
+                assert!(!list);
+                assert!(capture.is_none());
+                assert_eq!(restore.as_deref(), Some(sha));
+                assert!(diff.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rewind_diff_subcommand_parses() {
+        let from = "0123456789abcdef0123456789abcdef01234567";
+        let to = "fedcba9876543210fedcba9876543210fedcba98";
+        let parsed = Cli::try_parse_from(["vikram", "rewind", "--diff", from, to])
+            .expect("rewind --diff should parse");
+        match parsed.command {
+            Some(Command::Rewind { diff, .. }) => {
+                assert_eq!(diff, Some(vec![from.to_owned(), to.to_owned()]));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

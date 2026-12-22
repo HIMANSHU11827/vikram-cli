@@ -417,6 +417,18 @@ pub enum EventMsg {
     Error {
         message: String,
     },
+    AmbientSignalPromoted {
+        signal_id: String,
+        source: String,
+        summary: String,
+        urgency: u8,
+    },
+    TaskUpdated {
+        task_id: String,
+        title: String,
+        state: String,
+        error: Option<String>,
+    },
 }
 
 #[cfg(test)]

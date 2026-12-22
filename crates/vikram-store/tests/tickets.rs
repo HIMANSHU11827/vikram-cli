@@ -30,7 +30,7 @@ fn ticket_create_get_list() {
         created_ms: n,
         updated_ms: n,
         closed_ms: None,
-            priority: 0,
+        priority: 0,
     };
     let saved = store.create_ticket(&row).unwrap();
     assert_eq!(saved.id, row.id);

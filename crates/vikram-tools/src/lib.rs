@@ -12,10 +12,14 @@ pub mod db;
 pub mod doc;
 pub mod fs;
 pub mod git;
+pub mod git_snapshot;
+pub mod hands_guard;
 pub mod lsp;
+pub mod marks;
 pub mod media;
 pub mod output;
 pub mod plugins;
+pub mod pointing;
 pub mod process;
 pub mod protected_paths;
 pub mod search;
@@ -48,8 +52,10 @@ pub use checkpoint::{
 pub use codeindex::{CodeOutlineTool, CodeReferencesTool, CodeRepoMapTool, CodeSymbolsTool};
 pub use codemode::{CodeCallSpec, CodeExecuteTool, TransformSpec};
 pub use computer::{
-    ComputerClickTool, ComputerController, ComputerFocusTool, ComputerKeyTool,
-    ComputerScreenshotTool, ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool,
+    CalmClickGuard, ChangeGate, ComputerClickTool, ComputerControlMode, ComputerController,
+    ComputerFocusTool, ComputerGuideTool, ComputerKeyTool, ComputerScreenshotTool,
+    ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool, DEFAULT_CALM_PRE_CLICK_MS,
+    FrameGateVerdict, GuideOverlayShape, GuideOverlayState,
 };
 pub use db::{DbQueryTool, DbTablesTool};
 pub use doc::DocReadTool;
@@ -61,14 +67,18 @@ pub use fs::{
 pub use git::{
     GitBranchTool, GitCheckoutTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
 };
+pub use git_snapshot::{capture_workspace_tree, diff_workspace_trees, restore_workspace_tree};
+pub use hands_guard::{hands_off_app, is_risky_click_label};
+pub use marks::{MarkShape, describe_marks, place_of, shape_of};
+pub use pointing::{PointScale, ShotMap, shot_fits, shot_units, snap_rect};
 pub use lsp::{LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspManager, LspReferencesTool};
 pub use media::{
     MediaPlayTool, MediaPlayerManager, MediaProbeTool, MediaStatusTool, MediaStopTool,
 };
 pub use output::{OutputReadTool, PlanStepInput, PlanUpdateTool};
 pub use plugins::{
-    HookDecision, HookExecutionResult, HookPoint6, LoadedPlugin, PluginCatalog, PluginError,
-    PluginManifest, SkillDocument, SkillLoader, SkillSummary, WasmPluginHost,
+    HookDecision, HookExecutionResult, HookPoint6, HookPoint27, LoadedPlugin, PluginCatalog,
+    PluginError, PluginManifest, SkillDocument, SkillLoader, SkillSummary, WasmPluginHost,
     canonical_signing_bytes, sha256_hex, sign_manifest, verify_manifest,
 };
 pub use process::{
@@ -196,6 +206,7 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(ComputerClickTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerTypeTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerKeyTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerGuideTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerScrollTool::new(computer_ctrl)));
 
     let lsp_mgr = Arc::new(LspManager::new(sandbox_profile));
@@ -238,13 +249,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_core_tools_registers_all_76_tools() {
+    fn register_core_tools_registers_all_77_tools() {
         let registry = ToolRegistry::new();
         let _proc_mgr =
             register_core_tools_with_handles(&registry, true, SandboxProfile::Off, None);
 
         let specs = registry.core_tool_specs();
-        assert_eq!(specs.len(), 76);
+        assert_eq!(specs.len(), 77);
 
         for name in [
             "browser.scroll",
@@ -255,6 +266,7 @@ mod tests {
             "browser.tabs",
             "browser.console",
             "computer.focus",
+            "computer.guide",
             "fs.copy",
             "fs.stat",
             "git.checkout",

@@ -5,13 +5,17 @@ pub(crate) mod approval_broker;
 pub mod ask_user;
 pub mod context;
 pub mod coordinator;
+pub mod decider;
 pub mod goal;
 pub mod intent;
 pub mod locks;
+pub mod lookahead;
 pub mod permissions;
 pub use permissions::PermissionPosture;
 pub mod policy;
 pub mod provider;
+pub mod roamies_route;
+pub mod stall;
 pub mod step;
 pub mod streaming_executor;
 pub mod tool;
@@ -52,8 +56,16 @@ pub use context::{
     Summarizer, VolatileContext, load_instruction_ladder,
 };
 pub use coordinator::{CoordinatorConfig, SessionCoordinator};
+pub use decider::{
+    DecisionAnswer, DecisionContext, DecisionQuestion, DecisionQuestionKind, FastDecider,
+    LocalHeuristicDecider, ProviderBackedDecider,
+};
 pub use intent::{IntentAssessment, TaskClass, classify_intent, classify_task};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
+pub use lookahead::{
+    AnomalyKind, LookaheadStep, LookaheadVerdict, OutputAnomaly, classify_output_anomalies,
+    evaluate_two_step_branch,
+};
 pub use policy::{
     CompletionCritic, CriticRequest, CriticVerdict, GoalCheckRunner, HookDecision, LoopHook,
     StopChain, StopDecision, StopGate, StuckDetector, StuckShape, StuckSignal, TurnPolicyConfig,
@@ -62,8 +74,9 @@ pub use policy::{
 pub use provider::{
     ChatMessage, CompletionRequest, ImageAttachment, Provider, ProviderError, ProviderEvent,
     ProviderStream, ReasoningMode, Role, ScriptedItem, ScriptedProvider, ScriptedResponse,
-    StopReason, ToolCall, ToolSpec,
+    StopReason, ToolCall, ToolSpec, fork_cache_aligned_prefix,
 };
+pub use stall::{StallMonitor, StallReason, TurnTelemetry};
 pub use step::{StepOutcome, StepParams, run_step};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
 pub use tool::{

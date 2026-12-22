@@ -237,6 +237,7 @@ impl BotRunner {
             agent_name: &bot.name,
             system_prompt: &system_prompt,
             user_prompt: objective,
+            parent_prefix: None,
             allowed_tools: bot.allowed_tools.as_ref(),
             writable_roots: &effective_roots,
             allow_network: bot.allow_network,

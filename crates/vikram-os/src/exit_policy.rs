@@ -1,11 +1,11 @@
-//! Stable process exit codes for the `vikram-os` CLI.
+//! Stable process exit codes for the `vikram` CLI.
 
 use vikram_kernel::TurnOutcome;
 use vikram_loop::LoopError;
 
 use crate::runtime::OsError;
 
-/// Published `vikram-os` process exit codes.
+/// Published `vikram` process exit codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     /// The requested operation completed successfully.

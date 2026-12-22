@@ -461,7 +461,7 @@ impl McpClientManager {
                     json!({
                         "protocolVersion": "2024-11-05",
                         "capabilities": {},
-                        "clientInfo": { "name": "vikram-os", "version": env!("CARGO_PKG_VERSION") }
+                        "clientInfo": { "name": "vikram", "version": env!("CARGO_PKG_VERSION") }
                     }),
                 )
                 .await

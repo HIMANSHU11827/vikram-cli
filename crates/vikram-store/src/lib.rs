@@ -7470,7 +7470,7 @@ mod tests {
                     created_ms: 100 + i,
                     updated_ms: 100 + i,
                     closed_ms: None,
-            priority: 0,
+                    priority: 0,
                 })
                 .unwrap();
         }

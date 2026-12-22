@@ -81,6 +81,150 @@ impl SkillEvaluator for ReplaySkillEvaluator {
     }
 }
 
+/// A command-based skill evaluation case executed in an isolated temporary
+/// workspace directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxedSkillEvalCase {
+    pub script_cmd: String,
+    pub expected_exit_code: i32,
+    pub expected_stdout: Option<String>,
+}
+
+struct TempWorkspaceGuard(std::path::PathBuf);
+
+impl TempWorkspaceGuard {
+    fn create() -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("vikram-skill-eval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkspaceGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Skill evaluator that executes evaluation scripts inside an isolated
+/// temporary workspace directory using `std::process::Command`.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxedSkillEvaluator {
+    cases: HashMap<String, SandboxedSkillEvalCase>,
+}
+
+impl SandboxedSkillEvaluator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_cases(cases: HashMap<String, SandboxedSkillEvalCase>) -> Self {
+        Self { cases }
+    }
+
+    pub async fn eval_sandboxed_case(
+        &self,
+        case_id: &str,
+        case: &SandboxedSkillEvalCase,
+    ) -> EvalCaseResult {
+        let case_id_owned = case_id.to_owned();
+        let case_owned = case.clone();
+
+        let join_res = tokio::task::spawn_blocking(move || {
+            let workspace = match TempWorkspaceGuard::create() {
+                Ok(w) => w,
+                Err(err) => {
+                    return EvalCaseResult {
+                        case_id: case_id_owned,
+                        passed: false,
+                        output: format!("failed to create isolated temp workspace: {err}"),
+                        token_delta: 0,
+                        regression: false,
+                    };
+                }
+            };
+
+            let output_res = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&case_owned.script_cmd)
+                .current_dir(workspace.path())
+                .env("HOME", workspace.path())
+                .env("TMPDIR", workspace.path())
+                .output();
+
+            match output_res {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    let exit_code = out.status.code();
+                    let exit_ok = exit_code == Some(case_owned.expected_exit_code);
+                    let stdout_ok = match &case_owned.expected_stdout {
+                        Some(expected) => stdout.trim_end() == expected.trim_end(),
+                        None => true,
+                    };
+                    let mut combined = format!("exit_code={:?}\nstdout:\n{}", exit_code, stdout);
+                    if !stderr.is_empty() {
+                        combined.push_str("\nstderr:\n");
+                        combined.push_str(&stderr);
+                    }
+                    EvalCaseResult {
+                        case_id: case_id_owned,
+                        passed: exit_ok && stdout_ok,
+                        output: combined,
+                        token_delta: 0,
+                        regression: false,
+                    }
+                }
+                Err(err) => EvalCaseResult {
+                    case_id: case_id_owned,
+                    passed: false,
+                    output: format!("failed to execute script_cmd: {err}"),
+                    token_delta: 0,
+                    regression: false,
+                },
+            }
+        })
+        .await;
+
+        match join_res {
+            Ok(res) => res,
+            Err(err) => EvalCaseResult {
+                case_id: case_id.to_owned(),
+                passed: false,
+                output: format!("sandboxed eval task panicked: {err}"),
+                token_delta: 0,
+                regression: false,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl SkillEvaluator for SandboxedSkillEvaluator {
+    async fn eval_case(&self, candidate: &CandidateSkill, case: &HoldoutCase) -> EvalCaseResult {
+        if let Some(sandboxed) = self.cases.get(&case.id) {
+            return self.eval_sandboxed_case(&case.id, sandboxed).await;
+        }
+        let fallback = SandboxedSkillEvalCase {
+            script_cmd: case.input.clone(),
+            expected_exit_code: 0,
+            expected_stdout: None,
+        };
+        let mut res = self.eval_sandboxed_case(&case.id, &fallback).await;
+        let expected_valid = !case.expected_contains.trim().is_empty();
+        let playbook_valid = !candidate.playbook_md.trim().is_empty();
+        res.passed = res.passed
+            && expected_valid
+            && playbook_valid
+            && res.output.contains(&case.expected_contains);
+        res
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SkillDecision {
     Admitted {
@@ -679,5 +823,57 @@ mod tests {
         );
 
         reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sandboxed_skill_evaluator_runs_in_isolated_temp_workspace() {
+        let evaluator = SandboxedSkillEvaluator::new();
+
+        // Passing case: exit code 0 and matching stdout, plus creates a file in its isolated CWD.
+        let pass_case = SandboxedSkillEvalCase {
+            script_cmd: "echo 'isolated-ok' > marker.txt && cat marker.txt".to_owned(),
+            expected_exit_code: 0,
+            expected_stdout: Some("isolated-ok".to_owned()),
+        };
+        let pass_res = evaluator.eval_sandboxed_case("pass-1", &pass_case).await;
+        assert!(pass_res.passed, "expected pass, got: {}", pass_res.output);
+        assert_eq!(pass_res.case_id, "pass-1");
+
+        // Failing exit code case.
+        let fail_exit = SandboxedSkillEvalCase {
+            script_cmd: "echo 'oops' && exit 2".to_owned(),
+            expected_exit_code: 0,
+            expected_stdout: Some("oops".to_owned()),
+        };
+        let fail_exit_res = evaluator.eval_sandboxed_case("fail-exit", &fail_exit).await;
+        assert!(!fail_exit_res.passed);
+
+        // Failing stdout mismatch case.
+        let fail_stdout = SandboxedSkillEvalCase {
+            script_cmd: "echo 'actual'".to_owned(),
+            expected_exit_code: 0,
+            expected_stdout: Some("expected".to_owned()),
+        };
+        let fail_stdout_res = evaluator
+            .eval_sandboxed_case("fail-stdout", &fail_stdout)
+            .await;
+        assert!(!fail_stdout_res.passed);
+
+        // SkillEvaluator trait integration with registered SandboxedSkillEvalCase.
+        let mut cases = HashMap::new();
+        cases.insert("h1".to_owned(), pass_case);
+        let mapped_eval = SandboxedSkillEvaluator::with_cases(cases);
+        let candidate = sample_passing_candidate();
+        let trait_res = mapped_eval
+            .eval_case(
+                &candidate,
+                &HoldoutCase {
+                    id: "h1".to_owned(),
+                    input: "ignored-when-mapped".to_owned(),
+                    expected_contains: String::new(),
+                },
+            )
+            .await;
+        assert!(trait_res.passed);
     }
 }

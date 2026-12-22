@@ -26,6 +26,20 @@ pub struct InboxItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub kind: String,
+    pub state: String,
+    pub progress: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AwakeableRecord {
     pub id: String,
     pub session_id: String,
@@ -114,6 +128,8 @@ enum AwakeableWait {
     Resolved(serde_json::Value),
     Pending(oneshot::Receiver<serde_json::Value>),
 }
+
+type SuspendedSessionClaim = (String, String, u64);
 
 enum DbCommand {
     AppendEvent {
@@ -208,6 +224,36 @@ enum DbCommand {
     GetAwakeable {
         awakeable_id: String,
         reply: oneshot::Sender<Result<Option<AwakeableRecord>, KernelError>>,
+    },
+    PutTask {
+        task: TaskRecord,
+        reply: oneshot::Sender<Result<(), KernelError>>,
+    },
+    GetTask {
+        id: String,
+        reply: oneshot::Sender<Result<Option<TaskRecord>, KernelError>>,
+    },
+    DeleteTask {
+        id: String,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    ClaimNextInbox {
+        session_id: String,
+        claimant: String,
+        ttl_ms: u64,
+        now_ms: u64,
+        reply: oneshot::Sender<Result<Option<InboxItem>, KernelError>>,
+    },
+    SettleClaimedInbox {
+        id: String,
+        claimant: String,
+        delivered: bool,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    ListTasks {
+        session_id: Option<String>,
+        state: Option<String>,
+        reply: oneshot::Sender<Result<Vec<TaskRecord>, KernelError>>,
     },
     PutArtifact {
         content: Vec<u8>,
@@ -304,6 +350,33 @@ enum DbCommand {
     TranscriptLeaf {
         session_id: String,
         reply: oneshot::Sender<Result<Option<String>, KernelError>>,
+    },
+    ClaimSessionExecution {
+        session_id: String,
+        run_id: String,
+        claimed_ms: u64,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    ReleaseSessionExecution {
+        session_id: String,
+        run_id: String,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    ListSuspendedSessions {
+        reply: oneshot::Sender<Result<Vec<SuspendedSessionClaim>, KernelError>>,
+    },
+    ForceReleaseStaleClaim {
+        session_id: String,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    SuspendSessionClaim {
+        session_id: String,
+        now_ms: u64,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
+    SweepExpiredSessionClaims {
+        now_ms: u64,
+        reply: oneshot::Sender<Result<usize, KernelError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -574,6 +647,46 @@ impl KernelStore {
         .await
     }
 
+    /// Claim the oldest pending (or lease-expired) inbox item for a session.
+    /// Claimed items are not handed to another claimant until the lease expires.
+    pub async fn claim_next_inbox(
+        &self,
+        session_id: &str,
+        claimant: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<Option<InboxItem>, KernelError> {
+        let session_id = session_id.to_owned();
+        let claimant = claimant.to_owned();
+        self.call(|reply| DbCommand::ClaimNextInbox {
+            session_id,
+            claimant,
+            ttl_ms,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Finish a claimed item: `delivered = true` marks it delivered, `false`
+    /// returns it to pending for another attempt. Only the claimant may settle.
+    pub async fn settle_claimed_inbox(
+        &self,
+        id: &str,
+        claimant: &str,
+        delivered: bool,
+    ) -> Result<bool, KernelError> {
+        let id = id.to_owned();
+        let claimant = claimant.to_owned();
+        self.call(|reply| DbCommand::SettleClaimedInbox {
+            id,
+            claimant,
+            delivered,
+            reply,
+        })
+        .await
+    }
+
     pub async fn cancel_inbox(&self, id: &str) -> Result<bool, KernelError> {
         let id = id.to_owned();
         self.call(|reply| DbCommand::CancelInbox { id, reply })
@@ -629,6 +742,35 @@ impl KernelStore {
             AwakeableWait::Resolved(payload) => Ok(payload),
             AwakeableWait::Pending(rx) => rx.await.map_err(|_| KernelError::StoreClosed),
         }
+    }
+
+    pub async fn put_task(&self, task: TaskRecord) -> Result<(), KernelError> {
+        self.call(|reply| DbCommand::PutTask { task, reply }).await
+    }
+
+    pub async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, KernelError> {
+        let id = id.to_owned();
+        self.call(|reply| DbCommand::GetTask { id, reply }).await
+    }
+
+    pub async fn delete_task(&self, id: &str) -> Result<bool, KernelError> {
+        let id = id.to_owned();
+        self.call(|reply| DbCommand::DeleteTask { id, reply }).await
+    }
+
+    pub async fn list_tasks(
+        &self,
+        session_id: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<Vec<TaskRecord>, KernelError> {
+        let session_id = session_id.map(str::to_owned);
+        let state = state.map(str::to_owned);
+        self.call(|reply| DbCommand::ListTasks {
+            session_id,
+            state,
+            reply,
+        })
+        .await
     }
 
     pub async fn get_awakeable(
@@ -910,6 +1052,68 @@ impl KernelStore {
             .await
     }
 
+    pub async fn claim_session_execution(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        claimed_ms: u64,
+    ) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        self.call(|reply| DbCommand::ClaimSessionExecution {
+            session_id,
+            run_id,
+            claimed_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn release_session_execution(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        self.call(|reply| DbCommand::ReleaseSessionExecution {
+            session_id,
+            run_id,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_suspended_sessions(&self) -> Result<Vec<(String, String, u64)>, KernelError> {
+        self.call(|reply| DbCommand::ListSuspendedSessions { reply })
+            .await
+    }
+
+    pub async fn force_release_stale_claim(&self, session_id: &str) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::ForceReleaseStaleClaim { session_id, reply })
+            .await
+    }
+
+    pub async fn suspend_session_claim(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, KernelError> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| DbCommand::SuspendSessionClaim {
+            session_id,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn sweep_expired_session_claims(&self, now_ms: u64) -> Result<usize, KernelError> {
+        self.call(|reply| DbCommand::SweepExpiredSessionClaims { now_ms, reply })
+            .await
+    }
+
     pub async fn shutdown(&self) -> Result<(), KernelError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -923,6 +1127,22 @@ impl KernelStore {
         let _ = reply_rx.await;
         Ok(())
     }
+}
+
+fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let result_json: Option<String> = row.get(6)?;
+    Ok(TaskRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        title: row.get(2)?,
+        kind: row.get(3)?,
+        state: row.get(4)?,
+        progress: row.get(5)?,
+        result: result_json.and_then(|raw| serde_json::from_str(&raw).ok()),
+        error: row.get(7)?,
+        created_ms: row.get::<_, i64>(8)? as u64,
+        updated_ms: row.get::<_, i64>(9)? as u64,
+    })
 }
 
 fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
@@ -976,6 +1196,20 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
         );
         CREATE INDEX IF NOT EXISTS idx_inbox_session_status
             ON inbox_items(session_id, status, created_ms);
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            session_id TEXT,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            state TEXT NOT NULL,
+            progress TEXT,
+            result_json TEXT,
+            error TEXT,
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_session_state ON tasks(session_id, state);
 
         CREATE TABLE IF NOT EXISTS awakeables (
             id TEXT PRIMARY KEY,
@@ -1057,21 +1291,44 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
             leaf_id TEXT,
             updated_ms INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS session_claims (
+            session_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            claimed_ms INTEGER NOT NULL,
+            time_suspended INTEGER,
+            lease_expiry INTEGER
+        );
         "#,
     )?;
 
-    ensure_effect_column(&conn, "state", "TEXT NOT NULL DEFAULT 'settled'")?;
-    ensure_effect_column(&conn, "intent_json", "TEXT NOT NULL DEFAULT '{}'")?;
+    ensure_table_column(
+        &conn,
+        "effect_log",
+        "state",
+        "TEXT NOT NULL DEFAULT 'settled'",
+    )?;
+    ensure_table_column(
+        &conn,
+        "effect_log",
+        "intent_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )?;
+    ensure_table_column(&conn, "session_claims", "time_suspended", "INTEGER")?;
+    ensure_table_column(&conn, "session_claims", "lease_expiry", "INTEGER")?;
+    ensure_table_column(&conn, "inbox_items", "claimed_by", "TEXT")?;
+    ensure_table_column(&conn, "inbox_items", "lease_expiry_ms", "INTEGER")?;
 
     Ok(conn)
 }
 
-fn ensure_effect_column(
+fn ensure_table_column(
     conn: &Connection,
+    table: &str,
     column: &str,
     definition: &str,
 ) -> Result<(), KernelError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(effect_log)")?;
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let name: String = row.get(1)?;
@@ -1082,7 +1339,7 @@ fn ensure_effect_column(
     drop(rows);
     drop(stmt);
     conn.execute(
-        &format!("ALTER TABLE effect_log ADD COLUMN {column} {definition}"),
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
         [],
     )?;
     Ok(())
@@ -1524,6 +1781,154 @@ fn handle_command(
                         Ok(AwakeableWait::Pending(rx))
                     }
                 }
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::PutTask { task, reply } => {
+            let res = conn
+                .execute(
+                    "INSERT INTO tasks (id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                       session_id = excluded.session_id, title = excluded.title, kind = excluded.kind,
+                       state = excluded.state, progress = excluded.progress, result_json = excluded.result_json,
+                       error = excluded.error, updated_ms = excluded.updated_ms",
+                    params![
+                        task.id,
+                        task.session_id,
+                        task.title,
+                        task.kind,
+                        task.state,
+                        task.progress,
+                        task.result.map(|v| v.to_string()),
+                        task.error,
+                        task.created_ms as i64,
+                        task.updated_ms as i64,
+                    ],
+                )
+                .map(|_| ())
+                .map_err(KernelError::from);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::GetTask { id, reply } => {
+            let res = (|| -> Result<Option<TaskRecord>, KernelError> {
+                conn.query_row(
+                    "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
+                     FROM tasks WHERE id = ?1",
+                    params![id],
+                    row_to_task,
+                )
+                .optional()
+                .map_err(KernelError::from)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ClaimNextInbox {
+            session_id,
+            claimant,
+            ttl_ms,
+            now_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<Option<InboxItem>, KernelError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Claim the oldest item that is pending, or whose lease expired.
+                let candidate: Option<(String, String, String, String, i64)> = tx
+                    .query_row(
+                        "SELECT id, session_id, delivery, text, created_ms
+                         FROM inbox_items
+                         WHERE session_id = ?1
+                           AND (status = 'pending'
+                                OR (status = 'claimed' AND COALESCE(lease_expiry_ms, 0) <= ?2))
+                         ORDER BY created_ms ASC, rowid ASC
+                         LIMIT 1",
+                        params![session_id, now_ms as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    )
+                    .optional()?;
+                let Some((id, ses, delivery_raw, text, created_ms)) = candidate else {
+                    tx.commit()?;
+                    return Ok(None);
+                };
+                let lease_expiry_ms = now_ms.saturating_add(ttl_ms) as i64;
+                let changed = tx.execute(
+                    "UPDATE inbox_items
+                     SET status = 'claimed', claimed_by = ?2, lease_expiry_ms = ?3
+                     WHERE id = ?1",
+                    params![id, claimant, lease_expiry_ms],
+                )?;
+                tx.commit()?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let delivery = DeliveryMode::parse(&delivery_raw).ok_or_else(|| {
+                    KernelError::InvalidState(format!(
+                        "invalid inbox delivery mode `{delivery_raw}`"
+                    ))
+                })?;
+                Ok(Some(InboxItem {
+                    id,
+                    session_id: ses,
+                    delivery,
+                    text,
+                    status: "claimed".to_owned(),
+                    created_ms: created_ms.max(0) as u64,
+                }))
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SettleClaimedInbox {
+            id,
+            claimant,
+            delivered,
+            reply,
+        } => {
+            let res = if delivered {
+                conn.execute(
+                    "UPDATE inbox_items SET status = 'delivered', lease_expiry_ms = NULL
+                     WHERE id = ?1 AND status = 'claimed' AND claimed_by = ?2",
+                    params![id, claimant],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE inbox_items SET status = 'pending', claimed_by = NULL, lease_expiry_ms = NULL
+                     WHERE id = ?1 AND status = 'claimed' AND claimed_by = ?2",
+                    params![id, claimant],
+                )
+            }
+            .map(|n| n > 0)
+            .map_err(KernelError::from);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::DeleteTask { id, reply } => {
+            let res = conn
+                .execute("DELETE FROM tasks WHERE id = ?1", params![id])
+                .map(|n| n > 0)
+                .map_err(KernelError::from);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ListTasks {
+            session_id,
+            state,
+            reply,
+        } => {
+            let res = (|| -> Result<Vec<TaskRecord>, KernelError> {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
+                     FROM tasks
+                     WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR state = ?2)
+                     ORDER BY updated_ms ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![session_id, state], row_to_task)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
             })();
             let _ = reply.send(res);
         }
@@ -2345,6 +2750,96 @@ fn handle_command(
 
         DbCommand::TranscriptLeaf { session_id, reply } => {
             let res = transcript_leaf(conn, &session_id);
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ClaimSessionExecution {
+            session_id,
+            run_id,
+            claimed_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "INSERT OR IGNORE INTO session_claims (session_id, run_id, claimed_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![session_id, run_id, claimed_ms as i64],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ReleaseSessionExecution {
+            session_id,
+            run_id,
+            reply,
+        } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "DELETE FROM session_claims WHERE session_id = ?1 AND run_id = ?2",
+                    params![session_id, run_id],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ListSuspendedSessions { reply } => {
+            let res = (|| -> Result<Vec<SuspendedSessionClaim>, KernelError> {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, run_id, claimed_ms
+                     FROM session_claims
+                     ORDER BY claimed_ms ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        let session_id: String = row.get(0)?;
+                        let run_id: String = row.get(1)?;
+                        let claimed_ms: i64 = row.get(2)?;
+                        Ok((session_id, run_id, claimed_ms.max(0) as u64))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ForceReleaseStaleClaim { session_id, reply } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "DELETE FROM session_claims WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SuspendSessionClaim {
+            session_id,
+            now_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<bool, KernelError> {
+                let changed = conn.execute(
+                    "UPDATE session_claims SET time_suspended = ?1 WHERE session_id = ?2",
+                    params![now_ms as i64, session_id],
+                )?;
+                Ok(changed > 0)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SweepExpiredSessionClaims { now_ms, reply } => {
+            let res = (|| -> Result<usize, KernelError> {
+                let deleted = conn.execute(
+                    "DELETE FROM session_claims
+                     WHERE lease_expiry IS NOT NULL AND lease_expiry <= ?1",
+                    params![now_ms as i64],
+                )?;
+                Ok(deleted)
+            })();
             let _ = reply.send(res);
         }
 
@@ -3928,6 +4423,283 @@ mod tests {
         let path = store.transcript_path("ses-transcript").await.unwrap();
         assert_eq!(path.len(), 1);
         assert_eq!(path[0].id, "entry-1");
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_claims_are_exclusive_and_require_matching_run_id_to_release() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        assert!(
+            store
+                .claim_session_execution("ses-1", "run-a", 1_000)
+                .await
+                .unwrap()
+        );
+        // Competing run cannot claim while held.
+        assert!(
+            !store
+                .claim_session_execution("ses-1", "run-b", 1_100)
+                .await
+                .unwrap()
+        );
+
+        // Non-matching run_id cannot release.
+        assert!(
+            !store
+                .release_session_execution("ses-1", "run-b")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.list_suspended_sessions().await.unwrap(),
+            vec![("ses-1".to_string(), "run-a".to_string(), 1_000)]
+        );
+
+        // Matching run_id releases the claim so a new run can acquire it.
+        assert!(
+            store
+                .release_session_execution("ses-1", "run-a")
+                .await
+                .unwrap()
+        );
+        assert!(store.list_suspended_sessions().await.unwrap().is_empty());
+        assert!(
+            store
+                .claim_session_execution("ses-1", "run-b", 1_200)
+                .await
+                .unwrap()
+        );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_claims_survive_reopen_and_can_be_force_released() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("kernel.db");
+
+        {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            assert!(
+                store
+                    .claim_session_execution("ses-late", "run-2", 2_000)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .claim_session_execution("ses-early", "run-1", 1_000)
+                    .await
+                    .unwrap()
+            );
+            store.shutdown().await.unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let suspended = store.list_suspended_sessions().await.unwrap();
+        assert_eq!(
+            suspended,
+            vec![
+                ("ses-early".to_string(), "run-1".to_string(), 1_000),
+                ("ses-late".to_string(), "run-2".to_string(), 2_000),
+            ]
+        );
+
+        // Competing run is still blocked after reopen until force-released.
+        assert!(
+            !store
+                .claim_session_execution("ses-early", "run-3", 3_000)
+                .await
+                .unwrap()
+        );
+        assert!(store.force_release_stale_claim("ses-early").await.unwrap());
+        assert!(!store.force_release_stale_claim("ses-early").await.unwrap());
+        assert!(
+            store
+                .claim_session_execution("ses-early", "run-3", 3_000)
+                .await
+                .unwrap()
+        );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_claims_migration_adds_suspend_and_lease_columns_idempotently() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy-claims.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_claims (
+                    session_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    claimed_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_claims (session_id, run_id, claimed_ms) VALUES (?1, ?2, ?3)",
+                params!["ses-legacy", "run-legacy", 5_000i64],
+            )
+            .unwrap();
+        }
+
+        // First open runs the ALTER TABLE migrations; second open verifies idempotency.
+        for _ in 0..2 {
+            let store = KernelStore::open(&db_path).await.unwrap();
+            assert_eq!(
+                store.list_suspended_sessions().await.unwrap(),
+                vec![("ses-legacy".to_string(), "run-legacy".to_string(), 5_000)]
+            );
+            store.shutdown().await.unwrap();
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(session_claims)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(cols.iter().any(|c| c == "time_suspended"));
+        assert!(cols.iter().any(|c| c == "lease_expiry"));
+
+        let (time_suspended, lease_expiry): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT time_suspended, lease_expiry FROM session_claims WHERE session_id = ?1",
+                params!["ses-legacy"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(time_suspended, None);
+        assert_eq!(lease_expiry, None);
+    }
+
+    #[tokio::test]
+    async fn suspend_session_claim_sets_time_suspended_when_claimed() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("suspend-claims.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        assert!(
+            !store
+                .suspend_session_claim("missing-ses", 1_500)
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            store
+                .claim_session_execution("ses-suspend", "run-1", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .suspend_session_claim("ses-suspend", 1_500)
+                .await
+                .unwrap()
+        );
+        store.shutdown().await.unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let time_suspended: Option<i64> = conn
+            .query_row(
+                "SELECT time_suspended FROM session_claims WHERE session_id = ?1",
+                params!["ses-suspend"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(time_suspended, Some(1_500));
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_session_claims_only_deletes_expired_leases() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("sweep-claims.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        assert!(
+            store
+                .claim_session_execution("ses-no-lease", "run-1", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-active", "run-2", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-boundary", "run-3", 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-expired", "run-4", 1_000)
+                .await
+                .unwrap()
+        );
+        store.shutdown().await.unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE session_claims SET lease_expiry = 3_000 WHERE session_id = 'ses-active'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE session_claims SET lease_expiry = 2_000 WHERE session_id = 'ses-boundary'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE session_claims SET lease_expiry = 1_500 WHERE session_id = 'ses-expired'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let swept = store.sweep_expired_session_claims(2_000).await.unwrap();
+        assert_eq!(swept, 2);
+
+        // Swept sessions can be reclaimed; non-expired and null-lease sessions remain claimed.
+        assert!(
+            store
+                .claim_session_execution("ses-boundary", "run-3b", 2_100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-expired", "run-4b", 2_100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_session_execution("ses-no-lease", "run-1b", 2_100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_session_execution("ses-active", "run-2b", 2_100)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(store.sweep_expired_session_claims(2_500).await.unwrap(), 0);
+        assert_eq!(store.sweep_expired_session_claims(3_000).await.unwrap(), 1);
 
         store.shutdown().await.unwrap();
     }

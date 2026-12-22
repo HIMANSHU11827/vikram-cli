@@ -38,7 +38,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// how long an operator may breathe before the turn is theirs to end. A comma, a breath or a
 /// mind-change pause in ordinary speech routinely passes 200 ms, and ending there hands the
 /// recogniser half a sentence.
-const END_PAUSE_MS: u64 = 900;
+const END_PAUSE_MS: u64 = 500;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SilenceStop {
@@ -47,6 +47,7 @@ pub(crate) struct SilenceStop {
     min_speech_ms: u64,
     hangover_ms: u64,
     end_pause_ms: u64,
+    no_speech_ms: u64,
 }
 
 impl SilenceStop {
@@ -57,7 +58,20 @@ impl SilenceStop {
             min_speech_ms: config.min_speech_ms,
             hangover_ms: config.hangover_ms,
             end_pause_ms: config.hangover_ms.max(END_PAUSE_MS),
+            no_speech_ms: config.no_speech_timeout_ms,
         }
+    }
+
+    /// True once `pcm` already contains a sustained speech run, so the pre-speech wait stops
+    /// only when the speaker has really not started talking.
+    fn speech_started(&self, pcm: &[i16], sample_rate: u32) -> bool {
+        crate::vad::speech_present(
+            pcm,
+            self.absolute,
+            self.ratio,
+            self.min_speech_ms,
+            sample_rate as u16,
+        )
     }
 
     /// How much of `pcm` to keep once the speaker has stopped: everything up to the end of the
@@ -465,6 +479,12 @@ fn stream_capture(
                     pcm.truncate(keep);
                     break Ok(());
                 }
+                if stop.no_speech_ms > 0
+                    && !stop.speech_started(&pcm, rate)
+                    && (pcm.len() as u64 * 1000 / u64::from(rate)) >= stop.no_speech_ms
+                {
+                    break Ok(());
+                }
                 if pcm.len() >= cap {
                     pcm.truncate(cap);
                     break Ok(());
@@ -621,6 +641,12 @@ impl AudioSource for CpalSource {
                     pcm.extend_from_slice(&chunk);
                     if let Some(keep) = self.stop.keep(&pcm, rate) {
                         pcm.truncate(keep);
+                        break;
+                    }
+                    if self.stop.no_speech_ms > 0
+                        && !self.stop.speech_started(&pcm, rate)
+                        && (pcm.len() as u64 * 1000 / u64::from(rate)) >= self.stop.no_speech_ms
+                    {
                         break;
                     }
                     if pcm.len() >= cap {
