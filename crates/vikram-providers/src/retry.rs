@@ -24,6 +24,37 @@ pub fn sleep_overran(elapsed: Duration, requested: Duration) -> bool {
     elapsed > requested.saturating_add(SLEEP_OVERRUN_TOLERANCE)
 }
 
+/// Smallest `max_output_tokens` value the reactive overflow shrink will retry with.
+pub const MIN_OUTPUT_TOKENS: u32 = 1024;
+
+/// True when a context-overflow error names the requested output-token limit
+/// (`max_tokens` / `max_output_tokens` / `max_completion_tokens`), meaning shrinking
+/// the completion reservation can make the same request fit.
+pub fn is_output_limit_overflow(message: &str) -> bool {
+    if !is_context_overflow_message(message) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output token",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Halves `current` output tokens (floor [`MIN_OUTPUT_TOKENS`]), or returns `None`
+/// when already at the floor.
+pub fn shrink_output_tokens(current: u32) -> Option<u32> {
+    if current <= MIN_OUTPUT_TOKENS {
+        None
+    } else {
+        Some((current / 2).max(MIN_OUTPUT_TOKENS))
+    }
+}
+
 /// Upper bound applied to any server-provided `Retry-After`.
 pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(15 * 60);
 /// Backoff cap for an unreachable-provider schedule.
@@ -756,5 +787,23 @@ mod tests {
         assert!(sleep_overran(Duration::from_millis(3100), requested));
         assert!(sleep_overran(Duration::from_secs(600), requested));
         assert!(!sleep_overran(Duration::ZERO, Duration::ZERO));
+    }
+    #[test]
+    fn output_limit_overflow_detection_and_shrink() {
+        assert!(is_output_limit_overflow(
+            "HTTP 400: max_tokens: 8192 > max context window; prompt is too long"
+        ));
+        assert!(is_output_limit_overflow(
+            "context_length_exceeded: max_output_tokens must be <= 4096"
+        ));
+        assert!(!is_output_limit_overflow(
+            "prompt is too long: 250000 tokens"
+        ));
+        assert!(!is_output_limit_overflow("max_tokens exceeded rate limit"));
+
+        assert_eq!(shrink_output_tokens(8192), Some(4096));
+        assert_eq!(shrink_output_tokens(2049), Some(1024));
+        assert_eq!(shrink_output_tokens(1024), None);
+        assert_eq!(shrink_output_tokens(500), None);
     }
 }

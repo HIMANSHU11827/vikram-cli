@@ -165,12 +165,14 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
             }
             _ = turn_deadline => {
                 stream.close();
+                preserve_partial_text(params.transcript, &assistant_text);
                 executor.abort_all().await;
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Timeout("turn deadline exceeded".to_owned()));
             }
             _ = &mut silence => {
                 stream.close();
+                preserve_partial_text(params.transcript, &assistant_text);
                 executor.abort_all().await;
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Timeout(format!(
@@ -222,6 +224,7 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
                     }
                     Some(Err(err)) => {
                         stream.close();
+                        preserve_partial_text(params.transcript, &assistant_text);
                         executor.abort_all().await;
                         clear_active_tools(params.belief, params.session_id);
                         return Err(LoopError::Provider(err));
@@ -320,6 +323,14 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
     })
 }
 
+/// Keeps assistant text that was already streamed to the user when a step fails
+/// mid-stream, so a retry or the next turn does not drop what the user has seen.
+fn preserve_partial_text(transcript: &mut Vec<ChatMessage>, assistant_text: &str) {
+    if !assistant_text.trim().is_empty() {
+        transcript.push(ChatMessage::assistant(assistant_text));
+    }
+}
+
 fn clear_active_tools(belief: Option<&SharedBeliefStore>, session_id: &str) {
     if let Some(store) = belief {
         store.update(|snap| {
@@ -327,5 +338,22 @@ fn clear_active_tools(belief: Option<&SharedBeliefStore>, session_id: &str) {
                 sess.active_tools.clear();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod partial_text_tests {
+    use super::*;
+    use crate::provider::Role;
+
+    #[test]
+    fn preserve_partial_text_appends_non_empty_assistant_text() {
+        let mut transcript = vec![ChatMessage::user("hello")];
+        preserve_partial_text(&mut transcript, "   ");
+        assert_eq!(transcript.len(), 1);
+        preserve_partial_text(&mut transcript, "partial answer");
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[1].role, Role::Assistant);
+        assert_eq!(transcript[1].content, "partial answer");
     }
 }

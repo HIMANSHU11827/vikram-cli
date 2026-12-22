@@ -26,8 +26,8 @@ pub use request_shape::{
 pub use retry::{
     ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, SLEEP_OVERRUN_TOLERANCE,
     classify_failover, classify_http_error, classify_http_response, extract_error_summary,
-    is_context_overflow_message, is_policy_refusal_message, is_retryable_status, parse_retry_after,
-    sleep_overran, unreachable_delay,
+    is_context_overflow_message, is_output_limit_overflow, is_policy_refusal_message,
+    is_retryable_status, parse_retry_after, shrink_output_tokens, sleep_overran, unreachable_delay,
 };
 pub use router::{
     FallbackPolicy, FallbackProvider, ModelRouter, RoutedProvider, SwappableProvider,

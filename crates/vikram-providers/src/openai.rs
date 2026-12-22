@@ -1,8 +1,8 @@
 //! OpenAI-compatible `/chat/completions` streaming provider.
 
 use crate::retry::{
-    RetryPolicy, build_http_client, is_context_overflow_message, is_policy_refusal_message,
-    send_with_retry,
+    RetryPolicy, build_http_client, is_context_overflow_message, is_output_limit_overflow,
+    is_policy_refusal_message, send_with_retry, shrink_output_tokens,
 };
 use crate::sse::{SseEventMapper, SseFrame, spawn_sse_provider_stream};
 use crate::tool_names::ToolNameCodec;
@@ -680,7 +680,7 @@ impl Provider for OpenAiProvider {
 
         // Up to 3 attempts so a strict OpenAI-compatible proxy (e.g. NVIDIA NIM) that rejects
         // `prompt_cache_key` and/or `stream_options` with HTTP 400 is transparently downgraded.
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             let (payload, codec) = self.build_payload_with_codec(&req);
             match send_with_retry(&self.config.retry_policy, &cancel, || {
                 let mut builder = self.client.post(&url).json(&payload);
@@ -705,6 +705,20 @@ impl Provider for OpenAiProvider {
                         OpenAiStreamState::with_tool_names(codec),
                         cancel,
                     ));
+                }
+                Err(ProviderError::ContextOverflow(msg)) if is_output_limit_overflow(&msg) => {
+                    match shrink_output_tokens(req.max_output_tokens) {
+                        Some(shrunken) => {
+                            tracing::warn!(
+                                from = req.max_output_tokens,
+                                to = shrunken,
+                                "output token limit overflow; retrying with a smaller max_output_tokens"
+                            );
+                            req.max_output_tokens = shrunken;
+                            continue;
+                        }
+                        None => return Err(ProviderError::ContextOverflow(msg)),
+                    }
                 }
                 Err(ProviderError::Stream(msg)) if attempt < 2 => {
                     match detect_rejected_optional_field(&msg) {

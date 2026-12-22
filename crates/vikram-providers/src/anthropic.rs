@@ -1,8 +1,8 @@
 //! Anthropic `/v1/messages` streaming provider with strict L0 prompt-cache discipline.
 
 use crate::retry::{
-    RetryPolicy, build_http_client, is_context_overflow_message, is_policy_refusal_message,
-    send_with_retry,
+    RetryPolicy, build_http_client, is_context_overflow_message, is_output_limit_overflow,
+    is_policy_refusal_message, send_with_retry, shrink_output_tokens,
 };
 use crate::sse::{SseEventMapper, SseFrame, spawn_sse_provider_stream};
 use crate::tool_names::ToolNameCodec;
@@ -662,25 +662,44 @@ impl Provider for AnthropicProvider {
         .map_err(|issue| ProviderError::Stream(format!("invalid request shape: {issue}")))?;
 
         let url = self.endpoint();
-        let (payload, codec) = self.build_payload_with_codec(&req);
         let api_key = &self.config.api_key;
         let version = &self.config.anthropic_version;
 
-        let response = send_with_retry(&self.config.retry_policy, &cancel, || {
-            let mut builder = self
-                .client
-                .post(&url)
-                .header("anthropic-version", version)
-                .json(&payload);
-            if !api_key.trim().is_empty() {
-                builder = builder.header("x-api-key", api_key.trim());
+        let (response, codec) = loop {
+            let (payload, codec) = self.build_payload_with_codec(&req);
+            let result = send_with_retry(&self.config.retry_policy, &cancel, || {
+                let mut builder = self
+                    .client
+                    .post(&url)
+                    .header("anthropic-version", version)
+                    .json(&payload);
+                if !api_key.trim().is_empty() {
+                    builder = builder.header("x-api-key", api_key.trim());
+                }
+                for (k, v) in &self.config.extra_headers {
+                    builder = builder.header(k.as_str(), v.as_str());
+                }
+                builder
+            })
+            .await;
+            match result {
+                Ok(response) => break (response, codec),
+                Err(ProviderError::ContextOverflow(msg)) if is_output_limit_overflow(&msg) => {
+                    match shrink_output_tokens(req.max_output_tokens) {
+                        Some(shrunken) => {
+                            tracing::warn!(
+                                from = req.max_output_tokens,
+                                to = shrunken,
+                                "output token limit overflow; retrying with a smaller max_output_tokens"
+                            );
+                            req.max_output_tokens = shrunken;
+                        }
+                        None => return Err(ProviderError::ContextOverflow(msg)),
+                    }
+                }
+                Err(err) => return Err(err),
             }
-            for (k, v) in &self.config.extra_headers {
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            builder
-        })
-        .await?;
+        };
 
         Ok(spawn_sse_provider_stream(
             response,
