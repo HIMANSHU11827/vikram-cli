@@ -140,7 +140,8 @@ impl EventRenderer {
             | EventMsg::RegistryChanged { .. }
             | EventMsg::LiveViewportUpdated { .. }
             | EventMsg::LiveViewportClosed
-            | EventMsg::AmbientSignalPromoted { .. } => false,
+            | EventMsg::AmbientSignalPromoted { .. }
+            | EventMsg::TaskUpdated { .. } => false,
         }
     }
 }

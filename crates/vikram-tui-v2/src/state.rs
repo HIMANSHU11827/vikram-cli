@@ -7792,7 +7792,8 @@ fn apply_event_to_tab_fields(
         | EventMsg::RegistryChanged { .. }
         | EventMsg::LiveViewportUpdated { .. }
         | EventMsg::LiveViewportClosed
-        | EventMsg::AmbientSignalPromoted { .. } => None,
+        | EventMsg::AmbientSignalPromoted { .. }
+        | EventMsg::TaskUpdated { .. } => None,
     }
 }
 

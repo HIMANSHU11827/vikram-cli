@@ -352,6 +352,7 @@ async fn extract_signals(
             | EventMsg::LiveViewportUpdated { .. }
             | EventMsg::LiveViewportClosed
             | EventMsg::AmbientSignalPromoted { .. }
+            | EventMsg::TaskUpdated { .. }
             | EventMsg::AskUserRequested { .. } => {}
         }
     }

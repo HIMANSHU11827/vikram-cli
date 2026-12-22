@@ -40,6 +40,7 @@ pub fn event_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::LiveViewportUpdated { .. } => "live_viewport.updated",
         EventMsg::LiveViewportClosed => "live_viewport.closed",
         EventMsg::AmbientSignalPromoted { .. } => "ambient_signal.promoted",
+        EventMsg::TaskUpdated { .. } => "task.updated",
         EventMsg::Error { .. } => "error",
     }
 }

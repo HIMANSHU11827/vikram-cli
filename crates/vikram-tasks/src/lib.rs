@@ -431,11 +431,25 @@ mod tests {
 /// authority on disk, shared by voice, computer use and the companion.
 pub struct KernelTaskStore {
     kernel: vikram_kernel::KernelStore,
+    bus: Option<(vikram_kernel::EventBus, String)>,
 }
 
 impl KernelTaskStore {
     pub fn new(kernel: vikram_kernel::KernelStore) -> Self {
-        Self { kernel }
+        Self { kernel, bus: None }
+    }
+
+    /// Also publish a `TaskUpdated` kernel event on every save, so voice,
+    /// computer use and the companion see work states on the one bus.
+    pub fn with_bus(
+        kernel: vikram_kernel::KernelStore,
+        bus: vikram_kernel::EventBus,
+        session_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            kernel,
+            bus: Some((bus, session_id.into())),
+        }
     }
 
     fn to_record(task: &Task) -> vikram_kernel::TaskRecord {
@@ -478,6 +492,17 @@ impl TaskStore for KernelTaskStore {
     async fn save(&self, task: Task) {
         if let Err(err) = self.kernel.put_task(Self::to_record(&task)).await {
             eprintln!("kernel task save failed for {}: {err}", task.id);
+        }
+        if let Some((bus, session_id)) = &self.bus {
+            let msg = vikram_kernel::EventMsg::TaskUpdated {
+                task_id: task.id.to_string(),
+                title: task.title.clone(),
+                state: task.state.name().to_owned(),
+                error: task.error.clone(),
+            };
+            if let Err(err) = bus.publish(session_id.clone(), 0, msg).await {
+                eprintln!("kernel task event publish failed for {}: {err}", task.id);
+            }
         }
     }
 
@@ -584,5 +609,44 @@ mod restart_recovery_tests {
         assert_eq!(record.state, "failed");
         assert_eq!(record.error.as_deref(), Some("interrupted by restart"));
         again.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod task_event_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn kernel_task_store_publishes_task_updated_on_the_bus() {
+        let dir = std::env::temp_dir().join(format!("vikram-taskev-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kernel = vikram_kernel::KernelStore::open(&dir.join("tasks.db")).await.unwrap();
+        let bus = vikram_kernel::EventBus::new(kernel.clone());
+        let mut rx = bus.subscribe();
+        let tm = TaskManager::new_with_store(
+            EventBus::new(64),
+            Arc::new(KernelTaskStore::with_bus(kernel.clone(), bus.clone(), "ses-voice")),
+        );
+        let task = tm.create("clean downloads", "computer", None).await;
+        let created = rx.recv().await.unwrap();
+        assert_eq!(created.session_id, "ses-voice");
+        match created.msg {
+            vikram_kernel::EventMsg::TaskUpdated { task_id, title, state, .. } => {
+                assert_eq!(task_id, task.id.to_string());
+                assert_eq!(title, "clean downloads");
+                assert_eq!(state, "queued");
+            }
+            other => panic!("expected TaskUpdated, got {other:?}"),
+        }
+        tm.fail(task.id, "permission denied").await;
+        let failed = rx.recv().await.unwrap();
+        match failed.msg {
+            vikram_kernel::EventMsg::TaskUpdated { state, error, .. } => {
+                assert_eq!(state, "failed");
+                assert_eq!(error.as_deref(), Some("permission denied"));
+            }
+            other => panic!("expected TaskUpdated, got {other:?}"),
+        }
+        kernel.shutdown().await.unwrap();
     }
 }

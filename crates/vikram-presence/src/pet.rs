@@ -400,6 +400,13 @@ impl PetStateMachine {
                 frame.animation = "notify".to_owned();
                 frame.speech_bubble = Some(truncate_text(summary, 120));
             }
+            EventMsg::TaskUpdated { title, state, .. } => {
+                frame.badge = Some(format!("task:{state}"));
+                if state != "completed" && state != "cancelled" {
+                    frame.mood = PetMood::Thinking;
+                }
+                frame.speech_bubble = Some(truncate_text(&format!("{title} — {state}"), 120));
+            }
         }
 
         frame

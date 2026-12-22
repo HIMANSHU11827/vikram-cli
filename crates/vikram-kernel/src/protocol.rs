@@ -423,6 +423,12 @@ pub enum EventMsg {
         summary: String,
         urgency: u8,
     },
+    TaskUpdated {
+        task_id: String,
+        title: String,
+        state: String,
+        error: Option<String>,
+    },
 }
 
 #[cfg(test)]

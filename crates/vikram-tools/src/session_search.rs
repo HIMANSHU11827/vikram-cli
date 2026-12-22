@@ -384,7 +384,8 @@ fn extract_event_text(msg: &EventMsg) -> Option<(&'static str, String)> {
         | EventMsg::RegistryChanged { .. }
         | EventMsg::LiveViewportUpdated { .. }
         | EventMsg::LiveViewportClosed
-        | EventMsg::AmbientSignalPromoted { .. } => None,
+        | EventMsg::AmbientSignalPromoted { .. }
+        | EventMsg::TaskUpdated { .. } => None,
     }
 }
 
