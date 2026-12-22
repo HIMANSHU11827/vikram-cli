@@ -45,6 +45,31 @@ pub fn is_output_limit_overflow(message: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// True when a provider error looks like a rejection of image content (invalid/corrupt
+/// image, unsupported image format, vision not supported by the model, image too large).
+/// Such requests can still succeed after stripping the image attachments.
+pub fn is_image_rejection_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains("image") {
+        return false;
+    }
+    [
+        "invalid",
+        "corrupt",
+        "unsupported",
+        "not support",
+        "does not support",
+        "could not process",
+        "unable to process",
+        "too large",
+        "exceeds",
+        "format",
+        "vision",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Halves `current` output tokens (floor [`MIN_OUTPUT_TOKENS`]), or returns `None`
 /// when already at the floor.
 pub fn shrink_output_tokens(current: u32) -> Option<u32> {
@@ -805,5 +830,21 @@ mod tests {
         assert_eq!(shrink_output_tokens(2049), Some(1024));
         assert_eq!(shrink_output_tokens(1024), None);
         assert_eq!(shrink_output_tokens(500), None);
+    }
+    #[test]
+    fn image_rejection_detection() {
+        assert!(is_image_rejection_message(
+            "HTTP 400: invalid image format in message 2"
+        ));
+        assert!(is_image_rejection_message(
+            "image exceeds 5 MB maximum: image_too_large"
+        ));
+        assert!(is_image_rejection_message(
+            "this model does not support image input"
+        ));
+        assert!(!is_image_rejection_message(
+            "HTTP 400: invalid tool call id"
+        ));
+        assert!(!is_image_rejection_message("rate limit exceeded"));
     }
 }

@@ -680,6 +680,7 @@ impl Provider for OpenAiProvider {
 
         // Up to 3 attempts so a strict OpenAI-compatible proxy (e.g. NVIDIA NIM) that rejects
         // `prompt_cache_key` and/or `stream_options` with HTTP 400 is transparently downgraded.
+        let mut images_stripped = false;
         for attempt in 0..4 {
             let (payload, codec) = self.build_payload_with_codec(&req);
             match send_with_retry(&self.config.retry_policy, &cancel, || {
@@ -705,6 +706,24 @@ impl Provider for OpenAiProvider {
                         OpenAiStreamState::with_tool_names(codec),
                         cancel,
                     ));
+                }
+                Err(ProviderError::Stream(msg))
+                    if !images_stripped && crate::retry::is_image_rejection_message(&msg) =>
+                {
+                    let removed = crate::request_shape::strip_images_from_parts(
+                        &mut req.prefix,
+                        &mut req.transcript,
+                        &mut req.volatile_suffix,
+                    );
+                    if removed == 0 {
+                        return Err(ProviderError::Stream(msg));
+                    }
+                    images_stripped = true;
+                    tracing::warn!(
+                        removed,
+                        "provider rejected image input; retrying without images"
+                    );
+                    continue;
                 }
                 Err(ProviderError::ContextOverflow(msg)) if is_output_limit_overflow(&msg) => {
                     match shrink_output_tokens(req.max_output_tokens) {

@@ -118,6 +118,23 @@ pub fn validate_request_shape<'a>(
     Ok(())
 }
 
+/// Removes every image attachment from the given message sections, returning how
+/// many were removed. Used to retry once after a provider rejects image input.
+pub fn strip_images_from_parts(
+    prefix: &mut [ChatMessage],
+    transcript: &mut [ChatMessage],
+    volatile_suffix: &mut [ChatMessage],
+) -> usize {
+    let mut removed = 0;
+    for part in [prefix, transcript, volatile_suffix] {
+        for msg in part {
+            removed += msg.images.len();
+            msg.images.clear();
+        }
+    }
+    removed
+}
+
 /// Content used when a tool call never received a result (interrupted turn or
 /// cancelled tool); the provider requires every call to be answered.
 pub const UNAVAILABLE_TOOL_RESULT: &str =
@@ -467,5 +484,28 @@ mod tests {
         assert_eq!(transcript[1].role, Role::Tool);
         assert_eq!(suffix.len(), 1);
         assert!(validate_request_shape([&prefix[..], &transcript[..], &suffix[..]]).is_ok());
+    }
+    #[test]
+    fn strip_images_removes_all_attachments_across_sections() {
+        let image = vikram_loop::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "aGVsbG8=".into(),
+            label: None,
+        };
+        let mut user_with_image = ChatMessage::user("look");
+        user_with_image.images.push(image.clone());
+        let mut prefix = vec![ChatMessage::system("sys")];
+        let mut transcript = vec![user_with_image, assistant_calls(&["c1"])];
+        let mut suffix = vec![ChatMessage::user("tail")];
+        suffix[0].images.push(image);
+        let removed = strip_images_from_parts(&mut prefix, &mut transcript, &mut suffix);
+        assert_eq!(removed, 2);
+        assert!(
+            prefix
+                .iter()
+                .chain(transcript.iter())
+                .chain(suffix.iter())
+                .all(|msg| msg.images.is_empty())
+        );
     }
 }

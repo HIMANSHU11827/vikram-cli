@@ -21,7 +21,8 @@ pub use anthropic::{AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_VERSIO
 pub use cactus::{CactusConfig, CactusProvider, EnsureReadyFn};
 pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use request_shape::{
-    RepairReport, ShapeIssue, repair_request_parts, repair_request_shape, validate_request_shape,
+    RepairReport, ShapeIssue, repair_request_parts, repair_request_shape, strip_images_from_parts,
+    validate_request_shape,
 };
 pub use retry::{
     ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, SLEEP_OVERRUN_TOLERANCE,

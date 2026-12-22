@@ -665,6 +665,7 @@ impl Provider for AnthropicProvider {
         let api_key = &self.config.api_key;
         let version = &self.config.anthropic_version;
 
+        let mut images_stripped = false;
         let (response, codec) = loop {
             let (payload, codec) = self.build_payload_with_codec(&req);
             let result = send_with_retry(&self.config.retry_policy, &cancel, || {
@@ -684,6 +685,23 @@ impl Provider for AnthropicProvider {
             .await;
             match result {
                 Ok(response) => break (response, codec),
+                Err(ProviderError::Stream(msg))
+                    if !images_stripped && crate::retry::is_image_rejection_message(&msg) =>
+                {
+                    let removed = crate::request_shape::strip_images_from_parts(
+                        &mut req.prefix,
+                        &mut req.transcript,
+                        &mut req.volatile_suffix,
+                    );
+                    if removed == 0 {
+                        return Err(ProviderError::Stream(msg));
+                    }
+                    images_stripped = true;
+                    tracing::warn!(
+                        removed,
+                        "provider rejected image input; retrying without images"
+                    );
+                }
                 Err(ProviderError::ContextOverflow(msg)) if is_output_limit_overflow(&msg) => {
                     match shrink_output_tokens(req.max_output_tokens) {
                         Some(shrunken) => {
