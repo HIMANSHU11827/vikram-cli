@@ -181,6 +181,42 @@ pub fn detect_speech(
     (start < end).then_some((start, end))
 }
 
+/// Whether `pcm` already holds a sustained speech run anywhere in it.
+///
+/// Used by capture to stop waiting for speech that has not started yet without waiting out the
+/// whole take cap. Unlike [`detect_speech`], it needs no end pause: a single run of voiced frames
+/// of at least `min_speech_ms` is enough.
+pub fn speech_present(
+    pcm: &[i16],
+    absolute: f32,
+    ratio: f32,
+    min_speech_ms: u64,
+    sample_rate: u16,
+) -> bool {
+    if pcm.is_empty() || sample_rate == 0 {
+        return false;
+    }
+    let frame = (sample_rate as usize * FRAME_MS as usize) / 1000;
+    if frame == 0 {
+        return false;
+    }
+    let frames = frame_rms(pcm, frame);
+    let gate = speech_gate(&frames, absolute, ratio);
+    let min_frames = (((min_speech_ms * sample_rate as u64) / 1000) as usize / frame).max(1);
+    let mut run = 0usize;
+    for rms in frames {
+        if rms >= gate {
+            run += 1;
+            if run >= min_frames {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 pub fn is_silent(pcm: &[i16], threshold: f32) -> bool {
     pcm.iter()
         .all(|sample| (*sample as f32 / i16::MAX as f32).abs() < threshold)
@@ -300,6 +336,15 @@ mod tests {
             speech_gate(&quiet, 0.01, 2.5) >= 0.01,
             "absolute floor still applies"
         );
+    }
+
+    #[test]
+    fn speech_present_detects_a_run_without_an_end_pause() {
+        let mut pcm = steady(0.002, 4_800);
+        assert!(!speech_present(&pcm, 0.01, 2.5, 250, 16_000));
+        pcm.extend_from_slice(&steady(0.15, 8_000));
+        assert!(speech_present(&pcm, 0.01, 2.5, 250, 16_000));
+        assert!(!speech_present(&pcm, 0.01, 2.5, 2_000, 16_000));
     }
 
     #[test]

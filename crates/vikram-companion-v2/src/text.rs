@@ -27,8 +27,7 @@ fn load_system_font() -> Option<fontdue::Font> {
     ]);
     for path in candidates {
         if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(font) =
-                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+            && let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
         {
             return Some(font);
         }

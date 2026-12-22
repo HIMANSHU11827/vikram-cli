@@ -113,8 +113,7 @@ impl SpeechEngine for CactusSpeechEngine {
     }
 }
 
-pub(crate) const CACTUS_DISABLED: &str =
-    "the cactus models are switched off; run `vikram voice config set cactus_enabled true` to use them";
+pub(crate) const CACTUS_DISABLED: &str = "the cactus models are switched off; run `vikram voice config set cactus_enabled true` to use them";
 
 pub(crate) fn cactus_guard(config: &VoiceConfig) -> Result<()> {
     if config.cactus_enabled {
@@ -222,7 +221,9 @@ pub fn cactus_whistle_ready(_config: &VoiceConfig) -> bool {
 
 pub fn cactus_status_lines(_config: &VoiceConfig) -> Vec<String> {
     let Ok(st) = cactus_plugin::plugin_status() else {
-        return vec!["cactus plugin: missing (~/.vikram/plugins/cactus/vikram-cactus-plugin)".into()];
+        return vec![
+            "cactus plugin: missing (~/.vikram/plugins/cactus/vikram-cactus-plugin)".into(),
+        ];
     };
     let mut lines = Vec::with_capacity(4);
     if st["engine"]["ready"].as_bool() == Some(true) {
@@ -327,7 +328,11 @@ mod tests {
     }
 
     impl TestEngine {
-        fn boxed(name: &'static str, live: &Arc<AtomicUsize>, unloads: &Arc<AtomicUsize>) -> Box<dyn SpeechEngine> {
+        fn boxed(
+            name: &'static str,
+            live: &Arc<AtomicUsize>,
+            unloads: &Arc<AtomicUsize>,
+        ) -> Box<dyn SpeechEngine> {
             live.fetch_add(1, Ordering::SeqCst);
             Box::new(Self {
                 name,
@@ -380,7 +385,9 @@ mod tests {
         set.select(AsrEngineChoice::Cactus, None);
         assert_eq!(live.load(Ordering::SeqCst), 0);
         assert_eq!(unloads.load(Ordering::SeqCst), 1);
-        let reason = set.unavailable().expect("cactus says why it is not resident");
+        let reason = set
+            .unavailable()
+            .expect("cactus says why it is not resident");
         assert!(reason.contains("cactus"), "{reason}");
     }
 

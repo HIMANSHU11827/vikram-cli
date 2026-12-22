@@ -3642,7 +3642,7 @@ fn build_pooled_mcp_servers(statuses: &[McpServerStatus]) -> Vec<PooledMcpServer
         .collect()
 }
 
-fn gateway_state_with_token(
+pub fn gateway_state_with_token(
     app: &VikramOsApp,
     token: Option<String>,
 ) -> (GatewayState, Option<String>) {
@@ -6259,20 +6259,208 @@ async fn capture_companion_screen(app: &VikramOsApp) -> Option<vikram_kernel::Im
     })
 }
 
+/// Result of one companion turn: what was actually sent to TTS (for echo suppression)
+/// and a failure string, if the turn did not complete normally.
+struct CompanionTurnReply {
+    spoken: String,
+    failure: Option<String>,
+}
+
+/// Layout-only/empty replies are normal when the model emits only a visual `draw`
+/// or formatting; skipping them is not a voice configuration problem.
+fn is_benign_tts_skip(err: &vikram_voice::VoiceError) -> bool {
+    match err {
+        vikram_voice::VoiceError::Config(message) => {
+            message.contains("nothing but layout in it") || message.contains("empty reply")
+        }
+        _ => false,
+    }
+}
+
+fn is_network_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("no internet access")
+        || lower.contains("http transport error")
+        || lower.contains("connection timed out")
+        || lower.contains("could not connect")
+}
+
+fn append_spoken_chunk(spoken: &mut String, chunk: &str) {
+    let piece = chunk.trim();
+    if piece.is_empty() {
+        return;
+    }
+    if !spoken.is_empty() {
+        spoken.push(' ');
+    }
+    spoken.push_str(piece);
+}
+
+async fn speak_companion_notice(
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &mut vikram_voice::DuplexController,
+    text: &str,
+) -> String {
+    let Some(session) = session_slot.take() else {
+        return String::new();
+    };
+    if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+        let _ = duplex.start_speaking();
+    }
+    let (returned_session, res) = speak_companion_chunk(session, text.to_owned()).await;
+    *session_slot = Some(returned_session);
+    match res {
+        Ok(()) => text.to_owned(),
+        Err(err) => {
+            if !matches!(err, vikram_voice::VoiceError::Cancelled) && !is_benign_tts_skip(&err) {
+                eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+            }
+            String::new()
+        }
+    }
+}
+
+fn companion_question_prompt(question: &str, choices: &[String]) -> String {
+    let mut prompt = question.trim().to_owned();
+    let choices: Vec<&str> = choices
+        .iter()
+        .map(|choice| choice.trim())
+        .filter(|choice| !choice.is_empty())
+        .collect();
+    if choices.is_empty() {
+        return prompt;
+    }
+    if !prompt.is_empty() && !prompt.ends_with(['?', '.', '!']) {
+        prompt.push('.');
+    }
+    if !prompt.is_empty() {
+        prompt.push(' ');
+    }
+    prompt.push_str("Choices: ");
+    prompt.push_str(&choices.join(", or "));
+    prompt.push('.');
+    prompt
+}
+
+/// Listen for a spoken answer to a pending `ask.user` prompt until a complete utterance,
+/// the overlay answering first, cancellation, or `deadline`. Returns the answer text, or
+/// `None` when the pending question disappeared or listening could not continue.
+async fn listen_for_question_answer(
+    app: &VikramOsApp,
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &mut vikram_voice::DuplexController,
+    request_id: &str,
+    echo_context: &str,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    let eot = vikram_voice::EotPredictor::default();
+    let mut pending_utterance = String::new();
+    let mut speech_ms: u64 = 0;
+    let mut silence_ms: u64 = 0;
+    duplex.start_listening();
+
+    while std::time::Instant::now() < deadline {
+        if !app.pending_questions.is_pending(request_id) {
+            return None;
+        }
+        let mut active_session = session_slot.take()?;
+        let listen_out = tokio::task::spawn_blocking(move || {
+            let res = active_session.listen_once();
+            (active_session, res)
+        })
+        .await;
+        let (returned_session, listen_res) = match listen_out {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("voice listen task failed: {err}");
+                return None;
+            }
+        };
+        *session_slot = Some(returned_session);
+        if !app.pending_questions.is_pending(request_id) {
+            return None;
+        }
+
+        let filtering = |text: &str| {
+            vikram_voice::is_stt_silence_hallucination(text)
+                || (!echo_context.is_empty()
+                    && vikram_voice::is_tts_echo_default(text, echo_context))
+        };
+
+        match listen_res {
+            Ok(Some(segment)) => {
+                let trimmed = segment.trim();
+                if !trimmed.is_empty() {
+                    if filtering(trimmed) {
+                        if !pending_utterance.is_empty() {
+                            silence_ms =
+                                silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                        }
+                        continue;
+                    }
+                    if !pending_utterance.is_empty() {
+                        pending_utterance.push(' ');
+                    }
+                    pending_utterance.push_str(trimmed);
+                    speech_ms = speech_ms.saturating_add(
+                        (trimmed.split_whitespace().count() as u64 * 300)
+                            .max(eot.config().min_speech_ms),
+                    );
+                    silence_ms = eot.config().normal_silence_ms;
+                } else if !pending_utterance.is_empty() {
+                    silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                } else {
+                    continue;
+                }
+            }
+            Ok(None) => {
+                if !pending_utterance.is_empty() {
+                    silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                } else {
+                    continue;
+                }
+            }
+            Err(vikram_voice::VoiceError::Cancelled) => return None,
+            Err(err) => {
+                eprintln!("voice listen paused ({err}); run `vikram voice status` for details");
+                return None;
+            }
+        }
+
+        match eot.evaluate(&pending_utterance, speech_ms, silence_ms) {
+            vikram_voice::EotVerdict::Hold => continue,
+            vikram_voice::EotVerdict::EndpointReady
+            | vikram_voice::EotVerdict::FastEndpointReady => {
+                let utterance = std::mem::take(&mut pending_utterance);
+                speech_ms = 0;
+                silence_ms = 0;
+                if filtering(&utterance) {
+                    continue;
+                }
+                return Some(utterance);
+            }
+        }
+    }
+    None
+}
+
 async fn dispatch_companion_utterance(
     app: &VikramOsApp,
     session_slot: &mut Option<vikram_voice::VoiceSession>,
     duplex: &mut vikram_voice::DuplexController,
+    turn_session_id: &str,
     utterance: &str,
     live_on: bool,
     live_ending: bool,
-) {
+) -> CompanionTurnReply {
     let mut bus_rx = app.bus.subscribe();
-    let turn_session_id = new_session_id("companion");
+    let turn_session_id = turn_session_id.to_owned();
     let mut reply_stream = vikram_voice::ReplyStream::new();
     let mut splitter = vikram_voice::SpeechSplitter::new();
     let mut pending_chunks: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut tts_warned = false;
+    let mut spoken_reply = String::new();
+    let mut active_chunk: Option<String> = None;
 
     vikram_voice::play_chime(vikram_voice::SfxKind::Listen, 0.18);
     let routed_kinds: Vec<&'static str> = vikram_loop::roamies_route::job_kinds(utterance)
@@ -6346,6 +6534,7 @@ async fn dispatch_companion_utterance(
             if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
                 let _ = duplex.start_speaking();
             }
+            active_chunk = Some(chunk.clone());
             active_speak = Some(Box::pin(speak_companion_chunk(session, chunk)));
         }
 
@@ -6357,14 +6546,89 @@ async fn dispatch_companion_utterance(
             recv = bus_rx.recv() => {
                 if let Ok(event) = recv
                     && event.session_id == turn_session_id
-                    && let EventMsg::TextDelta { text } = &event.msg
                 {
-                    for item in reply_stream.push(text) {
-                        if let vikram_voice::ReplyChunk::Text(visible) = item {
-                            for sentence in splitter.push(&visible) {
-                                pending_chunks.push_back(sentence);
+                    match &event.msg {
+                        EventMsg::TextDelta { text } => {
+                            for item in reply_stream.push(text) {
+                                if let vikram_voice::ReplyChunk::Text(visible) = item {
+                                    for sentence in splitter.push(&visible) {
+                                        pending_chunks.push_back(sentence);
+                                    }
+                                }
                             }
                         }
+                        EventMsg::AskUserRequested {
+                            request_id,
+                            question,
+                            choices,
+                        } if app.pending_questions.is_pending(request_id) => {
+                            let deadline =
+                                std::time::Instant::now() + Duration::from_secs(280);
+                            if let Some(fut) = active_speak.take() {
+                                let (returned_session, res) = fut.await;
+                                *session_slot = Some(returned_session);
+                                match res {
+                                    Ok(()) => {
+                                        if let Some(chunk) = active_chunk.take() {
+                                            append_spoken_chunk(&mut spoken_reply, &chunk);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        active_chunk = None;
+                                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                                            && !is_benign_tts_skip(&err)
+                                            && !tts_warned
+                                        {
+                                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                                            tts_warned = true;
+                                        }
+                                    }
+                                }
+                            }
+                            pending_chunks.clear();
+                            reply_stream = vikram_voice::ReplyStream::new();
+                            splitter = vikram_voice::SpeechSplitter::new();
+
+                            let prompt = companion_question_prompt(question, choices);
+                            let echo_context = spoken_reply.clone();
+                            if !prompt.is_empty()
+                                && let Some(session) = session_slot.take()
+                            {
+                                if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
+                                    let _ = duplex.start_speaking();
+                                }
+                                let (returned_session, res) =
+                                    speak_companion_chunk(session, prompt.clone()).await;
+                                *session_slot = Some(returned_session);
+                                match res {
+                                    Ok(()) => append_spoken_chunk(&mut spoken_reply, &prompt),
+                                    Err(err) => {
+                                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                                            && !is_benign_tts_skip(&err)
+                                            && !tts_warned
+                                        {
+                                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                                            tts_warned = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(answer) = listen_for_question_answer(
+                                app,
+                                session_slot,
+                                duplex,
+                                request_id,
+                                &echo_context,
+                                deadline,
+                            )
+                            .await
+                            {
+                                println!("you: {answer}");
+                                app.pending_questions.answer(request_id, answer);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -6377,12 +6641,21 @@ async fn dispatch_companion_utterance(
                 active_speak = None;
                 let (returned_session, res) = speak_out;
                 *session_slot = Some(returned_session);
-                if let Err(err) = res
-                    && !matches!(err, vikram_voice::VoiceError::Cancelled)
-                    && !tts_warned
-                {
-                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-                    tts_warned = true;
+                match res {
+                    Ok(()) => {
+                        if let Some(chunk) = active_chunk.take() {
+                            append_spoken_chunk(&mut spoken_reply, &chunk);
+                        }
+                    }
+                    Err(err) => {
+                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                            && !is_benign_tts_skip(&err)
+                            && !tts_warned
+                        {
+                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                            tts_warned = true;
+                        }
+                    }
                 }
             }
         }
@@ -6415,12 +6688,21 @@ async fn dispatch_companion_utterance(
     if let Some(fut) = active_speak.take() {
         let (returned_session, res) = fut.await;
         *session_slot = Some(returned_session);
-        if let Err(err) = res
-            && !matches!(err, vikram_voice::VoiceError::Cancelled)
-            && !tts_warned
-        {
-            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-            tts_warned = true;
+        match res {
+            Ok(()) => {
+                if let Some(chunk) = active_chunk.take() {
+                    append_spoken_chunk(&mut spoken_reply, &chunk);
+                }
+            }
+            Err(err) => {
+                if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                    && !is_benign_tts_skip(&err)
+                    && !tts_warned
+                {
+                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                    tts_warned = true;
+                }
+            }
         }
     }
 
@@ -6431,36 +6713,108 @@ async fn dispatch_companion_utterance(
         if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
             let _ = duplex.start_speaking();
         }
-        let (returned_session, res) = speak_companion_chunk(session, chunk).await;
+        let (returned_session, res) = speak_companion_chunk(session, chunk.clone()).await;
         *session_slot = Some(returned_session);
-        if let Err(err) = res {
-            if !matches!(err, vikram_voice::VoiceError::Cancelled) && !tts_warned {
-                eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+        match res {
+            Ok(()) => append_spoken_chunk(&mut spoken_reply, &chunk),
+            Err(err) => {
+                if !matches!(err, vikram_voice::VoiceError::Cancelled)
+                    && !is_benign_tts_skip(&err)
+                    && !tts_warned
+                {
+                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+                }
+                break;
             }
-            break;
         }
     }
 
-    if let Some(Err(err)) = prompt_result {
+    let failure = match &prompt_result {
+        Some(Ok(result)) => match &result.report.outcome {
+            Some(TurnOutcome::Failed { error }) => Some(error.clone()),
+            _ if result.timed_out => Some("companion prompt timed out".to_owned()),
+            _ => None,
+        },
+        Some(Err(err)) => Some(err.to_string()),
+        None => Some("companion prompt ended without a result".to_owned()),
+    };
+
+    if let Some(error) = &failure {
         vikram_voice::play_chime(vikram_voice::SfxKind::Error, 0.18);
-        eprintln!("companion prompt error: {err}");
+        eprintln!("companion prompt error: {error}");
     } else {
         vikram_voice::play_chime(vikram_voice::SfxKind::Done, 0.16);
+    }
+
+    CompanionTurnReply {
+        spoken: spoken_reply,
+        failure,
+    }
+}
+
+fn remember_spoken(recent: &mut Vec<String>, spoken: &str) {
+    let trimmed = spoken.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    recent.push(trimmed.to_owned());
+    if recent.len() > 4 {
+        let overflow = recent.len() - 4;
+        recent.drain(..overflow);
     }
 }
 
 /// Run the live voice capture/EOT/TTS loop while the companion overlay is open.
 async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::VoiceSession) {
+    const OFFLINE_NOTICE: &str =
+        "I can't reach the internet right now. I'll retry when the connection comes back.";
+    const NETWORK_RETRY_DELAYS: [Duration; 4] = [
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(16),
+    ];
+
+    let timing = std::env::var_os("VIKRAM_COMPANION_TIMING").is_some();
+    let conversation_session = new_session_id("companion");
     let eot = vikram_voice::EotPredictor::default();
     let mut duplex = vikram_voice::DuplexController::new(vikram_voice::BargeGate::new(
         0.02,
         Duration::from_millis(300),
     ));
     let mut session_slot = Some(session);
+    if let Some(mut active) = session_slot.take() {
+        let warm_started = std::time::Instant::now();
+        match tokio::task::spawn_blocking(move || {
+            let res = active.prewarm();
+            (active, res)
+        })
+        .await
+        {
+            Ok((returned, Ok(()))) => {
+                session_slot = Some(returned);
+                if timing {
+                    eprintln!(
+                        "companion timing: voice warm-up {:.2}s",
+                        warm_started.elapsed().as_secs_f32()
+                    );
+                }
+            }
+            Ok((returned, Err(err))) => {
+                eprintln!("voice warm-up warning: {err}");
+                session_slot = Some(returned);
+            }
+            Err(err) => {
+                eprintln!("voice warm-up task failed: {err}");
+                return;
+            }
+        }
+    }
     let mut pending_utterance = String::new();
     let mut speech_ms: u64 = 0;
     let mut silence_ms: u64 = 0;
     let mut live_on = false;
+    let mut recent_spoken: Vec<String> = Vec::new();
 
     loop {
         duplex.start_listening();
@@ -6486,6 +6840,16 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
             Ok(Some(segment)) => {
                 let trimmed = segment.trim();
                 if !trimmed.is_empty() {
+                    let is_echo = recent_spoken
+                        .iter()
+                        .any(|spoken| vikram_voice::is_tts_echo_default(trimmed, spoken));
+                    if vikram_voice::is_stt_silence_hallucination(trimmed) || is_echo {
+                        if !pending_utterance.is_empty() {
+                            silence_ms =
+                                silence_ms.saturating_add(eot.config().max_hold_silence_ms);
+                        }
+                        continue;
+                    }
                     if !pending_utterance.is_empty() {
                         pending_utterance.push(' ');
                     }
@@ -6522,21 +6886,81 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                 let utterance = std::mem::take(&mut pending_utterance);
                 speech_ms = 0;
                 silence_ms = 0;
+                let is_echo = recent_spoken
+                    .iter()
+                    .any(|spoken| vikram_voice::is_tts_echo_default(&utterance, spoken));
+                if vikram_voice::is_stt_silence_hallucination(&utterance) || is_echo {
+                    continue;
+                }
                 duplex.start_thinking();
                 println!("you: {utterance}");
                 if crate::companion_live::wants_live(&utterance) {
                     live_on = true;
                 }
                 let live_ending = live_on && crate::companion_live::says_goodbye(&utterance);
-                dispatch_companion_utterance(
+                let turn_started = std::time::Instant::now();
+                let mut reply = dispatch_companion_utterance(
                     app,
                     &mut session_slot,
                     &mut duplex,
+                    &conversation_session,
                     &utterance,
                     live_on,
                     live_ending,
                 )
                 .await;
+                if timing {
+                    eprintln!(
+                        "companion timing: turn total {:.2}s",
+                        turn_started.elapsed().as_secs_f32()
+                    );
+                }
+
+                if let Some(error) = reply.failure.as_deref()
+                    && is_network_failure(error)
+                    && reply.spoken.is_empty()
+                {
+                    eprintln!("companion offline: {error}; retrying automatically");
+                    let notice =
+                        speak_companion_notice(&mut session_slot, &mut duplex, OFFLINE_NOTICE)
+                            .await;
+                    remember_spoken(&mut recent_spoken, &notice);
+
+                    for delay in NETWORK_RETRY_DELAYS {
+                        tokio::time::sleep(delay).await;
+                        eprintln!("companion offline: retrying request");
+                        reply = dispatch_companion_utterance(
+                            app,
+                            &mut session_slot,
+                            &mut duplex,
+                            &conversation_session,
+                            &utterance,
+                            live_on,
+                            live_ending,
+                        )
+                        .await;
+                        if !reply.spoken.is_empty() {
+                            remember_spoken(&mut recent_spoken, &reply.spoken);
+                        }
+                        let still_offline =
+                            reply.failure.as_deref().is_some_and(is_network_failure)
+                                && reply.spoken.is_empty();
+                        if !still_offline {
+                            break;
+                        }
+                    }
+                    if reply.failure.as_deref().is_some_and(is_network_failure)
+                        && reply.spoken.is_empty()
+                    {
+                        eprintln!(
+                            "companion offline: giving up after {} automatic retries",
+                            NETWORK_RETRY_DELAYS.len()
+                        );
+                    }
+                } else if !reply.spoken.is_empty() {
+                    remember_spoken(&mut recent_spoken, &reply.spoken);
+                }
+
                 if live_ending {
                     live_on = false;
                 }
@@ -6716,7 +7140,8 @@ fn user_home_dir_for_cactus_unused() {}
 /// Show Cactus plugin configuration, engine readiness, and per-model status.
 pub async fn cactus_status() -> Result<()> {
     let vikram_home = vikram_home_dir();
-    let cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(vikram_home.as_deref());
+    let cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(vikram_home.as_deref());
     let plugin_bin = vikram_contracts::cactus_plugin::resolve_plugin_bin();
 
     println!(
@@ -6733,7 +7158,11 @@ pub async fn cactus_status() -> Result<()> {
     println!("threads:            {}", cfg.threads);
     match vikram_contracts::cactus_plugin::plugin_status() {
         Ok(st) => {
-            if st.get("engine").and_then(|e| e.get("ready")).and_then(|v| v.as_bool()) == Some(true)
+            if st
+                .get("engine")
+                .and_then(|e| e.get("ready"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
             {
                 let p = st["engine"]["path"].as_str().unwrap_or("");
                 println!("engine:             ready ({p})");
@@ -6768,7 +7197,8 @@ pub async fn cactus_status() -> Result<()> {
 /// Enable or disable the Cactus plugin and persist `cactus.json`.
 pub async fn cactus_set_enabled(enabled: bool) -> Result<()> {
     let home = vikram_home_dir();
-    let mut cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     cfg.enabled = enabled;
     let path = cfg
         .save_to_home(home.as_deref())
@@ -6789,7 +7219,8 @@ pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
         ))
     })?;
     let home = vikram_home_dir();
-    let mut cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     cfg.mode = mode;
     let path = cfg
         .save_to_home(home.as_deref())
@@ -6828,7 +7259,8 @@ pub async fn cactus_set_mode(raw_mode: &str) -> Result<()> {
 /// Toggle one or all Cactus models on/off and persist `cactus.json`.
 pub async fn cactus_set_model(on: bool, slug: Option<&str>, all: bool) -> Result<()> {
     let home = vikram_home_dir();
-    let mut cfg = vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
+    let mut cfg =
+        vikram_contracts::cactus_plugin::CactusPluginConfig::load_from_home(home.as_deref());
     let target_label = if all || slug.is_some_and(|s| s.trim().eq_ignore_ascii_case("all")) {
         cfg.set_all_models(on);
         "all".to_owned()

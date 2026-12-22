@@ -26,12 +26,16 @@ members = [
     "crates/vikram-acp",
     "crates/vikram-terminals",
     "crates/vikram-gateway",
+    "crates/vikram-events",
+    "crates/vikram-tasks",
     "crates/vikram-voice",
     "crates/vikram-link",
+    "crates/vikram-companion",
     "crates/vikram-companion-v2",
     "crates/vikram-companion-v2-overlay",
     "crates/vikram-gpu",
     "crates/vikram-desktop",
+    "crates/vikram-computer",
 ]
 default-members = [
     "crates/vikram-bench",
@@ -59,8 +63,11 @@ default-members = [
     "crates/vikram-acp",
     "crates/vikram-terminals",
     "crates/vikram-gateway",
+    "crates/vikram-events",
+    "crates/vikram-tasks",
     "crates/vikram-voice",
     "crates/vikram-link",
+    "crates/vikram-companion",
     "crates/vikram-companion-v2",
     "crates/vikram-companion-v2-overlay",
     "crates/vikram-gpu",
@@ -80,10 +87,12 @@ vikram-kernel = { path = "crates/vikram-kernel" }
 vikram-loop = { path = "crates/vikram-loop" }
 vikram-providers = { path = "crates/vikram-providers" }
 vikram-tools = { path = "crates/vikram-tools" }
+vikram-companion = { path = "crates/vikram-companion" }
 vikram-memory = { path = "crates/vikram-memory" }
 vikram-hive = { path = "crates/vikram-hive" }
 vikram-presence = { path = "crates/vikram-presence" }
 vikram-gateway-v2 = { path = "crates/vikram-gateway-v2" }
+vikram-os = { path = "crates/vikram-os" }
 vikram-tui-v2 = { path = "crates/vikram-tui-v2" }
 vikram-store = { path = "crates/vikram-store" }
 vikram-runtime = { path = "crates/vikram-runtime" }
@@ -97,6 +106,9 @@ vikram-codeindex = { path = "crates/vikram-codeindex" }
 vikram-acp = { path = "crates/vikram-acp" }
 vikram-terminals = { path = "crates/vikram-terminals" }
 vikram-gateway = { path = "crates/vikram-gateway" }
+vikram-events = { path = "crates/vikram-events" }
+vikram-computer = { path = "crates/vikram-computer" }
+vikram-tasks = { path = "crates/vikram-tasks" }
 vikram-voice = { path = "crates/vikram-voice" }
 vikram-link = { path = "crates/vikram-link" }
 serde = { version = "1.0", features = ["derive"] }

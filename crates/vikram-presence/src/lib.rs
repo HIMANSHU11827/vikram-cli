@@ -1,12 +1,14 @@
 //! `vikram-presence`: Plane 0 Reflex Bus + GUM + 4-State Attention Gate and
 //! Plane 1 `<200ms` System 1 Talker + Stateless Companion Pet FSM.
 
+pub mod barge_in;
 pub mod gate;
 pub mod gum;
 pub mod pet;
 pub mod reflex;
 pub mod talker;
 
+pub use barge_in::BargeInController;
 pub use gate::{AttentionGate, GateDecision};
 pub use gum::{FlowState, GumProposition, GumSnapshot, GumStore};
 pub use pet::{PetFrame, PetMood, PetStateMachine};

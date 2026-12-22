@@ -101,7 +101,10 @@ fn is_prose_line(line: &str) -> bool {
     }
     // Numbered list (`1. item`, `2) item`)
     let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0 && t.as_bytes().get(digits).is_some_and(|b| *b == b'.' || *b == b')')
+    if digits > 0
+        && t.as_bytes()
+            .get(digits)
+            .is_some_and(|b| *b == b'.' || *b == b')')
         && t.as_bytes().get(digits + 1) == Some(&b' ')
     {
         return false;
@@ -134,7 +137,11 @@ fn sentence_end_idx(text: &str) -> Option<usize> {
 pub fn clean_for_speech(input: &str) -> String {
     let mut s = strip_markdown_links(input);
     // Strip inline code and emphasis markers
-    s = s.replace("**", "").replace("__", "").replace("~~", "").replace('`', "");
+    s = s
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "");
     // Strip standalone URLs
     let words: Vec<&str> = s
         .split_whitespace()
@@ -180,10 +187,7 @@ mod tests {
         got.extend(sp.flush());
         assert_eq!(
             got,
-            vec![
-                "Here is the summary.",
-                "Check the docs for details."
-            ]
+            vec!["Here is the summary.", "Check the docs for details."]
         );
     }
 }

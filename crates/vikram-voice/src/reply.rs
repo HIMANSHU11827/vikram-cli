@@ -156,9 +156,6 @@ mod tests {
         s.start_turn();
         assert!(s.push("Checking that file now.").is_empty());
         s.start_turn();
-        assert_eq!(
-            s.push("Done!"),
-            vec![ReplyChunk::Text(" Done!".into())]
-        );
+        assert_eq!(s.push("Done!"), vec![ReplyChunk::Text(" Done!".into())]);
     }
 }

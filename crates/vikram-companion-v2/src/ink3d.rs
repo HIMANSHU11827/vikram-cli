@@ -117,7 +117,11 @@ fn gen_mesh(shape: Shape3D) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
             let pt = |u: f32, v: f32| -> [f32; 3] {
                 let t = u * TAU;
                 let f = v * PI;
-                [0.5 * f.sin() * t.cos(), 0.5 * f.cos(), 0.5 * f.sin() * t.sin()]
+                [
+                    0.5 * f.sin() * t.cos(),
+                    0.5 * f.cos(),
+                    0.5 * f.sin() * t.sin(),
+                ]
             };
             for i in 0..nu {
                 for j in 0..nv {
@@ -214,7 +218,14 @@ pub fn draw_3d_card(
         } else {
             title.to_owned()
         };
-        draw_text(pixmap, &short_title, rect.x + 14.0, rect.y + 10.0, 13.0, glass::INK_TEAL);
+        draw_text(
+            pixmap,
+            &short_title,
+            rect.x + 14.0,
+            rect.y + 10.0,
+            13.0,
+            glass::INK_TEAL,
+        );
     }
 
     let cx = rect.x + rect.w * 0.5;
@@ -236,9 +247,17 @@ pub fn draw_3d_card(
             match mo.kind {
                 MotionKind::Spin => extra_rot = Some((mo.axis, ph)),
                 MotionKind::Orbit => {
-                    let rel = [at[0] - mo.around[0], at[1] - mo.around[1], at[2] - mo.around[2]];
+                    let rel = [
+                        at[0] - mo.around[0],
+                        at[1] - mo.around[1],
+                        at[2] - mo.around[2],
+                    ];
                     let r = rot_axis(rel, mo.axis, ph);
-                    at = [r[0] + mo.around[0], r[1] + mo.around[1], r[2] + mo.around[2]];
+                    at = [
+                        r[0] + mo.around[0],
+                        r[1] + mo.around[1],
+                        r[2] + mo.around[2],
+                    ];
                     extra_rot = Some((mo.axis, ph));
                 }
                 MotionKind::Slide => {
@@ -316,7 +335,11 @@ pub fn draw_3d_card(
         let r = ((tri.color[0] as f32 * lit + 60.0 * rim).min(255.0)) as u8;
         let g = ((tri.color[1] as f32 * lit + 70.0 * rim).min(255.0)) as u8;
         let b = ((tri.color[2] as f32 * lit + 70.0 * rim).min(255.0)) as u8;
-        let alpha = if tri.glass { (70.0 + 110.0 * rim) as u8 } else { 245 };
+        let alpha = if tri.glass {
+            (70.0 + 110.0 * rim) as u8
+        } else {
+            245
+        };
         paint.set_color(Color::from_rgba8(r, g, b, alpha));
 
         let mut pb = PathBuilder::new();
@@ -332,7 +355,13 @@ pub fn draw_3d_card(
         }
         pb.close();
         if let Some(path) = pb.finish() {
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
@@ -346,7 +375,13 @@ pub fn draw_3d_card(
                 lbl.to_owned()
             };
             let sw_rect = Rect::new(lx, ly + 3.0, 8.0, 8.0);
-            fill_glass_rect(pixmap, sw_rect, 2.0, [col[0], col[1], col[2], 240], glass::BORDER);
+            fill_glass_rect(
+                pixmap,
+                sw_rect,
+                2.0,
+                [col[0], col[1], col[2], 240],
+                glass::BORDER,
+            );
             draw_text(pixmap, &short, lx + 12.0, ly, 10.5, glass::TEXT);
             lx += (short.len() as f32 * 6.5 + 22.0).max(60.0);
             if lx > rect.x + rect.w - 60.0 {
@@ -393,7 +428,16 @@ mod tests {
                 }),
             },
         ];
-        let rect = draw_3d_card(&mut pm, 10.0, 10.0, 340.0, 280.0, Some("Black Hole 3D"), &parts, 1.2);
+        let rect = draw_3d_card(
+            &mut pm,
+            10.0,
+            10.0,
+            340.0,
+            280.0,
+            Some("Black Hole 3D"),
+            &parts,
+            1.2,
+        );
         assert_eq!(rect.w, 340.0);
         assert!(pm.data().iter().any(|&b| b != 0));
     }

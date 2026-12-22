@@ -14,6 +14,7 @@
 //! fallback tier, and an engine failure is recorded as a degrade note for `VoiceStatus`.
 
 use crate::cancel::CancelToken;
+use crate::echo::{DEFAULT_MIN_AVG_LOGPROB, is_low_confidence_transcript};
 use crate::engines::{
     CACTUS_DISABLED, CactusSpeechEngine, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_guard,
     cactus_weights,
@@ -483,7 +484,11 @@ impl WavoRecognizer {
         let options = self.options();
         let model = self.ensure_loaded()?;
         let transcript = model.transcribe_with(audio, &options).map_err(wavo_error)?;
-        Ok(transcript.text.trim().to_owned())
+        let text = transcript.text.trim().to_owned();
+        if is_low_confidence_transcript(&text, transcript.avg_logprob, DEFAULT_MIN_AVG_LOGPROB) {
+            return Ok(String::new());
+        }
+        Ok(text)
     }
 
     /// A transcript with wavo's token starts, shaped as the `--json` object. `duration_ms` comes

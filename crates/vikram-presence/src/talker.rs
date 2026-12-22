@@ -1,7 +1,7 @@
 //! Plane 1 `<200ms` System 1 "Talker" engine for lock-free belief queries,
 //! non-blocking Plane 2 dispatch, and instant barge-in flushing.
 
-use crate::{PresenceError, Result};
+use crate::{BargeInController, PresenceError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -70,6 +70,8 @@ pub struct TalkerEngine {
     session_epochs: Mutex<HashMap<String, u64>>,
     state: AtomicU8,
     active_speech_cancel: Mutex<Option<CancellationToken>>,
+    pub barge_in: BargeInController,
+    barge_in_epoch: AtomicU64,
 }
 
 impl TalkerEngine {
@@ -86,11 +88,17 @@ impl TalkerEngine {
             session_epochs: Mutex::new(HashMap::new()),
             state: AtomicU8::new(TalkerState::Idle.to_u8()),
             active_speech_cancel: Mutex::new(None),
+            barge_in: BargeInController::new(),
+            barge_in_epoch: AtomicU64::new(0),
         }
     }
 
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn barge_in_epoch(&self) -> u64 {
+        self.barge_in_epoch.load(Ordering::Acquire)
     }
 
     /// Return the current epoch for `session_id`, synchronized with `SharedBeliefStore`.
@@ -285,6 +293,8 @@ impl TalkerEngine {
         }
 
         let new_epoch = self.next_epoch_for_session(session_id);
+        self.barge_in.set_epoch(new_epoch);
+        self.barge_in_epoch.store(new_epoch, Ordering::Release);
         let submission = Submission {
             id: format!("sub-barge-{new_epoch}-{}", now_ms()),
             session_id: session_id.to_owned(),

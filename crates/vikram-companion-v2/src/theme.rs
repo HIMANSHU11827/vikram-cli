@@ -45,6 +45,10 @@ pub enum HitAction {
     Orb,
     Notch,
     AskBar,
+    CloseAskBar,
+    DismissBubble,
+    DismissNotch,
+    DismissSidebar,
     CloseCard,
     CloseOverlayCard,
     Approve(String),
@@ -52,12 +56,80 @@ pub enum HitAction {
     StopAgent(String),
     OpenArtifact(String),
     MenuItem(MenuCmd),
+    AskQuestion,
+    AskChoice(usize),
+}
+
+/// A pending `ask.user` question rendered as an interactive card in the overlay.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionPrompt {
+    pub question: String,
+    pub choices: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HitRect {
     pub rect: Rect,
     pub action: HitAction,
+}
+
+/// Visual state of an interactive control for the current frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ControlState {
+    #[default]
+    Normal,
+    Hovered,
+    Pressed,
+    Activated,
+}
+
+impl ControlState {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+}
+
+/// Pointer interaction snapshot passed into the renderer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Interaction {
+    pub hovered: Option<HitAction>,
+    pub pressed: Option<HitAction>,
+    pub activated: Option<HitAction>,
+}
+
+impl Interaction {
+    pub fn state(&self, action: &HitAction) -> ControlState {
+        let hovered = self.hovered.as_ref() == Some(action);
+        let pressed = self.pressed.as_ref() == Some(action);
+        if pressed && hovered {
+            ControlState::Pressed
+        } else if self.activated.as_ref() == Some(action) {
+            ControlState::Activated
+        } else if hovered {
+            ControlState::Hovered
+        } else {
+            ControlState::Normal
+        }
+    }
+}
+
+/// Short-lived click confirmation ring drawn at the activated pointer position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClickPulse {
+    pub x: f32,
+    pub y: f32,
+    pub progress: f32,
+}
+
+/// Linear blend between two RGBA colors.
+pub fn mix_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
 }
 
 /// Companion placement mode.
@@ -257,6 +329,15 @@ impl Look {
     }
 }
 
+/// A live browser viewport frame (downsampled RGB grid) shown on the overlay.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveViewport {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
 /// Emotional/activity state of the companion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mood {
@@ -286,6 +367,8 @@ pub enum Emote {
 pub mod glass {
     pub const BG: [u8; 4] = [14, 17, 22, 232];
     pub const BG_ALT: [u8; 4] = [22, 27, 35, 240];
+    pub const HOVER_BG: [u8; 4] = [32, 42, 54, 245];
+    pub const PRESSED_BG: [u8; 4] = [42, 56, 72, 250];
     pub const BORDER: [u8; 4] = [255, 255, 255, 34];
     pub const TEXT: [u8; 4] = [238, 242, 247, 255];
     pub const MUTED: [u8; 4] = [154, 166, 182, 255];
@@ -293,4 +376,8 @@ pub mod glass {
     pub const INK_HALO: [u8; 4] = [6, 24, 26, 200];
     pub const ALLOW_BG: [u8; 4] = [22, 128, 96, 235];
     pub const DENY_BG: [u8; 4] = [156, 48, 56, 235];
+    pub const CLOSE_HOVER_BG: [u8; 4] = [156, 48, 56, 235];
+    pub const CLOSE_PRESSED_BG: [u8; 4] = [202, 66, 78, 250];
+    pub const CLOSE_HOVER_BORDER: [u8; 4] = [248, 130, 136, 255];
+    pub const CLOSE_TEXT: [u8; 4] = [255, 244, 245, 255];
 }

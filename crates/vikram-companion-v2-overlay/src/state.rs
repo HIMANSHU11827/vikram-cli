@@ -9,10 +9,32 @@ use vikram_companion_v2::charts::{ChartCard, ChartKind, default_tone_for_index};
 use vikram_companion_v2::ink3d::{Motion3D, MotionKind, Part3D, Shape3D, tone_color};
 use vikram_companion_v2::orb::MiniPose;
 use vikram_companion_v2::surfaces::{AgentRow, InkShape};
-use vikram_companion_v2::theme::{BodyForm, Emote, Look, Mood, PlacementMode};
+use vikram_companion_v2::theme::{
+    BodyForm, ClickPulse, Emote, HitAction, Interaction, LiveViewport, Look, Mood, PlacementMode,
+    QuestionPrompt,
+};
 
 const BUBBLE_HOLD_MS: u64 = 8_000;
 const INK_HOLD_MS: u64 = 20_000;
+const ACTIVATED_HOLD_MS: u64 = 180;
+const CLICK_PULSE_MS: u64 = 360;
+
+/// A pending `ask.user` question awaiting an answer from the overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingQuestion {
+    pub request_id: String,
+    pub session_id: String,
+    pub question: String,
+    pub choices: Vec<String>,
+}
+
+/// Connection state of the Gateway v2 SSE stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatewayStatus {
+    Connecting,
+    Ready,
+    Disconnected(String),
+}
 
 /// Live state for Companion v2.
 #[derive(Clone, Debug)]
@@ -27,27 +49,40 @@ pub struct CompanionState {
     pub speech_text: String,
     pub status_tag: Option<String>,
     pub approval: Option<(String, String)>,
+    pub ask_user: Option<PendingQuestion>,
     pub research_title: Option<String>,
     pub research_items: Vec<String>,
     pub research_sources: Vec<String>,
     pub card_dismissed: bool,
     pub ask_bar_open: bool,
     pub ask_bar_draft: String,
+    pub ask_bar_cursor: usize,
     pub ask_bar_pos: [f32; 2],
+    pub bubble_dismissed: bool,
+    pub connection_status: Option<GatewayStatus>,
     pub menu_open: bool,
     pub menu_pos: [f32; 2],
     pub pinned_orb: Option<[f32; 2]>,
     pub agents: Vec<AgentRow>,
     pub ink_shapes: Vec<InkShape>,
+    pub guide_shapes: Vec<InkShape>,
+    pub agent_cursor: Option<([f32; 2], u64)>,
     pub ink_started_ms: u64,
     pub model3d_title: Option<String>,
     pub model3d_parts: Vec<Part3D>,
     pub chart_card: Option<ChartCard>,
     pub map_card: Option<(String, Vec<vikram_companion_v2::world_map::MapHighlight>)>,
+    pub live_viewport: Option<LiveViewport>,
+    pub live_viewport_at_ms: u64,
     pub done_at_ms: Option<u64>,
     pub voice_level: f32,
     pub cursor_pos: Option<[f32; 2]>,
     pub orb_pos: Option<[f32; 2]>,
+    pub hovered: Option<HitAction>,
+    pub pressed: Option<HitAction>,
+    pub activated: Option<HitAction>,
+    pub activated_at_ms: Option<u64>,
+    pub click_pulse: Option<([f32; 2], u64)>,
 }
 
 impl Default for CompanionState {
@@ -63,45 +98,165 @@ impl Default for CompanionState {
             speech_text: String::new(),
             status_tag: None,
             approval: None,
+            ask_user: None,
             research_title: None,
             research_items: Vec::new(),
             research_sources: Vec::new(),
             card_dismissed: false,
             ask_bar_open: false,
             ask_bar_draft: String::new(),
+            ask_bar_cursor: 0,
             ask_bar_pos: [240.0, 200.0],
+            bubble_dismissed: false,
+            connection_status: None,
             menu_open: false,
             menu_pos: [240.0, 200.0],
             pinned_orb: None,
             agents: Vec::new(),
             ink_shapes: Vec::new(),
+            guide_shapes: Vec::new(),
+            agent_cursor: None,
             ink_started_ms: 0,
             model3d_title: None,
             model3d_parts: Vec::new(),
             chart_card: None,
             map_card: None,
+            live_viewport: None,
+            live_viewport_at_ms: 0,
             done_at_ms: None,
             voice_level: 0.0,
             cursor_pos: None,
             orb_pos: None,
+            hovered: None,
+            pressed: None,
+            activated: None,
+            activated_at_ms: None,
+            click_pulse: None,
         }
     }
 }
 
 impl CompanionState {
-    pub fn absorb(&mut self, msg: GatewayMsg, now_ms: u64) {
-        let GatewayMsg::Event {
-            session_id,
-            kind,
-            payload,
-            ..
-        } = msg
-        else {
-            return;
-        };
+    /// Updates the hovered control; returns `true` when the visual state changed.
+    pub fn set_hover(&mut self, hover: Option<HitAction>) -> bool {
+        if self.hovered == hover {
+            return false;
+        }
+        self.hovered = hover;
+        true
+    }
 
+    pub fn press(&mut self, action: HitAction) {
+        self.pressed = Some(action);
+    }
+
+    pub fn cancel_press(&mut self) {
+        self.pressed = None;
+    }
+
+    /// Records a completed click for press/activation feedback and the click pulse.
+    pub fn activate(&mut self, action: HitAction, pos: [f32; 2], now_ms: u64) {
+        self.pressed = None;
+        self.activated = Some(action);
+        self.activated_at_ms = Some(now_ms);
+        self.click_pulse = Some((pos, now_ms));
+    }
+
+    pub fn interaction(&self, now_ms: u64) -> Interaction {
+        let activated = self
+            .activated_at_ms
+            .and_then(|at| {
+                (now_ms.saturating_sub(at) < ACTIVATED_HOLD_MS).then(|| self.activated.clone())
+            })
+            .flatten();
+        Interaction {
+            hovered: self.hovered.clone(),
+            pressed: self.pressed.clone(),
+            activated,
+        }
+    }
+
+    pub fn click_pulse_at(&self, now_ms: u64) -> Option<ClickPulse> {
+        let (pos, at) = self.click_pulse?;
+        let elapsed = now_ms.saturating_sub(at);
+        if elapsed >= CLICK_PULSE_MS {
+            return None;
+        }
+        Some(ClickPulse {
+            x: pos[0],
+            y: pos[1],
+            progress: elapsed as f32 / CLICK_PULSE_MS as f32,
+        })
+    }
+
+    /// Clears the pending `ask.user` card after it is answered or becomes stale.
+    pub fn clear_pending_question(&mut self) {
+        let had_question = self.ask_user.take().is_some();
+        if had_question && self.ask_bar_open && self.ask_bar_draft.trim().is_empty() {
+            self.close_ask_bar();
+        }
+    }
+
+    pub fn open_ask_bar(&mut self, pos: [f32; 2]) {
+        self.ask_bar_open = true;
+        self.ask_bar_pos = pos;
+        self.ask_bar_cursor = self.ask_bar_draft.chars().count();
+    }
+
+    pub fn close_ask_bar(&mut self) {
+        self.ask_bar_open = false;
+    }
+
+    pub fn toggle_ask_bar(&mut self, pos: [f32; 2]) {
+        if self.ask_bar_open {
+            self.close_ask_bar();
+        } else {
+            self.open_ask_bar(pos);
+        }
+    }
+
+    pub fn dismiss_bubble(&mut self) {
+        self.bubble_dismissed = true;
+    }
+
+    pub fn dismiss_notch_content(&mut self) {
+        self.speech_text.clear();
+        self.status_tag = None;
+        self.done_at_ms = None;
+        self.research_title = None;
+        self.research_items.clear();
+        self.research_sources.clear();
+        self.card_dismissed = true;
+        self.mood = Mood::Neutral;
+        self.emote = Emote::None;
+    }
+
+    pub fn dismiss_sidebar(&mut self) {
+        self.mode = PlacementMode::Cursor;
+        self.pinned_orb = None;
+    }
+
+    pub fn absorb(&mut self, msg: GatewayMsg, now_ms: u64) {
+        match msg {
+            GatewayMsg::Ready => {
+                self.connection_status = Some(GatewayStatus::Ready);
+            }
+            GatewayMsg::Disconnected(err) => {
+                self.connection_status = Some(GatewayStatus::Disconnected(err));
+            }
+            GatewayMsg::Event {
+                session_id,
+                kind,
+                payload,
+                ..
+            } => self.absorb_event(session_id, kind, payload, now_ms),
+        }
+    }
+
+    fn absorb_event(&mut self, session_id: String, kind: String, payload: Value, now_ms: u64) {
         match kind.as_str() {
-            "turn_started" | "step_started" => {
+            "turn_started" => {
+                self.clear_pending_question();
                 if self.active_session.as_deref() != Some(session_id.as_str()) {
                     self.speech_text.clear();
                     self.research_title = None;
@@ -109,6 +264,24 @@ impl CompanionState {
                     self.research_sources.clear();
                     self.card_dismissed = false;
                 }
+                self.bubble_dismissed = false;
+                self.active_session = Some(session_id);
+                self.done_at_ms = None;
+                self.mood = Mood::Thinking;
+                self.emote = Emote::None;
+                if self.status_tag.is_none() {
+                    self.status_tag = Some("thinking...".to_owned());
+                }
+            }
+            "step_started" => {
+                if self.active_session.as_deref() != Some(session_id.as_str()) {
+                    self.speech_text.clear();
+                    self.research_title = None;
+                    self.research_items.clear();
+                    self.research_sources.clear();
+                    self.card_dismissed = false;
+                }
+                self.bubble_dismissed = false;
                 self.active_session = Some(session_id);
                 self.done_at_ms = None;
                 self.mood = Mood::Thinking;
@@ -130,6 +303,7 @@ impl CompanionState {
                     self.active_session = Some(session_id);
                 }
                 self.done_at_ms = None;
+                self.bubble_dismissed = false;
                 self.mood = Mood::Speaking;
                 self.status_tag = None;
                 if let Some(delta) = payload.get("text").and_then(Value::as_str) {
@@ -152,6 +326,7 @@ impl CompanionState {
                     .get("tool")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
+                let mut custom_status = false;
                 if tool == "draw"
                     && let Some(preview) = payload.get("input_preview").and_then(Value::as_str)
                     && let Ok(v) = serde_json::from_str::<Value>(preview)
@@ -216,6 +391,7 @@ impl CompanionState {
                         .filter(|s| !s.trim().is_empty())
                     {
                         self.status_tag = Some(cap.trim().to_owned());
+                        custom_status = true;
                     }
                 } else if tool == "plan_steps"
                     && let Some(preview) = payload.get("input_preview").and_then(Value::as_str)
@@ -232,9 +408,27 @@ impl CompanionState {
                         self.research_items = items;
                         self.card_dismissed = false;
                     }
+                } else if tool == "computer.click" {
+                    if let Some(preview) = payload.get("input_preview").and_then(Value::as_str)
+                        && let Some((x, y)) = parse_cursor_coords(preview)
+                    {
+                        self.agent_cursor = Some(([x, y], now_ms));
+                        self.status_tag = Some("clicking...".to_owned());
+                        custom_status = true;
+                    }
+                } else if tool == "computer.guide" {
+                    if let Some(preview) = payload.get("input_preview").and_then(Value::as_str)
+                        && let Ok(v) = serde_json::from_str::<Value>(preview)
+                        && apply_guide_preview(&mut self.guide_shapes, &v)
+                    {
+                        self.status_tag = Some("showing on screen...".to_owned());
+                        custom_status = true;
+                    }
                 }
                 self.mood = Mood::Thinking;
-                self.status_tag = Some(format!("using {tool}..."));
+                if !custom_status {
+                    self.status_tag = Some(format!("using {tool}..."));
+                }
             }
             "tool_call_completed" => {
                 let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
@@ -251,10 +445,7 @@ impl CompanionState {
                     .get("tool")
                     .and_then(Value::as_str)
                     .unwrap_or("action");
-                let preview = payload
-                    .get("preview")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let preview = payload.get("preview").and_then(Value::as_str).unwrap_or("");
                 self.approval_session = Some(session_id);
                 self.approval = Some((req_id, format!("Allow {tool}? {preview}")));
                 self.mood = Mood::Upset;
@@ -265,6 +456,51 @@ impl CompanionState {
                 self.approval_session = None;
                 self.emote = Emote::None;
                 self.mood = Mood::Neutral;
+            }
+            "ask_user_requested" => {
+                let question = payload
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .unwrap_or("Vikram needs your input.");
+                let request_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ask")
+                    .to_owned();
+                let choices: Vec<String> = payload
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|c| c.trim().to_owned())
+                            .filter(|c| !c.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let same_request = self
+                    .ask_user
+                    .as_ref()
+                    .is_some_and(|q| q.request_id == request_id);
+                self.ask_user = Some(PendingQuestion {
+                    request_id,
+                    session_id,
+                    question: question.to_owned(),
+                    choices,
+                });
+                if !same_request {
+                    self.ask_bar_draft.clear();
+                    self.ask_bar_cursor = 0;
+                }
+                self.open_ask_bar(self.ask_bar_pos);
+                self.active_session = self.ask_user.as_ref().map(|q| q.session_id.clone());
+                self.emote = Emote::Ask;
+                self.mood = Mood::Listening;
+                self.status_tag = None;
+                self.done_at_ms = None;
+                self.bubble_dismissed = false;
             }
             "plan_updated" => {
                 if let Some(steps) = payload.get("steps").and_then(Value::as_array) {
@@ -280,12 +516,68 @@ impl CompanionState {
                     }
                 }
             }
+            "live_viewport_updated" => {
+                let width = payload.get("width").and_then(Value::as_u64).unwrap_or(32) as u32;
+                let height = payload.get("height").and_then(Value::as_u64).unwrap_or(16) as u32;
+                let rgb: Vec<u8> = payload
+                    .get("rgb")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .map(|n| n.min(255) as u8)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if width > 0 && height > 0 && rgb.len() >= (width * height * 3) as usize {
+                    let title = payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            payload
+                                .get("viewport_kind")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("browser")
+                        .to_owned();
+                    self.live_viewport = Some(LiveViewport {
+                        title,
+                        width,
+                        height,
+                        rgb,
+                    });
+                    self.live_viewport_at_ms = now_ms;
+                }
+            }
+            "live_viewport_closed" => {
+                self.live_viewport = None;
+            }
             "turn_completed" | "turn_finished" => {
+                self.clear_pending_question();
                 self.done_at_ms = Some(now_ms);
                 self.status_tag = None;
-                self.mood = Mood::Happy;
+                self.agent_cursor = None;
+                let outcome = payload
+                    .get("outcome")
+                    .and_then(|o| o.get("outcome").or(Some(o)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                match outcome {
+                    "failed" | "cancelled" | "refused" | "budget_exhausted" => {
+                        self.mood = Mood::Upset;
+                        self.emote = Emote::Error;
+                    }
+                    _ => {
+                        self.mood = Mood::Happy;
+                    }
+                }
             }
             "error" => {
+                self.clear_pending_question();
                 self.mood = Mood::Upset;
                 self.emote = Emote::Error;
                 self.done_at_ms = Some(now_ms);
@@ -295,6 +587,47 @@ impl CompanionState {
                     .and_then(Value::as_str)
                 {
                     self.speech_text = msg.to_owned();
+                }
+            }
+            "entity_activity" => {
+                let id = payload
+                    .get("entity_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent")
+                    .to_owned();
+                let name = payload
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_owned();
+                let activity = payload
+                    .get("activity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("working")
+                    .to_owned();
+                let pose = match activity.as_str() {
+                    "completed" | "cancelled" => MiniPose::Done,
+                    "failed" => MiniPose::Fail,
+                    "waiting_input" | "standby" => MiniPose::Wait,
+                    _ => MiniPose::Work,
+                };
+                let status = payload
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| activity.clone());
+                if let Some(row) = self.agents.iter_mut().find(|a| a.id == id) {
+                    row.status = status;
+                    row.pose = pose;
+                } else {
+                    self.agents.push(AgentRow {
+                        id,
+                        name,
+                        status,
+                        pose,
+                        waiting_approval_id: None,
+                        made_files: Vec::new(),
+                    });
                 }
             }
             "task_changed" | "bot_changed" => {
@@ -352,6 +685,29 @@ impl CompanionState {
     }
 
     pub fn tick(&mut self, now_ms: u64) {
+        if self
+            .activated_at_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) >= ACTIVATED_HOLD_MS)
+        {
+            self.activated = None;
+            self.activated_at_ms = None;
+        }
+        if self
+            .click_pulse
+            .is_some_and(|(_, at)| now_ms.saturating_sub(at) >= CLICK_PULSE_MS)
+        {
+            self.click_pulse = None;
+        }
+        if self
+            .agent_cursor
+            .is_some_and(|(_, at)| now_ms.saturating_sub(at) >= 4_000)
+        {
+            self.agent_cursor = None;
+        }
+        if self.live_viewport.is_some() && now_ms.saturating_sub(self.live_viewport_at_ms) >= 15_000
+        {
+            self.live_viewport = None;
+        }
         if let Some(done) = self.done_at_ms
             && self.voice_level <= 0.01
             && now_ms.saturating_sub(done) >= BUBBLE_HOLD_MS
@@ -409,7 +765,10 @@ impl CompanionState {
             ((now_ms.saturating_sub(self.ink_started_ms)) as f32 / 650.0).clamp(0.05, 1.0)
         };
 
-        let mut bubble_text = if !self.speech_text.trim().is_empty() && !self.research_items.is_empty() && !self.card_dismissed {
+        let mut bubble_text = if !self.speech_text.trim().is_empty()
+            && !self.research_items.is_empty()
+            && !self.card_dismissed
+        {
             strip_list_lines(&self.speech_text)
         } else {
             self.speech_text.clone()
@@ -417,6 +776,19 @@ impl CompanionState {
         if bubble_text.is_empty() && !self.speech_text.trim().is_empty() {
             bubble_text = self.speech_text.clone();
         }
+        let (connection_text, connection_ok) = match &self.connection_status {
+            None => (String::new(), true),
+            Some(GatewayStatus::Connecting) => ("gateway: connecting".to_owned(), true),
+            Some(GatewayStatus::Ready) => (String::new(), true),
+            Some(GatewayStatus::Disconnected(err)) => {
+                let short: String = err.trim().chars().take(40).collect();
+                if short.is_empty() {
+                    ("gateway offline - retrying".to_owned(), false)
+                } else {
+                    (format!("gateway offline - retrying ({short})"), false)
+                }
+            }
+        };
 
         CompanionScene {
             mode: self.mode,
@@ -431,7 +803,11 @@ impl CompanionState {
             orb_radius: 44.0,
             look_x,
             look_y,
-            speech_text: bubble_text,
+            speech_text: if self.bubble_dismissed {
+                String::new()
+            } else {
+                bubble_text
+            },
             status_tag: self.status_tag.clone(),
             approval: self.approval.clone(),
             research_title: if self.card_dismissed {
@@ -447,16 +823,29 @@ impl CompanionState {
             research_sources: self.research_sources.clone(),
             ask_bar_open: self.ask_bar_open,
             ask_bar_draft: self.ask_bar_draft.clone(),
+            ask_bar_cursor: self.ask_bar_cursor,
             ask_bar_pos: self.ask_bar_pos,
+            bubble_dismissed: self.bubble_dismissed,
+            connection_text,
+            connection_ok,
             menu_open: self.menu_open,
             menu_pos: self.menu_pos,
             agents: self.agents.clone(),
             ink_shapes: self.ink_shapes.clone(),
+            guide_shapes: self.guide_shapes.clone(),
             ink_progress,
+            agent_cursor: self.agent_cursor.map(|([x, y], _)| (x, y)),
             model3d_title: self.model3d_title.clone(),
             model3d_parts: self.model3d_parts.clone(),
             chart_card: self.chart_card.clone(),
             map_card: self.map_card.clone(),
+            live_viewport: self.live_viewport.clone(),
+            ask_question: self.ask_user.as_ref().map(|q| QuestionPrompt {
+                question: q.question.clone(),
+                choices: q.choices.clone(),
+            }),
+            interaction: self.interaction(now_ms),
+            click_pulse: self.click_pulse_at(now_ms),
         }
     }
 }
@@ -772,6 +1161,86 @@ fn parse_map_card(
     (!highlights.is_empty()).then_some((title, highlights))
 }
 
+/// Parses the `(x, y)` click preview produced by the loop's `computer.click` preview.
+fn parse_cursor_coords(preview: &str) -> Option<(f32, f32)> {
+    let open = preview.find('(')?;
+    let close = preview[open..].find(')')? + open;
+    let (xs, ys) = preview[open + 1..close].split_once(',')?;
+    let x = xs.trim().parse::<f32>().ok()?;
+    let y = ys.trim().parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+/// Applies a `computer.guide` input preview to the guide overlay shapes.
+fn apply_guide_preview(target: &mut Vec<InkShape>, v: &Value) -> bool {
+    let action = v
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let label = v
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let num = |key: &str| v.get(key).and_then(Value::as_f64).map(|n| n as f32);
+    match action.as_str() {
+        "clear" => {
+            target.clear();
+            true
+        }
+        "ring" => {
+            let (Some(x), Some(y)) = (num("x"), num("y")) else {
+                return false;
+            };
+            let r = num("radius").unwrap_or(32.0).max(8.0);
+            target.push(InkShape::Ring { cx: x, cy: y, r });
+            if let Some(text) = label {
+                target.push(InkShape::Label {
+                    x: (x - 40.0).max(8.0),
+                    y: (y - r - 34.0).max(8.0),
+                    text,
+                });
+            }
+            true
+        }
+        "rect" => {
+            let (Some(x), Some(y)) = (num("x"), num("y")) else {
+                return false;
+            };
+            let w = num("width").unwrap_or(120.0).max(8.0);
+            let h = num("height").unwrap_or(60.0).max(8.0);
+            target.push(InkShape::Box { x, y, w, h });
+            if let Some(text) = label {
+                target.push(InkShape::Label {
+                    x: x.max(8.0),
+                    y: (y - 34.0).max(8.0),
+                    text,
+                });
+            }
+            true
+        }
+        "callout" => {
+            let (Some(x), Some(y)) = (num("x"), num("y")) else {
+                return false;
+            };
+            let text = v
+                .get("text")
+                .and_then(Value::as_str)
+                .or(label.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("here")
+                .to_owned();
+            target.push(InkShape::Label { x, y, text });
+            true
+        }
+        _ => false,
+    }
+}
+
 fn parse_ink_shapes(v: &Value) -> Vec<InkShape> {
     let mut out = Vec::new();
     collect_ink_shapes(v, &mut out);
@@ -874,5 +1343,364 @@ mod tests {
         assert_eq!(st.emote, Emote::Hype);
         assert_eq!(st.research_title.as_deref(), Some("ANSWER"));
         assert_eq!(st.research_items.len(), 2);
+    }
+
+    #[test]
+    fn connection_status_maps_to_scene_pill() {
+        let mut st = CompanionState::default();
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 0);
+        assert!(scene.connection_text.is_empty());
+        assert!(scene.connection_ok);
+
+        st.absorb(GatewayMsg::Ready, 10);
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 10);
+        assert!(scene.connection_text.is_empty());
+        assert!(scene.connection_ok);
+
+        st.connection_status = Some(GatewayStatus::Connecting);
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 10);
+        assert_eq!(scene.connection_text, "gateway: connecting");
+        assert!(scene.connection_ok);
+
+        st.absorb(GatewayMsg::Disconnected("connection refused".into()), 20);
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 20);
+        assert_eq!(
+            scene.connection_text,
+            "gateway offline - retrying (connection refused)"
+        );
+        assert!(!scene.connection_ok);
+
+        st.absorb(GatewayMsg::Disconnected(String::new()), 30);
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 30);
+        assert_eq!(scene.connection_text, "gateway offline - retrying");
+        assert!(!scene.connection_ok);
+    }
+
+    #[test]
+    fn dismiss_bubble_hides_speech_until_next_text_delta() {
+        let mut st = CompanionState::default();
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 1,
+                kind: "text_delta".into(),
+                payload: json!({"text": "Hello there"}),
+            },
+            10,
+        );
+        assert_eq!(
+            st.to_scene(800.0, 600.0, 0.0, 10).speech_text,
+            "Hello there"
+        );
+
+        st.dismiss_bubble();
+        let scene = st.to_scene(800.0, 600.0, 0.0, 10);
+        assert!(st.bubble_dismissed);
+        assert!(scene.bubble_dismissed);
+        assert!(scene.speech_text.is_empty());
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 2,
+                kind: "text_delta".into(),
+                payload: json!({"text": " New reply"}),
+            },
+            20,
+        );
+        assert!(!st.bubble_dismissed);
+        assert_eq!(
+            st.to_scene(800.0, 600.0, 0.0, 20).speech_text,
+            "Hello there New reply"
+        );
+    }
+
+    #[test]
+    fn dismiss_helpers_clear_overlay_content() {
+        let mut st = CompanionState::default();
+        st.mode = PlacementMode::Docked;
+        st.pinned_orb = Some([100.0, 120.0]);
+        st.speech_text = "Answer text".into();
+        st.status_tag = Some("thinking...".into());
+        st.research_title = Some("ANSWER".into());
+        st.research_items = vec!["one".into()];
+        st.research_sources = vec!["src".into()];
+
+        st.dismiss_notch_content();
+        assert!(st.speech_text.is_empty());
+        assert!(st.status_tag.is_none());
+        assert!(st.research_title.is_none());
+        assert!(st.research_items.is_empty());
+        assert!(st.research_sources.is_empty());
+        assert!(st.card_dismissed);
+        assert_eq!(st.to_scene(800.0, 600.0, 0.0, 0).research_title, None);
+
+        st.dismiss_sidebar();
+        assert_eq!(st.mode, PlacementMode::Cursor);
+        assert!(st.pinned_orb.is_none());
+    }
+
+    #[test]
+    fn ask_bar_open_close_toggle_and_cursor() {
+        let mut st = CompanionState::default();
+        st.ask_bar_draft = "hello".into();
+        st.open_ask_bar([42.0, 64.0]);
+        assert!(st.ask_bar_open);
+        assert_eq!(st.ask_bar_pos, [42.0, 64.0]);
+        assert_eq!(st.ask_bar_cursor, 5);
+
+        st.toggle_ask_bar([10.0, 20.0]);
+        assert!(!st.ask_bar_open);
+        assert_eq!(st.ask_bar_draft, "hello");
+
+        st.toggle_ask_bar([10.0, 20.0]);
+        assert!(st.ask_bar_open);
+        assert_eq!(st.ask_bar_pos, [10.0, 20.0]);
+
+        st.close_ask_bar();
+        assert!(!st.ask_bar_open);
+    }
+    #[test]
+    fn ask_user_request_opens_ask_bar_and_renders_question_card() {
+        let mut st = CompanionState::default();
+        st.ask_bar_draft = "stale draft".into();
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "ses-ask".into(),
+                ts_ms: 1,
+                kind: "ask_user_requested".into(),
+                payload: json!({
+                    "kind": "ask_user_requested",
+                    "request_id": "ask-1",
+                    "question": "Which artist should I play?",
+                    "choices": ["Daft Punk", "Tame Impala"],
+                }),
+            },
+            10,
+        );
+        assert!(st.ask_bar_open);
+        assert_eq!(st.ask_bar_draft, "");
+        let pending = st.ask_user.clone().expect("pending question");
+        assert_eq!(pending.request_id, "ask-1");
+        assert_eq!(pending.session_id, "ses-ask");
+        assert_eq!(pending.choices, vec!["Daft Punk", "Tame Impala"]);
+
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 20);
+        let question = scene.ask_question.expect("scene question");
+        assert_eq!(question.question, "Which artist should I play?");
+        assert_eq!(question.choices.len(), 2);
+        assert_eq!(scene.emote, Emote::Ask);
+    }
+
+    #[test]
+    fn pending_question_clears_on_turn_end_and_is_private_on_answer() {
+        let mut st = CompanionState::default();
+        let ask = |st: &mut CompanionState| {
+            st.absorb(
+                GatewayMsg::Event {
+                    session_id: "s1".into(),
+                    ts_ms: 1,
+                    kind: "ask_user_requested".into(),
+                    payload: json!({"request_id": "ask-2", "question": "Pick one", "choices": ["A"]}),
+                },
+                10,
+            );
+        };
+        ask(&mut st);
+        st.clear_pending_question();
+        assert!(st.ask_user.is_none());
+        assert!(!st.ask_bar_open);
+
+        ask(&mut st);
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 2,
+                kind: "turn_completed".into(),
+                payload: json!({}),
+            },
+            20,
+        );
+        assert!(st.ask_user.is_none());
+        assert!(st.to_scene(800.0, 600.0, 0.0, 20).ask_question.is_none());
+    }
+
+    #[test]
+    fn live_viewport_event_renders_and_expires() {
+        let mut st = CompanionState::default();
+        let mut rgb = vec![10u8; 32 * 16 * 3];
+        for (i, px) in rgb.iter_mut().enumerate() {
+            *px = (i % 251) as u8;
+        }
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 1,
+                kind: "live_viewport_updated".into(),
+                payload: json!({
+                    "viewport_kind": "browser",
+                    "title": "Example",
+                    "width": 32,
+                    "height": 16,
+                    "rgb": rgb
+                }),
+            },
+            100,
+        );
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 100);
+        let viewport = scene.live_viewport.expect("viewport shown");
+        assert_eq!(viewport.title, "Example");
+        assert_eq!(viewport.width, 32);
+        assert_eq!(viewport.rgb.len(), 32 * 16 * 3);
+
+        st.tick(100 + 15_000);
+        assert!(
+            st.to_scene(1280.0, 720.0, 0.0, 15_100)
+                .live_viewport
+                .is_none()
+        );
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 2,
+                kind: "live_viewport_closed".into(),
+                payload: json!({}),
+            },
+            16_000,
+        );
+        assert!(st.live_viewport.is_none());
+    }
+
+    #[test]
+    fn computer_click_shows_agent_cursor_and_expires() {
+        let mut st = CompanionState::default();
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 1,
+                kind: "tool_call_started".into(),
+                payload: json!({"tool": "computer.click", "input_preview": "left (320, 180)"}),
+            },
+            100,
+        );
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 100);
+        assert_eq!(scene.agent_cursor, Some((320.0, 180.0)));
+        assert_eq!(st.status_tag.as_deref(), Some("clicking..."));
+
+        st.tick(100 + 4_000);
+        assert!(
+            st.to_scene(1280.0, 720.0, 0.0, 4_100)
+                .agent_cursor
+                .is_none()
+        );
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 2,
+                kind: "turn_finished".into(),
+                payload: json!({"outcome": {"outcome": "completed"}}),
+            },
+            4_200,
+        );
+        assert!(st.status_tag.is_none());
+        assert_eq!(st.mood, Mood::Happy);
+    }
+
+    #[test]
+    fn computer_guide_ring_rect_and_clear_render_in_scene() {
+        let mut st = CompanionState::default();
+        let guide = |st: &mut CompanionState, input: serde_json::Value| {
+            st.absorb(
+                GatewayMsg::Event {
+                    session_id: "s1".into(),
+                    ts_ms: 1,
+                    kind: "tool_call_started".into(),
+                    payload: json!({"tool": "computer.guide", "input_preview": input.to_string()}),
+                },
+                10,
+            );
+        };
+        guide(
+            &mut st,
+            json!({"action": "ring", "x": 200, "y": 140, "radius": 36, "label": "button"}),
+        );
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 10);
+        assert!(
+            scene.guide_shapes.iter().any(
+                |s| matches!(s, InkShape::Ring { cx, cy, .. } if *cx == 200.0 && *cy == 140.0)
+            )
+        );
+        assert!(
+            scene
+                .guide_shapes
+                .iter()
+                .any(|s| matches!(s, InkShape::Label { text, .. } if text == "button"))
+        );
+        assert_eq!(st.status_tag.as_deref(), Some("showing on screen..."));
+
+        guide(&mut st, json!({"action": "clear"}));
+        assert!(st.guide_shapes.is_empty());
+    }
+
+    #[test]
+    fn entity_activity_tracks_agents_and_failed_turn_is_upset() {
+        let mut st = CompanionState::default();
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 1,
+                kind: "entity_activity".into(),
+                payload: json!({
+                    "entity_id": "coder",
+                    "display_name": "Coder",
+                    "activity": "coding",
+                    "task": "editing main.rs"
+                }),
+            },
+            10,
+        );
+        assert_eq!(st.agents.len(), 1);
+        assert_eq!(st.agents[0].name, "Coder");
+        assert_eq!(st.agents[0].status, "editing main.rs");
+        assert_eq!(st.agents[0].pose, MiniPose::Work);
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "s1".into(),
+                ts_ms: 2,
+                kind: "turn_finished".into(),
+                payload: json!({"outcome": {"outcome": "failed", "error": "boom"}}),
+            },
+            20,
+        );
+        assert_eq!(st.mood, Mood::Upset);
+        assert_eq!(st.emote, Emote::Error);
+    }
+
+    #[test]
+    fn interaction_tracks_hover_press_activate_and_pulse_expiry() {
+        let mut st = CompanionState::default();
+        assert!(st.set_hover(Some(HitAction::AskBar)));
+        assert!(!st.set_hover(Some(HitAction::AskBar)));
+        st.press(HitAction::AskBar);
+        let inter = st.interaction(100);
+        assert_eq!(inter.hovered, Some(HitAction::AskBar));
+        assert_eq!(inter.pressed, Some(HitAction::AskBar));
+        assert_eq!(inter.activated, None);
+
+        st.activate(HitAction::AskBar, [10.0, 20.0], 100);
+        let inter = st.interaction(150);
+        assert_eq!(inter.pressed, None);
+        assert_eq!(inter.activated, Some(HitAction::AskBar));
+        let pulse = st.click_pulse_at(150).expect("pulse active");
+        assert_eq!((pulse.x, pulse.y), (10.0, 20.0));
+
+        st.tick(100 + ACTIVATED_HOLD_MS);
+        assert_eq!(st.interaction(100 + ACTIVATED_HOLD_MS).activated, None);
+        assert!(st.click_pulse_at(100 + ACTIVATED_HOLD_MS).is_some());
+        st.tick(100 + CLICK_PULSE_MS);
+        assert!(st.click_pulse_at(100 + CLICK_PULSE_MS).is_none());
     }
 }

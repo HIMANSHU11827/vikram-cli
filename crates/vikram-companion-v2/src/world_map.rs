@@ -7,7 +7,9 @@ use crate::text::draw_text;
 use crate::theme::{Rect, glass};
 use serde::Deserialize;
 use std::sync::OnceLock;
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 struct CountryRaw {
@@ -88,9 +90,9 @@ pub fn find_country(query: &str) -> Option<&'static CountryOutline> {
     if q.is_empty() {
         return None;
     }
-    world_countries().iter().find(|c| {
-        c.name.to_ascii_lowercase() == q || c.aliases.iter().any(|a| a == &q)
-    })
+    world_countries()
+        .iter()
+        .find(|c| c.name.to_ascii_lowercase() == q || c.aliases.iter().any(|a| a == &q))
 }
 
 pub fn draw_world_map_card(
@@ -104,7 +106,14 @@ pub fn draw_world_map_card(
 ) -> Rect {
     let rect = Rect::new(x, y, w, h);
     fill_glass_rect(pixmap, rect, 16.0, glass::BG, glass::BORDER);
-    draw_text(pixmap, title, rect.x + 14.0, rect.y + 10.0, 13.5, glass::INK_TEAL);
+    draw_text(
+        pixmap,
+        title,
+        rect.x + 14.0,
+        rect.y + 10.0,
+        13.5,
+        glass::INK_TEAL,
+    );
 
     let bx = rect.x + 14.0;
     let by = rect.y + 38.0;
@@ -218,7 +227,13 @@ pub fn draw_world_map_card(
                     None,
                 );
             } else {
-                pixmap.fill_path(&path, &base_fill, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(
+                    &path,
+                    &base_fill,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
                 pixmap.stroke_path(&path, &base_stroke, &stroke, Transform::identity(), None);
             }
         }

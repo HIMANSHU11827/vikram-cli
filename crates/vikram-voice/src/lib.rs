@@ -10,16 +10,22 @@
 //! Model weights are operator-downloaded files, never bundled.
 
 mod asr;
+mod audio;
 mod cancel;
 mod capture;
 mod cloud_stt;
 mod cloud_tts;
 mod duplex;
+mod echo;
 mod engines;
 mod eot;
 mod helpers;
+pub mod recovery;
 mod piper;
 mod player;
+pub mod providers;
+pub mod realtime;
+pub mod realtime_session;
 pub mod reply;
 mod session;
 pub mod sfx;
@@ -42,14 +48,27 @@ pub use cloud_tts::{
     probe_cloud_tts, probe_openai_tts, tts_base_of, tts_model_of, tts_voice_of,
 };
 pub use duplex::{DuplexController, DuplexPhase, TtsChunker};
+pub use echo::{
+    DEFAULT_MIN_AVG_LOGPROB, DEFAULT_TTS_ECHO_SIMILARITY_THRESHOLD, MIN_FRAGMENT_LENGTH_FOR_ECHO,
+    is_low_confidence_transcript, is_stt_silence_hallucination, is_tts_echo, is_tts_echo_default,
+    sequence_matcher_ratio,
+};
 pub use engines::{
     CactusModelFile, CactusPull, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_status_lines,
     cactus_whistle_ready, pull_cactus,
 };
 pub use eot::{EotConfig, EotPredictor, EotVerdict};
 pub use helpers::{first_available, missing_tool_message, probe, which};
-pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
+pub use providers::{
+    RealtimeProviderConfig, RealtimeProviderKind, RealtimeProviderRegistry,
+};
+pub use realtime_session::{
+    ConnectionState, RealtimeProviderSession, SessionConfig,
+};
 pub use reply::{ReplyChunk, ReplyStream};
+pub use recovery::{
+    RecoveryContext, RestoreRecentConversation, SessionJournal,
+};
 pub use session::{
     AudioSource, Captioner, HelperPlayer, HelperSource, HelperSynth, Player, Recognizer,
     Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices, spoken_text,
@@ -399,6 +418,10 @@ pub struct VoiceConfig {
     pub player_helper: String,
     pub player_fallback: String,
     pub max_record_ms: u64,
+    /// How long a take waits for speech to start before it ends quietly instead of sitting out
+    /// `max_record_ms`. A continuous listener (`vikram companion`) reopens the mic at once, so a
+    /// short wait here keeps the loop responsive. `0` disables the early stop.
+    pub no_speech_timeout_ms: u64,
     pub sample_rate: u16,
     pub rms_threshold: f32,
     pub hangover_ms: u64,
@@ -469,6 +492,7 @@ impl Default for VoiceConfig {
             player_helper: "paplay".into(),
             player_fallback: "aplay".into(),
             max_record_ms: 8_000,
+            no_speech_timeout_ms: 2_000,
             sample_rate: 16_000,
             rms_threshold: 0.01,
             hangover_ms: 200,

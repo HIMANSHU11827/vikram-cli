@@ -7012,6 +7012,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vikram-companion"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "vikram-contracts",
+ "vikram-events",
+ "vikram-memory",
+]
+
+[[package]]
 name = "vikram-companion-v2"
 version = "0.2.0"
 dependencies = [
@@ -7029,6 +7043,19 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "vikram-companion-v2",
+]
+
+[[package]]
+name = "vikram-computer"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "vikram-contracts",
+ "vikram-events",
 ]
 
 [[package]]
@@ -7068,17 +7095,35 @@ name = "vikram-desktop"
 version = "0.2.0"
 dependencies = [
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tempfile",
  "tokio",
+ "tungstenite",
+ "uuid",
  "vikram-contracts",
  "vikram-daemon",
+ "vikram-gateway-v2",
  "vikram-link",
+ "vikram-os",
  "vikram-runtime",
+ "vikram-sandbox",
  "vikram-store",
+]
+
+[[package]]
+name = "vikram-events"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "vikram-contracts",
 ]
 
 [[package]]
@@ -7240,6 +7285,7 @@ name = "vikram-memory"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7273,7 +7319,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "vikram-companion",
  "vikram-contracts",
+ "vikram-events",
  "vikram-gateway-v2",
  "vikram-hive",
  "vikram-kernel",
@@ -7282,6 +7330,7 @@ dependencies = [
  "vikram-presence",
  "vikram-providers",
  "vikram-sandbox",
+ "vikram-tasks",
  "vikram-tools",
  "vikram-tui-v2",
  "vikram-voice",
@@ -7401,6 +7450,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vikram-tasks"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "vikram-contracts",
+ "vikram-events",
+]
+
+[[package]]
 name = "vikram-terminals"
 version = "0.2.0"
 dependencies = [
@@ -7482,6 +7545,7 @@ dependencies = [
 name = "vikram-voice"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "cpal",
  "hound",
@@ -7490,7 +7554,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
+ "uuid",
  "vikram-contracts",
+ "vikram-events",
  "vikram-gpu",
  "wavo",
 ]

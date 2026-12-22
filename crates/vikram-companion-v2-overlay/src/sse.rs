@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
@@ -183,6 +183,8 @@ fn post_json(base_url: &str, path: &str, token: Option<&str>, body: Value) -> Re
         .ok_or_else(|| "no resolved address".to_owned())?;
     let mut stream =
         TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let mut req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -194,26 +196,133 @@ fn post_json(base_url: &str, path: &str, token: Option<&str>, body: Value) -> Re
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(&bytes).map_err(|e| e.to_string())?;
-    let mut sink = [0u8; 256];
-    let _ = stream.read(&mut sink);
+
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&chunk[..n]);
+                if response.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if !response.is_empty() {
+                    break;
+                }
+            }
+            Err(err) => return Err(format!("network error: {err}")),
+        }
+    }
+    let raw = String::from_utf8_lossy(&response);
+    let (status_line, rest) = raw.split_once("\r\n").unwrap_or((raw.as_ref(), ""));
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            if status_line.trim().is_empty() {
+                "no HTTP response from gateway".to_owned()
+            } else {
+                format!("malformed HTTP response: {}", status_line.trim())
+            }
+        })?;
+    if !(200..300).contains(&status) {
+        let body = rest
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or(rest)
+            .trim();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!("HTTP {status}: {snippet}"));
+    }
     Ok(())
 }
 
-pub fn submit_prompt(base_url: &str, token: Option<&str>, prompt: &str) -> Result<(), String> {
+static SUBMISSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a unique submission id without extra dependencies.
+pub fn next_submission_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SUBMISSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("sub-{now:x}-{seq:x}")
+}
+
+fn submission_envelope(session_id: &str, op: Value) -> Value {
+    json!({
+        "id": next_submission_id(),
+        "session_id": session_id,
+        "epoch": 0,
+        "op": op,
+    })
+}
+
+pub fn submit_prompt_body(session_id: &str, prompt: &str) -> Value {
+    submission_envelope(
+        session_id,
+        json!({ "op": "user_prompt", "text": prompt, "delivery": "queue" }),
+    )
+}
+
+pub fn submit_interrupt_body(session_id: &str) -> Value {
+    submission_envelope(session_id, json!({ "op": "interrupt" }))
+}
+
+pub fn approval_body(session_id: &str, request_id: &str, allow: bool) -> Value {
+    let decision = if allow {
+        json!({ "decision": "allow_once" })
+    } else {
+        json!({ "decision": "deny", "reason": null })
+    };
+    submission_envelope(
+        session_id,
+        json!({ "op": "approve", "request_id": request_id, "decision": decision }),
+    )
+}
+
+pub fn answer_ask_body(session_id: &str, request_id: &str, answer: &str) -> Value {
+    submission_envelope(
+        session_id,
+        json!({ "op": "answer_ask_user", "request_id": request_id, "answer": answer }),
+    )
+}
+
+pub fn submit_prompt(
+    base_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+    prompt: &str,
+) -> Result<(), String> {
     post_json(
         base_url,
         "/v2/submit",
         token,
-        json!({ "prompt": prompt }),
+        submit_prompt_body(session_id, prompt),
     )
 }
 
-pub fn submit_interrupt(base_url: &str, token: Option<&str>, session_id: &str) -> Result<(), String> {
+pub fn submit_interrupt(
+    base_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+) -> Result<(), String> {
     post_json(
         base_url,
-        "/v2/interrupt",
+        "/v2/submit",
         token,
-        json!({ "session_id": session_id }),
+        submit_interrupt_body(session_id),
     )
 }
 
@@ -224,15 +333,74 @@ pub fn resolve_approval(
     request_id: &str,
     allow: bool,
 ) -> Result<(), String> {
-    let decision = if allow { "allow_once" } else { "deny" };
     post_json(
         base_url,
         "/v2/approvals/resolve",
         token,
-        json!({
-            "session_id": session_id,
-            "request_id": request_id,
-            "decision": decision
-        }),
+        approval_body(session_id, request_id, allow),
     )
+}
+
+pub fn answer_ask_user(
+    base_url: &str,
+    token: Option<&str>,
+    session_id: &str,
+    request_id: &str,
+    answer: &str,
+) -> Result<(), String> {
+    post_json(
+        base_url,
+        "/v2/approvals/resolve",
+        token,
+        answer_ask_body(session_id, request_id, answer),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_prompt_uses_full_submission_envelope() {
+        let body = submit_prompt_body("ses-1", "hello");
+        assert!(body["id"].as_str().is_some_and(|s| s.starts_with("sub-")));
+        assert_eq!(body["session_id"], "ses-1");
+        assert_eq!(body["epoch"], 0);
+        assert_eq!(body["op"]["op"], "user_prompt");
+        assert_eq!(body["op"]["text"], "hello");
+        assert_eq!(body["op"]["delivery"], "queue");
+        assert!(body.get("prompt").is_none());
+    }
+
+    #[test]
+    fn submission_ids_are_unique() {
+        let a = next_submission_id();
+        let b = next_submission_id();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn approval_and_ask_bodies_match_gateway_contract() {
+        let allow = approval_body("ses-1", "req-1", true);
+        assert_eq!(allow["op"]["op"], "approve");
+        assert_eq!(allow["op"]["request_id"], "req-1");
+        assert_eq!(allow["op"]["decision"]["decision"], "allow_once");
+
+        let deny = approval_body("ses-1", "req-1", false);
+        assert_eq!(deny["op"]["decision"]["decision"], "deny");
+        assert!(deny["op"]["decision"].get("reason").is_some());
+
+        let answer = answer_ask_body("ses-1", "ask-1", "Daft Punk");
+        assert_eq!(answer["op"]["op"], "answer_ask_user");
+        assert_eq!(answer["op"]["request_id"], "ask-1");
+        assert_eq!(answer["op"]["answer"], "Daft Punk");
+        assert_eq!(answer["session_id"], "ses-1");
+        assert_eq!(answer["epoch"], 0);
+    }
+
+    #[test]
+    fn interrupt_uses_submit_not_removed_route() {
+        let body = submit_interrupt_body("ses-1");
+        assert_eq!(body["op"]["op"], "interrupt");
+    }
 }

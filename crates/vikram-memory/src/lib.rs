@@ -2,7 +2,11 @@
 //! Knowledge Graph (`BiTemporalStore`), Git-backed context repository (`MemFs`),
 //! 4-Phase Sleep-Time `Dreamer`, and Eval-Gated Procedural `SkillCompiler`.
 
+pub mod commitments;
+pub mod facts;
 pub mod dreamer;
+pub mod folding;
+pub mod redaction;
 pub mod graph;
 pub mod memfs;
 pub mod skill_compiler;
@@ -15,6 +19,10 @@ pub use graph::{
     BiTemporalStore, DEFAULT_ACT_R_DECAY, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport,
     SkillTelemetryRow, act_r_activation, rank_by_act_r,
 };
+pub use commitments::CommitmentStore;
+pub use facts::{Fact, FactStore, InMemoryFactStore};
+pub use folding::{FoldedSummary, fold_turns};
+pub use redaction::{is_secret, redact_text};
 pub use memfs::{GitCommit, MemFs};
 pub use skill_compiler::{
     CandidateSkill, DEFAULT_MIN_PASS_RATE, EvalCaseResult, HoldoutCase, MIN_RUNS_FOR_QUARANTINE,

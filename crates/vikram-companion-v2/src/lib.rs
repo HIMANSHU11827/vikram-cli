@@ -18,11 +18,16 @@ use charts::{ChartCard, draw_chart_card};
 use ink3d::{Part3D, draw_3d_card};
 use orb::draw_body;
 use surfaces::{
-    AgentRow, InkShape, draw_agent_home, draw_ask_bar, draw_context_menu, draw_ink_shapes,
-    draw_notch_capsule, draw_research_card, draw_sidebar_panel, draw_speech_bubble, fill_glass_rect,
+    AgentRow, InkShape, draw_agent_cursor, draw_agent_home, draw_ask_bar, draw_click_pulse,
+    draw_close_button, draw_context_menu, draw_ink_shapes, draw_live_viewport, draw_notch_capsule,
+    draw_orb_feedback, draw_question_card, draw_research_card, draw_sidebar_panel,
+    draw_speech_bubble, fill_glass_rect, question_card_height,
 };
-use text::draw_text;
-use theme::{BodyForm, Emote, HitAction, HitRect, Look, Mood, PlacementMode, Rect, glass};
+use text::{draw_text, measure_lines};
+use theme::{
+    BodyForm, ClickPulse, Emote, HitAction, HitRect, Interaction, LiveViewport, Look, Mood,
+    PlacementMode, QuestionPrompt, Rect, glass,
+};
 use tiny_skia::Pixmap;
 use world_map::{MapHighlight, draw_world_map_card};
 
@@ -44,21 +49,32 @@ pub struct CompanionScene {
     pub speech_text: String,
     pub status_tag: Option<String>,
     pub approval: Option<(String, String)>,
+    pub ask_question: Option<QuestionPrompt>,
     pub research_title: Option<String>,
     pub research_items: Vec<String>,
     pub research_sources: Vec<String>,
     pub ask_bar_open: bool,
     pub ask_bar_draft: String,
+    pub ask_bar_cursor: usize,
     pub ask_bar_pos: [f32; 2],
+    pub bubble_dismissed: bool,
+    pub connection_text: String,
+    pub connection_ok: bool,
     pub menu_open: bool,
     pub menu_pos: [f32; 2],
     pub agents: Vec<AgentRow>,
     pub ink_shapes: Vec<InkShape>,
+    pub guide_shapes: Vec<InkShape>,
     pub ink_progress: f32,
+    /// Screen position of the agent's live pointer marker, when computer tools are acting.
+    pub agent_cursor: Option<(f32, f32)>,
     pub model3d_title: Option<String>,
     pub model3d_parts: Vec<Part3D>,
     pub chart_card: Option<ChartCard>,
     pub map_card: Option<(String, Vec<MapHighlight>)>,
+    pub live_viewport: Option<LiveViewport>,
+    pub interaction: Interaction,
+    pub click_pulse: Option<ClickPulse>,
 }
 
 /// Rendered premultiplied RGBA8888 frame + interactive hit regions for click-through.
@@ -89,7 +105,14 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
             title,
             highlights,
         );
-        push_card_close(&mut pixmap, r, &mut hits);
+        draw_close_button(
+            &mut pixmap,
+            r.x + r.w - 32.0,
+            r.y + 6.0,
+            HitAction::CloseOverlayCard,
+            &scene.interaction,
+            &mut hits,
+        );
     }
 
     if let Some(chart) = scene.chart_card.as_ref() {
@@ -101,7 +124,14 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
             300.0,
             chart,
         );
-        push_card_close(&mut pixmap, r, &mut hits);
+        draw_close_button(
+            &mut pixmap,
+            r.x + r.w - 32.0,
+            r.y + 6.0,
+            HitAction::CloseOverlayCard,
+            &scene.interaction,
+            &mut hits,
+        );
     }
 
     if !scene.model3d_parts.is_empty() {
@@ -115,11 +145,40 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
             &scene.model3d_parts,
             scene.t,
         );
-        push_card_close(&mut pixmap, r, &mut hits);
+        draw_close_button(
+            &mut pixmap,
+            r.x + r.w - 32.0,
+            r.y + 6.0,
+            HitAction::CloseOverlayCard,
+            &scene.interaction,
+            &mut hits,
+        );
+    }
+
+    if let Some(viewport) = scene.live_viewport.as_ref() {
+        let card_h = 34.0
+            + (352.0 / viewport.width.max(1) as f32 * 1.35).max(4.0)
+                * viewport.height.max(1) as f32
+            + 10.0;
+        draw_live_viewport(
+            &mut pixmap,
+            24.0,
+            (sh - card_h - 24.0).max(12.0),
+            viewport,
+            scene.look,
+            &scene.interaction,
+            &mut hits,
+        );
     }
 
     if !scene.ink_shapes.is_empty() {
         draw_ink_shapes(&mut pixmap, &scene.ink_shapes, scene.ink_progress);
+    }
+    if !scene.guide_shapes.is_empty() {
+        draw_ink_shapes(&mut pixmap, &scene.guide_shapes, 1.0);
+    }
+    if let Some((cx, cy)) = scene.agent_cursor {
+        draw_agent_cursor(&mut pixmap, cx, cy);
     }
 
     let approval_ref = scene
@@ -140,6 +199,7 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                 &scene.speech_text,
                 scene.status_tag.as_deref(),
                 approval_ref,
+                &scene.interaction,
                 &mut hits,
             );
             if let Some(title) = scene.research_title.as_deref()
@@ -153,6 +213,7 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                     &scene.research_items,
                     &scene.research_sources,
                     scene.look,
+                    &scene.interaction,
                     &mut hits,
                 );
             }
@@ -170,6 +231,7 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                 &scene.speech_text,
                 scene.status_tag.as_deref(),
                 approval_ref,
+                &scene.interaction,
                 &mut hits,
             );
         }
@@ -205,7 +267,9 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                 action: HitAction::Orb,
             });
 
-            let bubble_text = if !scene.speech_text.trim().is_empty() {
+            let bubble_text = if scene.bubble_dismissed {
+                ""
+            } else if !scene.speech_text.trim().is_empty() {
                 scene.speech_text.as_str()
             } else {
                 scene.status_tag.as_deref().unwrap_or("")
@@ -220,13 +284,15 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                 scene.t,
                 bubble_text,
                 approval_ref,
+                &scene.interaction,
                 &mut hits,
             );
 
             if let Some(title) = scene.research_title.as_deref()
                 && !scene.research_items.is_empty()
             {
-                let est_h = (42.0 + scene.research_items.len().min(10) as f32 * 24.0 + 18.0).clamp(110.0, 460.0);
+                let est_h = (42.0 + scene.research_items.len().min(10) as f32 * 24.0 + 18.0)
+                    .clamp(110.0, 460.0);
                 let card_y = bubble_rect
                     .map(|b| (b.y - est_h - 14.0).max(16.0))
                     .unwrap_or_else(|| (cy - r - est_h - 24.0).max(16.0));
@@ -239,20 +305,68 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                     &scene.research_items,
                     &scene.research_sources,
                     scene.look,
+                    &scene.interaction,
                     &mut hits,
                 );
             }
         }
     }
 
-    if !scene.agents.is_empty() {
-        draw_agent_home(&mut pixmap, sw, &scene.agents, scene.look, scene.t, &mut hits);
+    if let Some(question) = scene.ask_question.as_ref() {
+        let width = (sw - 80.0).clamp(280.0, 440.0);
+        let height = question_card_height(&question.question, &question.choices, width);
+        let card_x = ((sw - width) * 0.5).max(16.0);
+        let card_y = if scene.ask_bar_open {
+            (scene.ask_bar_pos[1] - height - 12.0).clamp(16.0, (sh - height - 16.0).max(16.0))
+        } else {
+            ((sh - height) * 0.34).max(16.0)
+        };
+        draw_question_card(
+            &mut pixmap,
+            card_x,
+            card_y,
+            width,
+            &question.question,
+            &question.choices,
+            scene.look,
+            &scene.interaction,
+            &mut hits,
+        );
     }
+
+    if !scene.agents.is_empty() {
+        draw_agent_home(
+            &mut pixmap,
+            sw,
+            &scene.agents,
+            scene.look,
+            scene.t,
+            &scene.interaction,
+            &mut hits,
+        );
+    }
+
+    draw_connection_pill(
+        &mut pixmap,
+        sh,
+        &scene.connection_text,
+        scene.connection_ok,
+        scene.look,
+    );
 
     if scene.ask_bar_open {
         let ax = scene.ask_bar_pos[0].clamp(16.0, (sw - 336.0).max(16.0));
         let ay = scene.ask_bar_pos[1].clamp(16.0, (sh - 56.0).max(16.0));
-        draw_ask_bar(&mut pixmap, ax, ay, &scene.ask_bar_draft, &mut hits);
+        draw_ask_bar(
+            &mut pixmap,
+            ax,
+            ay,
+            &scene.ask_bar_draft,
+            scene.ask_bar_cursor,
+            scene.look,
+            &scene.interaction,
+            &mut hits,
+        );
     }
 
     if scene.menu_open {
@@ -265,8 +379,28 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
             scene.mode,
             scene.form,
             scene.look,
+            &scene.interaction,
             &mut hits,
         );
+    }
+
+    if matches!(scene.mode, PlacementMode::Cursor | PlacementMode::Docked) {
+        let r = scene.orb_radius.clamp(22.0, 96.0);
+        let cx = if scene.orb_x > 0.0 {
+            scene.orb_x.clamp(r + 8.0, sw - r - 8.0)
+        } else {
+            sw - r - 28.0
+        };
+        let cy = if scene.orb_y > 0.0 {
+            scene.orb_y.clamp(r + 8.0, sh - r - 8.0)
+        } else {
+            sh - r - 28.0
+        };
+        let orb_state = scene.interaction.state(&HitAction::Orb);
+        draw_orb_feedback(&mut pixmap, cx, cy, r, scene.look, orb_state);
+    }
+    if let Some(pulse) = scene.click_pulse {
+        draw_click_pulse(&mut pixmap, pulse, scene.look);
     }
 
     RenderedFrame {
@@ -277,14 +411,27 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
     }
 }
 
-fn push_card_close(pixmap: &mut Pixmap, card: Rect, hits: &mut Vec<HitRect>) {
-    let close_rect = Rect::new(card.x + card.w - 30.0, card.y + 6.0, 24.0, 22.0);
-    fill_glass_rect(pixmap, close_rect, 6.0, glass::BG_ALT, glass::BORDER);
-    draw_text(pixmap, "x", close_rect.x + 8.0, close_rect.y + 4.0, 12.0, glass::MUTED);
-    hits.push(HitRect {
-        rect: close_rect,
-        action: HitAction::CloseOverlayCard,
-    });
+fn draw_connection_pill(pixmap: &mut Pixmap, screen_h: f32, text: &str, ok: bool, look: Look) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let lines = vec![text.to_owned()];
+    let (tw, th) = measure_lines(&lines, 11.5);
+    let rect = Rect::new(
+        12.0,
+        (screen_h - th - 20.0).max(12.0),
+        (tw + 24.0).max(120.0),
+        th + 12.0,
+    );
+    fill_glass_rect(pixmap, rect, 10.0, glass::BG, glass::BORDER);
+    let pal = look.palette();
+    let col = if ok {
+        [pal[3][0], pal[3][1], pal[3][2], 255]
+    } else {
+        [248, 130, 136, 255]
+    };
+    draw_text(pixmap, text, rect.x + 12.0, rect.y + 6.0, 11.5, col);
 }
 
 #[cfg(test)]
@@ -328,7 +475,55 @@ mod tests {
         assert!(frame.rgba.iter().any(|&b| b != 0));
         assert!(frame.hits.iter().any(|h| h.action == HitAction::Orb));
         assert!(frame.hits.iter().any(|h| h.action == HitAction::CloseCard));
-        assert!(frame.hits.iter().any(|h| matches!(h.action, HitAction::Approve(_))));
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| matches!(h.action, HitAction::Approve(_)))
+        );
+    }
+
+    #[test]
+    fn renders_pending_question_card_with_clickable_choices() {
+        let scene = CompanionScene {
+            mode: PlacementMode::Cursor,
+            ask_question: Some(QuestionPrompt {
+                question: "Which modern song or artist would you like me to play?".into(),
+                choices: vec!["Daft Punk".into(), "Tame Impala".into()],
+            }),
+            ask_bar_open: true,
+            ask_bar_draft: "Daft Punk".into(),
+            ask_bar_pos: [480.0, 560.0],
+            ..CompanionScene::default()
+        };
+        let frame = render_scene(&scene, 1280, 720);
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::AskQuestion)
+        );
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::AskChoice(0))
+        );
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::AskChoice(1))
+        );
+        assert!(frame.rgba.iter().any(|&b| b != 0));
+
+        let choice_hit = frame
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.action == HitAction::AskChoice(1))
+            .expect("choice hit");
+        assert!(choice_hit.rect.y > 16.0);
     }
 
     #[test]
@@ -365,7 +560,12 @@ mod tests {
         };
         let frame = render_scene(&sidebar_scene, 1280, 720);
         assert!(frame.hits.iter().any(|h| h.action == HitAction::Orb));
-        assert!(frame.hits.iter().any(|h| h.action == HitAction::CloseOverlayCard));
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::CloseOverlayCard)
+        );
 
         let holo_scene = CompanionScene {
             mode: PlacementMode::Docked,

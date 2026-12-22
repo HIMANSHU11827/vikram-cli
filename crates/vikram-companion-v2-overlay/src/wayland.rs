@@ -5,14 +5,19 @@
 //! - Dynamic per-rect `wl_region` input shape so only interactive zones capture clicks.
 //! - On-demand keyboard interactivity when the Ask Bar is open.
 
+use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
-use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle};
+use smithay_client_toolkit::reexports::client::{
+    Connection, QueueHandle,
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
@@ -34,16 +39,13 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
-use smithay_client_toolkit::reexports::client::{
-    Connection, QueueHandle,
-    globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-};
 use vikram_companion_v2::render_scene;
 use vikram_companion_v2::theme::{BodyForm, HitAction, HitRect, Look, MenuCmd, PlacementMode};
 
-use crate::sse::{GatewayMsg, SseClient, resolve_approval, submit_interrupt, submit_prompt};
-use crate::state::CompanionState;
+use crate::sse::{
+    GatewayMsg, SseClient, answer_ask_user, resolve_approval, submit_interrupt, submit_prompt,
+};
+use crate::state::{CompanionState, GatewayStatus};
 
 pub struct LaunchSpec {
     pub mode: PlacementMode,
@@ -83,7 +85,7 @@ pub fn run(spec: LaunchSpec) -> Result<(), String> {
     let _sse = spec
         .gateway_v2
         .clone()
-        .map(|url| SseClient::spawn(url, spec.token.clone(), sse_tx));
+        .map(|url| SseClient::spawn(url, spec.token.clone(), sse_tx.clone()));
 
     let (ptr_tx, ptr_rx) = mpsc::channel();
     spawn_hypr_pointer_poller(ptr_tx);
@@ -97,25 +99,29 @@ pub fn run(spec: LaunchSpec) -> Result<(), String> {
             event_queue,
         );
     loop_handle
-        .insert_source(wayland_source, |_, queue, app| {
-            queue.dispatch_pending(app)
-        })
+        .insert_source(wayland_source, |_, queue, app| queue.dispatch_pending(app))
         .map_err(|e| format!("insert wayland source failed: {e}"))?;
 
     loop_handle
-        .insert_source(Timer::from_duration(Duration::from_millis(33)), |_, _, app| {
-            app.on_tick();
-            TimeoutAction::ToDuration(Duration::from_millis(33))
-        })
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(33)),
+            |_, _, app| {
+                app.on_tick();
+                TimeoutAction::ToDuration(Duration::from_millis(33))
+            },
+        )
         .map_err(|e| format!("insert frame timer failed: {e}"))?;
 
-    let pool = SlotPool::new(1920 * 1080 * 4, &shm)
-        .map_err(|e| format!("shm pool init failed: {e}"))?;
+    let pool =
+        SlotPool::new(1920 * 1080 * 4, &shm).map_err(|e| format!("shm pool init failed: {e}"))?;
 
-    let mut state = CompanionState::default();
-    state.mode = spec.mode;
-    state.form = spec.form;
-    state.look = spec.look;
+    let state = CompanionState {
+        mode: spec.mode,
+        form: spec.form,
+        look: spec.look,
+        connection_status: spec.gateway_v2.as_ref().map(|_| GatewayStatus::Connecting),
+        ..CompanionState::default()
+    };
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -133,6 +139,7 @@ pub fn run(spec: LaunchSpec) -> Result<(), String> {
         exit_after: spec.exit_after,
         gateway_url: spec.gateway_v2,
         gateway_token: spec.token,
+        sse_tx,
         sse_rx,
         ptr_rx,
         state,
@@ -142,6 +149,10 @@ pub fn run(spec: LaunchSpec) -> Result<(), String> {
         shift_held: false,
         pen_drawing: false,
         drag_orb: None,
+        ask_drag: None,
+        pressed_action: None,
+        press_origin: [0.0, 0.0],
+        dragging: false,
     };
 
     while !app.exit {
@@ -168,6 +179,7 @@ struct App {
     exit_after: Option<Duration>,
     gateway_url: Option<String>,
     gateway_token: Option<String>,
+    sse_tx: mpsc::Sender<GatewayMsg>,
     sse_rx: Receiver<GatewayMsg>,
     ptr_rx: Receiver<[f32; 2]>,
     state: CompanionState,
@@ -177,6 +189,10 @@ struct App {
     shift_held: bool,
     pen_drawing: bool,
     drag_orb: Option<([f32; 2], [f32; 2], bool)>,
+    ask_drag: Option<([f32; 2], [f32; 2], bool)>,
+    pressed_action: Option<HitAction>,
+    press_origin: [f32; 2],
+    dragging: bool,
 }
 
 impl App {
@@ -205,21 +221,30 @@ impl App {
         };
         let cur = self.state.orb_pos.unwrap_or(target);
         if self.drag_orb.is_some() {
-            self.state.orb_pos = Some(target);
+            // In unpinned Cursor mode the orb stays stationary while being dragged;
+            // only a pinned orb follows the drag.
+            if self.state.pinned_orb.is_some() {
+                self.state.orb_pos = Some(target);
+            } else {
+                self.state.orb_pos = Some(cur);
+            }
         } else {
             self.state.orb_pos = Some([
                 cur[0] + (target[0] - cur[0]) * 0.24,
                 cur[1] + (target[1] - cur[1]) * 0.24,
             ]);
         }
+        let hover = self.hit_at(self.last_pointer[0], self.last_pointer[1]);
+        self.state.set_hover(hover);
         self.state.tick(now_ms);
         if self.state.ask_bar_open != self.last_ask_open {
             self.last_ask_open = self.state.ask_bar_open;
-            self.layer.set_keyboard_interactivity(if self.state.ask_bar_open {
-                KeyboardInteractivity::Exclusive
-            } else {
-                KeyboardInteractivity::None
-            });
+            self.layer
+                .set_keyboard_interactivity(if self.state.ask_bar_open {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::None
+                });
             self.layer.commit();
         }
         if self.configured {
@@ -233,9 +258,10 @@ impl App {
         let t = self.started_at.elapsed().as_secs_f32();
         let scene = self.state.to_scene(w as f32, h as f32, t, now_ms);
         let frame = render_scene(&scene, w, h);
+        let hits_changed = frame.hits != self.hits;
         self.hits = frame.hits;
 
-        if let Ok(region) = Region::new(&self.compositor) {
+        if hits_changed && let Ok(region) = Region::new(&self.compositor) {
             for hit in &self.hits {
                 let r = hit.rect.expand(4.0);
                 region.add(
@@ -245,7 +271,9 @@ impl App {
                     r.h.ceil().max(1.0) as i32,
                 );
             }
-            self.layer.wl_surface().set_input_region(Some(region.wl_region()));
+            self.layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
         }
 
         let stride = (w * 4) as i32;
@@ -274,26 +302,100 @@ impl App {
         surf.commit();
     }
 
-    fn handle_click(&mut self, x: f32, y: f32) {
-        let hit = self
-            .hits
+    fn hit_at(&self, x: f32, y: f32) -> Option<HitAction> {
+        self.hits
             .iter()
             .rev()
             .find(|h| h.rect.contains(x, y))
-            .map(|h| h.action.clone());
-        let Some(action) = hit else {
+            .map(|h| h.action.clone())
+    }
+
+    fn redraw_now(&mut self) {
+        if self.configured {
+            self.draw(unix_ms());
+        }
+    }
+
+    fn press_pointer(&mut self, px: f32, py: f32) {
+        let Some(action) = self.hit_at(px, py) else {
             if self.state.ask_bar_open {
-                self.state.ask_bar_open = false;
+                self.state.close_ask_bar();
+                self.redraw_now();
             }
+            self.state.menu_open = false;
             return;
         };
+        self.pressed_action = Some(action.clone());
+        self.press_origin = [px, py];
+        self.dragging = false;
+        self.state.press(action.clone());
+        match &action {
+            HitAction::AskBar => {
+                self.ask_drag = Some(([px, py], self.state.ask_bar_pos, false));
+            }
+            HitAction::Orb => {
+                let cur = self
+                    .state
+                    .orb_pos
+                    .unwrap_or([self.width as f32 - 76.0, self.height as f32 - 76.0]);
+                self.drag_orb = Some(([px, py], cur, false));
+            }
+            _ => {}
+        }
+        self.redraw_now();
+    }
+
+    fn release_pointer(&mut self, px: f32, py: f32) {
+        let released = self.hit_at(px, py);
+        let pressed = self.pressed_action.take();
+        let moved = self.dragging;
+        self.dragging = false;
+        self.state.cancel_press();
+
+        if let Some((_, _, true)) = self.ask_drag.take() {
+            self.redraw_now();
+            return;
+        }
+        if let Some((_, _, true)) = self.drag_orb.take() {
+            self.redraw_now();
+            return;
+        }
+        self.ask_drag = None;
+        self.drag_orb = None;
+
+        let Some(action) = pressed else {
+            self.redraw_now();
+            return;
+        };
+        if !moved && released.as_ref() == Some(&action) {
+            let now = unix_ms();
+            self.state.activate(action.clone(), [px, py], now);
+            self.perform_action(action, px, py);
+        }
+        self.redraw_now();
+    }
+
+    fn perform_action(&mut self, action: HitAction, x: f32, y: f32) {
         match action {
             HitAction::Orb | HitAction::Notch => {
-                self.state.ask_bar_open = !self.state.ask_bar_open;
-                self.state.ask_bar_pos = [
-                    (x - 160.0).max(16.0),
-                    (y - 60.0).max(16.0),
-                ];
+                self.state.menu_open = false;
+                self.state
+                    .toggle_ask_bar([(x - 160.0).max(16.0), (y - 60.0).max(16.0)]);
+            }
+            HitAction::AskBar => {
+                self.state.ask_bar_cursor = self.state.ask_bar_draft.chars().count();
+            }
+            HitAction::CloseAskBar => {
+                self.state.close_ask_bar();
+            }
+            HitAction::DismissBubble => {
+                self.state.dismiss_bubble();
+            }
+            HitAction::DismissNotch => {
+                self.state.dismiss_notch_content();
+            }
+            HitAction::DismissSidebar => {
+                self.state.dismiss_sidebar();
             }
             HitAction::CloseCard => {
                 self.state.card_dismissed = true;
@@ -301,6 +403,7 @@ impl App {
             HitAction::CloseOverlayCard => {
                 self.state.chart_card = None;
                 self.state.map_card = None;
+                self.state.live_viewport = None;
                 self.state.model3d_parts.clear();
                 self.state.model3d_title = None;
                 self.state.ink_shapes.clear();
@@ -310,6 +413,25 @@ impl App {
             }
             HitAction::Deny(req_id) => {
                 self.send_approval(req_id, false);
+            }
+            HitAction::AskQuestion => {
+                if !self.state.ask_bar_open {
+                    self.state.open_ask_bar(self.state.ask_bar_pos);
+                }
+                self.state.ask_bar_cursor = self.state.ask_bar_draft.chars().count();
+            }
+            HitAction::AskChoice(index) => {
+                let Some(pending) = self.state.ask_user.clone() else {
+                    return;
+                };
+                let Some(choice) = pending.choices.get(index).cloned() else {
+                    return;
+                };
+                self.state.ask_bar_draft.clear();
+                self.state.ask_bar_cursor = 0;
+                self.send_answer(&pending.session_id, &pending.request_id, &choice);
+                self.state.clear_pending_question();
+                self.state.close_ask_bar();
             }
             HitAction::StopAgent(id) => {
                 self.state.agents.retain(|a| a.id != id);
@@ -321,8 +443,8 @@ impl App {
                 self.state.menu_open = false;
                 match cmd {
                     MenuCmd::Ask => {
-                        self.state.ask_bar_open = true;
-                        self.state.ask_bar_pos = [(x - 160.0).max(16.0), (y - 60.0).max(16.0)];
+                        self.state
+                            .open_ask_bar([(x - 160.0).max(16.0), (y - 60.0).max(16.0)]);
                     }
                     MenuCmd::CycleMode => {
                         self.state.mode = self.state.mode.next();
@@ -336,10 +458,13 @@ impl App {
                     }
                     MenuCmd::Clear => {
                         self.state.ink_shapes.clear();
+                        self.state.guide_shapes.clear();
+                        self.state.agent_cursor = None;
                         self.state.model3d_parts.clear();
                         self.state.model3d_title = None;
                         self.state.chart_card = None;
                         self.state.map_card = None;
+                        self.state.live_viewport = None;
                         self.state.speech_text.clear();
                         self.state.card_dismissed = true;
                     }
@@ -348,7 +473,6 @@ impl App {
                     }
                 }
             }
-            HitAction::AskBar => {}
         }
     }
 
@@ -357,22 +481,50 @@ impl App {
             return;
         };
         let token = self.gateway_token.clone();
+        let tx = self.sse_tx.clone();
         let session = self
             .state
             .approval_session
             .clone()
+            .or_else(|| self.state.active_session.clone())
             .unwrap_or_else(|| "companion".to_owned());
         self.state.approval = None;
         std::thread::spawn(move || {
-            let _ = resolve_approval(&url, token.as_deref(), &session, &req_id, allow);
+            if let Err(err) = resolve_approval(&url, token.as_deref(), &session, &req_id, allow) {
+                let _ = tx.send(GatewayMsg::Disconnected(err));
+            }
+        });
+    }
+
+    fn send_answer(&mut self, session: &str, request_id: &str, answer: &str) {
+        let Some(url) = self.gateway_url.clone() else {
+            return;
+        };
+        let token = self.gateway_token.clone();
+        let tx = self.sse_tx.clone();
+        let session = session.to_owned();
+        let request_id = request_id.to_owned();
+        let answer = answer.to_owned();
+        std::thread::spawn(move || {
+            if let Err(err) =
+                answer_ask_user(&url, token.as_deref(), &session, &request_id, &answer)
+            {
+                let _ = tx.send(GatewayMsg::Disconnected(err));
+            }
         });
     }
 
     fn submit_ask_bar(&mut self) {
         let mut prompt = self.state.ask_bar_draft.trim().to_owned();
         self.state.ask_bar_draft.clear();
-        self.state.ask_bar_open = false;
+        self.state.ask_bar_cursor = 0;
+        self.state.close_ask_bar();
         if prompt.is_empty() {
+            return;
+        }
+        if let Some(pending) = self.state.ask_user.clone() {
+            self.send_answer(&pending.session_id, &pending.request_id, &prompt);
+            self.state.clear_pending_question();
             return;
         }
         if let Some((min_x, min_y, max_x, max_y)) = pen_bounds(&self.state.ink_shapes) {
@@ -387,11 +539,103 @@ impl App {
         }
         if let Some(url) = self.gateway_url.clone() {
             let token = self.gateway_token.clone();
+            let tx = self.sse_tx.clone();
+            let session = self
+                .state
+                .active_session
+                .clone()
+                .unwrap_or_else(|| "companion".to_owned());
             std::thread::spawn(move || {
-                let _ = submit_prompt(&url, token.as_deref(), &prompt);
+                if let Err(err) = submit_prompt(&url, token.as_deref(), &session, &prompt) {
+                    let _ = tx.send(GatewayMsg::Disconnected(err));
+                }
             });
         }
     }
+
+    fn handle_key_press(&mut self, event: KeyEvent) {
+        if event.keysym == Keysym::Escape {
+            if self.state.ask_bar_open {
+                self.state.close_ask_bar();
+            } else if self.state.menu_open {
+                self.state.menu_open = false;
+            } else if !self.state.card_dismissed && self.state.research_title.is_some() {
+                self.state.card_dismissed = true;
+            } else if let Some(url) = self.gateway_url.clone() {
+                let token = self.gateway_token.clone();
+                let tx = self.sse_tx.clone();
+                let sess = self
+                    .state
+                    .active_session
+                    .clone()
+                    .unwrap_or_else(|| "companion".to_owned());
+                std::thread::spawn(move || {
+                    if let Err(err) = submit_interrupt(&url, token.as_deref(), &sess) {
+                        let _ = tx.send(GatewayMsg::Disconnected(err));
+                    }
+                });
+            }
+            return;
+        }
+        if !self.state.ask_bar_open {
+            return;
+        }
+        let len = self.state.ask_bar_draft.chars().count();
+        let mut cursor = self.state.ask_bar_cursor.min(len);
+        match event.keysym {
+            Keysym::Return | Keysym::KP_Enter => {
+                self.submit_ask_bar();
+            }
+            Keysym::BackSpace => {
+                if cursor > 0 {
+                    let start = char_to_byte(&self.state.ask_bar_draft, cursor - 1);
+                    let end = char_to_byte(&self.state.ask_bar_draft, cursor);
+                    self.state.ask_bar_draft.replace_range(start..end, "");
+                    cursor -= 1;
+                }
+                self.state.ask_bar_cursor = cursor;
+            }
+            Keysym::Delete => {
+                if cursor < len {
+                    let start = char_to_byte(&self.state.ask_bar_draft, cursor);
+                    let end = char_to_byte(&self.state.ask_bar_draft, cursor + 1);
+                    self.state.ask_bar_draft.replace_range(start..end, "");
+                }
+                self.state.ask_bar_cursor = cursor;
+            }
+            Keysym::Left => {
+                self.state.ask_bar_cursor = cursor.saturating_sub(1);
+            }
+            Keysym::Right => {
+                self.state.ask_bar_cursor = (cursor + 1).min(len);
+            }
+            Keysym::Home => {
+                self.state.ask_bar_cursor = 0;
+            }
+            Keysym::End => {
+                self.state.ask_bar_cursor = len;
+            }
+            _ => {
+                if let Some(txt) = event.utf8 {
+                    for ch in txt.chars() {
+                        if !ch.is_control() {
+                            let byte_idx = char_to_byte(&self.state.ask_bar_draft, cursor);
+                            self.state.ask_bar_draft.insert(byte_idx, ch);
+                            cursor += 1;
+                        }
+                    }
+                    self.state.ask_bar_cursor = cursor;
+                }
+            }
+        }
+    }
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
 }
 
 fn spawn_hypr_pointer_poller(tx: mpsc::Sender<[f32; 2]>) {
@@ -449,11 +693,39 @@ fn unix_ms() -> u64 {
 }
 
 impl CompositorHandler for App {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for App {
@@ -494,7 +766,13 @@ impl SeatHandler for App {
         &mut self.seat_state
     }
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        cap: Capability,
+    ) {
         if cap == Capability::Keyboard {
             let _ = self.seat_state.get_keyboard(qh, &seat, None);
         }
@@ -502,122 +780,172 @@ impl SeatHandler for App {
             let _ = self.seat_state.get_pointer(qh, &seat);
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        _: Capability,
+    ) {
+    }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
 impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let mut changed = false;
         for ev in events {
             let (px, py) = (ev.position.0 as f32, ev.position.1 as f32);
             self.last_pointer = [px, py];
             match ev.kind {
-                PointerEventKind::Press { button: 273, .. } => {
-                    // Right-click opens/toggles context menu
-                    self.state.menu_open = !self.state.menu_open;
-                    self.state.menu_pos = [px - 90.0, py - 140.0];
-                    self.state.ask_bar_open = false;
-                }
-                PointerEventKind::Press { button: 272, .. } => {
-                    if self.shift_held {
-                        self.pen_drawing = true;
-                        self.state.ink_shapes.push(vikram_companion_v2::surfaces::InkShape::Polyline(vec![[px, py]]));
-                        self.state.ink_started_ms = unix_ms();
-                    } else {
-                        let on_orb = self
-                            .hits
-                            .iter()
-                            .rev()
-                            .find(|h| h.rect.contains(px, py))
-                            .is_some_and(|h| h.action == HitAction::Orb);
-                        if on_orb {
-                            let cur = self.state.orb_pos.unwrap_or([
-                                self.width as f32 - 76.0,
-                                self.height as f32 - 76.0,
-                            ]);
-                            self.drag_orb = Some(([px, py], cur, false));
-                        } else {
-                            self.handle_click(px, py);
-                        }
-                    }
-                }
-                PointerEventKind::Motion { .. } => {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.state.set_hover(self.hit_at(px, py));
                     if self.pen_drawing {
                         if let Some(vikram_companion_v2::surfaces::InkShape::Polyline(pts)) =
                             self.state.ink_shapes.last_mut()
                         {
                             pts.push([px, py]);
                         }
+                    } else if let Some((start_ptr, start_pos, ref mut moved)) = self.ask_drag {
+                        let dx = px - start_ptr[0];
+                        let dy = py - start_ptr[1];
+                        if *moved || dx.hypot(dy) > 6.0 {
+                            *moved = true;
+                            self.dragging = true;
+                            self.state.ask_bar_pos = [start_pos[0] + dx, start_pos[1] + dy];
+                        }
                     } else if let Some((start_ptr, start_orb, ref mut moved)) = self.drag_orb {
                         let dx = px - start_ptr[0];
                         let dy = py - start_ptr[1];
                         if *moved || dx.hypot(dy) > 6.0 {
                             *moved = true;
-                            self.state.pinned_orb = Some([start_orb[0] + dx, start_orb[1] + dy]);
-                            self.state.orb_pos = self.state.pinned_orb;
+                            self.dragging = true;
+                            if self.state.pinned_orb.is_some() {
+                                self.state.pinned_orb =
+                                    Some([start_orb[0] + dx, start_orb[1] + dy]);
+                                self.state.orb_pos = self.state.pinned_orb;
+                            }
                         }
+                    } else if let Some(origin) =
+                        self.pressed_action.as_ref().map(|_| self.press_origin)
+                    {
+                        if (px - origin[0]).hypot(py - origin[1]) > 6.0 {
+                            self.dragging = true;
+                        }
+                    }
+                    changed = true;
+                }
+                PointerEventKind::Press { button: 273, .. } => {
+                    self.state.cancel_press();
+                    self.pressed_action = None;
+                    self.dragging = false;
+                    self.drag_orb = None;
+                    self.ask_drag = None;
+                    self.state.menu_open = !self.state.menu_open;
+                    self.state.menu_pos = [px - 90.0, py - 140.0];
+                    self.state.close_ask_bar();
+                    changed = true;
+                }
+                PointerEventKind::Press { button: 272, .. } => {
+                    if self.shift_held {
+                        self.pen_drawing = true;
+                        self.state.ink_shapes.push(
+                            vikram_companion_v2::surfaces::InkShape::Polyline(vec![[px, py]]),
+                        );
+                        self.state.ink_started_ms = unix_ms();
+                        changed = true;
+                    } else {
+                        self.press_pointer(px, py);
+                        changed = false;
                     }
                 }
                 PointerEventKind::Release { button: 272, .. } => {
                     if self.pen_drawing {
                         self.pen_drawing = false;
-                        self.state.ask_bar_open = true;
-                        self.state.ask_bar_pos = [(px - 160.0).max(16.0), (py + 16.0).max(16.0)];
-                    } else if let Some((_, _, moved)) = self.drag_orb.take() {
-                        if !moved {
-                            self.handle_click(px, py);
-                        }
+                        self.state
+                            .open_ask_bar([(px - 160.0).max(16.0), (py + 16.0).max(16.0)]);
+                        changed = true;
+                    } else {
+                        self.release_pointer(px, py);
+                        changed = false;
                     }
                 }
                 _ => {}
             }
         }
+        if changed {
+            self.redraw_now();
+        }
     }
 }
 
 impl KeyboardHandler for App {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        if event.keysym == Keysym::Escape {
-            if self.state.ask_bar_open {
-                self.state.ask_bar_open = false;
-            } else if !self.state.card_dismissed && self.state.research_title.is_some() {
-                self.state.card_dismissed = true;
-            } else if let (Some(url), Some(sess)) =
-                (self.gateway_url.clone(), self.state.active_session.clone())
-            {
-                let token = self.gateway_token.clone();
-                std::thread::spawn(move || {
-                    let _ = submit_interrupt(&url, token.as_deref(), &sess);
-                });
-            }
-            return;
-        }
-        if !self.state.ask_bar_open {
-            return;
-        }
-        match event.keysym {
-            Keysym::Return | Keysym::KP_Enter => {
-                self.submit_ask_bar();
-            }
-            Keysym::BackSpace => {
-                self.state.ask_bar_draft.pop();
-            }
-            _ => {
-                if let Some(txt) = event.utf8 {
-                    for ch in txt.chars() {
-                        if !ch.is_control() {
-                            self.state.ask_bar_draft.push(ch);
-                        }
-                    }
-                }
-            }
-        }
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, mods: Modifiers, _: RawModifiers, _: u32) {
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+    }
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_key_press(event);
+        self.redraw_now();
+    }
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_key_press(event);
+    }
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        mods: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
         self.shift_held = mods.shift;
     }
 }

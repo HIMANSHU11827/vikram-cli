@@ -1348,6 +1348,20 @@ impl VoiceSession {
 impl<S, R, Y, P> VoiceSession<S, R, Y, P>
 where
     S: AudioSource,
+    R: Recognizer + Captioner,
+    Y: Synthesizer,
+    P: Player,
+{
+    /// Pays the one-time recognizer model load before the first take so the first utterance is
+    /// not slowed by model download or GPU kernel compilation.
+    pub fn prewarm(&mut self) -> Result<()> {
+        self.recognizer.warm()
+    }
+}
+
+impl<S, R, Y, P> VoiceSession<S, R, Y, P>
+where
+    S: AudioSource,
     R: Recognizer,
     Y: Synthesizer,
     P: Player,

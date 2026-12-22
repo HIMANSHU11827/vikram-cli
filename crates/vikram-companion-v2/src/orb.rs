@@ -31,10 +31,14 @@ pub fn draw_body(
 ) {
     let pal = look.palette();
     match form {
-        BodyForm::Sphere => draw_sphere(pixmap, cx, cy, radius, &pal, mood, emote, t, voice, look_x, look_y),
+        BodyForm::Sphere => draw_sphere(
+            pixmap, cx, cy, radius, &pal, mood, emote, t, voice, look_x, look_y,
+        ),
         BodyForm::Blob => draw_blob(pixmap, cx, cy, radius, &pal, mood, t, voice),
         BodyForm::Cursor => draw_cursor(pixmap, cx, cy, radius, &pal, mood, t),
-        BodyForm::Hologram => draw_hologram(pixmap, cx, cy, radius, &pal, mood, t, voice, look_x, look_y),
+        BodyForm::Hologram => {
+            draw_hologram(pixmap, cx, cy, radius, &pal, mood, t, voice, look_x, look_y)
+        }
     }
 }
 
@@ -76,7 +80,13 @@ fn draw_sphere(
     let hcol = pal[1];
     halo.set_color(Color::from_rgba8(hcol[0], hcol[1], hcol[2], 70));
     if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, cy, radius * 1.15) {
-        pixmap.fill_path(&path, &halo, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &path,
+            &halo,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     // Golden-spiral Fibonacci points on unit sphere
@@ -129,7 +139,13 @@ fn draw_sphere(
     let core = pal[4];
     paint.set_color(Color::from_rgba8(core[0], core[1], core[2], 235));
     if let Some(path) = tiny_skia::PathBuilder::from_circle(hx, hy, heart_r) {
-        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     // Emote spark above orb
@@ -143,7 +159,13 @@ fn draw_sphere(
         if let Some(path) =
             tiny_skia::PathBuilder::from_circle(cx + radius * 0.72, cy - radius * 0.72, cell * 0.9)
         {
-            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 }
@@ -179,7 +201,9 @@ fn draw_blob(
             let lvl = ((norm * 4.0) as usize).min(4);
             let rgb = pal[lvl];
             paint.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 235));
-            if let Some(rect) = SkiaRect::from_xywh(cx + fx - dot * 0.5, cy + fy - dot * 0.5, dot, dot) {
+            if let Some(rect) =
+                SkiaRect::from_xywh(cx + fx - dot * 0.5, cy + fy - dot * 0.5, dot, dot)
+            {
                 pixmap.fill_rect(rect, &paint, Transform::identity(), None);
             }
         }
@@ -188,7 +212,13 @@ fn draw_blob(
         let rgb = pal[4];
         paint.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 240));
         if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, cy, radius * 0.2) {
-            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 }
@@ -210,13 +240,23 @@ fn draw_cursor(
     if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, cy, radius * 0.55) {
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
-    let spin = if mood == Mood::Thinking { t * 4.0 } else { t * 0.8 };
+    let spin = if mood == Mood::Thinking {
+        t * 4.0
+    } else {
+        t * 0.8
+    };
     for k in 0..4 {
         let a = spin + k as f32 * (TAU / 4.0);
         let px = cx + a.cos() * radius * 0.8;
         let py = cy + a.sin() * radius * 0.8;
         if let Some(path) = tiny_skia::PathBuilder::from_circle(px, py, 2.2) {
-            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 }
@@ -244,23 +284,46 @@ fn draw_hologram(
     let mut halo = Paint::default();
     halo.set_color(Color::from_rgba8(pal[2][0], pal[2][1], pal[2][2], 65));
     if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, cy + bob, radius * 0.96) {
-        pixmap.fill_path(&path, &halo, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &path,
+            &halo,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     // Shoulders arc / capsule
     let mut body_paint = Paint::default();
     body_paint.set_color(Color::from_rgba8(pal[3][0], pal[3][1], pal[3][2], 195));
-    if let Some(shoulders) = SkiaRect::from_xywh(cx - radius * 0.56, head_y + hr * 1.05, radius * 1.12, radius * 0.52) {
+    if let Some(shoulders) = SkiaRect::from_xywh(
+        cx - radius * 0.56,
+        head_y + hr * 1.05,
+        radius * 1.12,
+        radius * 0.52,
+    ) {
         let mut pb = tiny_skia::PathBuilder::new();
         pb.push_rect(shoulders);
         if let Some(path) = pb.finish() {
-            pixmap.fill_path(&path, &body_paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &body_paint,
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
     // Head
     if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, head_y, hr) {
-        pixmap.fill_path(&path, &body_paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &path,
+            &body_paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     // Hologram scanlines
@@ -277,7 +340,11 @@ fn draw_hologram(
     }
 
     // Expressive eyes
-    let eye_col = if mood == Mood::Upset { [248, 113, 113] } else { pal[4] };
+    let eye_col = if mood == Mood::Upset {
+        [248, 113, 113]
+    } else {
+        pal[4]
+    };
     let mut ep = Paint::default();
     ep.anti_alias = false;
     ep.set_color(Color::from_rgba8(eye_col[0], eye_col[1], eye_col[2], 255));
@@ -292,7 +359,15 @@ fn draw_hologram(
 }
 
 /// Draws a compact background-agent mini-avatar (`Roamie.minis`) at `(cx, cy)`.
-pub fn draw_mini(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, look: Look, pose: MiniPose, t: f32) {
+pub fn draw_mini(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    look: Look,
+    pose: MiniPose,
+    t: f32,
+) {
     let pal = look.palette();
     let mut paint = Paint::default();
     let r = size * 0.42;
@@ -307,9 +382,20 @@ pub fn draw_mini(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, look: Look, p
     } else {
         0.0
     };
-    paint.set_color(Color::from_rgba8(body_rgb[0], body_rgb[1], body_rgb[2], 235));
+    paint.set_color(Color::from_rgba8(
+        body_rgb[0],
+        body_rgb[1],
+        body_rgb[2],
+        235,
+    ));
     if let Some(path) = tiny_skia::PathBuilder::from_circle(cx, cy + bob, r) {
-        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
     // Two pixel eyes
     let eye = pal[0];

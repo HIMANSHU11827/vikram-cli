@@ -259,9 +259,12 @@ impl CpalPlayer {
         cancel: &CancelToken,
     ) -> std::result::Result<(), (VoiceError, usize)> {
         let device = open_output(self.device.as_deref()).map_err(|e| (e, 0))?;
-        let supported = device
-            .default_output_config()
-            .map_err(|err| (VoiceError::NoDevice(format!("output device has no config: {err}")), 0))?;
+        let supported = device.default_output_config().map_err(|err| {
+            (
+                VoiceError::NoDevice(format!("output device has no config: {err}")),
+                0,
+            )
+        })?;
         let device_rate = supported.sample_rate();
         let device_channels = supported.channels().max(1) as usize;
         let stream_config: cpal::StreamConfig = supported.into();

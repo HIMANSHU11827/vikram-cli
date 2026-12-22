@@ -5,7 +5,9 @@ use crate::ink3d::tone_color;
 use crate::surfaces::fill_glass_rect;
 use crate::text::draw_text;
 use crate::theme::{Rect, glass};
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChartKind {
@@ -34,10 +36,24 @@ pub struct ChartCard {
     pub kind: ChartKind,
 }
 
-pub fn draw_chart_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, card: &ChartCard) -> Rect {
+pub fn draw_chart_card(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    card: &ChartCard,
+) -> Rect {
     let rect = Rect::new(x, y, w, h);
     fill_glass_rect(pixmap, rect, 16.0, glass::BG, glass::BORDER);
-    draw_text(pixmap, &card.title, rect.x + 14.0, rect.y + 10.0, 13.5, glass::INK_TEAL);
+    draw_text(
+        pixmap,
+        &card.title,
+        rect.x + 14.0,
+        rect.y + 10.0,
+        13.5,
+        glass::INK_TEAL,
+    );
 
     let bx = rect.x + 16.0;
     let by = rect.y + 38.0;
@@ -76,8 +92,12 @@ pub fn draw_chart_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, card
             }
         }
         ChartKind::Graph { plots } => {
-            let (mut min_x, mut max_x, mut min_y, mut max_y) =
-                (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            );
             for (_, pts, _) in plots {
                 for &[px, py] in pts {
                     min_x = min_x.min(px);
@@ -188,7 +208,14 @@ pub fn draw_chart_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, card
             let cols = columns.len().clamp(1, 5);
             let cw = bw / cols as f32;
             for (c, col_name) in columns.iter().take(5).enumerate() {
-                draw_text(pixmap, col_name, bx + c as f32 * cw, by, 12.0, glass::INK_TEAL);
+                draw_text(
+                    pixmap,
+                    col_name,
+                    bx + c as f32 * cw,
+                    by,
+                    12.0,
+                    glass::INK_TEAL,
+                );
             }
             for (r_idx, row) in rows.iter().take(8).enumerate() {
                 let ry = by + 24.0 + r_idx as f32 * 22.0;
@@ -215,7 +242,13 @@ pub fn draw_chart_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, card
                 let ey = by + 8.0 + i as f32 * 28.0;
                 draw_text(pixmap, when, bx, ey, 11.5, glass::INK_TEAL);
                 if let Some(dot) = PathBuilder::from_circle(spine_x, ey + 7.0, 4.0) {
-                    pixmap.fill_path(&dot, &line_paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(
+                        &dot,
+                        &line_paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
                 }
                 draw_text(pixmap, text, spine_x + 14.0, ey, 12.0, glass::TEXT);
             }
