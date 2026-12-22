@@ -196,6 +196,32 @@ pub fn companion_persona(home: Option<&Path>) -> vikram_companion::Persona {
         .unwrap_or_else(vikram_companion::default_persona)
 }
 
+/// Budget a memory file may take in the prefix; 75% of a 16k-char block.
+const MEMORY_FILE_FOLD_CHARS: usize = 12_000;
+
+/// Keep whole lines up to the fold budget and replace the overflow with a
+/// single count line, so an oversized USER.md/MEMORY.md never crowds out the
+/// conversation while still telling the model how much was folded away.
+fn fold_memory_text(text: &str) -> String {
+    if text.len() <= MEMORY_FILE_FOLD_CHARS {
+        return text.to_string();
+    }
+    let mut kept = String::new();
+    let mut folded = 0usize;
+    for line in text.lines() {
+        if kept.len() + line.len() + 1 > MEMORY_FILE_FOLD_CHARS {
+            folded += 1;
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if folded > 0 {
+        kept.push_str(&format!("… {folded} more lines folded"));
+    }
+    kept.trim_end().to_string()
+}
+
 /// Frozen overlay of the user's durable memory files (`<home>/memories/USER.md`
 /// directives and `MEMORY.md` facts) as one fenced system message. Read once
 /// at coordinator build so the prefix stays byte-stable for prompt caching.
@@ -204,7 +230,7 @@ pub fn memory_files_block(home: &Path) -> Option<ChatMessage> {
     let read = |name: &str| {
         std::fs::read_to_string(dir.join(name))
             .ok()
-            .map(|s| vikram_kernel::redact_secrets(s.trim()))
+            .map(|s| fold_memory_text(&vikram_kernel::redact_secrets(s.trim())))
             .filter(|s| !s.is_empty())
     };
     let user = read("USER.md");
@@ -599,6 +625,21 @@ mod tests {
         let leaked = serde_json::to_string(&memory_files_block(&dir).unwrap()).unwrap();
         assert!(!leaked.contains(&fake));
         assert!(leaked.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn oversized_memory_file_is_folded_keeping_whole_lines() {
+        let small = "line one\nline two";
+        assert_eq!(fold_memory_text(small), small);
+        let big: String = (0..2000).map(|i| format!("fact number {i} about the user\n")).collect();
+        let folded = fold_memory_text(&big);
+        assert!(folded.len() <= MEMORY_FILE_FOLD_CHARS + 40);
+        assert!(folded.starts_with("fact number 0 about the user\n"));
+        assert!(folded.contains("more lines folded"));
+        // Every kept line is a complete original line, never cut mid-line.
+        for line in folded.lines() {
+            assert!(line.starts_with("fact number ") || line.starts_with("… "));
+        }
     }
 
     #[test]
