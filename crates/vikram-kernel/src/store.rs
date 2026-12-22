@@ -39,6 +39,23 @@ pub struct TaskRecord {
     pub updated_ms: u64,
 }
 
+/// Map an `awakeables` row (8 columns) into [`AwakeableRecord`]. A malformed stored payload
+/// degrades to `None` instead of failing the whole listing.
+fn awakeable_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AwakeableRecord> {
+    let payload_json: Option<String> = row.get(4)?;
+    let payload = payload_json.and_then(|raw| serde_json::from_str(&raw).ok());
+    Ok(AwakeableRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        label: row.get(2)?,
+        status: row.get(3)?,
+        payload,
+        created_ms: row.get::<_, i64>(5)?.max(0) as u64,
+        resolved_ms: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+        due_ms: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AwakeableRecord {
     pub id: String,
@@ -48,6 +65,8 @@ pub struct AwakeableRecord {
     pub payload: Option<serde_json::Value>,
     pub created_ms: u64,
     pub resolved_ms: Option<u64>,
+    /// Scheduled wake time in epoch ms; `None` is an unscheduled wait.
+    pub due_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,7 +228,15 @@ enum DbCommand {
         session_id: String,
         label: String,
         created_ms: u64,
+        payload: Option<serde_json::Value>,
+        due_ms: Option<u64>,
         reply: oneshot::Sender<Result<String, KernelError>>,
+    },
+    ListDueAwakeables {
+        now_ms: u64,
+        session_id: Option<String>,
+        label_prefix: Option<String>,
+        reply: oneshot::Sender<Result<Vec<AwakeableRecord>, KernelError>>,
     },
     ResolveAwakeable {
         awakeable_id: String,
@@ -714,12 +741,47 @@ impl KernelStore {
         label: &str,
         created_ms: u64,
     ) -> Result<String, KernelError> {
+        self.create_awakeable_with_payload(session_id, label, created_ms, None, None)
+            .await
+    }
+
+    /// Create an awakeable that carries a payload from the start and can be scheduled for
+    /// `due_ms` (used by commitments/reminders; `None` = unscheduled wait).
+    pub async fn create_awakeable_with_payload(
+        &self,
+        session_id: &str,
+        label: &str,
+        created_ms: u64,
+        payload: Option<serde_json::Value>,
+        due_ms: Option<u64>,
+    ) -> Result<String, KernelError> {
         let session_id = session_id.to_owned();
         let label = label.to_owned();
         self.call(|reply| DbCommand::CreateAwakeable {
             session_id,
             label,
             created_ms,
+            payload,
+            due_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Pending awakeables whose `due_ms` has passed, oldest first. Optionally narrowed by
+    /// session and by label prefix (e.g. `"commitment:"`).
+    pub async fn list_due_awakeables(
+        &self,
+        now_ms: u64,
+        session_id: Option<&str>,
+        label_prefix: Option<&str>,
+    ) -> Result<Vec<AwakeableRecord>, KernelError> {
+        let session_id = session_id.map(str::to_owned);
+        let label_prefix = label_prefix.map(str::to_owned);
+        self.call(|reply| DbCommand::ListDueAwakeables {
+            now_ms,
+            session_id,
+            label_prefix,
             reply,
         })
         .await
@@ -1333,6 +1395,7 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
     ensure_table_column(&conn, "session_claims", "lease_expiry", "INTEGER")?;
     ensure_table_column(&conn, "inbox_items", "claimed_by", "TEXT")?;
     ensure_table_column(&conn, "inbox_items", "lease_expiry_ms", "INTEGER")?;
+    ensure_table_column(&conn, "awakeables", "due_ms", "INTEGER")?;
 
     Ok(conn)
 }
@@ -1723,18 +1786,62 @@ fn handle_command(
             session_id,
             label,
             created_ms,
+            payload,
+            due_ms,
             reply,
         } => {
             let id = format!("awk-{}", Uuid::new_v4());
-            let res = conn
-                .execute(
+            let res = (|| -> Result<String, KernelError> {
+                let payload_json = match payload {
+                    Some(value) => Some(redact_json_or_text(&serde_json::to_string(&value)?)),
+                    None => None,
+                };
+                conn.execute(
                     "INSERT INTO awakeables
-                     (id, session_id, label, status, payload_json, created_ms, resolved_ms)
-                     VALUES (?1, ?2, ?3, 'pending', NULL, ?4, NULL)",
-                    params![id, session_id, label, created_ms as i64],
-                )
-                .map(|_| id)
-                .map_err(KernelError::from);
+                     (id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms)
+                     VALUES (?1, ?2, ?3, 'pending', ?4, ?5, NULL, ?6)",
+                    params![
+                        id,
+                        session_id,
+                        label,
+                        payload_json,
+                        created_ms as i64,
+                        due_ms.map(|v| v as i64)
+                    ],
+                )?;
+                Ok(id)
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ListDueAwakeables {
+            now_ms,
+            session_id,
+            label_prefix,
+            reply,
+        } => {
+            let res = (|| -> Result<Vec<AwakeableRecord>, KernelError> {
+                let prefix = label_prefix.map(|p| format!("{p}%"));
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms
+                     FROM awakeables
+                     WHERE status = 'pending'
+                       AND due_ms IS NOT NULL
+                       AND due_ms <= ?1
+                       AND (?2 IS NULL OR session_id = ?2)
+                       AND (?3 IS NULL OR label LIKE ?3 ESCAPE '\\')
+                     ORDER BY due_ms ASC, created_ms ASC, rowid ASC",
+                )?;
+                let rows = stmt.query_map(
+                    params![now_ms as i64, session_id, prefix],
+                    awakeable_record_from_row,
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })();
             let _ = reply.send(res);
         }
 
@@ -1961,48 +2068,16 @@ fn handle_command(
             let res = (|| -> Result<Option<AwakeableRecord>, KernelError> {
                 let row = conn
                     .query_row(
-                        "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms
+                        "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms
                          FROM awakeables WHERE id = ?1",
                         params![awakeable_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, Option<String>>(4)?,
-                                row.get::<_, i64>(5)?,
-                                row.get::<_, Option<i64>>(6)?,
-                            ))
-                        },
+                        awakeable_record_from_row,
                     )
                     .optional()?;
 
                 match row {
                     None => Ok(None),
-                    Some((
-                        id,
-                        session_id,
-                        label,
-                        status,
-                        payload_json,
-                        created_ms,
-                        resolved_ms,
-                    )) => {
-                        let payload = match payload_json {
-                            Some(raw) => Some(serde_json::from_str(&raw)?),
-                            None => None,
-                        };
-                        Ok(Some(AwakeableRecord {
-                            id,
-                            session_id,
-                            label,
-                            status,
-                            payload,
-                            created_ms: created_ms.max(0) as u64,
-                            resolved_ms: resolved_ms.map(|v| v.max(0) as u64),
-                        }))
-                    }
+                    Some(record) => Ok(Some(record)),
                 }
             })();
             let _ = reply.send(res);

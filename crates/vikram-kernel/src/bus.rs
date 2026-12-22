@@ -335,3 +335,80 @@ mod inbox_filter_tests {
         store.shutdown().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod awakeable_schedule_tests {
+    use crate::KernelStore;
+
+    #[tokio::test]
+    async fn scheduled_awakeable_is_due_and_carries_payload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open(&dir.path().join("awk-due.db")).await.unwrap();
+        let id = store
+            .create_awakeable_with_payload(
+                "ses-a",
+                "commitment:send-report",
+                100,
+                Some(serde_json::json!({"text": "send the weekly report"})),
+                Some(500),
+            )
+            .await
+            .unwrap();
+
+        let before = store
+            .list_due_awakeables(400, Some("ses-a"), Some("commitment:"))
+            .await
+            .unwrap();
+        assert!(before.is_empty(), "not due yet");
+
+        let due = store
+            .list_due_awakeables(500, Some("ses-a"), Some("commitment:"))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, id);
+        assert_eq!(due[0].status, "pending");
+        assert_eq!(
+            due[0].payload,
+            Some(serde_json::json!({"text": "send the weekly report"}))
+        );
+
+        // Wake it: the waker resolves it like any awakeable.
+        store
+            .resolve_awakeable(&id, serde_json::json!({"delivered": true}), 1000)
+            .await
+            .unwrap();
+        let after = store
+            .list_due_awakeables(5000, None, Some("commitment:"))
+            .await
+            .unwrap();
+        assert!(after.is_empty(), "resolved awakeables are not due");
+
+        // Another session's awakeables are not visible through the filter.
+        let other = store
+            .create_awakeable_with_payload("ses-b", "commitment:x", 100, None, Some(300))
+            .await
+            .unwrap();
+        let filtered = store
+            .list_due_awakeables(400, Some("ses-a"), Some("commitment:"))
+            .await
+            .unwrap();
+        assert!(filtered.iter().all(|r| r.session_id == "ses-a"));
+        let unf = store.list_due_awakeables(400, None, None).await.unwrap();
+        assert!(unf.iter().any(|r| r.id == other));
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unscheduled_awakeable_never_appears_as_due() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open(&dir.path().join("awk-unsched.db")).await.unwrap();
+        store
+            .create_awakeable("ses-a", "wait:semaphore", 100)
+            .await
+            .unwrap();
+        let due = store.list_due_awakeables(u64::MAX, None, None).await.unwrap();
+        assert!(due.is_empty(), "due_ms IS NULL stays out of the due list");
+        store.shutdown().await.unwrap();
+    }
+}
