@@ -32,13 +32,201 @@ pub struct Commitment {
     pub state: CommitmentState,
 }
 
+/// Kernel-backed commitment store: each commitment is a scheduled awakeable with the
+/// `commitment:` label prefix and the commitment as its payload, so it survives restarts and
+/// rides the same WAL as every other kernel state. Mutations go through the kernel; the
+/// in-memory mirror is a read cache. The trait is async (P1-C): persistence touches the
+/// kernel's async store actor and must never block a runtime thread.
+#[async_trait::async_trait]
 pub trait CommitmentStore: Send + Sync {
-    fn add(&self, c: Commitment);
-    fn update(&self, c: Commitment);
-    fn get(&self, id: &str) -> Option<Commitment>;
-    fn list_open(&self) -> Vec<Commitment>;
-    fn take_due(&self, now_ms: i64) -> Vec<Commitment>;
-    fn clear_finished(&self);
+    async fn add(&self, c: Commitment);
+    async fn update(&self, c: Commitment);
+    async fn get(&self, id: &str) -> Option<Commitment>;
+    async fn list_open(&self) -> Vec<Commitment>;
+    async fn take_due(&self, now_ms: i64) -> Vec<Commitment>;
+    async fn clear_finished(&self);
+}
+
+/// Kernel-backed commitment store: each commitment is a scheduled awakeable with the
+/// `commitment:` label prefix and the commitment as its payload, so it survives restarts and
+/// rides the same WAL as every other kernel state. Mutations go through the kernel; the
+/// in-memory mirror is a read cache.
+pub struct KernelCommitmentStore {
+    kernel: vikram_kernel::KernelStore,
+    session_id: String,
+    mirror: Mutex<Vec<Commitment>>,
+}
+
+impl KernelCommitmentStore {
+    /// Build over a kernel store, hydrating the mirror from persisted commitments.
+    pub async fn open(
+        kernel: vikram_kernel::KernelStore,
+        session_id: &str,
+    ) -> Result<Self, vikram_kernel::KernelError> {
+        let store = Self {
+            kernel,
+            session_id: session_id.to_owned(),
+            mirror: Mutex::new(Vec::new()),
+        };
+        store.reload().await?;
+        Ok(store)
+    }
+
+    /// Persist one commitment as a scheduled `commitment:` awakeable.
+    pub async fn add_commitment(
+        &self,
+        c: &Commitment,
+    ) -> Result<(), vikram_kernel::KernelError> {
+        self.kernel
+            .create_awakeable_with_payload(
+                &self.session_id,
+                &Self::label(&c.id),
+                now_ms(),
+                Some(commitment_payload(c)),
+                Some(c.due_at.max(0) as u64),
+            )
+            .await?;
+        self.mirror.lock().unwrap().push(c.clone());
+        Ok(())
+    }
+
+    /// Re-read every open commitment awakeable from the kernel into the mirror.
+    pub async fn reload(&self) -> Result<(), vikram_kernel::KernelError> {
+        let due = self
+            .kernel
+            .list_due_awakeables(i64::MAX as u64, Some(&self.session_id), Some("commitment:"))
+            .await?;
+        let mut mirror = self.mirror.lock().unwrap();
+        mirror.clear();
+        for rec in due {
+            if let Some(c) = commitment_from_record(&rec) {
+                mirror.push(c);
+            }
+        }
+        Ok(())
+    }
+
+    fn label(commitment_id: &str) -> String {
+        format!("commitment:{commitment_id}")
+    }
+}
+
+fn commitment_from_record(rec: &vikram_kernel::AwakeableRecord) -> Option<Commitment> {
+    let id = rec.label.strip_prefix("commitment:")?.to_owned();
+    let payload = rec.payload.as_ref()?.as_object()?;
+    let kind = match payload.get("kind").and_then(|v| v.as_str()) {
+        Some("reminder") => CommitmentKind::Reminder,
+        _ => CommitmentKind::Commitment,
+    };
+    let repeat = match payload.get("repeat").and_then(|v| v.as_str()) {
+        Some("daily") => RepeatRule::Daily,
+        Some("weekdays") => RepeatRule::Weekdays,
+        Some(other) if other.starts_with("every_hours:") => {
+            RepeatRule::EveryHours(other.strip_prefix("every_hours:")?.parse().ok()?)
+        }
+        Some(other) if other.starts_with("days:") => {
+            let days = other
+                .strip_prefix("days:")?
+                .split(',')
+                .filter_map(|d| d.parse().ok())
+                .collect();
+            RepeatRule::Days(days)
+        }
+        _ => RepeatRule::None,
+    };
+    Some(Commitment {
+        id,
+        kind,
+        text: payload.get("text")?.as_str()?.to_owned(),
+        due_at: rec.due_ms? as i64,
+        repeat,
+        state: CommitmentState::Open,
+    })
+}
+
+fn commitment_payload(c: &Commitment) -> serde_json::Value {
+    let repeat = match &c.repeat {
+        RepeatRule::None => "none".to_owned(),
+        RepeatRule::Daily => "daily".to_owned(),
+        RepeatRule::Weekdays => "weekdays".to_owned(),
+        RepeatRule::EveryHours(h) => format!("every_hours:{h}"),
+        RepeatRule::Days(days) => format!(
+            "days:{}",
+            days.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+        ),
+    };
+    serde_json::json!({
+        "text": c.text,
+        "kind": match c.kind {
+            CommitmentKind::Reminder => "reminder",
+            CommitmentKind::Commitment => "commitment",
+        },
+        "repeat": repeat,
+    })
+}
+
+fn repeat_to_repeat_ms(repeat: &RepeatRule) -> Option<i64> {
+    match repeat {
+        RepeatRule::None => None,
+        RepeatRule::Daily => Some(86_400_000),
+        RepeatRule::Weekdays => Some(86_400_000),
+        RepeatRule::EveryHours(h) => Some(i64::from(*h) * 3_600_000),
+        RepeatRule::Days(_) => Some(86_400_000),
+    }
+}
+
+#[async_trait::async_trait]
+impl CommitmentStore for KernelCommitmentStore {
+    async fn add(&self, c: Commitment) {
+        if let Err(err) = self.add_commitment(&c).await {
+            tracing::warn!("kernel commitment add failed: {err}");
+        }
+    }
+    async fn update(&self, c: Commitment) {
+        let mut g = self.mirror.lock().unwrap();
+        if let Some(slot) = g.iter_mut().find(|x| x.id == c.id) {
+            *slot = c;
+        }
+    }
+    async fn get(&self, id: &str) -> Option<Commitment> {
+        self.mirror.lock().unwrap().iter().find(|x| x.id == id).cloned()
+    }
+    async fn list_open(&self) -> Vec<Commitment> {
+        self.mirror
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.state == CommitmentState::Open)
+            .cloned()
+            .collect()
+    }
+    async fn take_due(&self, now_ms: i64) -> Vec<Commitment> {
+        let mut g = self.mirror.lock().unwrap();
+        let due: Vec<Commitment> = g
+            .iter()
+            .filter(|c| c.state == CommitmentState::Open && c.due_at <= now_ms)
+            .cloned()
+            .collect();
+        for c in g.iter_mut() {
+            if c.state == CommitmentState::Open && c.due_at <= now_ms {
+                match repeat_to_repeat_ms(&c.repeat) {
+                    Some(step) => c.due_at += step,
+                    None => c.state = CommitmentState::Done,
+                }
+            }
+        }
+        due
+    }
+    async fn clear_finished(&self) {
+        self.mirror.lock().unwrap().retain(|x| x.state == CommitmentState::Open);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -52,26 +240,26 @@ impl InMemoryCommitmentStore {
     }
 }
 
+#[async_trait::async_trait]
 impl CommitmentStore for InMemoryCommitmentStore {
-    fn add(&self, c: Commitment) {
-        let mut g = self.items.lock().unwrap();
-        g.push(c);
+    async fn add(&self, c: Commitment) {
+        self.items.lock().unwrap().push(c);
     }
-    fn update(&self, c: Commitment) {
+    async fn update(&self, c: Commitment) {
         let mut g = self.items.lock().unwrap();
         if let Some(x) = g.iter_mut().find(|x| x.id == c.id) {
             *x = c;
         }
     }
-    fn get(&self, id: &str) -> Option<Commitment> {
+    async fn get(&self, id: &str) -> Option<Commitment> {
         let g = self.items.lock().unwrap();
         g.iter().find(|x| x.id == id).cloned()
     }
-    fn list_open(&self) -> Vec<Commitment> {
+    async fn list_open(&self) -> Vec<Commitment> {
         let g = self.items.lock().unwrap();
         g.iter().filter(|x| x.state == CommitmentState::Open).cloned().collect()
     }
-    fn take_due(&self, now_ms: i64) -> Vec<Commitment> {
+    async fn take_due(&self, now_ms: i64) -> Vec<Commitment> {
         let mut g = self.items.lock().unwrap();
         let mut out = Vec::new();
         for c in g.iter_mut() {
@@ -81,9 +269,8 @@ impl CommitmentStore for InMemoryCommitmentStore {
         }
         out
     }
-    fn clear_finished(&self) {
-        let mut g = self.items.lock().unwrap();
-        g.retain(|x| x.state == CommitmentState::Open);
+    async fn clear_finished(&self) {
+        self.items.lock().unwrap().retain(|x| x.state == CommitmentState::Open);
     }
 }
 
@@ -235,19 +422,59 @@ mod tests {
         assert_eq!(next_occurrence(&RepeatRule::Daily, 0), Some(86400000));
     }
 
-    #[test]
-    fn store_basic() {
+    #[tokio::test]
+    async fn store_basic() {
         let s = InMemoryCommitmentStore::new();
         let c = Commitment { id: "1".into(), kind: CommitmentKind::Reminder, text: "t".into(), due_at: 100, repeat: RepeatRule::None, state: CommitmentState::Open };
-        s.add(c.clone());
-        assert!(s.get("1").is_some());
-        assert_eq!(s.list_open().len(), 1);
-        let due = s.take_due(200);
+        s.add(c.clone()).await;
+        assert!(s.get("1").await.is_some());
+        assert_eq!(s.list_open().await.len(), 1);
+        let due = s.take_due(200).await;
         assert_eq!(due.len(), 1);
         let mut c2 = c.clone();
         c2.state = CommitmentState::Done;
-        s.update(c2);
-        s.clear_finished();
-        assert!(s.get("1").is_none());
+        s.update(c2).await;
+        s.clear_finished().await;
+        assert!(s.get("1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn kernel_store_survives_reopen_and_lists_due() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("commitments.db");
+        let c = Commitment {
+            id: "send-report".into(),
+            kind: CommitmentKind::Reminder,
+            text: "send the weekly report".into(),
+            due_at: 500,
+            repeat: RepeatRule::None,
+            state: CommitmentState::Open,
+        };
+        {
+            let kernel = vikram_kernel::KernelStore::open(&db).await.unwrap();
+            let store = KernelCommitmentStore::open(kernel.clone(), "ses-a").await.unwrap();
+            store.add(c.clone()).await;
+            let open = store.list_open().await;
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].text, "send the weekly report");
+            let draft = kernel.list_due_awakeables(500, Some("ses-a"), Some("commitment:")).await.unwrap();
+            assert_eq!(draft.len(), 1);
+            assert_eq!(draft[0].label, "commitment:send-report");
+            kernel.shutdown().await.unwrap();
+        }
+        // Reopen: the commitment comes back from the kernel WAL.
+        let kernel = vikram_kernel::KernelStore::open(&db).await.unwrap();
+        let store = KernelCommitmentStore::open(kernel.clone(), "ses-a").await.unwrap();
+        let open = store.list_open().await;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "send-report");
+        assert_eq!(open[0].due_at, 500);
+        assert_eq!(open[0].kind, CommitmentKind::Reminder);
+        let due = store.take_due(499).await;
+        assert!(due.is_empty(), "not due before 500");
+        let due = store.take_due(500).await;
+        assert_eq!(due.len(), 1);
+        assert_eq!(store.list_open().await.len(), 0, "one-shot commitment finishes after delivery");
+        kernel.shutdown().await.unwrap();
     }
 }

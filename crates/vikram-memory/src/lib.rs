@@ -19,7 +19,7 @@ pub use graph::{
     BiTemporalStore, DEFAULT_ACT_R_DECAY, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport,
     SkillTelemetryRow, act_r_activation, rank_by_act_r,
 };
-pub use commitments::CommitmentStore;
+pub use commitments::{CommitmentStore, KernelCommitmentStore};
 pub use facts::{Fact, FactStore, InMemoryFactStore};
 pub use folding::{FoldedSummary, fold_turns};
 pub use redaction::{is_secret, redact_text};
