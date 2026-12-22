@@ -1,7 +1,7 @@
 //! Mid-stream concurrent tool execution with conflict-lane serialization,
 //! sibling shell cancellation, capability enforcement, and durable effect-log replay.
 
-use crate::approval_broker::PendingState;
+use crate::approval_broker::{ApprovalClaim, PendingState};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::{
     ActionClass, ApprovalFingerprint, Danger, PermissionPosture, PermissionRequest, Verdict,
@@ -281,6 +281,10 @@ impl StreamingToolExecutor {
         let shell_abort = self.shell_abort.clone();
         let parent_cancel = self.parent_cancel.clone();
         let semaphore = self.semaphore.clone();
+        // The fingerprint is registered before the call is queued for execution, so a
+        // decision covers every call that was already queued when the operator answered.
+        let fingerprint = ApprovalFingerprint::new(&self.session_id, &call.name, &call.arguments);
+        let claim = self.approvals.pending_approvals().register(&fingerprint);
 
         let handle = tokio::spawn(async move {
             let _drop_guard = GateDropGuard(Some(gate_tx));
@@ -307,6 +311,7 @@ impl StreamingToolExecutor {
                 permissions,
                 belief,
                 hooks,
+                claim,
             )
             .await;
             let _ = res_tx.send(result);
@@ -488,6 +493,7 @@ async fn execute_task(
     permissions: PermissionPosture,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
+    mut claim: ApprovalClaim,
 ) -> ToolExecutionOutcome {
     for gate in wait_gates {
         if !wait_gate(gate, &task_cancel).await {
@@ -839,6 +845,7 @@ async fn execute_task(
                     &belief,
                     &approvals,
                     &task_cancel,
+                    &mut claim,
                 )
                 .await
                 {
@@ -1171,16 +1178,18 @@ async fn resolve_tool_approval(
     belief: &Option<SharedBeliefStore>,
     approvals: &SessionApprovals,
     cancel: &CancellationToken,
+    claim: &mut ApprovalClaim,
 ) -> Result<Option<ToolOutput>, ApprovalOutcome> {
     let fingerprint = ApprovalFingerprint::new(session_id, &call.name, &call.arguments);
     let broker = approvals.pending_approvals();
+    // A hook may have rewritten the arguments, so the hold follows the action the
+    // operator is actually asked about.
+    claim.rekey(&fingerprint);
 
-    let (approval, mut request_id) = loop {
-        let acquired = broker.acquire(&fingerprint).await;
-        if acquired.leader {
-            break (acquired.pending, None);
-        }
-
+    let acquired = broker.acquire(claim).await;
+    let (approval, mut request_id) = if acquired.leader {
+        (acquired.pending, None)
+    } else {
         let state = match acquired.pending.wait_until_initialized(cancel).await {
             Ok(state) => state,
             Err(()) => {
@@ -1189,31 +1198,7 @@ async fn resolve_tool_approval(
             }
         };
         match state {
-            PendingState::Ready(id) => {
-                if acquired.was_initialized {
-                    let record = match store.get_awakeable(&id).await {
-                        Ok(Some(record)) => record,
-                        Ok(None) => {
-                            let _ = broker.release(&fingerprint, &acquired.pending).await;
-                            return Err(ApprovalOutcome::Failed(
-                                "approval awakeable disappeared".to_owned(),
-                            ));
-                        }
-                        Err(err) => {
-                            let _ = broker.release(&fingerprint, &acquired.pending).await;
-                            return Err(ApprovalOutcome::Failed(format!(
-                                "failed to inspect approval awakeable: {err}"
-                            )));
-                        }
-                    };
-                    if record.status == "resolved" {
-                        broker.remove_if_same(&fingerprint, &acquired.pending).await;
-                        let _ = broker.release(&fingerprint, &acquired.pending).await;
-                        continue;
-                    }
-                }
-                break (acquired.pending, Some(id));
-            }
+            PendingState::Ready(id) => (acquired.pending, Some(id)),
             PendingState::Cancelled => {
                 let _ = broker.release(&fingerprint, &acquired.pending).await;
                 return Err(ApprovalOutcome::Cancelled);
@@ -1229,7 +1214,7 @@ async fn resolve_tool_approval(
     if request_id.is_none() {
         if cancel.is_cancelled() {
             approval.initialize(PendingState::Cancelled);
-            broker.remove_if_same(&fingerprint, &approval).await;
+            broker.close(&approval);
             let _ = broker.release(&fingerprint, &approval).await;
             return Err(ApprovalOutcome::Cancelled);
         }
@@ -1241,7 +1226,7 @@ async fn resolve_tool_approval(
             Err(err) => {
                 let message = format!("failed to create awakeable: {err}");
                 approval.initialize(PendingState::Failed(message.clone()));
-                broker.remove_if_same(&fingerprint, &approval).await;
+                broker.close(&approval);
                 let _ = broker.release(&fingerprint, &approval).await;
                 return Err(ApprovalOutcome::Failed(message));
             }
@@ -1256,7 +1241,7 @@ async fn resolve_tool_approval(
                 )
                 .await;
             approval.initialize(PendingState::Cancelled);
-            broker.remove_if_same(&fingerprint, &approval).await;
+            broker.close(&approval);
             let _ = broker.release(&fingerprint, &approval).await;
             return Err(ApprovalOutcome::Cancelled);
         }
@@ -1326,6 +1311,7 @@ async fn resolve_tool_approval(
     let payload = match payload_res {
         Some(Ok(payload)) => payload,
         Some(Err(err)) => {
+            broker.close(&approval);
             let last = broker.release(&fingerprint, &approval).await;
             if last {
                 let _ = store
@@ -1342,6 +1328,7 @@ async fn resolve_tool_approval(
             )));
         }
         None => {
+            broker.close(&approval);
             let last = broker.release(&fingerprint, &approval).await;
             if last {
                 let _ = store
@@ -1357,8 +1344,11 @@ async fn resolve_tool_approval(
         }
     };
 
-    broker.remove_if_same(&fingerprint, &approval).await;
+    // The operator answered: the round is closed, so a call queued from now on asks again
+    // instead of inheriting this decision.
+    broker.close(&approval);
     let _ = broker.release(&fingerprint, &approval).await;
+    claim.settle();
     restore_belief_after_approval(belief, session_id, &request_id);
     publish_entity_activity(bus, session_id, epoch, ActivityState::Thinking, None).await;
 

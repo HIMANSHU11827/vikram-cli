@@ -910,6 +910,25 @@ mod tests {
         }
     }
 
+    struct GateHook {
+        blocked_call_id: String,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl crate::policy::LoopHook for GateHook {
+        async fn on_pre_tool_use(
+            &self,
+            _session_id: &str,
+            call: &mut ToolCall,
+        ) -> Result<crate::policy::HookDecision, crate::LoopError> {
+            if call.id == self.blocked_call_id {
+                self.gate.notified().await;
+            }
+            Ok(crate::policy::HookDecision::Continue)
+        }
+    }
+
     async fn next_approval_request(
         rx: &mut tokio::sync::broadcast::Receiver<vikram_kernel::Event>,
     ) -> (String, String) {
@@ -946,6 +965,60 @@ mod tests {
             SessionApprovals::new(),
         )
         .await;
+        (executor, store, bus)
+    }
+
+    async fn next_tool_completed(
+        rx: &mut tokio::sync::broadcast::Receiver<vikram_kernel::Event>,
+        call_id: &str,
+    ) {
+        loop {
+            let event = rx.recv().await.expect("event bus open");
+            if let EventMsg::ToolCallCompleted { call_id: id, .. } = event.msg
+                && id == call_id
+            {
+                return;
+            }
+        }
+    }
+
+    async fn approval_probe_executor_with_hooks(
+        session_id: &str,
+        parent_cancel: CancellationToken,
+        executions: Arc<AtomicUsize>,
+        dir: &TempDir,
+        hooks: Vec<Arc<dyn crate::policy::LoopHook>>,
+    ) -> (StreamingToolExecutor, KernelStore, EventBus) {
+        let store = KernelStore::open_in_memory()
+            .await
+            .expect("open kernel store");
+        let bus = EventBus::new(store.clone());
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(ApprovalProbeTool { executions }));
+        let now = vikram_kernel::now_ms();
+        let lease = vikram_kernel::CapabilityLease::new_root(
+            now,
+            now + 60_000,
+            None,
+            vec![dir.path().to_path_buf()],
+            true,
+            3,
+        );
+        let executor = StreamingToolExecutor::new(
+            session_id,
+            1,
+            1,
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+            bus.clone(),
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            lease,
+            parent_cancel,
+            8,
+        )
+        .with_hooks(hooks);
         (executor, store, bus)
     }
 
@@ -1088,6 +1161,162 @@ mod tests {
                 .all(|result| result.output.text.contains("[approval denied: no]"))
         );
         assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_call_queued_before_the_decision_reuses_it_after_the_broker_entry_was_released() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mut executor, store, bus) = approval_probe_executor_with_hooks(
+            "ses-queued",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+            vec![Arc::new(GateHook {
+                blocked_call_id: "call-2".into(),
+                gate: gate.clone(),
+            })],
+        )
+        .await;
+        let mut events = bus.subscribe();
+
+        for id in ["call-1", "call-2"] {
+            executor
+                .enqueue(ToolCall {
+                    id: id.into(),
+                    name: "probe.approval".into(),
+                    arguments: serde_json::json!({ "value": "same" }),
+                })
+                .await;
+        }
+
+        let (request_id, _) = timeout(Duration::from_secs(1), next_approval_request(&mut events))
+            .await
+            .expect("approval request");
+        store
+            .resolve_awakeable(
+                &request_id,
+                serde_json::to_value(ApprovalDecision::Deny {
+                    reason: Some("no".into()),
+                })
+                .unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+
+        // The leader consumed the denial and dropped the broker entry before the second,
+        // already queued call reached the broker.
+        timeout(
+            Duration::from_secs(2),
+            next_tool_completed(&mut events, "call-1"),
+        )
+        .await
+        .expect("the first call must finish");
+        gate.notify_one();
+
+        let results = timeout(Duration::from_secs(2), executor.finish_all())
+            .await
+            .expect("a queued call must reuse the decision instead of asking again");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.output.is_error));
+        assert!(
+            results
+                .iter()
+                .all(|result| result.output.text.contains("[approval denied: no]"))
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_allow_once_decision_does_not_authorize_a_later_identical_action() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let approvals = SessionApprovals::new();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+
+        let mut first = approval_probe_executor_with_shared_state(
+            "ses-once",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+            store.clone(),
+            bus.clone(),
+            approvals.clone(),
+        )
+        .await;
+        let mut first_events = bus.subscribe();
+        first
+            .enqueue(ToolCall {
+                id: "call-1".into(),
+                name: "probe.approval".into(),
+                arguments: serde_json::json!({ "value": "same" }),
+            })
+            .await;
+        let (first_request, _) = timeout(
+            Duration::from_secs(1),
+            next_approval_request(&mut first_events),
+        )
+        .await
+        .expect("first approval request");
+        store
+            .resolve_awakeable(
+                &first_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+        let first_results = timeout(Duration::from_secs(2), first.finish_all())
+            .await
+            .expect("the answered call must finish");
+        assert!(!first_results[0].aborted && !first_results[0].output.is_error);
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+        // The decision was fully consumed, so the next identical action asks again.
+        let mut second = approval_probe_executor_with_shared_state(
+            "ses-once",
+            CancellationToken::new(),
+            executions.clone(),
+            &dir,
+            store.clone(),
+            bus.clone(),
+            approvals.clone(),
+        )
+        .await;
+        let mut second_events = bus.subscribe();
+        second
+            .enqueue(ToolCall {
+                id: "call-2".into(),
+                name: "probe.approval".into(),
+                arguments: serde_json::json!({ "value": "same" }),
+            })
+            .await;
+        let (second_request, _) = timeout(
+            Duration::from_secs(1),
+            next_approval_request(&mut second_events),
+        )
+        .await
+        .expect("a later identical action must ask the operator again");
+        assert_ne!(
+            second_request, first_request,
+            "a later identical action must get its own approval request"
+        );
+        store
+            .resolve_awakeable(
+                &second_request,
+                serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+        let second_results = timeout(Duration::from_secs(2), second.finish_all())
+            .await
+            .expect("the re-asked call must finish");
+        assert!(!second_results[0].aborted && !second_results[0].output.is_error);
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1315,19 +1544,30 @@ mod tests {
                 .await;
         }
 
-        let (first_request, _) =
-            timeout(Duration::from_secs(1), next_approval_request(&mut events))
-                .await
-                .expect("first approval request");
-        let (second_request, _) =
-            timeout(Duration::from_secs(1), next_approval_request(&mut events))
-                .await
-                .expect("second approval request");
-        assert_ne!(first_request, second_request);
+        // The two asks are published in whatever order the calls reach the broker, so
+        // each answer is matched to its call by the preview it carries.
+        let mut allow_request = String::new();
+        let mut deny_request = String::new();
+        for _ in 0..2 {
+            let (request_id, preview) =
+                timeout(Duration::from_secs(1), next_approval_request(&mut events))
+                    .await
+                    .expect("approval request");
+            if preview.contains("one") {
+                allow_request = request_id;
+            } else if preview.contains("two") {
+                deny_request = request_id;
+            }
+        }
+        assert!(
+            !allow_request.is_empty() && !deny_request.is_empty(),
+            "both fingerprints must ask"
+        );
+        assert_ne!(allow_request, deny_request);
 
         store
             .resolve_awakeable(
-                &first_request,
+                &allow_request,
                 serde_json::to_value(ApprovalDecision::AllowOnce).unwrap(),
                 vikram_kernel::now_ms(),
             )
@@ -1335,7 +1575,7 @@ mod tests {
             .unwrap();
         store
             .resolve_awakeable(
-                &second_request,
+                &deny_request,
                 serde_json::to_value(ApprovalDecision::Deny {
                     reason: Some("different".into()),
                 })
