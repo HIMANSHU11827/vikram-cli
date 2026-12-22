@@ -41,6 +41,8 @@ pub struct TurnState {
     pub step_seq: u64,
     pub overflow_retries: u32,
     pub truncation_continues: u32,
+    pub step_continuations: u32,
+    pub last_continuation_step: u32,
     pub cumulative_usage: TokenUsage,
     pub last_prompt_tokens: u64,
     pub policy: TurnPolicyState,
@@ -63,6 +65,8 @@ impl TurnState {
             step_seq: starting_step_seq,
             overflow_retries: 0,
             truncation_continues: 0,
+            step_continuations: 0,
+            last_continuation_step: 0,
             cumulative_usage: TokenUsage::default(),
             last_prompt_tokens: 0,
             policy: TurnPolicyState::from_config(config),
@@ -217,10 +221,16 @@ pub async fn run_turn_with_approvals(
                 reason: "turn deadline exceeded".to_owned(),
             };
         }
-        if max_steps_reached(state.step_num, ctx.config.max_steps) {
-            break TurnOutcome::BudgetExhausted {
-                reason: format!("max_steps ({}) reached", ctx.config.max_steps),
-            };
+        if max_steps_reached(state.step_num, effective_step_budget(&state, &ctx.config)) {
+            if step_budget_continuation_allowed(&state, &ctx.config) {
+                state.step_continuations += 1;
+                state.last_continuation_step = state.step_num;
+                transcript.push(ChatMessage::user(STEP_BUDGET_CONTINUATION_PROMPT));
+            } else {
+                break TurnOutcome::BudgetExhausted {
+                    reason: format!("max_steps ({}) reached", ctx.config.max_steps),
+                };
+            }
         }
 
         let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
@@ -1103,6 +1113,25 @@ fn max_steps_reached(step_num: u32, max_steps: u32) -> bool {
     step_num >= max_steps
 }
 
+const STEP_BUDGET_CONTINUATION_PROMPT: &str = "[Step budget] You reached the step limit for this \
+window and were continued automatically. Do not repeat completed work; resume from where you \
+stopped and finish the task.";
+
+/// Total step budget available to a turn, including granted continuation windows.
+fn effective_step_budget(state: &TurnState, config: &TurnPolicyConfig) -> u32 {
+    config
+        .max_steps
+        .saturating_mul(state.step_continuations.saturating_add(1))
+}
+
+/// A continuation is granted only when the configured allowance is not exhausted and at least
+/// one step ran since the previous boundary (so a turn that made progress keeps going).
+fn step_budget_continuation_allowed(state: &TurnState, config: &TurnPolicyConfig) -> bool {
+    state.step_continuations < config.max_budget_continuations
+        && state.step_num > state.last_continuation_step
+        && state.step_num > 0
+}
+
 fn update_session_belief(
     belief: &SharedBeliefStore,
     session_id: &str,
@@ -1198,6 +1227,45 @@ mod tests {
         assert!(!max_steps_reached(2, 3));
         assert!(max_steps_reached(3, 3));
         assert!(max_steps_reached(4, 3));
+    }
+
+    #[test]
+    fn step_budget_continuation_extends_budget_only_with_progress_and_allowance() {
+        let config = TurnPolicyConfig {
+            max_steps: 3,
+            max_budget_continuations: 2,
+            ..Default::default()
+        };
+        let mut state = TurnState::new("ses", 1, 0, &config);
+        assert_eq!(state.step_num, 0);
+        assert!(!step_budget_continuation_allowed(&state, &config));
+
+        state.step_num = 3;
+        assert_eq!(effective_step_budget(&state, &config), 3);
+        assert!(step_budget_continuation_allowed(&state, &config));
+
+        state.step_continuations = 1;
+        state.last_continuation_step = 3;
+        assert_eq!(effective_step_budget(&state, &config), 6);
+        // No progress since the last boundary: do not continue again.
+        assert!(!step_budget_continuation_allowed(&state, &config));
+
+        state.step_num = 6;
+        assert!(step_budget_continuation_allowed(&state, &config));
+        state.step_continuations = 2;
+        state.last_continuation_step = 6;
+        state.step_num = 9;
+        assert!(!step_budget_continuation_allowed(&state, &config));
+        assert_eq!(effective_step_budget(&state, &config), 9);
+
+        let disabled = TurnPolicyConfig {
+            max_steps: 3,
+            max_budget_continuations: 0,
+            ..Default::default()
+        };
+        let mut fresh = TurnState::new("ses", 1, 0, &disabled);
+        fresh.step_num = 3;
+        assert!(!step_budget_continuation_allowed(&fresh, &disabled));
     }
 
     #[tokio::test]

@@ -898,6 +898,10 @@ impl Default for ReminderPolicy {
 #[derive(Clone)]
 pub struct TurnPolicyConfig {
     pub max_steps: u32,
+    /// Extra step-budget windows granted automatically when a turn makes progress
+    /// but exhausts `max_steps`. Each continuation appends a continuation prompt and
+    /// extends the budget by another `max_steps`.
+    pub max_budget_continuations: u32,
     pub turn_timeout: Duration,
     pub stream_silence_timeout: Duration,
     pub max_overflow_retries: u32,
@@ -929,6 +933,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnPolicyConfig")
             .field("max_steps", &self.max_steps)
+            .field("max_budget_continuations", &self.max_budget_continuations)
             .field("turn_timeout", &self.turn_timeout)
             .field("stream_silence_timeout", &self.stream_silence_timeout)
             .field("max_overflow_retries", &self.max_overflow_retries)
@@ -957,6 +962,7 @@ impl Default for TurnPolicyConfig {
     fn default() -> Self {
         Self {
             max_steps: 24,
+            max_budget_continuations: 2,
             turn_timeout: Duration::from_secs(300),
             stream_silence_timeout: Duration::from_secs(60),
             max_overflow_retries: 2,
