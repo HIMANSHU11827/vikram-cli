@@ -47,6 +47,9 @@ export interface ClientLocalGatewayEventMap {
    * ring truncated) AND emitted by canonical gateways on fanout overflow
    * (`gateway/session_events.py`); consumers re-resume the session for a snapshot. */
   'session.replay_gap': { latest_seq?: number; replay_epoch?: string }
+  /** Vikram kernel task lifecycle, relayed by the local vikram-socket transport so the
+   *  presence pet can show the task's title and state. */
+  'task.updated': { error?: null | string; state: string; task_id: string; title: string }
 }
 
 export interface GatewayEventMap extends BackendGatewayEventMap, ClientLocalGatewayEventMap {}
