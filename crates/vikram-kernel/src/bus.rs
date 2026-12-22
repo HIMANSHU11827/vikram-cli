@@ -229,4 +229,70 @@ mod tests {
         assert_eq!(reopened.get_task("task-1").await.unwrap(), Some(running));
         reopened.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn inbox_claim_lease_prevents_double_claim_and_reclaims_on_expiry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = KernelStore::open(&dir.path().join("inbox.db")).await.unwrap();
+        store
+            .enqueue_inbox("item-1", "ses-a", crate::DeliveryMode::Queue, "hello", 10)
+            .await
+            .unwrap();
+
+        // First claimant wins.
+        let claim = store
+            .claim_next_inbox("ses-a", "worker-1", 1000, 100)
+            .await
+            .unwrap()
+            .expect("first claim");
+        assert_eq!(claim.id, "item-1");
+        assert_eq!(claim.status, "claimed");
+
+        // Second claimant gets nothing while the lease is live.
+        assert!(store
+            .claim_next_inbox("ses-a", "worker-2", 1000, 200)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Only the claimant can settle; release puts it back to pending.
+        assert!(!store
+            .settle_claimed_inbox("item-1", "worker-2", true)
+            .await
+            .unwrap());
+        assert!(store
+            .settle_claimed_inbox("item-1", "worker-1", false)
+            .await
+            .unwrap());
+
+        // Re-claim, let the lease expire, and a different worker reclaims it.
+        let again = store
+            .claim_next_inbox("ses-a", "worker-1", 1000, 1000)
+            .await
+            .unwrap()
+            .expect("re-claimed");
+        assert_eq!(again.id, "item-1");
+        assert!(store
+            .claim_next_inbox("ses-a", "worker-2", 1000, 1500)
+            .await
+            .unwrap()
+            .is_none());
+        let reclaimed = store
+            .claim_next_inbox("ses-a", "worker-2", 1000, 2001)
+            .await
+            .unwrap()
+            .expect("lease expired, reclaimable");
+        assert!(store
+            .settle_claimed_inbox("item-1", "worker-2", true)
+            .await
+            .unwrap());
+        // Delivered items are never handed out again.
+        assert!(store
+            .claim_next_inbox("ses-a", "worker-1", 1000, 9999)
+            .await
+            .unwrap()
+            .is_none());
+
+        store.shutdown().await.unwrap();
+    }
 }

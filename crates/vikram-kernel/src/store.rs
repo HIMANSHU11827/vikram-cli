@@ -237,6 +237,19 @@ enum DbCommand {
         id: String,
         reply: oneshot::Sender<Result<bool, KernelError>>,
     },
+    ClaimNextInbox {
+        session_id: String,
+        claimant: String,
+        ttl_ms: u64,
+        now_ms: u64,
+        reply: oneshot::Sender<Result<Option<InboxItem>, KernelError>>,
+    },
+    SettleClaimedInbox {
+        id: String,
+        claimant: String,
+        delivered: bool,
+        reply: oneshot::Sender<Result<bool, KernelError>>,
+    },
     ListTasks {
         session_id: Option<String>,
         state: Option<String>,
@@ -629,6 +642,46 @@ impl KernelStore {
         self.call(|reply| DbCommand::DrainInbox {
             session_id,
             delivery_filter,
+            reply,
+        })
+        .await
+    }
+
+    /// Claim the oldest pending (or lease-expired) inbox item for a session.
+    /// Claimed items are not handed to another claimant until the lease expires.
+    pub async fn claim_next_inbox(
+        &self,
+        session_id: &str,
+        claimant: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<Option<InboxItem>, KernelError> {
+        let session_id = session_id.to_owned();
+        let claimant = claimant.to_owned();
+        self.call(|reply| DbCommand::ClaimNextInbox {
+            session_id,
+            claimant,
+            ttl_ms,
+            now_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Finish a claimed item: `delivered = true` marks it delivered, `false`
+    /// returns it to pending for another attempt. Only the claimant may settle.
+    pub async fn settle_claimed_inbox(
+        &self,
+        id: &str,
+        claimant: &str,
+        delivered: bool,
+    ) -> Result<bool, KernelError> {
+        let id = id.to_owned();
+        let claimant = claimant.to_owned();
+        self.call(|reply| DbCommand::SettleClaimedInbox {
+            id,
+            claimant,
+            delivered,
             reply,
         })
         .await
@@ -1263,6 +1316,8 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection, KernelError> {
     )?;
     ensure_table_column(&conn, "session_claims", "time_suspended", "INTEGER")?;
     ensure_table_column(&conn, "session_claims", "lease_expiry", "INTEGER")?;
+    ensure_table_column(&conn, "inbox_items", "claimed_by", "TEXT")?;
+    ensure_table_column(&conn, "inbox_items", "lease_expiry_ms", "INTEGER")?;
 
     Ok(conn)
 }
@@ -1768,6 +1823,85 @@ fn handle_command(
                 .optional()
                 .map_err(KernelError::from)
             })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::ClaimNextInbox {
+            session_id,
+            claimant,
+            ttl_ms,
+            now_ms,
+            reply,
+        } => {
+            let res = (|| -> Result<Option<InboxItem>, KernelError> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Claim the oldest item that is pending, or whose lease expired.
+                let candidate: Option<(String, String, String, String, i64)> = tx
+                    .query_row(
+                        "SELECT id, session_id, delivery, text, created_ms
+                         FROM inbox_items
+                         WHERE session_id = ?1
+                           AND (status = 'pending'
+                                OR (status = 'claimed' AND COALESCE(lease_expiry_ms, 0) <= ?2))
+                         ORDER BY created_ms ASC, rowid ASC
+                         LIMIT 1",
+                        params![session_id, now_ms as i64],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    )
+                    .optional()?;
+                let Some((id, ses, delivery_raw, text, created_ms)) = candidate else {
+                    tx.commit()?;
+                    return Ok(None);
+                };
+                let lease_expiry_ms = now_ms.saturating_add(ttl_ms) as i64;
+                let changed = tx.execute(
+                    "UPDATE inbox_items
+                     SET status = 'claimed', claimed_by = ?2, lease_expiry_ms = ?3
+                     WHERE id = ?1",
+                    params![id, claimant, lease_expiry_ms],
+                )?;
+                tx.commit()?;
+                if changed == 0 {
+                    return Ok(None);
+                }
+                let delivery = DeliveryMode::parse(&delivery_raw).ok_or_else(|| {
+                    KernelError::InvalidState(format!(
+                        "invalid inbox delivery mode `{delivery_raw}`"
+                    ))
+                })?;
+                Ok(Some(InboxItem {
+                    id,
+                    session_id: ses,
+                    delivery,
+                    text,
+                    status: "claimed".to_owned(),
+                    created_ms: created_ms.max(0) as u64,
+                }))
+            })();
+            let _ = reply.send(res);
+        }
+
+        DbCommand::SettleClaimedInbox {
+            id,
+            claimant,
+            delivered,
+            reply,
+        } => {
+            let res = if delivered {
+                conn.execute(
+                    "UPDATE inbox_items SET status = 'delivered', lease_expiry_ms = NULL
+                     WHERE id = ?1 AND status = 'claimed' AND claimed_by = ?2",
+                    params![id, claimant],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE inbox_items SET status = 'pending', claimed_by = NULL, lease_expiry_ms = NULL
+                     WHERE id = ?1 AND status = 'claimed' AND claimed_by = ?2",
+                    params![id, claimant],
+                )
+            }
+            .map(|n| n > 0)
+            .map_err(KernelError::from);
             let _ = reply.send(res);
         }
 
