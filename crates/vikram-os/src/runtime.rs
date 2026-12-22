@@ -189,6 +189,28 @@ pub fn stable_prefix_for(
     prefix
 }
 
+/// Append the session-context layers to an already-built stable prefix:
+/// instruction ladder, memory prefix, skills and MCP. Shared by both
+/// coordinator build sites so they stay identical.
+pub fn extend_context_prefix(
+    prefix: &mut Vec<ChatMessage>,
+    instructions: Vec<ChatMessage>,
+    memory_prefix: Option<&ChatMessage>,
+    skills: Option<ChatMessage>,
+    mcp: Option<ChatMessage>,
+) {
+    prefix.extend(instructions);
+    if let Some(mem_msg) = memory_prefix {
+        prefix.push(mem_msg.clone());
+    }
+    if let Some(skills_msg) = skills {
+        prefix.push(skills_msg);
+    }
+    if let Some(mcp_msg) = mcp {
+        prefix.push(mcp_msg);
+    }
+}
+
 /// Builds an `Arc<dyn Provider>` from `OPENAI_*` / `ANTHROPIC_*` environment configuration.
 ///
 /// Returns `Ok(None)` when no credentials are present. When `model` is provided the provider is

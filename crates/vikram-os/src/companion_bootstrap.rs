@@ -8,7 +8,7 @@ use vikram_tasks::TaskManager;
 pub struct CompanionContext {
     pub event_bus: Arc<EventBus>,
     pub task_manager: Arc<TaskManager>,
-    pub persona_name: String,
+    pub persona: vikram_companion::Persona,
 }
 
 impl CompanionContext {
@@ -18,8 +18,12 @@ impl CompanionContext {
         Self {
             event_bus: bus,
             task_manager: tm,
-            persona_name: default_persona().name,
+            persona: default_persona(),
         }
+    }
+
+    pub fn persona_name(&self) -> &str {
+        &self.persona.name
     }
 }
 
@@ -35,7 +39,8 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_creates_context() {
         let ctx = CompanionContext::new();
-        assert_eq!(ctx.persona_name, "Vikram");
+        assert_eq!(ctx.persona_name(), "Vikram");
+        assert_eq!(ctx.persona.appearance.skin, "orb");
         let t = ctx.task_manager.create("smoke", "test", None).await;
         assert_eq!(t.state, vikram_tasks::TaskState::Queued);
     }

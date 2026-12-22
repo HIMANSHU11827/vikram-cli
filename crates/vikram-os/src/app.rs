@@ -43,7 +43,7 @@ use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{
     MemoryAssertTool, MemoryForgetTool, MemorySearchTool, workspace_memory_scope,
 };
-use crate::runtime::{KernelBase, Result, stable_prefix_for};
+use crate::runtime::{KernelBase, Result, extend_context_prefix, stable_prefix_for};
 use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
 
@@ -420,20 +420,15 @@ impl VikramOsApp {
 
         let forwarder_cancel = CancellationToken::new();
         let (coordinator, forwarder_join, cron_join) = if let Some(provider) = provider.clone() {
-            let mut stable_prefix = stable_prefix_for(
-                &workspace_root,
-                Some(&vikram_companion::default_persona()),
+            let mut stable_prefix =
+                stable_prefix_for(&workspace_root, Some(&vikram_companion::default_persona()));
+            extend_context_prefix(
+                &mut stable_prefix,
+                load_instruction_ladder(&workspace_root),
+                memory_prefix.as_ref(),
+                format_skills_prefix(&skills),
+                format_mcp_prefix(&mcp.statuses),
             );
-            stable_prefix.extend(load_instruction_ladder(&workspace_root));
-            if let Some(mem_msg) = &memory_prefix {
-                stable_prefix.push(mem_msg.clone());
-            }
-            if let Some(skills_msg) = format_skills_prefix(&skills) {
-                stable_prefix.push(skills_msg);
-            }
-            if let Some(mcp_msg) = format_mcp_prefix(&mcp.statuses) {
-                stable_prefix.push(mcp_msg);
-            }
 
             let policy = attach_opt_in_critic(policy, sandbox_profile);
             let policy = attach_goal_check_runner(policy, sandbox_profile);
@@ -679,16 +674,13 @@ impl VikramOsApp {
                 Some(&vikram_companion::default_persona()),
             )
         });
-        stable_prefix.extend(load_instruction_ladder(&self.workspace_root));
-        if let Some(mem_msg) = &self.memory_prefix {
-            stable_prefix.push(mem_msg.clone());
-        }
-        if let Some(skills_msg) = format_skills_prefix(&self.skills) {
-            stable_prefix.push(skills_msg);
-        }
-        if let Some(mcp_msg) = format_mcp_prefix(&self.mcp.statuses) {
-            stable_prefix.push(mcp_msg);
-        }
+        extend_context_prefix(
+            &mut stable_prefix,
+            load_instruction_ladder(&self.workspace_root),
+            self.memory_prefix.as_ref(),
+            format_skills_prefix(&self.skills),
+            format_mcp_prefix(&self.mcp.statuses),
+        );
 
         let mut policy = attach_opt_in_critic(policy, self.sandbox_profile);
         policy.permissions = self.permission_posture();
