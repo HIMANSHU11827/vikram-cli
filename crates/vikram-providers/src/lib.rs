@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod cactus;
 pub mod catalog;
 pub mod openai;
+pub mod request_shape;
 pub mod retry;
 pub mod router;
 pub mod sse;
@@ -19,6 +20,7 @@ use vikram_loop::Provider;
 pub use anthropic::{AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_VERSION};
 pub use cactus::{CactusConfig, CactusProvider, EnsureReadyFn};
 pub use openai::{OpenAiConfig, OpenAiProvider};
+pub use request_shape::{ShapeIssue, validate_request_shape};
 pub use retry::{
     ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, classify_failover,
     classify_http_error, classify_http_response, extract_error_summary,

@@ -646,6 +646,12 @@ impl Provider for AnthropicProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        crate::request_shape::validate_request_shape([
+            &req.prefix[..],
+            &req.transcript[..],
+            &req.volatile_suffix[..],
+        ])
+        .map_err(|issue| ProviderError::Stream(format!("invalid request shape: {issue}")))?;
 
         let url = self.endpoint();
         let (payload, codec) = self.build_payload_with_codec(&req);

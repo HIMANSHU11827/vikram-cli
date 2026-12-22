@@ -659,6 +659,12 @@ impl Provider for OpenAiProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        crate::request_shape::validate_request_shape([
+            &req.prefix[..],
+            &req.transcript[..],
+            &req.volatile_suffix[..],
+        ])
+        .map_err(|issue| ProviderError::Stream(format!("invalid request shape: {issue}")))?;
 
         let url = self.endpoint();
         let api_key = &self.config.api_key;
