@@ -5,11 +5,12 @@ use crate::keymap::{ESC_INTERRUPT_TIMEOUT, KeyAction, KeyContext, LEADER_TIMEOUT
 use crate::media_stream::{MediaStreamRequest, StreamFrame};
 use crate::render::SidebarHitTarget;
 use crate::spinner::ClaudeSpinner;
+use crate::tab_store::{self, PersistedCwdState, PersistedEntity, PersistedTab};
 use crate::theme::{ThemeName, ThemePalette};
 use crate::viewport_gfx::ViewportGraphics;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ignore::WalkBuilder;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
@@ -1510,10 +1511,10 @@ impl PaletteCommand {
             Self::ExportTranscript => "/export",
             Self::ModelInfo => "<leader>m",
             Self::NewSession => "ctrl+t",
-            Self::CloseTab => "ctrl+w",
-            Self::ReopenTab => "<leader>u",
-            Self::NextTab => "alt+]",
-            Self::PrevTab => "alt+[",
+            Self::CloseTab => "ctrl+w,<leader>w",
+            Self::ReopenTab => "ctrl+shift+t,<leader>u",
+            Self::NextTab => "ctrl+tab,alt+down,alt+]",
+            Self::PrevTab => "ctrl+shift+tab,alt+up,alt+[",
             Self::Quit => "<leader>q",
         }
     }
@@ -1627,67 +1628,256 @@ pub struct TabBarLayout {
     pub pills: Vec<TabPillLayout>,
     pub plus_x_start: Option<u16>,
     pub plus_x_end: Option<u16>,
+    pub overflow_before: usize,
+    pub overflow_after: usize,
+    pub before_x_start: Option<u16>,
+    pub before_x_end: Option<u16>,
+    pub after_x_start: Option<u16>,
+    pub after_x_end: Option<u16>,
+}
+
+const TAB_BAR_GAP: usize = 1;
+const TAB_BAR_PLUS_WIDTH: usize = 3;
+const TAB_TITLE_MIN_WIDTH: usize = 6;
+const TAB_TITLE_MAX_WIDTH: usize = 22;
+
+fn tab_indicator(state: &TuiState, idx: usize, tab: &SessionTabState) -> String {
+    let is_active = idx == state.active_tab;
+    let is_running = if is_active {
+        state.is_running
+    } else {
+        tab.is_running
+    };
+    let has_approval = if is_active {
+        state.pending_approval.is_some()
+    } else {
+        tab.pending_approval.is_some()
+    };
+    let unread = if is_active { None } else { tab.unread };
+    if has_approval {
+        "!".to_string()
+    } else if is_running {
+        ClaudeSpinner::frame_for_tick(state.tick_count, true, state.reduced_motion)
+            .unwrap_or("✳")
+            .to_string()
+    } else if unread.is_some() {
+        "•".to_string()
+    } else {
+        match &tab.entity {
+            WorkspaceEntity::Session { .. } => (idx + 1).to_string(),
+            WorkspaceEntity::Agent { .. } => "◇".to_string(),
+            WorkspaceEntity::Bot { .. } => "⚙".to_string(),
+            WorkspaceEntity::Hive { .. } => "⬡".to_string(),
+        }
+    }
+}
+
+fn tab_pill_width(indicator: &str, title: &str) -> usize {
+    1 + indicator.width() + 1 + title.width() + 2 + 1
+}
+
+fn overflow_marker_width(hidden: usize) -> usize {
+    hidden.to_string().len() + 1
+}
+
+struct TabBarWindow {
+    start: usize,
+    end: usize,
+    title_width: usize,
+    with_plus: bool,
+}
+
+fn tab_bar_window_width(state: &TuiState, indicators: &[String], window: &TabBarWindow) -> usize {
+    let total_tabs = state.tabs.len();
+    let mut elements = 0usize;
+    let mut widths = 0usize;
+    if window.start > 0 {
+        elements += 1;
+        widths += overflow_marker_width(window.start);
+    }
+    for idx in window.start..window.end {
+        let title = truncate_tab_title(&state.tabs[idx].title, window.title_width);
+        elements += 1;
+        widths += tab_pill_width(&indicators[idx], &title);
+    }
+    if window.end < total_tabs {
+        elements += 1;
+        widths += overflow_marker_width(total_tabs - window.end);
+    }
+    if window.with_plus {
+        elements += 1;
+        widths += TAB_BAR_PLUS_WIDTH;
+    }
+    if elements == 0 {
+        return 0;
+    }
+    1 + widths + TAB_BAR_GAP * (elements - 1)
+}
+
+fn window_fits(
+    state: &TuiState,
+    indicators: &[String],
+    window: &TabBarWindow,
+    total_width: usize,
+) -> bool {
+    tab_bar_window_width(state, indicators, window) <= total_width
 }
 
 /// Computes pixel-exact pill geometry for the top tab bar given `total_width`.
+///
+/// Follows OpenCode's adaptive tab strip: when not all tabs fit, the visible
+/// window always contains the active tab, hidden tabs on either side are
+/// represented by `‹N` / `N›` markers, and the ` + ` button stays reachable.
 pub fn compute_tab_bar_layout(state: &TuiState, total_width: u16) -> TabBarLayout {
-    let mut pills = Vec::new();
-    let count = state.tabs.len().max(1);
-    let avail = (total_width as usize).saturating_sub(4);
-    let max_title_w = (avail / count).saturating_sub(7).clamp(6, 22);
-    let max_right = total_width.saturating_sub(3);
-    let mut x = 1u16;
+    let total_tabs = state.tabs.len();
+    let width_limit = total_width as usize;
+    let indicators: Vec<String> = state
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(idx, tab)| tab_indicator(state, idx, tab))
+        .collect();
 
-    for (idx, tab) in state.tabs.iter().enumerate() {
-        let is_active = idx == state.active_tab;
-        let is_running = if is_active {
-            state.is_running
-        } else {
-            tab.is_running
-        };
-        let has_approval = if is_active {
-            state.pending_approval.is_some()
-        } else {
-            tab.pending_approval.is_some()
-        };
-        let unread = if is_active { None } else { tab.unread };
+    let plus_fits = width_limit > TAB_BAR_PLUS_WIDTH;
+    let mut chosen: Option<TabBarWindow> = None;
 
-        let indicator = if has_approval {
-            "!".to_string()
-        } else if is_running {
-            ClaudeSpinner::frame_for_tick(state.tick_count, true, state.reduced_motion)
-                .unwrap_or("✳")
-                .to_string()
-        } else if unread.is_some() {
-            "•".to_string()
-        } else {
-            match &tab.entity {
-                WorkspaceEntity::Session { .. } => (idx + 1).to_string(),
-                WorkspaceEntity::Agent { .. } => "◇".to_string(),
-                WorkspaceEntity::Bot { .. } => "⚙".to_string(),
-                WorkspaceEntity::Hive { .. } => "⬡".to_string(),
+    if total_tabs > 0 {
+        for title_width in (TAB_TITLE_MIN_WIDTH..=TAB_TITLE_MAX_WIDTH).rev() {
+            let candidate = TabBarWindow {
+                start: 0,
+                end: total_tabs,
+                title_width,
+                with_plus: plus_fits,
+            };
+            if window_fits(state, &indicators, &candidate, width_limit) {
+                chosen = Some(candidate);
+                break;
             }
-        };
-
-        let title = truncate_tab_title(&tab.title, max_title_w);
-        let pill_w = (1 + indicator.width() + 1 + title.width() + 2 + 1) as u16;
-        if x.saturating_add(pill_w) > max_right && !pills.is_empty() {
-            break;
         }
-        pills.push(TabPillLayout {
-            x_start: x,
-            x_end: x.saturating_add(pill_w),
-            close_x_start: x.saturating_add(pill_w).saturating_sub(2),
-            close_x_end: x.saturating_add(pill_w),
-            tab_index: idx,
-            indicator,
-            title,
-        });
-        x = x.saturating_add(pill_w).saturating_add(1);
     }
 
-    let (plus_x_start, plus_x_end) = if x.saturating_add(3) <= total_width {
-        (Some(x), Some(x + 3))
+    if chosen.is_none() && total_tabs > 0 {
+        let active = state.active_tab.min(total_tabs - 1);
+        'outer: for visible in (1..=total_tabs).rev() {
+            let min_start = active.saturating_sub(visible - 1);
+            let max_start = active.min(total_tabs - visible);
+            let mut starts: Vec<usize> = (min_start..=max_start).collect();
+            starts.sort_by_key(|&start| {
+                let center = start + (visible - 1) / 2;
+                (center.abs_diff(active), start)
+            });
+            for start in starts {
+                let mut candidate = TabBarWindow {
+                    start,
+                    end: start + visible,
+                    title_width: TAB_TITLE_MIN_WIDTH,
+                    with_plus: plus_fits,
+                };
+                if !window_fits(state, &indicators, &candidate, width_limit) {
+                    continue;
+                }
+                for title_width in (TAB_TITLE_MIN_WIDTH + 1)..=TAB_TITLE_MAX_WIDTH {
+                    let wider = TabBarWindow {
+                        title_width,
+                        ..candidate
+                    };
+                    if !window_fits(state, &indicators, &wider, width_limit) {
+                        break;
+                    }
+                    candidate = wider;
+                }
+                chosen = Some(candidate);
+                break 'outer;
+            }
+        }
+    }
+
+    let Some(window) = chosen else {
+        if total_tabs == 0 {
+            let (plus_x_start, plus_x_end) = if plus_fits {
+                (Some(1), Some(1 + TAB_BAR_PLUS_WIDTH as u16))
+            } else {
+                (None, None)
+            };
+            return TabBarLayout {
+                pills: Vec::new(),
+                plus_x_start,
+                plus_x_end,
+                overflow_before: 0,
+                overflow_after: 0,
+                before_x_start: None,
+                before_x_end: None,
+                after_x_start: None,
+                after_x_end: None,
+            };
+        }
+        let active = state.active_tab.min(total_tabs - 1);
+        return build_tab_bar_layout(
+            state,
+            &indicators,
+            TabBarWindow {
+                start: active,
+                end: active + 1,
+                title_width: 1,
+                with_plus: false,
+            },
+        );
+    };
+
+    build_tab_bar_layout(state, &indicators, window)
+}
+
+fn build_tab_bar_layout(
+    state: &TuiState,
+    indicators: &[String],
+    window: TabBarWindow,
+) -> TabBarLayout {
+    let total_tabs = state.tabs.len();
+    let mut pills = Vec::new();
+    let mut x = 1usize;
+
+    let mut place = |width: usize| -> (usize, usize) {
+        let start = x;
+        let end = x + width;
+        x = end + TAB_BAR_GAP;
+        (start, end)
+    };
+
+    let mut before_x_start = None;
+    let mut before_x_end = None;
+    if window.start > 0 {
+        let (s, e) = place(overflow_marker_width(window.start));
+        before_x_start = Some(s as u16);
+        before_x_end = Some(e as u16);
+    }
+
+    for idx in window.start..window.end {
+        let title = truncate_tab_title(&state.tabs[idx].title, window.title_width);
+        let pill_w = tab_pill_width(&indicators[idx], &title);
+        let (start, end) = place(pill_w);
+        pills.push(TabPillLayout {
+            x_start: start as u16,
+            x_end: end as u16,
+            close_x_start: (end.saturating_sub(2)) as u16,
+            close_x_end: end as u16,
+            tab_index: idx,
+            indicator: indicators[idx].clone(),
+            title,
+        });
+    }
+
+    let mut after_x_start = None;
+    let mut after_x_end = None;
+    let overflow_after = total_tabs.saturating_sub(window.end);
+    if overflow_after > 0 {
+        let (s, e) = place(overflow_marker_width(overflow_after));
+        after_x_start = Some(s as u16);
+        after_x_end = Some(e as u16);
+    }
+
+    let (plus_x_start, plus_x_end) = if window.with_plus {
+        let (s, e) = place(TAB_BAR_PLUS_WIDTH);
+        (Some(s as u16), Some(e as u16))
     } else {
         (None, None)
     };
@@ -1696,6 +1886,12 @@ pub fn compute_tab_bar_layout(state: &TuiState, total_width: u16) -> TabBarLayou
         pills,
         plus_x_start,
         plus_x_end,
+        overflow_before: window.start,
+        overflow_after,
+        before_x_start,
+        before_x_end,
+        after_x_start,
+        after_x_end,
     }
 }
 
@@ -1728,6 +1924,24 @@ fn derive_tab_title(prompt: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("Session");
     truncate_tab_title(first_line, 24)
+}
+
+fn workspace_entity_to_persisted(entity: &WorkspaceEntity) -> PersistedEntity {
+    match entity {
+        WorkspaceEntity::Session { id } => PersistedEntity::Session { id: id.clone() },
+        WorkspaceEntity::Agent { id } => PersistedEntity::Agent { id: id.clone() },
+        WorkspaceEntity::Bot { id } => PersistedEntity::Bot { id: id.clone() },
+        WorkspaceEntity::Hive { id } => PersistedEntity::Hive { id: id.clone() },
+    }
+}
+
+fn workspace_entity_from_persisted(entity: PersistedEntity) -> WorkspaceEntity {
+    match entity {
+        PersistedEntity::Session { id } => WorkspaceEntity::Session { id },
+        PersistedEntity::Agent { id } => WorkspaceEntity::Agent { id },
+        PersistedEntity::Bot { id } => WorkspaceEntity::Bot { id },
+        PersistedEntity::Hive { id } => WorkspaceEntity::Hive { id },
+    }
 }
 
 /// Severity level for top-right toast notifications.
@@ -1819,8 +2033,12 @@ pub struct TuiState {
     pub tabs: Vec<SessionTabState>,
     pub active_tab: usize,
     pub closed_tabs: Vec<TabSnapshot>,
+    closed_tab_positions: Vec<usize>,
     next_tab_id: u64,
     base_session_id: String,
+    pub tabs_store_path: Option<PathBuf>,
+    pub tabs_restored_from_store: bool,
+    pub pending_persist_notice: Option<String>,
     pub thinking_collapsed_default: bool,
     pub last_viewport_width: u16,
     pub last_viewport_height: u16,
@@ -1909,7 +2127,7 @@ impl TuiState {
             backgrounded: false,
             queued_messages: Vec::new(),
         };
-        Self {
+        let mut state = Self {
             session_id: config.session_id.clone(),
             workspace_root: config.workspace_root,
             git_branch,
@@ -1944,8 +2162,12 @@ impl TuiState {
             tabs: vec![initial_tab],
             active_tab: 0,
             closed_tabs: Vec::new(),
+            closed_tab_positions: Vec::new(),
             next_tab_id: 2,
             base_session_id: config.session_id,
+            tabs_store_path: config.tabs_store_path,
+            tabs_restored_from_store: false,
+            pending_persist_notice: None,
             thinking_collapsed_default: false,
             last_viewport_width: 100,
             last_viewport_height: 32,
@@ -2000,7 +2222,9 @@ impl TuiState {
             pending_hive_save: None,
             pending_hive_delete: None,
             pending_mouse_ops: Vec::new(),
-        }
+        };
+        state.restore_tabs_from_store();
+        state
     }
 
     fn save_active_tab(&mut self) {
@@ -2040,6 +2264,201 @@ impl TuiState {
             self.active_entity_removed = tab.entity_removed;
             self.last_hydrated_seq = tab.last_hydrated_seq;
             self.queued_messages = tab.queued_messages.clone();
+        }
+    }
+
+    fn restore_tabs_from_store(&mut self) {
+        let Some(path) = self.tabs_store_path.clone() else {
+            return;
+        };
+        let Some(persisted) = tab_store::load_for_cwd(&path, &self.workspace_root) else {
+            return;
+        };
+
+        let mut restored = Vec::new();
+        let mut seen_sessions = HashSet::new();
+        let mut seen_entities = HashSet::new();
+        for saved in persisted.tabs {
+            if saved.session_id.trim().is_empty() {
+                continue;
+            }
+            let entity = saved
+                .entity
+                .map(workspace_entity_from_persisted)
+                .unwrap_or_else(|| WorkspaceEntity::Session {
+                    id: saved.session_id.clone(),
+                });
+            if !seen_sessions.insert(saved.session_id.clone()) {
+                continue;
+            }
+            if !seen_entities.insert(entity.clone()) {
+                continue;
+            }
+            let title = if saved.title.trim().is_empty() {
+                "New session".to_string()
+            } else {
+                saved.title
+            };
+            restored.push(SessionTabState {
+                entity,
+                session_id: saved.session_id,
+                title,
+                route: Route::Session,
+                transcript: Vec::new(),
+                pending_approval: None,
+                usage: TokenUsage::default(),
+                is_running: false,
+                active_step: 0,
+                scroll_from_bottom: 0,
+                current_epoch: 1,
+                unread: None,
+                entity_removed: false,
+                last_hydrated_seq: 0,
+                backgrounded: false,
+                queued_messages: Vec::new(),
+            });
+        }
+        if restored.is_empty() {
+            return;
+        }
+
+        let active_index = persisted
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| restored.iter().position(|tab| tab.session_id == sid))
+            .unwrap_or(0);
+
+        // Keep synthetic tab IDs collision-free with restored tabs.
+        let prefix = format!("{}-t", self.base_session_id);
+        let mut max_id = 1u64;
+        for tab in &restored {
+            if let Some(rest) = tab.session_id.strip_prefix(&prefix)
+                && let Ok(n) = rest.parse::<u64>()
+            {
+                max_id = max_id.max(n);
+            }
+        }
+        self.next_tab_id = max_id.saturating_add(1).max(2);
+
+        self.tabs = restored;
+        self.active_tab = active_index;
+        self.tabs_restored_from_store = true;
+        self.load_active_tab();
+    }
+
+    /// Persist open tabs and the active tab for this workspace.
+    pub fn persist_tabs(&mut self) {
+        let Some(path) = self.tabs_store_path.clone() else {
+            return;
+        };
+        self.save_active_tab();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| PersistedTab {
+                session_id: tab.session_id.clone(),
+                title: tab.title.clone(),
+                entity: Some(workspace_entity_to_persisted(&tab.entity)),
+            })
+            .collect();
+        let active_session_id = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.session_id.clone());
+        let state = PersistedCwdState {
+            tabs,
+            active_session_id,
+        };
+        if let Err(err) = tab_store::save_for_cwd(&path, &self.workspace_root, &state) {
+            self.pending_persist_notice = Some(format!("Failed to save tabs: {err}"));
+        }
+    }
+
+    /// Hydrate all open tabs from durable store events.
+    ///
+    /// When tabs were restored from disk, session tabs whose session no longer
+    /// exists (no journal events) are dropped while entity workspace tabs and
+    /// tabs with history are kept. Falls back to a fresh tab if nothing survives.
+    pub fn hydrate_tabs_from_store_events(
+        &mut self,
+        events_by_session: &HashMap<String, Vec<Event>>,
+    ) {
+        let mut changed = false;
+        if self.tabs_restored_from_store && !self.tabs.is_empty() {
+            let old_active = self.active_tab.min(self.tabs.len() - 1);
+            let old_tabs = std::mem::take(&mut self.tabs);
+            let old_len = old_tabs.len();
+            let mut survivors = Vec::with_capacity(old_len);
+            let mut old_to_new: Vec<Option<usize>> = vec![None; old_len];
+            for (old_idx, tab) in old_tabs.into_iter().enumerate() {
+                let keep = match &tab.entity {
+                    WorkspaceEntity::Session { .. } => events_by_session
+                        .get(&tab.session_id)
+                        .is_some_and(|events| !events.is_empty()),
+                    WorkspaceEntity::Agent { .. }
+                    | WorkspaceEntity::Bot { .. }
+                    | WorkspaceEntity::Hive { .. } => true,
+                };
+                if keep {
+                    old_to_new[old_idx] = Some(survivors.len());
+                    survivors.push(tab);
+                } else {
+                    changed = true;
+                }
+            }
+            if survivors.is_empty() {
+                self.tabs = vec![self.fresh_tab()];
+                self.active_tab = 0;
+            } else {
+                let active = old_to_new[old_active].unwrap_or_else(|| {
+                    let mut best = 0usize;
+                    let mut best_dist = usize::MAX;
+                    for (old_idx, new_idx) in old_to_new.iter().enumerate() {
+                        if let Some(new_idx) = *new_idx {
+                            let dist = old_idx.abs_diff(old_active);
+                            if dist < best_dist {
+                                best_dist = dist;
+                                best = new_idx;
+                            }
+                        }
+                    }
+                    best
+                });
+                self.tabs = survivors;
+                self.active_tab = active.min(self.tabs.len() - 1);
+            }
+            self.tabs_restored_from_store = false;
+            self.load_active_tab();
+        }
+
+        for idx in 0..self.tabs.len() {
+            let entity = self.tabs[idx].entity.clone();
+            let sid = self.tabs[idx].session_id.clone();
+            let Some(events) = events_by_session.get(&sid) else {
+                continue;
+            };
+            if events.is_empty() {
+                continue;
+            }
+            let title = self.tabs[idx].title.clone();
+            let title_is_placeholder = title.trim().is_empty() || title == "New session";
+            if title_is_placeholder
+                && let Some(prompt) = events.iter().find_map(|ev| match &ev.msg {
+                    EventMsg::UserPrompt { text } => Some(text.as_str()),
+                    _ => None,
+                })
+            {
+                let derived = derive_tab_title(prompt);
+                if derived != self.tabs[idx].title {
+                    self.tabs[idx].title = derived;
+                    changed = true;
+                }
+            }
+            self.hydrate_entity_from_events(&entity, events);
+        }
+
+        if changed {
+            self.persist_tabs();
         }
     }
 
@@ -2083,22 +2502,28 @@ impl TuiState {
             if let WorkspaceEntity::Hive { id } = &entity {
                 self.pending_hive_refresh = Some(id.clone());
             }
+            self.persist_tabs();
             return true;
         }
 
         if let Some(pos) = self.closed_tabs.iter().rposition(|t| t.entity == entity) {
             let mut restored = self.closed_tabs.remove(pos);
+            let restored_pos = self
+                .closed_tab_positions
+                .remove(pos.min(self.closed_tab_positions.len().saturating_sub(1)));
             restored.unread = None;
             restored.entity_removed = false;
             restored.route = Route::Session;
             let title = restored.title.clone();
-            self.tabs.push(restored);
-            self.active_tab = self.tabs.len() - 1;
+            let insert_at = restored_pos.min(self.tabs.len());
+            self.tabs.insert(insert_at, restored);
+            self.active_tab = insert_at;
             self.load_active_tab();
             self.pending_entity_hydrate = Some(entity.clone());
             if let WorkspaceEntity::Hive { id } = &entity {
                 self.pending_hive_refresh = Some(id.clone());
             }
+            self.persist_tabs();
             self.toasts
                 .push(ToastLevel::Info, format!("Opened {title}"), now);
             return true;
@@ -2156,6 +2581,7 @@ impl TuiState {
             self.ensure_entity_session_listed(&sid);
         }
         self.pending_entity_hydrate = Some(entity.clone());
+        self.persist_tabs();
         self.toasts
             .push(ToastLevel::Info, format!("Opened {title}"), now);
         true
@@ -2324,7 +2750,7 @@ impl TuiState {
                 last_ts_ms: vikram_kernel::now_ms(),
                 preview: "New session".to_owned(),
             });
-        self.save_active_tab();
+        self.persist_tabs();
         self.toasts
             .push(ToastLevel::Info, format!("Started session {new_sid}"), now);
     }
@@ -2380,7 +2806,7 @@ impl TuiState {
             .get(target_sid)
             .is_some_and(|b| b.state == vikram_kernel::SessionState::Running);
         self.pending_entity_hydrate = Some(self.active_entity.clone());
-        self.save_active_tab();
+        self.persist_tabs();
         self.toasts
             .push(ToastLevel::Info, format!("Switched to {target_sid}"), now);
     }
@@ -2453,6 +2879,7 @@ impl TuiState {
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.load_active_tab();
+        self.persist_tabs();
         self.toasts.push(
             ToastLevel::Info,
             format!("Opened tab {}", self.active_tab + 1),
@@ -2468,6 +2895,7 @@ impl TuiState {
         self.save_active_tab();
         self.active_tab = index;
         self.load_active_tab();
+        self.persist_tabs();
     }
 
     /// Switch to the next open tab (wrapping around).
@@ -2486,11 +2914,43 @@ impl TuiState {
         }
     }
 
-    fn push_closed_tab(&mut self, snapshot: TabSnapshot) {
+    /// Switch to the next tab with an unread completion, wrapping around.
+    pub fn next_unread_tab(&mut self) {
+        self.cycle_unread_tab(1);
+    }
+
+    /// Switch to the previous tab with an unread completion, wrapping around.
+    pub fn prev_unread_tab(&mut self) {
+        self.cycle_unread_tab(-1);
+    }
+
+    fn cycle_unread_tab(&mut self, direction: isize) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        for offset in 1..len {
+            let idx = if direction > 0 {
+                (self.active_tab + offset) % len
+            } else {
+                (self.active_tab + len - (offset % len)) % len
+            };
+            if self.tabs[idx].unread.is_some() {
+                self.select_tab(idx);
+                return;
+            }
+        }
+    }
+
+    fn push_closed_tab(&mut self, snapshot: TabSnapshot, index: usize) {
         if self.closed_tabs.len() >= 25 {
             self.closed_tabs.remove(0);
+            if !self.closed_tab_positions.is_empty() {
+                self.closed_tab_positions.remove(0);
+            }
         }
         self.closed_tabs.push(snapshot);
+        self.closed_tab_positions.push(index);
     }
 
     /// Close tab at `index` (if last tab, replaces it with a fresh Home tab).
@@ -2506,24 +2966,26 @@ impl TuiState {
                 || closing.title != "New session"
                 || !matches!(closing.entity, WorkspaceEntity::Session { .. });
             if non_empty {
-                self.push_closed_tab(closing);
+                self.push_closed_tab(closing, 0);
             }
             let replacement = self.fresh_tab();
             self.tabs[0] = replacement;
             self.active_tab = 0;
             self.load_active_tab();
+            self.persist_tabs();
             self.toasts
                 .push(ToastLevel::Info, "Started new session tab", now);
             return;
         }
         let closing = self.tabs.remove(index);
-        self.push_closed_tab(closing);
+        self.push_closed_tab(closing, index);
         if index < self.active_tab {
             self.active_tab -= 1;
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
         self.load_active_tab();
+        self.persist_tabs();
         self.toasts.push(ToastLevel::Info, "Closed tab", now);
     }
 
@@ -2537,9 +2999,15 @@ impl TuiState {
         restored.unread = None;
         let title = restored.title.clone();
         self.save_active_tab();
-        self.tabs.push(restored);
-        self.active_tab = self.tabs.len() - 1;
+        let restore_index = self
+            .closed_tab_positions
+            .pop()
+            .unwrap_or(self.tabs.len())
+            .min(self.tabs.len());
+        self.tabs.insert(restore_index, restored);
+        self.active_tab = restore_index;
         self.load_active_tab();
+        self.persist_tabs();
         self.toasts
             .push(ToastLevel::Info, format!("Reopened tab: {title}"), now);
     }
@@ -3278,6 +3746,12 @@ impl TuiState {
             KeyAction::PrevTab => {
                 self.prev_tab();
             }
+            KeyAction::NextUnreadTab => {
+                self.next_unread_tab();
+            }
+            KeyAction::PrevUnreadTab => {
+                self.prev_unread_tab();
+            }
             KeyAction::SelectTab(idx) => {
                 self.select_tab(idx);
             }
@@ -3875,6 +4349,30 @@ impl TuiState {
                         self.open_new_tab(now);
                         return true;
                     }
+                    let in_before = matches!(
+                        (layout.before_x_start, layout.before_x_end),
+                        (Some(bx0), Some(bx1)) if mouse.column >= bx0 && mouse.column < bx1
+                    );
+                    if in_before {
+                        if let Some(first) = layout.pills.first()
+                            && first.tab_index > 0
+                        {
+                            self.select_tab(first.tab_index - 1);
+                        }
+                        return true;
+                    }
+                    let in_after = matches!(
+                        (layout.after_x_start, layout.after_x_end),
+                        (Some(ax0), Some(ax1)) if mouse.column >= ax0 && mouse.column < ax1
+                    );
+                    if in_after {
+                        if let Some(last) = layout.pills.last()
+                            && last.tab_index + 1 < self.tabs.len()
+                        {
+                            self.select_tab(last.tab_index + 1);
+                        }
+                        return true;
+                    }
                     if let Some(pill) = layout
                         .pills
                         .iter()
@@ -4341,7 +4839,7 @@ impl TuiState {
         self.is_running = false;
         self.route = Route::Session;
         self.scroll_from_bottom = 0;
-        self.save_active_tab();
+        self.persist_tabs();
     }
 
     fn confirm_permission(&mut self) -> Option<Op> {
@@ -4588,6 +5086,7 @@ impl TuiState {
             self.active_tab = self.tabs.len() - 1;
             self.load_active_tab();
         }
+        self.persist_tabs();
         self.toasts.push(
             ToastLevel::Info,
             format!("Moved '{moved_title}' to background — still running"),
@@ -4756,7 +5255,7 @@ impl TuiState {
         } else {
             Op::UserPrompt { text, delivery }
         };
-        self.save_active_tab();
+        self.persist_tabs();
         vec![op]
     }
 
@@ -6183,6 +6682,7 @@ impl TuiState {
                     });
                     let bg_sid = bg_tab.session_id.clone();
                     self.tabs.push(bg_tab);
+                    self.persist_tabs();
                     self.pending_bg_submission = Some((
                         bg_sid,
                         Op::UserPrompt {

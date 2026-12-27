@@ -97,6 +97,23 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
     let layout = compute_tab_bar_layout(state, area.width);
     let mut right_edge = area.x + 1;
 
+    if let (Some(bx0), Some(bx1)) = (layout.before_x_start, layout.before_x_end) {
+        let marker_rect = Rect {
+            x: area.x + bx0,
+            y: area.y,
+            width: bx1.saturating_sub(bx0),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!("‹{}", layout.overflow_before),
+                Style::default().fg(theme.text_muted).bg(theme.bg_base),
+            )),
+            marker_rect,
+        );
+        right_edge = marker_rect.x + marker_rect.width;
+    }
+
     for pill in &layout.pills {
         let is_active = pill.tab_index == state.active_tab;
         let Some(tab) = state.tabs.get(pill.tab_index) else {
@@ -165,6 +182,23 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
         right_edge = pill_rect.x + pill_rect.width;
     }
 
+    if let (Some(ax0), Some(ax1)) = (layout.after_x_start, layout.after_x_end) {
+        let marker_rect = Rect {
+            x: area.x + ax0,
+            y: area.y,
+            width: ax1.saturating_sub(ax0),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!("{}›", layout.overflow_after),
+                Style::default().fg(theme.text_muted).bg(theme.bg_base),
+            )),
+            marker_rect,
+        );
+        right_edge = marker_rect.x + marker_rect.width;
+    }
+
     if let (Some(px0), Some(px1)) = (layout.plus_x_start, layout.plus_x_end) {
         let plus_rect = Rect {
             x: area.x + px0,
@@ -182,8 +216,8 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
         right_edge = plus_rect.x + plus_rect.width;
     }
 
-    let full_hint = "ctrl+t new · ctrl+w close · alt+1-9 ";
-    let short_hint = "ctrl+t · ctrl+w ";
+    let full_hint = "ctrl+t new · ctrl+w close · ctrl+tab switch · ctrl+shift+t reopen · alt+1-9 ";
+    let short_hint = "ctrl+t · ctrl+w · ctrl+tab ";
     let hint = if area.x + area.width > right_edge + (full_hint.width() as u16) + 2 {
         Some(full_hint)
     } else if area.x + area.width > right_edge + (short_hint.width() as u16) + 2 {
@@ -394,12 +428,7 @@ fn render_home_status_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
         None => format!(" {cwd_display}"),
     };
 
-    let sessions = state.belief_snapshot.active_sessions.len();
-    let awakeables = state.belief_snapshot.pending_awakeables.len();
-    let right_text = format!(
-        "● {sessions} sessions · {awakeables} awakeables · vikram v{} ",
-        env!("CARGO_PKG_VERSION")
-    );
+    let right_text = format!("● vikram v{} ", env!("CARGO_PKG_VERSION"));
 
     let right_w = right_text.width();
     let left_budget = (area.width as usize).saturating_sub(right_w + 1);
@@ -3756,13 +3785,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         ));
     }
 
-    let belief_text = format!(
-        "belief v{} · {} sessions",
-        state.belief_version,
-        state.belief_snapshot.active_sessions.len()
-    );
-    let hints_text = "ctrl+o hide thinking  tab permissions  ctrl+t new tab  ctrl+p commands ";
-    let right_text = format!("{belief_text}  {hints_text}");
+    let hints_text = "ctrl+o hide thinking  tab permissions  ctrl+tab switch  ctrl+p commands ";
+    let right_text = hints_text;
 
     let left_w: usize = left_spans.iter().map(|s| s.content.width()).sum();
     let right_w = right_text.width();
@@ -3770,11 +3794,6 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let mut all_spans = left_spans;
     all_spans.push(Span::raw(" ".repeat(pad)));
-    all_spans.push(Span::styled(
-        belief_text,
-        Style::default().fg(theme.text_muted),
-    ));
-    all_spans.push(Span::raw("  "));
     all_spans.push(Span::styled(
         hints_text,
         Style::default().fg(theme.text_muted),

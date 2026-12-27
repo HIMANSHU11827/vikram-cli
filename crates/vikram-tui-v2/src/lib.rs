@@ -10,6 +10,7 @@ pub mod plasma;
 pub mod render;
 pub mod spinner;
 pub mod state;
+pub mod tab_store;
 pub mod theme;
 pub mod viewport_gfx;
 
@@ -48,6 +49,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, Stdout, stdout};
 use std::path::PathBuf;
@@ -307,6 +309,8 @@ pub struct TuiConfig {
     pub permission_posture: TuiPermissionPosture,
     pub reasoning_mode: TuiReasoningMode,
     pub runtime_info: TuiRuntimeInfo,
+    /// Path to the durable per-workspace tab store (`None` disables persistence).
+    pub tabs_store_path: Option<PathBuf>,
 }
 
 /// RAII terminal mode guard restoring raw mode, alt screen, mouse capture, and kitty flags on drop.
@@ -541,12 +545,28 @@ async fn run_tui_loop(
     state.viewport_gfx = probed_gfx;
     let mut event_rx = bus.subscribe();
 
-    // Hydrate durable history before entering live loop.
-    let history = bus.store().list_events(&config.session_id, 0).await?;
+    // Hydrate durable history for every open tab before entering the live loop.
+    let tab_sessions: Vec<String> = state
+        .tabs
+        .iter()
+        .map(|tab| tab.session_id.clone())
+        .collect();
+    let mut events_by_session = HashMap::with_capacity(tab_sessions.len());
     let mut last_seq = 0u64;
-    for ev in &history {
-        last_seq = last_seq.max(ev.seq);
-        state.apply_event(ev);
+    for sid in tab_sessions {
+        let events = bus.store().list_events(&sid, 0).await?;
+        for ev in &events {
+            last_seq = last_seq.max(ev.seq);
+        }
+        events_by_session.insert(sid, events);
+    }
+    state.hydrate_tabs_from_store_events(&events_by_session);
+    if let Some(notice) = state.pending_persist_notice.take() {
+        state.toasts.push(
+            state::ToastLevel::Warning,
+            notice,
+            std::time::Instant::now(),
+        );
     }
     state.apply_belief(&belief.load());
 
@@ -565,6 +585,14 @@ async fn run_tui_loop(
     let mut media_handle: Option<media_stream::MediaStreamHandle> = None;
 
     loop {
+        if let Some(notice) = state.pending_persist_notice.take() {
+            state.toasts.push(
+                state::ToastLevel::Warning,
+                notice,
+                std::time::Instant::now(),
+            );
+            dirty = true;
+        }
         if let Some(req) = state.pending_media_stream.take() {
             match req {
                 media_stream::MediaStreamRequest::Stop => {
@@ -2428,6 +2456,10 @@ mod tests {
         DialogState, PaletteCommand, PendingDoctorOp, PendingRuntimeInspectorOp, QueueDialogMode,
         TranscriptRow,
     };
+    use crate::tab_store::{
+        PersistedCwdState, PersistedEntity, PersistedTab, PersistedTabsFile,
+        load_for_cwd as load_persisted_tabs, save_for_cwd,
+    };
     use crate::theme::{dim_color, rgb_tint};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -2450,6 +2482,7 @@ mod tests {
             permission_posture: TuiPermissionPosture::AcceptEdits,
             reasoning_mode: TuiReasoningMode::Default,
             runtime_info: TuiRuntimeInfo::default(),
+            tabs_store_path: None,
         }
     }
 
@@ -4184,7 +4217,9 @@ mod tests {
             .collect();
         assert!(tab_line.contains('×'), "missing close glyph: {tab_line}");
         assert!(
-            tab_line.contains("ctrl+t new · ctrl+w close · alt+1-9"),
+            tab_line.contains(
+                "ctrl+t new · ctrl+w close · ctrl+tab switch · ctrl+shift+t reopen · alt+1-9"
+            ),
             "missing updated hint: {tab_line}"
         );
 
@@ -4233,6 +4268,510 @@ mod tests {
         }
         assert_eq!(state.closed_tabs.len(), 25);
         assert_eq!(state.closed_tabs.last().unwrap().title, "tab-29");
+    }
+
+    #[test]
+    fn session_tab_opencode_navigation_bindings_and_reopen_position() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for _ in 0..3 {
+            state.handle_key(ctrl('t'), 120);
+        }
+        assert_eq!(state.tabs.len(), 4);
+        let ids: Vec<String> = state.tabs.iter().map(|t| t.session_id.clone()).collect();
+
+        // Ctrl+Tab / Alt+Down move next with wraparound; Ctrl+Shift+Tab / Alt+Up move previous.
+        assert_eq!(state.active_tab, 3);
+        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL), 120);
+        assert_eq!(state.active_tab, 0);
+        state.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), 120);
+        assert_eq!(state.active_tab, 1);
+        state.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 120);
+        assert_eq!(state.active_tab, 0);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 3);
+        state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL), 120);
+        assert_eq!(state.active_tab, 0);
+        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL), 120);
+        assert_eq!(state.active_tab, 3);
+        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL), 120);
+        assert_eq!(state.active_tab, 2);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 1);
+
+        // Tab still cycles permission posture instead of switching tabs.
+        state.handle_key(key(KeyCode::Tab), 120);
+        assert_eq!(state.active_tab, 1);
+        assert!(state.pending_permission_switch.is_some());
+        state.permission_posture = TuiPermissionPosture::AcceptEdits;
+        state.pending_permission_switch = None;
+
+        // Ctrl+1..9 and leader 1..0 select tabs directly.
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL),
+            120,
+        );
+        assert_eq!(state.active_tab, 3);
+        state.handle_key(ctrl('x'), 120);
+        state.handle_key(key(KeyCode::Char('2')), 120);
+        assert_eq!(state.active_tab, 1);
+
+        // Close a middle tab: active moves to the right neighbor, then Ctrl+Shift+T
+        // restores the tab at its original index.
+        state.handle_key(ctrl('w'), 120);
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(state.active_tab, 1);
+        assert_eq!(state.tabs[1].session_id, ids[2]);
+        state.handle_key(
+            KeyEvent::new(
+                KeyCode::Char('T'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            120,
+        );
+        assert_eq!(state.tabs.len(), 4);
+        assert_eq!(
+            state
+                .tabs
+                .iter()
+                .map(|t| t.session_id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(state.active_tab, 1);
+        assert_eq!(state.session_id, ids[1]);
+
+        // With 10 tabs, Ctrl+0 and leader 0 select the tenth tab (index 9).
+        for _ in 0..6 {
+            state.handle_key(ctrl('t'), 120);
+        }
+        assert_eq!(state.tabs.len(), 10);
+        let tenth = state.tabs[9].session_id.clone();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::CONTROL),
+            120,
+        );
+        assert_eq!(state.active_tab, 9);
+        assert_eq!(state.session_id, tenth);
+        state.handle_key(ctrl('1'), 120);
+        assert_eq!(state.active_tab, 0);
+        state.handle_key(ctrl('x'), 120);
+        state.handle_key(key(KeyCode::Char('0')), 120);
+        assert_eq!(state.active_tab, 9);
+        assert_eq!(state.session_id, tenth);
+    }
+
+    #[test]
+    fn session_tab_unread_navigation_cycles_between_unread_tabs() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for _ in 0..3 {
+            state.handle_key(ctrl('t'), 120);
+        }
+        assert_eq!(state.tabs.len(), 4);
+        state.handle_key(ctrl('1'), 120);
+        assert_eq!(state.active_tab, 0);
+
+        let mark_background_done = |state: &mut TuiState, index: usize, seq: u64| {
+            let mut ev = mk_event(
+                seq,
+                EventMsg::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    usage: TokenUsage::default(),
+                },
+            );
+            ev.session_id = state.tabs[index].session_id.clone();
+            state.apply_event(&ev);
+        };
+        mark_background_done(&mut state, 1, 10);
+        mark_background_done(&mut state, 3, 11);
+        assert!(state.tabs[1].unread.is_some());
+        assert!(state.tabs[3].unread.is_some());
+        assert!(state.tabs[2].unread.is_none());
+
+        // Alt+Shift+Down jumps to the next unread tab, skipping read tabs and clearing unread.
+        state.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 1);
+        assert!(state.tabs[1].unread.is_none());
+        state.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 3);
+        assert!(state.tabs[3].unread.is_none());
+
+        // Alt+Shift+Up jumps to the previous unread tab.
+        mark_background_done(&mut state, 1, 12);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 1);
+        assert!(state.tabs[1].unread.is_none());
+
+        // Wraps forward from the last index back to an earlier unread tab.
+        mark_background_done(&mut state, 0, 13);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 0);
+        assert!(state.tabs[0].unread.is_none());
+
+        // With no unread tabs, unread navigation leaves the active tab unchanged.
+        state.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 0);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            120,
+        );
+        assert_eq!(state.active_tab, 0);
+    }
+
+    fn config_with_tabs_store(workspace: PathBuf, store: PathBuf) -> TuiConfig {
+        let mut cfg = test_config(workspace);
+        cfg.tabs_store_path = Some(store);
+        cfg
+    }
+
+    fn session_event(seq: u64, session_id: &str, msg: EventMsg) -> Event {
+        Event {
+            seq,
+            session_id: session_id.into(),
+            epoch: 1,
+            ts_ms: 1_700_000_000_000 + seq,
+            msg,
+        }
+    }
+
+    #[test]
+    fn tabs_persist_and_restore_across_launches_with_active_tab() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = dir.path().join("tui-tabs.json");
+        let cfg = config_with_tabs_store(ws.clone(), store.clone());
+
+        let mut state = TuiState::new(cfg.clone());
+        state.open_new_tab(Instant::now());
+        state.submit_user_prompt("second task".into(), Vec::new());
+        state.select_tab(0);
+        state.submit_user_prompt("first task".into(), Vec::new());
+        state.select_tab(1);
+        assert_eq!(state.tabs.len(), 2);
+        let expected_sessions: Vec<String> =
+            state.tabs.iter().map(|t| t.session_id.clone()).collect();
+        assert_eq!(state.tabs[0].title, "first task");
+        assert_eq!(state.tabs[1].title, "second task");
+        assert_eq!(state.active_tab, 1);
+        drop(state);
+
+        let mut restored = TuiState::new(cfg.clone());
+        assert!(restored.tabs_restored_from_store);
+        assert_eq!(restored.tabs.len(), 2);
+        assert_eq!(
+            restored
+                .tabs
+                .iter()
+                .map(|t| t.session_id.clone())
+                .collect::<Vec<_>>(),
+            expected_sessions
+        );
+        assert_eq!(restored.tabs[0].title, "first task");
+        assert_eq!(restored.tabs[1].title, "second task");
+        assert_eq!(restored.active_tab, 1);
+        assert_eq!(restored.session_id, expected_sessions[1]);
+        assert!(restored.transcript.is_empty());
+
+        // Synthetic tab IDs avoid collisions with restored IDs.
+        restored.open_new_tab(Instant::now());
+        assert_eq!(restored.tabs.len(), 3);
+        assert_eq!(
+            restored
+                .tabs
+                .iter()
+                .filter(|t| t.session_id == restored.session_id)
+                .count(),
+            1
+        );
+        assert!(restored.tabs[2].session_id.ends_with("-t3"));
+    }
+
+    #[test]
+    fn tabs_are_scoped_per_workspace() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws_a = dir.path().join("a");
+        let ws_b = dir.path().join("b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let store = dir.path().join("tui-tabs.json");
+
+        let mut a = TuiState::new(config_with_tabs_store(ws_a.clone(), store.clone()));
+        a.open_new_tab(Instant::now());
+        a.submit_user_prompt("alpha work".into(), Vec::new());
+        let mut b = TuiState::new(config_with_tabs_store(ws_b.clone(), store.clone()));
+        b.open_new_tab(Instant::now());
+        b.submit_user_prompt("beta work".into(), Vec::new());
+        assert_eq!(b.tabs.len(), 2);
+
+        let raw = std::fs::read_to_string(&store).unwrap();
+        let parsed: PersistedTabsFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.0.len(), 2);
+        assert!(parsed.0.values().any(|s| s.tabs[1].title == "alpha work"));
+        assert!(parsed.0.values().any(|s| s.tabs[1].title == "beta work"));
+
+        let a_restored = TuiState::new(config_with_tabs_store(ws_a, store.clone()));
+        assert_eq!(a_restored.tabs.len(), 2);
+        assert_eq!(a_restored.tabs[1].title, "alpha work");
+        let b_restored = TuiState::new(config_with_tabs_store(ws_b, store));
+        assert_eq!(b_restored.tabs.len(), 2);
+        assert_eq!(b_restored.tabs[1].title, "beta work");
+    }
+
+    #[test]
+    fn closed_tabs_are_not_persisted_across_restart() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = dir.path().join("tui-tabs.json");
+        let cfg = config_with_tabs_store(ws.clone(), store.clone());
+
+        let mut state = TuiState::new(cfg.clone());
+        state.open_new_tab(Instant::now());
+        state.submit_user_prompt("temporary work".into(), Vec::new());
+        state.close_active_tab(Instant::now());
+        assert_eq!(state.tabs.len(), 1);
+        let saved = load_persisted_tabs(&store, &ws).expect("saved state");
+        assert_eq!(saved.tabs.len(), 1);
+        assert!(!saved.tabs.iter().any(|t| t.title.contains("temporary")));
+        drop(state);
+
+        let mut restarted = TuiState::new(cfg);
+        assert_eq!(restarted.tabs.len(), 1);
+        assert!(restarted.closed_tabs.is_empty());
+        restarted.reopen_closed_tab(Instant::now());
+        assert_eq!(restarted.tabs.len(), 1);
+        assert!(
+            restarted
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "No recently closed tabs")
+        );
+    }
+
+    #[test]
+    fn missing_or_corrupt_tab_store_falls_back_to_defaults() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = dir.path().join("tui-tabs.json");
+        let cfg = config_with_tabs_store(ws, store.clone());
+
+        let state = TuiState::new(cfg.clone());
+        assert!(!state.tabs_restored_from_store);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].session_id, "ses-test");
+        assert_eq!(state.active_tab, 0);
+
+        std::fs::write(&store, b"{not valid json").unwrap();
+        let state = TuiState::new(cfg.clone());
+        assert!(!state.tabs_restored_from_store);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].session_id, "ses-test");
+
+        std::fs::write(&store, b"[]").unwrap();
+        let state = TuiState::new(cfg);
+        assert!(!state.tabs_restored_from_store);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].session_id, "ses-test");
+    }
+
+    #[test]
+    fn stale_session_tabs_drop_while_entity_tabs_survive() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = dir.path().join("tui-tabs.json");
+        let cfg = config_with_tabs_store(ws.clone(), store.clone());
+
+        save_for_cwd(
+            &store,
+            &ws,
+            &PersistedCwdState {
+                tabs: vec![
+                    PersistedTab {
+                        session_id: "ses-stale".into(),
+                        title: "Stale".into(),
+                        entity: Some(PersistedEntity::Session {
+                            id: "ses-stale".into(),
+                        }),
+                    },
+                    PersistedTab {
+                        session_id: "bot-chat-qa".into(),
+                        title: "QA bot".into(),
+                        entity: Some(PersistedEntity::Bot { id: "qa".into() }),
+                    },
+                ],
+                active_session_id: Some("ses-stale".into()),
+            },
+        )
+        .unwrap();
+
+        let mut state = TuiState::new(cfg.clone());
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab, 0);
+        let empty = HashMap::new();
+        state.hydrate_tabs_from_store_events(&empty);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].session_id, "bot-chat-qa");
+        assert_eq!(state.tabs[0].title, "QA bot");
+        assert_eq!(state.active_tab, 0);
+        assert_eq!(state.session_id, "bot-chat-qa");
+        let saved = load_persisted_tabs(&store, &ws).unwrap();
+        assert_eq!(saved.tabs.len(), 1);
+        assert_eq!(saved.tabs[0].title, "QA bot");
+
+        save_for_cwd(
+            &store,
+            &ws,
+            &PersistedCwdState {
+                tabs: vec![PersistedTab {
+                    session_id: "ses-gone".into(),
+                    title: "Gone".into(),
+                    entity: Some(PersistedEntity::Session {
+                        id: "ses-gone".into(),
+                    }),
+                }],
+                active_session_id: Some("ses-gone".into()),
+            },
+        )
+        .unwrap();
+        let mut state = TuiState::new(cfg);
+        assert_eq!(state.tabs.len(), 1);
+        let empty = HashMap::new();
+        state.hydrate_tabs_from_store_events(&empty);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].title, "New session");
+        assert!(
+            state.tabs[0].session_id.ends_with("-t2"),
+            "sid={}",
+            state.tabs[0].session_id
+        );
+        assert_eq!(state.active_tab, 0);
+        let saved = load_persisted_tabs(&store, &ws).unwrap();
+        assert_eq!(saved.tabs.len(), 1);
+        assert_eq!(saved.tabs[0].title, "New session");
+    }
+
+    #[test]
+    fn hydration_populates_restored_tabs_and_derives_placeholder_titles() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = dir.path().join("tui-tabs.json");
+        let cfg = config_with_tabs_store(ws.clone(), store.clone());
+
+        let mut state = TuiState::new(cfg.clone());
+        state.open_new_tab(Instant::now());
+        state.tabs[1].title = "Custom title".into();
+        state.persist_tabs();
+        let sid0 = state.tabs[0].session_id.clone();
+        let sid1 = state.tabs[1].session_id.clone();
+        drop(state);
+
+        let mut restored = TuiState::new(cfg);
+        assert!(restored.tabs_restored_from_store);
+        assert_eq!(restored.active_tab, 1);
+        assert_eq!(restored.tabs[0].title, "New session");
+        assert_eq!(restored.tabs[1].title, "Custom title");
+
+        let mut events_by_session = HashMap::new();
+        events_by_session.insert(
+            sid0.clone(),
+            vec![
+                session_event(
+                    1,
+                    &sid0,
+                    EventMsg::UserPrompt {
+                        text: "Fix login bug\nmore detail".into(),
+                    },
+                ),
+                session_event(
+                    2,
+                    &sid0,
+                    EventMsg::TextDelta {
+                        text: "First tab done".into(),
+                    },
+                ),
+            ],
+        );
+        events_by_session.insert(
+            sid1.clone(),
+            vec![
+                session_event(
+                    1,
+                    &sid1,
+                    EventMsg::UserPrompt {
+                        text: "Should not rename".into(),
+                    },
+                ),
+                session_event(
+                    2,
+                    &sid1,
+                    EventMsg::TextDelta {
+                        text: "Second tab output".into(),
+                    },
+                ),
+            ],
+        );
+
+        restored.hydrate_tabs_from_store_events(&events_by_session);
+        assert_eq!(restored.tabs.len(), 2);
+        assert_eq!(restored.tabs[0].title, "Fix login bug");
+        assert_eq!(restored.tabs[1].title, "Custom title");
+        assert!(restored.tabs[0].transcript.iter().any(|r| matches!(
+            r,
+            TranscriptRow::AssistantText { text, .. } if text.contains("First tab done")
+        )));
+        assert!(restored.transcript.iter().any(|r| matches!(
+            r,
+            TranscriptRow::AssistantText { text, .. } if text.contains("Second tab output")
+        )));
+        assert_eq!(restored.session_id, sid1);
+        let saved = load_persisted_tabs(&store, &ws).unwrap();
+        assert_eq!(saved.tabs[0].title, "Fix login bug");
+        assert_eq!(saved.tabs[1].title, "Custom title");
+    }
+
+    #[test]
+    fn tab_persist_failure_sets_pending_notice() {
+        let dir = TempDir::new().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = blocker.join("tui-tabs.json");
+        let mut state = TuiState::new(config_with_tabs_store(ws, store));
+        assert!(state.pending_persist_notice.is_none());
+        state.open_new_tab(Instant::now());
+        let notice = state
+            .pending_persist_notice
+            .clone()
+            .expect("persist failure notice");
+        assert!(notice.contains("Failed to save tabs"), "notice={notice}");
     }
 
     #[tokio::test]
@@ -8441,5 +8980,102 @@ And a compact summary:
                 .iter()
                 .any(|item| item.label == "cargo-check" && item.detail.contains("compiled skill"))
         );
+    }
+
+    #[test]
+    fn home_status_bar_shows_version_without_belief_counts() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let buf = render_to_buffer(&state, 80, 24);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("vikram v"), "txt:\n{txt}");
+        assert!(!txt.contains("awakeables"), "txt:\n{txt}");
+        assert!(!txt.contains("0 sessions"), "txt:\n{txt}");
+    }
+
+    #[test]
+    fn tab_bar_overflow_keeps_active_tab_and_plus_visible() {
+        use crate::state::compute_tab_bar_layout;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let titles = [
+            "first session",
+            "second session",
+            "third session",
+            "fourth session",
+            "fifth session",
+            "sixth session",
+        ];
+        state.tabs[0].title = titles[0].to_string();
+        for title in &titles[1..] {
+            state.handle_key(ctrl('t'), 80);
+            state.tabs[state.active_tab].title = (*title).to_string();
+        }
+        assert_eq!(state.tabs.len(), 6);
+        assert_eq!(state.active_tab, 5);
+
+        let click = |column: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let layout = compute_tab_bar_layout(&state, 80);
+        assert!(
+            layout.pills.iter().any(|p| p.tab_index == 5),
+            "active tab must stay visible: {layout:?}"
+        );
+        assert!(layout.overflow_before > 0, "layout: {layout:?}");
+        assert_eq!(layout.overflow_after, 0);
+        assert!(layout.before_x_start.is_some());
+        let px0 = layout.plus_x_start.expect("plus button");
+        let px1 = layout.plus_x_end.expect("plus button");
+        assert!(px1 <= 80, "plus must fit inside 80 cols: {layout:?}");
+
+        let buf = render_to_buffer(&state, 80, 24);
+        let tab_line: String = (0..80)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(
+            tab_line.contains(&format!("‹{}", layout.overflow_before)),
+            "tab line: {tab_line}"
+        );
+        assert!(tab_line.contains('+'), "tab line: {tab_line}");
+
+        // Clicking + at 80 cols creates a visible active tab; + remains reachable.
+        assert!(state.handle_mouse_with_width(click(px0), 80));
+        assert_eq!(state.tabs.len(), 7);
+        let layout = compute_tab_bar_layout(&state, 80);
+        assert!(
+            layout.pills.iter().any(|p| p.tab_index == 6),
+            "new active tab must stay visible: {layout:?}"
+        );
+        assert!(layout.plus_x_start.is_some());
+
+        // Selecting the first tab shifts the window to show it with an after marker.
+        state.select_tab(0);
+        let layout = compute_tab_bar_layout(&state, 80);
+        assert!(
+            layout.pills.iter().any(|p| p.tab_index == 0),
+            "first tab must stay visible: {layout:?}"
+        );
+        assert!(layout.overflow_after > 0, "layout: {layout:?}");
+        let ax0 = layout.after_x_start.expect("after overflow marker");
+        let buf = render_to_buffer(&state, 80, 24);
+        let tab_line: String = (0..80)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(
+            tab_line.contains(&format!("{}›", layout.overflow_after)),
+            "tab line: {tab_line}"
+        );
+
+        // Clicking the after marker selects the first hidden tab after the window.
+        let next_hidden = layout.pills.last().expect("visible pill").tab_index + 1;
+        assert!(state.handle_mouse_with_width(click(ax0), 80));
+        assert_eq!(state.active_tab, next_hidden);
     }
 }

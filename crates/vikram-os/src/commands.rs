@@ -1117,6 +1117,7 @@ pub async fn run_tui_swappable(
         permission_posture: to_tui_permission(app.permission_posture()),
         reasoning_mode: to_tui_reasoning(app.reasoning_mode()),
         runtime_info,
+        tabs_store_path: vikram_home_dir().map(|home| home.join("tui-tabs.json")),
     };
     let swappable_for_connect = Arc::clone(&swappable);
     let switch_cb: vikram_tui_v2::ProviderSwitchFn = Arc::new(move |id, model_opt| {

@@ -49,6 +49,8 @@ pub enum KeyAction {
     ReopenTab,
     NextTab,
     PrevTab,
+    NextUnreadTab,
+    PrevUnreadTab,
     SelectTab(usize),
     EscPressed,
     ScrollUp(usize),
@@ -119,6 +121,8 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
                 'p' => KeyAction::OpenProviderPicker,
                 ']' => KeyAction::NextTab,
                 '[' => KeyAction::PrevTab,
+                '1'..='9' => KeyAction::SelectTab((c as u8 - b'1') as usize),
+                '0' => KeyAction::SelectTab(9),
                 'q' => KeyAction::Quit,
                 _ => KeyAction::CancelLeader,
             },
@@ -135,7 +139,21 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
     }
 
     if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t')) {
+        if shift {
+            return KeyAction::ReopenTab;
+        }
         return KeyAction::NewTab;
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Tab) {
+        return if shift {
+            KeyAction::PrevTab
+        } else {
+            KeyAction::NextTab
+        };
+    }
+    if ctrl && matches!(key.code, KeyCode::BackTab) {
+        return KeyAction::PrevTab;
     }
 
     if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l')) {
@@ -157,21 +175,34 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         {
             return KeyAction::PasteClipboard;
         }
-        if alt
-            && !ctrl
+        if alt && !ctrl {
+            match key.code {
+                KeyCode::Down if shift => return KeyAction::NextUnreadTab,
+                KeyCode::Up if shift => return KeyAction::PrevUnreadTab,
+                KeyCode::Down => return KeyAction::NextTab,
+                KeyCode::Up => return KeyAction::PrevTab,
+                KeyCode::Char(c) => {
+                    if let Some(d) = c.to_digit(10)
+                        && (1..=9).contains(&d)
+                    {
+                        return KeyAction::SelectTab((d - 1) as usize);
+                    }
+                    if c == ']' {
+                        return KeyAction::NextTab;
+                    }
+                    if c == '[' {
+                        return KeyAction::PrevTab;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ctrl
+            && !alt
             && let KeyCode::Char(c) = key.code
+            && let Some(d) = c.to_digit(10)
         {
-            if let Some(d) = c.to_digit(10)
-                && (1..=9).contains(&d)
-            {
-                return KeyAction::SelectTab((d - 1) as usize);
-            }
-            if c == ']' {
-                return KeyAction::NextTab;
-            }
-            if c == '[' {
-                return KeyAction::PrevTab;
-            }
+            return KeyAction::SelectTab(if d == 0 { 9 } else { (d - 1) as usize });
         }
         if ctrl && !alt && ctx.prompt_empty {
             match key.code {
