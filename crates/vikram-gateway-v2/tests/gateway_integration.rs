@@ -1366,6 +1366,65 @@ async fn sse_events_percent_decodes_session_id_query_param() {
 }
 
 #[tokio::test]
+async fn sse_replays_boot_events_to_late_subscribers() {
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+
+    // Simulate a greeting published before the overlay attaches its SSE stream.
+    let boot = state
+        .bus
+        .publish(
+            "companion",
+            0,
+            EventMsg::TextDelta {
+                text: "good morning".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    state.boot_events.write().await.push(boot);
+
+    let mut sse_resp = client
+        .get(format!("{base}/v2/events?session_id=companion"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut buffer = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let event: Event = loop {
+        let chunk = tokio::time::timeout_at(deadline, sse_resp.chunk())
+            .await
+            .expect("timed out waiting for replayed boot SSE event")
+            .unwrap()
+            .expect("SSE stream ended prematurely");
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        if let Some(pos) = buffer.find("\n\n") {
+            let frame = buffer[..pos].to_owned();
+            buffer.drain(..pos + 2);
+            if let Some(data) = frame.strip_prefix("data: ") {
+                break serde_json::from_str(data).unwrap();
+            }
+        }
+    };
+
+    assert_eq!(event.session_id, "companion");
+    assert_eq!(
+        event.msg,
+        EventMsg::TextDelta {
+            text: "good morning".to_owned()
+        }
+    );
+
+    drop(sse_resp);
+    handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a2a_live_lifecycle_message_send_list_and_terminal_cancel_rejected() {
     let (_dir, state, mut submit_rx, handle) = setup_test_gateway(None).await;
     let base = format!("http://{}", handle.local_addr());
@@ -2208,35 +2267,32 @@ async fn web_ui_served_at_root_and_web_path() {
             body.contains("<title>Vikram</title>"),
             "missing <title>Vikram</title> in {path}"
         );
-        assert!(body.contains("styles.css"), "missing styles.css in {path}");
-        assert!(body.contains("theme.css"), "missing theme.css in {path}");
-        assert!(body.contains("app.js"), "missing app.js in {path}");
+        assert!(
+            body.contains("assets/") && body.contains(".js"),
+            "missing Vite JS bundle in {path}"
+        );
     }
 
-    for (asset_path, expected_ct) in [
-        ("/styles.css", "text/css"),
-        ("/theme.css", "text/css"),
-        ("/app.js", "application/javascript"),
-        ("/web/styles.css", "text/css"),
-        ("/web/theme.css", "text/css"),
-        ("/web/app.js", "application/javascript"),
-    ] {
-        let resp = client
-            .get(format!("{base}{asset_path}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK, "for {asset_path}");
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(
-            ct.starts_with(expected_ct),
-            "expected {expected_ct} for {asset_path}, got {ct}"
-        );
+    let root_html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    if let Some(start) = root_html.find("assets/")
+        && let Some(end) = root_html[start..].find('"')
+    {
+        let asset_rel = &root_html[start..start + end];
+        for prefix in ["/", "/web/"] {
+            let resp = client
+                .get(format!("{base}{prefix}{asset_rel}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "for {prefix}{asset_rel}");
+        }
     }
 
     // Traversal must not leak repo files (raw TCP so URL normalization doesn't strip `..`).
@@ -3746,6 +3802,244 @@ async fn gateway_inbox_endpoint_lists_untold_and_acknowledges_ids() {
     assert_eq!(after_body["total"], json!(2));
     assert_eq!(after_body["untold"].as_array().unwrap().len(), 1);
     assert_eq!(after_body["untold"][0]["id"], json!("n1"));
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+struct HomeOverride {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl HomeOverride {
+    fn set(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("VIKRAM_HOME");
+        // SAFETY: only this integration test mutates VIKRAM_HOME in this test binary.
+        unsafe { std::env::set_var("VIKRAM_HOME", path) };
+        Self { previous }
+    }
+}
+
+impl Drop for HomeOverride {
+    fn drop(&mut self) {
+        // SAFETY: only this integration test mutates VIKRAM_HOME in this test binary.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var("VIKRAM_HOME", value),
+                None => std::env::remove_var("VIKRAM_HOME"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn permissions_endpoint_requires_owner_and_roundtrips_postures() {
+    let (dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let loopback_base = format!("http://{}", handle.local_addr());
+
+    // Loopback without a bearer is not the owner: both routes must reject it.
+    let unauth_get = client
+        .get(format!("{loopback_base}/v2/permissions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_get.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unauth_post = client
+        .post(format!("{loopback_base}/v2/permissions"))
+        .json(&json!({ "permission": "plan" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    let applied = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let applied_log = applied.clone();
+    let authed_state = state
+        .clone()
+        .with_auth(GatewayAuth {
+            bearer_token: Some("perm-secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        })
+        .with_permissions_listener(Arc::new(move |posture| {
+            applied_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(posture.as_str().to_owned());
+        }));
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    let _home = HomeOverride::set(dir.path());
+
+    // Missing bearer -> 401.
+    let no_auth = client
+        .get(format!("{base}/v2/permissions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Default payload exposes the canonical posture and all 7 options in order.
+    let initial: Value = client
+        .get(format!("{base}/v2/permissions"))
+        .bearer_auth("perm-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["ok"], json!(true));
+    assert_eq!(initial["permission"], json!("accept edit"));
+    assert_eq!(initial["label"], json!("Accept edit"));
+    let options = initial["options"].as_array().unwrap();
+    let values: Vec<&str> = options
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    let labels: Vec<&str> = options
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            "ask",
+            "accept edit",
+            "plan",
+            "auto",
+            "unattended",
+            "bypass",
+            "allow list",
+        ]
+    );
+    assert_eq!(
+        labels,
+        vec![
+            "Ask",
+            "Accept edit",
+            "Plan",
+            "Auto",
+            "Unattended",
+            "Bypass",
+            "Allow list",
+        ]
+    );
+
+    // Unknown posture -> 400 and leaves the live posture unchanged.
+    let bad = client
+        .post(format!("{base}/v2/permissions"))
+        .bearer_auth("perm-secret")
+        .json(&json!({ "permission": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let after_bad: Value = client
+        .get(format!("{base}/v2/permissions"))
+        .bearer_auth("perm-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_bad["permission"], json!("accept edit"));
+    assert!(applied.lock().unwrap().is_empty());
+
+    // Valid change through `permission` persists canonically and updates status.
+    let plan: Value = client
+        .post(format!("{base}/v2/permissions"))
+        .bearer_auth("perm-secret")
+        .json(&json!({ "permission": "Plan" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plan["permission"], json!("plan"));
+    assert_eq!(plan["label"], json!("Plan"));
+    let status: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("perm-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["mode"], json!("plan"));
+    assert_eq!(status["permission"], json!("plan"));
+    assert_eq!(status["permission_label"], json!("Plan"));
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["permissions"], json!("plan"));
+
+    // `mode` alias is accepted and canonicalized (yolo -> bypass).
+    let bypass: Value = client
+        .post(format!("{base}/v2/permissions"))
+        .bearer_auth("perm-secret")
+        .json(&json!({ "mode": "yolo" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bypass["permission"], json!("bypass"));
+    assert_eq!(bypass["label"], json!("Bypass"));
+
+    // Generic config update applies the live posture too.
+    let updated: Value = client
+        .post(format!("{base}/v2/config/update"))
+        .bearer_auth("perm-secret")
+        .json(&json!({ "permissions": "allow_list" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["permissions"], json!("allow list"));
+    let final_get: Value = client
+        .get(format!("{base}/v2/permissions"))
+        .bearer_auth("perm-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_get["permission"], json!("allow list"));
+    assert_eq!(final_get["label"], json!("Allow list"));
+    assert_eq!(
+        applied.lock().unwrap().as_slice(),
+        &[
+            "plan".to_owned(),
+            "bypass".to_owned(),
+            "allow list".to_owned()
+        ]
+    );
 
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();

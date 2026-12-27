@@ -2,6 +2,7 @@
 //! for `vikram web` full parity with `vikram-desktop`.
 
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use vikram_kernel::{BlackboardTuple, KernelStore, now_ms};
 
@@ -60,37 +61,91 @@ pub fn config_get_value() -> Value {
     Value::Object(read_json_object(&path))
 }
 
+/// Canonicalizes a `permissions` config value using the shared 7-posture parser.
+pub fn canonical_permission(value: &Value) -> std::result::Result<String, String> {
+    let raw = value
+        .as_str()
+        .ok_or_else(|| "`permissions` must be a string".to_owned())?;
+    vikram_loop::PermissionPosture::parse(raw)
+        .map(|posture| posture.as_str().to_owned())
+        .ok_or_else(|| {
+            format!(
+                "unknown permission posture `{raw}`; expected one of ask|accept edit|plan|auto|unattended|bypass|allow list"
+            )
+        })
+}
+
 pub fn config_update_patch(patch: &Value) -> std::result::Result<Value, String> {
     let Some(patch_obj) = patch.as_object() else {
         return Err("config patch must be a JSON object".to_owned());
     };
+    let mut normalized = patch_obj.clone();
+    if let Some(value) = normalized.get("permissions").cloned() {
+        let canonical = canonical_permission(&value)?;
+        normalized.insert("permissions".to_owned(), Value::String(canonical));
+    }
     let path = vikram_home_dir().join("config.json");
     let mut current = read_json_object(&path);
-    merge_json(&mut current, patch_obj);
+    merge_json(&mut current, &normalized);
     let out = Value::Object(current);
     write_json_private(&path, &out)?;
     Ok(out)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::canonical_permission;
+    use serde_json::json;
+
+    #[test]
+    fn canonical_permission_accepts_aliases_and_rejects_unknown() {
+        assert_eq!(canonical_permission(&json!("Accept-Edit")).unwrap(), "accept edit");
+        assert_eq!(canonical_permission(&json!("allow_list")).unwrap(), "allow list");
+        assert_eq!(canonical_permission(&json!("yolo")).unwrap(), "bypass");
+        assert!(canonical_permission(&json!("auto safe")).is_err());
+        assert!(canonical_permission(&json!("bogus")).is_err());
+        assert!(canonical_permission(&json!(1)).is_err());
+    }
+}
+
+fn push_unique_model(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+        out.push(trimmed.to_owned());
+    }
+}
+
 pub fn models_list() -> Vec<String> {
     let cfg = config_get_value();
     let mut out = Vec::new();
-    if let Some(m) = cfg.get("model").and_then(Value::as_str)
-        && !m.trim().is_empty()
-    {
-        out.push(m.trim().to_owned());
+    if let Some(m) = cfg.get("model").and_then(Value::as_str) {
+        push_unique_model(&mut out, m);
     }
-    for default_m in [
-        "default",
-        "claude-sonnet-4-5",
-        "claude-opus-4-5",
-        "gpt-5",
-        "gpt-4.1",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-    ] {
-        if !out.iter().any(|x| x == default_m) {
-            out.push(default_m.to_owned());
+    if let Some(providers) = cfg.get("providers").and_then(Value::as_array) {
+        for entry in providers {
+            if let Some(m) = entry.get("model").and_then(Value::as_str) {
+                push_unique_model(&mut out, m);
+            }
+            if let Some(arr) = entry.get("models").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(m) = item.as_str() {
+                        push_unique_model(&mut out, m);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for default_m in [
+            "default",
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "gpt-5",
+            "gpt-4.1",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+        ] {
+            push_unique_model(&mut out, default_m);
         }
     }
     out
@@ -271,9 +326,6 @@ fn safe_name(name: &str) -> std::result::Result<String, String> {
 
 pub fn disk_skills_list() -> Vec<Value> {
     let dir = skills_dir();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
     let cfg = config_get_value();
     let disabled: Vec<String> = cfg
         .get("disabled_skills")
@@ -281,40 +333,84 @@ pub fn disk_skills_list() -> Vec<Value> {
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
     let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    let mut seen = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let md_path = path.join("SKILL.md");
+            let content = std::fs::read_to_string(&md_path).unwrap_or_default();
+            let desc = content
+                .lines()
+                .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            seen.insert(name.clone());
+            out.push(json!({
+                "name": name,
+                "desc": desc,
+                "enabled": !disabled.iter().any(|d| d == &name),
+                "source": "local",
+                "path": md_path.to_string_lossy(),
+            }));
+        }
+    }
+    for skill in vikram_skills::builtin::catalog() {
+        if seen.contains(skill.name) {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let md_path = path.join("SKILL.md");
-        let content = std::fs::read_to_string(&md_path).unwrap_or_default();
-        let desc = content
-            .lines()
-            .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let desc = skill_description(skill.content);
         out.push(json!({
-            "name": name,
+            "name": skill.name,
             "desc": desc,
-            "enabled": !disabled.iter().any(|d| d == &name),
-            "source": "local",
-            "path": md_path.to_string_lossy(),
+            "enabled": !disabled.iter().any(|d| d == skill.name),
+            "source": "builtin",
+            "path": format!("<builtin>/{}", skill.name),
         }));
     }
     out
 }
 
+fn skill_description(content: &str) -> String {
+    let mut lines = content.lines().peekable();
+    if lines.peek().map(|l| l.trim() == "---").unwrap_or(false) {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+    lines
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("---"))
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect()
+}
+
 pub fn disk_skill_get(name: &str) -> Option<Value> {
     let clean = safe_name(name).ok()?;
     let md_path = skills_dir().join(&clean).join("SKILL.md");
-    let content = std::fs::read_to_string(&md_path).ok()?;
+    if let Ok(content) = std::fs::read_to_string(&md_path) {
+        return Some(json!({
+            "name": clean,
+            "content": content,
+            "markdown": content,
+            "path": md_path.to_string_lossy(),
+        }));
+    }
+    let builtin = vikram_skills::builtin::find(&clean)?;
     Some(json!({
-        "name": clean,
-        "content": content,
-        "markdown": content,
-        "path": md_path.to_string_lossy(),
+        "name": builtin.name,
+        "content": builtin.content,
+        "markdown": builtin.content,
+        "path": format!("<builtin>/{}", builtin.name),
     }))
 }
 

@@ -19,6 +19,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Stable dotted type name for one kernel event.
 pub fn event_type_name(msg: &EventMsg) -> &'static str {
     match msg {
+        EventMsg::UserPrompt { .. } => "user.prompt",
         EventMsg::TurnStarted => "turn.started",
         EventMsg::StepStarted { .. } => "step.started",
         EventMsg::TextDelta { .. } => "text.delta",
@@ -41,6 +42,7 @@ pub fn event_type_name(msg: &EventMsg) -> &'static str {
         EventMsg::LiveViewportClosed => "live_viewport.closed",
         EventMsg::AmbientSignalPromoted { .. } => "ambient_signal.promoted",
         EventMsg::TaskUpdated { .. } => "task.updated",
+        EventMsg::ReminderDue { .. } => "reminder.due",
         EventMsg::Error { .. } => "error",
     }
 }

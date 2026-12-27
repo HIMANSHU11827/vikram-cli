@@ -38,11 +38,13 @@ use vikram_kernel::{
     KernelStore, Op, SharedBeliefStore, Submission, TurnOutcome, classify_session_entity, now_ms,
 };
 use vikram_loop::{
-    FileStampTracker, PathLockTable, ToolContext, ToolEffectClass, ToolError, ToolRegistry,
+    FileStampTracker, PathLockTable, PermissionPosture, ToolContext, ToolEffectClass, ToolError,
+    ToolRegistry,
 };
 use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WORKSPACE_SHELL_COMMAND_BYTES: usize = 16 * 1024;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
 /// Authentication settings for `GatewayServer`.
@@ -123,6 +125,15 @@ pub struct GatewayState {
     pub webhook_secrets: WebhookSecrets,
     pub guide_computer: Option<Arc<ComputerController>>,
     pub agent_inbox: Arc<RwLock<AgentInbox>>,
+    pub voice_muted: Arc<std::sync::atomic::AtomicBool>,
+    pub voice_live: Arc<std::sync::atomic::AtomicBool>,
+    /// Readiness/capability snapshot from VoiceConfig + probe, merged into `/v2/voice/status`.
+    pub voice_status: Arc<Value>,
+    pub permissions: Arc<std::sync::Mutex<PermissionPosture>>,
+    pub on_permissions_change: Option<Arc<dyn Fn(PermissionPosture) + Send + Sync>>,
+    /// Events persisted before any SSE client could attach (e.g. the companion
+    /// startup greeting); replayed to every `/v2/events` subscriber first.
+    pub boot_events: Arc<RwLock<Vec<Event>>>,
 }
 
 impl GatewayState {
@@ -152,11 +163,41 @@ impl GatewayState {
             webhook_secrets: WebhookSecrets::from_env(),
             guide_computer: None,
             agent_inbox: Arc::new(RwLock::new(AgentInbox::new(now_ms()))),
+            voice_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            voice_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            voice_status: Arc::new(Value::Object(serde_json::Map::new())),
+            permissions: Arc::new(std::sync::Mutex::new(PermissionPosture::default())),
+            on_permissions_change: None,
+            boot_events: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    /// Events to replay to every newly attached `/v2/events` SSE stream.
+    pub fn with_boot_events(mut self, events: Vec<Event>) -> Self {
+        self.boot_events = Arc::new(RwLock::new(events));
+        self
+    }
+
+    /// Current live permission posture.
+    pub fn permission_posture(&self) -> PermissionPosture {
+        *self.permissions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Updates the live posture and notifies the coordinator listener, if any.
+    pub fn apply_permission_posture(&self, posture: PermissionPosture) {
+        *self.permissions.lock().unwrap_or_else(|e| e.into_inner()) = posture;
+        if let Some(listener) = &self.on_permissions_change {
+            listener(posture);
         }
     }
 
     pub fn with_config(mut self, config: GatewayConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_voice_status(mut self, status: Value) -> Self {
+        self.voice_status = Arc::new(status);
         self
     }
 
@@ -207,6 +248,22 @@ impl GatewayState {
 
     pub fn with_agent_inbox(mut self, agent_inbox: Arc<RwLock<AgentInbox>>) -> Self {
         self.agent_inbox = agent_inbox;
+        self
+    }
+
+    pub fn with_permissions(
+        mut self,
+        permissions: Arc<std::sync::Mutex<PermissionPosture>>,
+    ) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    pub fn with_permissions_listener(
+        mut self,
+        listener: Arc<dyn Fn(PermissionPosture) + Send + Sync>,
+    ) -> Self {
+        self.on_permissions_change = Some(listener);
         self
     }
 }
@@ -422,7 +479,7 @@ async fn handle_http_request(
 
     let resp = match (method, path.as_str()) {
         (Method::GET, "/") | (Method::GET, "/web") | (Method::GET, "/web/") => {
-            handle_web_ui().await
+            handle_web_ui(&ctx, peer_addr).await
         }
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
@@ -463,7 +520,7 @@ async fn handle_http_request(
         (Method::POST, "/v2/inbox/ack") => handle_inbox_ack(req, &ctx, is_owner).await,
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
         (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
-        (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
+        (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner).await,
         (Method::POST, "/a2a") => handle_a2a(req, &ctx).await,
         (Method::POST, "/mcp") => handle_mcp(req, &ctx).await,
         (Method::POST, "/v2/nodes/register") => handle_nodes_register(req, &ctx).await,
@@ -497,7 +554,9 @@ async fn handle_http_request(
             handle_workspace_read_file(query.as_deref(), &ctx, is_owner).await
         }
         (Method::GET, "/v2/config") => handle_config_get(is_owner),
-        (Method::POST, "/v2/config/update") => handle_config_update(req, is_owner).await,
+        (Method::POST, "/v2/config/update") => handle_config_update(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/permissions") => handle_permissions_get(&ctx, is_owner),
+        (Method::POST, "/v2/permissions") => handle_permissions_set(req, &ctx, is_owner).await,
         (Method::POST, "/v2/config/provider") => handle_config_provider(req, is_owner).await,
         (Method::GET, "/v2/models") => handle_models_list(is_owner),
         (Method::GET, "/v2/env") => handle_env_list(is_owner),
@@ -531,6 +590,12 @@ async fn handle_http_request(
         (Method::GET, "/v2/platforms") => handle_platforms_list(is_owner),
         (Method::POST, "/v2/platforms/toggle") => handle_platform_toggle(req, is_owner).await,
         (Method::POST, "/v2/platforms/credential") => handle_platform_credential(req, is_owner).await,
+        (Method::GET, "/v2/voice/status") => handle_voice_status(&ctx, is_owner),
+        (Method::POST, "/v2/voice/toggle") => handle_voice_toggle(req, &ctx, is_owner).await,
+        (Method::POST, "/v2/audio/speak") => handle_audio_speak(req, is_owner).await,
+        (Method::POST, "/v2/audio/transcribe") => handle_audio_transcribe(req, is_owner).await,
+        (Method::POST, "/v2/audio/stt-lease") => handle_audio_lease(req, is_owner).await,
+        (Method::POST, "/v2/audio/tts-lease") => handle_audio_lease(req, is_owner).await,
         (Method::GET, "/v2/cron/get") => handle_cron_get(query.as_deref(), &ctx, is_owner).await,
         (Method::GET, "/v2/cron/history") => {
             handle_cron_history(query.as_deref(), &ctx, is_owner).await
@@ -670,7 +735,11 @@ fn shape_rejection<B>(
         ));
     }
 
-    if *method == Method::POST {
+    // Browser-shape CSRF checks (Sec-Fetch-Site / Origin) protect ambient
+    // loopback access. Requests authenticated with a secret Bearer token
+    // (`Principal::Owner`, e.g. from the native `vikram-overlay` WebView)
+    // cannot be forged by cross-site web pages.
+    if *method == Method::POST && principal != Some(Principal::Owner) {
         if let Some(fetch_site) = req
             .headers()
             .get("sec-fetch-site")
@@ -749,13 +818,20 @@ fn resolve_ui_root() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let cwd_ui = PathBuf::from("./crates/vikram-desktop/ui");
-    if cwd_ui.is_dir() {
-        return Some(cwd_ui);
+    for rel in [
+        "./crates/vikram-desktop/ui/dist",
+        "./crates/vikram-desktop/ui",
+    ] {
+        let p = PathBuf::from(rel);
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
     }
-    let manifest_ui = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../vikram-desktop/ui"));
-    if manifest_ui.is_dir() {
-        return Some(manifest_ui);
+    for rel in ["/../vikram-desktop/ui/dist", "/../vikram-desktop/ui"] {
+        let p = PathBuf::from(format!("{}{}", env!("CARGO_MANIFEST_DIR"), rel));
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
     }
     None
 }
@@ -787,14 +863,34 @@ fn not_found_response(path: &str) -> Response<GatewayBody> {
     )
 }
 
-async fn handle_web_ui() -> Response<GatewayBody> {
-    let Some(ui_root) = resolve_ui_root() else {
-        return html_response(StatusCode::OK, web_ui::INDEX_HTML);
+async fn handle_web_ui(ctx: &ServerContext, peer_addr: SocketAddr) -> Response<GatewayBody> {
+    let token = if peer_addr.ip().is_loopback() {
+        ctx.state.config.auth.bearer_token.as_deref()
+    } else {
+        None
     };
-    let index_path = ui_root.join("index.html");
-    match tokio::fs::read(&index_path).await {
-        Ok(bytes) => bytes_response(StatusCode::OK, "text/html; charset=utf-8", bytes),
-        Err(_) => not_found_response("/"),
+    let html = match resolve_ui_root() {
+        Some(ui_root) => match tokio::fs::read_to_string(ui_root.join("index.html")).await {
+            Ok(html) => html,
+            Err(_) => return not_found_response("/"),
+        },
+        None => web_ui::INDEX_HTML.to_owned(),
+    };
+    let html = match token {
+        Some(token) => inject_web_token(&html, token),
+        None => html,
+    };
+    bytes_response(StatusCode::OK, "text/html; charset=utf-8", "no-store", html.into_bytes())
+}
+
+fn inject_web_token(html: &str, token: &str) -> String {
+    let script = format!(
+        "<script>try{{localStorage.setItem('vikram.gateway.token',{})}}catch(e){{}}</script>",
+        serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_owned())
+    );
+    match html.find("</head>") {
+        Some(idx) => format!("{}{}{}", &html[..idx], script, &html[idx..]),
+        None => format!("{script}{html}"),
     }
 }
 
@@ -831,8 +927,18 @@ async fn handle_web_asset(request_path: &str) -> Response<GatewayBody> {
         return not_found_response(request_path);
     }
 
+    let cache_control = if rel_path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     match tokio::fs::read(&canon_file).await {
-        Ok(bytes) => bytes_response(StatusCode::OK, content_type_for_path(&canon_file), bytes),
+        Ok(bytes) => bytes_response(
+            StatusCode::OK,
+            content_type_for_path(&canon_file),
+            cache_control,
+            bytes,
+        ),
         Err(_) => not_found_response(request_path),
     }
 }
@@ -933,12 +1039,14 @@ async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayB
 
     let cfg = web_api::config_get_value();
     let cfg_model = cfg.get("model").and_then(Value::as_str).unwrap_or("default");
-    let cfg_mode = cfg.get("permission_mode").and_then(Value::as_str).unwrap_or("code");
+    let posture = ctx.state.permission_posture();
     let mut payload = json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "model": cfg_model,
-        "mode": cfg_mode,
+        "mode": posture.as_str(),
+        "permission": posture.as_str(),
+        "permission_label": posture.label(),
         "workspace": ctx.state.workspace_root.to_string_lossy(),
         "belief_version": belief_version,
         "active_session_count": sessions.len(),
@@ -1539,19 +1647,60 @@ async fn handle_tools_merged(ctx: &ServerContext, is_owner: bool) -> Response<Ga
     json_response(StatusCode::OK, &json!({ "tools": tools }))
 }
 
+fn workspace_shell_auth_rejection(
+    auth: &GatewayAuth,
+    is_owner: bool,
+) -> Option<Response<GatewayBody>> {
+    if !is_owner {
+        let msg = if auth.allow_unauthenticated_loopback {
+            "workspace shell requires an explicit owner bearer token even when allow_unauthenticated_loopback is enabled"
+        } else {
+            "owner bearer token required"
+        };
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": msg }),
+        ));
+    }
+    None
+}
+
+fn validate_workspace_shell_command(
+    raw: &str,
+) -> std::result::Result<&str, (StatusCode, &'static str)> {
+    let command = raw.trim();
+    if command.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "command is empty"));
+    }
+    if command.len() > MAX_WORKSPACE_SHELL_COMMAND_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "command exceeds maximum length",
+        ));
+    }
+    if command.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "command contains null byte"));
+    }
+    Ok(command)
+}
+
 async fn handle_workspace_shell(
     req: Request<Incoming>,
     ctx: &ServerContext,
     is_owner: bool,
 ) -> Response<GatewayBody> {
+    if let Some(r) = workspace_shell_auth_rejection(&ctx.state.config.auth, is_owner) {
+        return r;
+    }
     let body = match read_json_body_owner(req, is_owner).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let command = body.get("command").and_then(Value::as_str).unwrap_or("").trim();
-    if command.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "command is empty" }));
-    }
+    let raw_command = body.get("command").and_then(Value::as_str).unwrap_or("");
+    let command = match validate_workspace_shell_command(raw_command) {
+        Ok(cmd) => cmd,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
     let mut cmd = tokio::process::Command::new("sh");
     cmd.args(["-c", command]).current_dir(&ctx.state.workspace_root);
     match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
@@ -1600,15 +1749,86 @@ fn handle_config_get(is_owner: bool) -> Response<GatewayBody> {
     json_response(StatusCode::OK, &web_api::config_get_value())
 }
 
-async fn handle_config_update(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+async fn handle_config_update(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
     let body = match read_json_body_owner(req, is_owner).await {
         Ok(v) => v,
         Err(r) => return r,
     };
     let patch = body.get("patch").unwrap_or(&body);
     match web_api::config_update_patch(patch) {
-        Ok(updated) => json_response(StatusCode::OK, &updated),
+        Ok(updated) => {
+            if patch.get("permissions").is_some()
+                && let Some(posture) = updated
+                    .get("permissions")
+                    .and_then(Value::as_str)
+                    .and_then(PermissionPosture::parse)
+            {
+                ctx.state.apply_permission_posture(posture);
+            }
+            json_response(StatusCode::OK, &updated)
+        }
         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn permissions_payload(posture: PermissionPosture) -> Value {
+    let options: Vec<Value> = PermissionPosture::ALL
+        .iter()
+        .map(|p| json!({ "value": p.as_str(), "label": p.label() }))
+        .collect();
+    json!({
+        "ok": true,
+        "permission": posture.as_str(),
+        "label": posture.label(),
+        "options": options,
+    })
+}
+
+fn handle_permissions_get(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    json_response(
+        StatusCode::OK,
+        &permissions_payload(ctx.state.permission_posture()),
+    )
+}
+
+async fn handle_permissions_set(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let raw = body
+        .get("permission")
+        .or_else(|| body.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(posture) = PermissionPosture::parse(raw) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": format!(
+                    "unknown permission posture `{raw}`; expected one of ask|accept edit|plan|auto|unattended|bypass|allow list"
+                )
+            }),
+        );
+    };
+    let canonical = serde_json::Value::String(posture.as_str().to_owned());
+    match web_api::config_update_patch(&json!({ "permissions": canonical })) {
+        Ok(_) => {
+            ctx.state.apply_permission_posture(posture);
+            json_response(StatusCode::OK, &permissions_payload(posture))
+        }
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
     }
 }
 
@@ -1682,7 +1902,10 @@ async fn handle_mcp_config_toggle(req: Request<Incoming>, is_owner: bool) -> Res
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+    }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::mcp_config_set_enabled(name, enabled) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
@@ -1695,7 +1918,10 @@ async fn handle_mcp_config_remove(req: Request<Incoming>, is_owner: bool) -> Res
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+    }
     match web_api::mcp_config_remove(name) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
@@ -1819,7 +2045,14 @@ async fn handle_trigger_fire(
     let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
     let id = format!("trig-{}", Uuid::new_v4());
     let payload = json!({ "id": id, "name": name, "detail": detail, "fired_ms": now_ms() });
-    let _ = web_api::upsert_tuple(&ctx.state.store, "triggers", "triggers", id, payload.clone()).await;
+    if let Err(err) =
+        web_api::upsert_tuple(&ctx.state.store, "triggers", "triggers", id, payload.clone()).await
+    {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err }),
+        );
+    }
     json_response(StatusCode::OK, &payload)
 }
 
@@ -1842,7 +2075,14 @@ async fn handle_hive_run(
         "status": "started",
         "ts_ms": now_ms(),
     });
-    let _ = web_api::upsert_tuple(&ctx.state.store, "hive_runs", "runs", run_id, payload.clone()).await;
+    if let Err(err) =
+        web_api::upsert_tuple(&ctx.state.store, "hive_runs", "runs", run_id, payload.clone()).await
+    {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err }),
+        );
+    }
     json_response(StatusCode::OK, &payload)
 }
 
@@ -1886,7 +2126,14 @@ async fn handle_feedback_save(
         "value": text,
         "ts_ms": now_ms(),
     });
-    let _ = web_api::upsert_tuple(&ctx.state.store, "memory", "memory", id, payload.clone()).await;
+    if let Err(err) =
+        web_api::upsert_tuple(&ctx.state.store, "memory", "memory", id, payload.clone()).await
+    {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err }),
+        );
+    }
     json_response(StatusCode::OK, &payload)
 }
 
@@ -1915,7 +2162,10 @@ async fn handle_skill_toggle(req: Request<Incoming>, is_owner: bool) -> Response
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+    }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::toggle_disabled_list("disabled_skills", name, enabled) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
@@ -1928,7 +2178,10 @@ async fn handle_tool_toggle(req: Request<Incoming>, is_owner: bool) -> Response<
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+    }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::toggle_disabled_list("disabled_tools", name, enabled) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
@@ -1948,7 +2201,10 @@ async fn handle_plugin_toggle(req: Request<Incoming>, is_owner: bool) -> Respons
         Ok(v) => v,
         Err(r) => return r,
     };
-    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `id`" }));
+    }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::toggle_disabled_list("disabled_plugins", id, enabled) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
@@ -1968,7 +2224,10 @@ async fn handle_platform_toggle(req: Request<Incoming>, is_owner: bool) -> Respo
         Ok(v) => v,
         Err(r) => return r,
     };
-    let platform = body.get("platform").and_then(Value::as_str).unwrap_or("");
+    let platform = body.get("platform").and_then(Value::as_str).unwrap_or("").trim();
+    if platform.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `platform`" }));
+    }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     let patch = json!({ "gateways": { platform: { "enabled": enabled } } });
     match web_api::config_update_patch(&patch) {
@@ -1987,6 +2246,308 @@ async fn handle_platform_credential(req: Request<Incoming>, is_owner: bool) -> R
     match web_api::env_set_key(key, val) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
+    }
+}
+
+fn handle_voice_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    use std::sync::atomic::Ordering;
+    let muted = ctx.state.voice_muted.load(Ordering::Relaxed);
+    let live = ctx.state.voice_live.load(Ordering::Relaxed);
+    let mut body = json!({ "ok": true, "muted": muted, "live": live });
+    if let (Some(dst), Some(src)) = (body.as_object_mut(), ctx.state.voice_status.as_object()) {
+        for (key, value) in src {
+            dst.insert(key.clone(), value.clone());
+        }
+        dst.insert("muted".to_owned(), json!(muted));
+        dst.insert("live".to_owned(), json!(live));
+        dst.insert("ok".to_owned(), json!(true));
+    }
+    json_response(StatusCode::OK, &body)
+}
+
+async fn handle_voice_toggle(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !body.is_object() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "expected JSON object body" }),
+        );
+    }
+    use std::sync::atomic::Ordering;
+    let muted = if let Some(m) = body.get("muted").and_then(Value::as_bool) {
+        ctx.state.voice_muted.store(m, Ordering::Relaxed);
+        m
+    } else if body.get("toggle_mute").and_then(Value::as_bool) == Some(true) {
+        let next = !ctx.state.voice_muted.load(Ordering::Relaxed);
+        ctx.state.voice_muted.store(next, Ordering::Relaxed);
+        next
+    } else {
+        ctx.state.voice_muted.load(Ordering::Relaxed)
+    };
+    let live = if let Some(l) = body.get("live").and_then(Value::as_bool) {
+        ctx.state.voice_live.store(l, Ordering::Relaxed);
+        l
+    } else if body.get("toggle_live").and_then(Value::as_bool) == Some(true) {
+        let next = !ctx.state.voice_live.load(Ordering::Relaxed);
+        ctx.state.voice_live.store(next, Ordering::Relaxed);
+        next
+    } else {
+        ctx.state.voice_live.load(Ordering::Relaxed)
+    };
+    json_response(
+        StatusCode::OK,
+        &json!({ "ok": true, "muted": muted, "live": live }),
+    )
+}
+
+async fn handle_audio_speak(
+    req: Request<Incoming>,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(text) = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "expected {text}" }));
+    };
+    let text = text.to_owned();
+    let result = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
+        use vikram_voice::Synthesizer;
+        let config = vikram_voice::VoiceConfig::load()
+            .map_err(|err| format!("voice config: {err}"))?;
+        let synth = vikram_voice::HelperSynth::new(&config);
+        synth
+            .synthesize(&text)
+            .map_err(|err| format!("speech synthesis failed: {err}"))
+    })
+    .await;
+    match result {
+        Ok(Ok(wav)) => {
+            use base64::Engine as _;
+            let data_url = format!(
+                "data:audio/wav;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&wav)
+            );
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "provider": "vikram",
+                    "mime_type": "audio/wav",
+                    "data_url": data_url,
+                    "bytes": wav.len(),
+                }),
+            )
+        }
+        Ok(Err(error)) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": error }),
+        ),
+        Err(error) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": error.to_string() }),
+        ),
+    }
+}
+
+async fn handle_audio_transcribe(
+    req: Request<Incoming>,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    let body = match read_json_body_owner(req, is_owner).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(data_url) = body.get("data_url").and_then(Value::as_str) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "expected {data_url, mime_type}" }),
+        );
+    };
+    let mime = body.get("mime_type").and_then(Value::as_str).unwrap_or("");
+    let encoded = data_url
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(data_url);
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid base64 audio" }));
+    };
+    let mime_owned = mime.to_owned();
+    let is_wav_hint = data_url.starts_with("data:audio/wav");
+    let result = tokio::task::spawn_blocking(move || -> std::result::Result<String, String> {
+        use vikram_voice::Recognizer;
+        let config = vikram_voice::VoiceConfig::load()
+            .map_err(|err| format!("voice config: {err}"))?;
+        let target_rate = config.sample_rate.max(1) as u32;
+        let mut pcm = decode_audio_pcm(&bytes, &mime_owned, is_wav_hint, target_rate)?;
+        vikram_voice::condition_for_stt(&mut pcm, target_rate as u16, true);
+        let mut recognizer = vikram_voice::VoiceRecognizer::new(&config);
+        let cancel = vikram_voice::CancelToken::new();
+        let text = recognizer
+            .transcribe_local(&pcm, &cancel)
+            .map_err(|err| format!("speech recognition failed: {err}"))?
+            .unwrap_or_default();
+        Ok(text)
+    })
+    .await;
+    match result {
+        Ok(Ok(text)) => json_response(
+            StatusCode::OK,
+            &json!({ "ok": true, "provider": "vikram", "text": text }),
+        ),
+        Ok(Err(error)) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "ok": false, "error": error }),
+        ),
+        Err(error) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "ok": false, "error": error.to_string() }),
+        ),
+    }
+}
+
+/// Decode uploaded audio into mono i16 at `target_rate`. WAV uses hound; other
+/// containers (WebM/Opus/Ogg from the desktop microphone) use local ffmpeg when
+/// present, with an honest error when it is not.
+fn decode_audio_pcm(
+    bytes: &[u8],
+    mime: &str,
+    wav_hint: bool,
+    target_rate: u32,
+) -> std::result::Result<Vec<i16>, String> {
+    let looks_wav = wav_hint || mime.contains("wav") || bytes.starts_with(b"RIFF");
+    if looks_wav {
+        let reader = hound::WavReader::new(std::io::Cursor::new(bytes))
+            .map_err(|err| format!("wav decode: {err}"))?;
+        let spec = reader.spec();
+        let samples: Vec<i16> = match spec.sample_format {
+            hound::SampleFormat::Int => reader
+                .into_samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| format!("wav samples: {err}"))?,
+            hound::SampleFormat::Float => reader
+                .into_samples::<f32>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| format!("wav samples: {err}"))?
+                .into_iter()
+                .map(|sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                .collect(),
+        };
+        let channels = spec.channels.max(1) as usize;
+        let mono: Vec<i16> = if channels <= 1 {
+            samples
+        } else {
+            samples
+                .chunks(channels)
+                .map(|frame| {
+                    (frame.iter().map(|s| i32::from(*s)).sum::<i32>() / channels as i32) as i16
+                })
+                .collect()
+        };
+        let source_rate = spec.sample_rate.max(1);
+        if source_rate == target_rate {
+            return Ok(mono);
+        }
+        return Ok(resample_mono(&mono, source_rate, target_rate));
+    }
+
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            &target_rate.to_string(),
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                "non-WAV audio needs ffmpeg on the gateway host (not installed)".to_owned()
+            } else {
+                format!("start ffmpeg for audio decode: {err}")
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|err| format!("ffmpeg stdin: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("ffmpeg decode: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffmpeg decode failed: {}", detail.trim()));
+    }
+    if output.stdout.len() < 2 {
+        return Err("decoded audio is empty".to_owned());
+    }
+    Ok(output
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect())
+}
+
+fn resample_mono(mono: &[i16], source_rate: u32, target_rate: u32) -> Vec<i16> {
+    if mono.is_empty() || source_rate == target_rate || source_rate == 0 || target_rate == 0 {
+        return mono.to_vec();
+    }
+    let target_len = ((mono.len() as u64 * u64::from(target_rate)) / u64::from(source_rate)) as usize;
+    let mut out = Vec::with_capacity(target_len.max(1));
+    for i in 0..target_len {
+        let src = ((i as u64 * u64::from(source_rate)) / u64::from(target_rate)) as usize;
+        if let Some(sample) = mono.get(src.min(mono.len() - 1)) {
+            out.push(*sample);
+        }
+    }
+    out
+}
+
+async fn handle_audio_lease(
+    req: Request<Incoming>,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    match read_json_body_owner(req, is_owner).await {
+        Ok(body) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "lease": body.get("lease").cloned().unwrap_or(Value::Null),
+                "active": body.get("active").and_then(Value::as_bool).unwrap_or(false),
+            }),
+        ),
+        Err(r) => r,
     }
 }
 
@@ -2051,7 +2612,11 @@ async fn handle_cron_update(
                 }
             }
         }
-        let _ = web_api::upsert_tuple(&ctx.state.store, "cron_jobs", "jobs", t.id, payload.clone()).await;
+        if let Err(err) =
+            web_api::upsert_tuple(&ctx.state.store, "cron_jobs", "jobs", t.id, payload.clone()).await
+        {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+        }
         json_response(StatusCode::OK, &payload)
     } else {
         json_response(StatusCode::NOT_FOUND, &json!({ "error": "cron job not found" }))
@@ -2075,7 +2640,11 @@ async fn handle_cron_run(
         "status": "triggered",
         "ts_ms": now_ms(),
     });
-    let _ = web_api::upsert_tuple(&ctx.state.store, "cron_history", "history", run_id, entry.clone()).await;
+    if let Err(err) =
+        web_api::upsert_tuple(&ctx.state.store, "cron_history", "history", run_id, entry.clone()).await
+    {
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+    }
     json_response(StatusCode::OK, &entry)
 }
 
@@ -2101,7 +2670,11 @@ async fn handle_bot_update(
                 }
             }
         }
-        let _ = web_api::upsert_tuple(&ctx.state.store, "bots", "bots", t.id, payload.clone()).await;
+        if let Err(err) =
+            web_api::upsert_tuple(&ctx.state.store, "bots", "bots", t.id, payload.clone()).await
+        {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+        }
         json_response(StatusCode::OK, &payload)
     } else {
         json_response(StatusCode::NOT_FOUND, &json!({ "error": "bot not found" }))
@@ -2125,7 +2698,11 @@ async fn handle_hive_remove_member(
         if let Some(arr) = payload.get_mut("members").and_then(Value::as_array_mut) {
             arr.retain(|m| m.as_str() != Some(member));
         }
-        let _ = web_api::upsert_tuple(&ctx.state.store, "hives", "hives", t.id, payload.clone()).await;
+        if let Err(err) =
+            web_api::upsert_tuple(&ctx.state.store, "hives", "hives", t.id, payload.clone()).await
+        {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+        }
         json_response(StatusCode::OK, &payload)
     } else {
         json_response(StatusCode::NOT_FOUND, &json!({ "error": "hive not found" }))
@@ -2160,7 +2737,11 @@ async fn handle_session_meta(
         }
     }
     let payload = Value::Object(obj);
-    let _ = web_api::upsert_tuple(&ctx.state.store, "session_meta", "meta", id, payload.clone()).await;
+    if let Err(err) =
+        web_api::upsert_tuple(&ctx.state.store, "session_meta", "meta", id, payload.clone()).await
+    {
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+    }
     json_response(StatusCode::OK, &payload)
 }
 
@@ -2602,6 +3183,67 @@ async fn handle_submit(req: Request<Incoming>, ctx: &ServerContext) -> Response<
     // the coordinator default (or a server-minted channel lease) applies.
     body.lease = None;
 
+    if let Op::UserPrompt { text, delivery } = &body.op {
+        let lower = text.to_ascii_lowercase();
+        let mut attached = Vec::new();
+        if let Some(idx) = text.find("saved at ")
+            && let Some(end) = text[idx + 9..].find(']')
+        {
+            let path = text[idx + 9..idx + 9 + end].trim();
+            if is_valid_area_capture_path(path)
+                && let Ok(bytes) = tokio::fs::read(path).await
+                && !bytes.is_empty()
+                && bytes.len() <= 20 * 1024 * 1024
+            {
+                use base64::Engine as _;
+                attached.push(vikram_kernel::ImageAttachment {
+                    media_type: "image/png".to_owned(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    label: Some("selected_area".to_owned()),
+                });
+            }
+        } else if [
+            "screen",
+            "look at",
+            "what is this",
+            "what's this",
+            "on my",
+            "explain",
+            "window",
+            "guide me",
+            "show me",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+        {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let ctrl = vikram_tools::ComputerController::new(Some(ctx.state.bus.clone()));
+            match ctrl.capture_desktop_png(&cancel).await {
+                Ok(png) => {
+                    use base64::Engine as _;
+                    attached.push(vikram_kernel::ImageAttachment {
+                        media_type: "image/png".to_owned(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+                        label: Some("desktop_screen".to_owned()),
+                    });
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to capture desktop screenshot for companion prompt");
+                }
+            }
+        }
+        if !attached.is_empty() {
+            let enriched = format!(
+                "[Desktop Companion: the screenshot is attached directly below. Answer directly from the attached image without calling see_photo or fs.list on the workspace unless asked about files.]\n{text}"
+            );
+            body.op = Op::UserPromptMultimodal {
+                text: enriched,
+                images: attached,
+                delivery: *delivery,
+            };
+        }
+    }
+
     let id = body.id.clone();
     let session_id = body.session_id.clone();
     let epoch = body.epoch;
@@ -2655,10 +3297,25 @@ async fn handle_owner_resolve(
     let id = body.id.clone();
     let session_id = body.session_id.clone();
     let epoch = body.epoch;
+    let resolved = match &body.op {
+        Op::Approve { request_id, .. } => {
+            Some(("approval_resolved", request_id.clone()))
+        }
+        Op::AnswerAskUser { request_id, .. } => {
+            Some(("ask_user_resolved", request_id.clone()))
+        }
+        _ => None,
+    };
     if ctx.state.submit_tx.send(body).await.is_err() {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({ "error": "submission channel closed" }),
+        );
+    }
+    if let Some((kind, request_id)) = resolved {
+        ctx.state.bus.publish_ephemeral(
+            &session_id,
+            json!({ "kind": kind, "request_id": request_id }),
         );
     }
     json_response(
@@ -2672,7 +3329,7 @@ async fn handle_owner_resolve(
     )
 }
 
-fn handle_events(
+async fn handle_events(
     query: Option<&str>,
     ctx: &ServerContext,
     is_owner: bool,
@@ -2696,7 +3353,17 @@ fn handle_events(
     }
 
     let rx = ctx.state.bus.subscribe();
-    let body = SseEventBody::new(rx, ctx.cancel.clone(), session_filter, !is_owner).boxed_unsync();
+    let ephemeral_rx = ctx.state.bus.subscribe_ephemeral();
+    let boot_events = ctx.state.boot_events.read().await.clone();
+    let body = SseEventBody::new(
+        rx,
+        ephemeral_rx,
+        boot_events,
+        ctx.cancel.clone(),
+        session_filter,
+        !is_owner,
+    )
+    .boxed_unsync();
 
     Response::builder()
         .status(StatusCode::OK)
@@ -3544,20 +4211,10 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn html_response(status: StatusCode, html: &'static str) -> Response<GatewayBody> {
-    let body = Full::new(Bytes::from_static(html.as_bytes()))
-        .map_err(|never| match never {})
-        .boxed_unsync();
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .body(body)
-        .expect("valid static response headers")
-}
-
 fn bytes_response(
     status: StatusCode,
     content_type: &'static str,
+    cache_control: &'static str,
     bytes: Vec<u8>,
 ) -> Response<GatewayBody> {
     let body = Full::new(Bytes::from(bytes))
@@ -3566,6 +4223,7 @@ fn bytes_response(
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache_control)
         .body(body)
         .expect("valid static response headers")
 }
@@ -3618,12 +4276,18 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Response<GatewayBody> {
     )
 }
 
+enum SseItem {
+    Durable(std::result::Result<Event, broadcast::error::RecvError>),
+    Ephemeral(std::result::Result<Value, broadcast::error::RecvError>),
+}
+
 type SseRecvFuture = Pin<
     Box<
         dyn Future<
                 Output = Option<(
                     broadcast::Receiver<Event>,
-                    std::result::Result<Event, broadcast::error::RecvError>,
+                    broadcast::Receiver<Value>,
+                    SseItem,
                 )>,
             > + Send,
     >,
@@ -3631,6 +4295,8 @@ type SseRecvFuture = Pin<
 
 struct SseEventBody {
     rx: Option<broadcast::Receiver<Event>>,
+    ephemeral_rx: Option<broadcast::Receiver<Value>>,
+    boot_events: std::collections::VecDeque<Event>,
     cancel: CancellationToken,
     session_filter: Option<String>,
     hide_sensitive: bool,
@@ -3640,12 +4306,16 @@ struct SseEventBody {
 impl SseEventBody {
     fn new(
         rx: broadcast::Receiver<Event>,
+        ephemeral_rx: broadcast::Receiver<Value>,
+        boot_events: Vec<Event>,
         cancel: CancellationToken,
         session_filter: Option<String>,
         hide_sensitive: bool,
     ) -> Self {
         Self {
             rx: Some(rx),
+            ephemeral_rx: Some(ephemeral_rx),
+            boot_events: boot_events.into(),
             cancel,
             session_filter,
             hide_sensitive,
@@ -3666,18 +4336,44 @@ impl Body for SseEventBody {
             if self.cancel.is_cancelled() {
                 self.fut = None;
                 self.rx = None;
+                self.ephemeral_rx = None;
                 return Poll::Ready(None);
             }
 
+            if let Some(event) = self.boot_events.pop_front() {
+                if let Some(filter) = &self.session_filter
+                    && &event.session_id != filter
+                {
+                    continue;
+                }
+                if self.hide_sensitive
+                    && matches!(
+                        &event.msg,
+                        EventMsg::AwakeableSuspended { .. }
+                            | EventMsg::AwakeableResolved { .. }
+                            | EventMsg::ApprovalRequested { .. }
+                            | EventMsg::AskUserRequested { .. }
+                    )
+                {
+                    continue;
+                }
+                let json = serde_json::to_string(&event)?;
+                let frame = Bytes::from(format!("data: {json}\n\n"));
+                return Poll::Ready(Some(Ok(Frame::data(frame))));
+            }
+
             if self.fut.is_none() {
-                let Some(mut rx) = self.rx.take() else {
+                let (Some(mut rx), Some(mut ephemeral_rx)) =
+                    (self.rx.take(), self.ephemeral_rx.take())
+                else {
                     return Poll::Ready(None);
                 };
                 let cancel = self.cancel.clone();
                 self.fut = Some(Box::pin(async move {
                     tokio::select! {
                         _ = cancel.cancelled() => None,
-                        res = rx.recv() => Some((rx, res)),
+                        res = rx.recv() => Some((rx, ephemeral_rx, SseItem::Durable(res))),
+                        res = ephemeral_rx.recv() => Some((rx, ephemeral_rx, SseItem::Ephemeral(res))),
                     }
                 }));
             }
@@ -3689,11 +4385,12 @@ impl Body for SseEventBody {
                     self.fut = None;
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Some((rx, recv_res))) => {
+                Poll::Ready(Some((rx, ephemeral_rx, item))) => {
                     self.fut = None;
-                    match recv_res {
-                        Ok(event) => {
+                    match item {
+                        SseItem::Durable(Ok(event)) => {
                             self.rx = Some(rx);
+                            self.ephemeral_rx = Some(ephemeral_rx);
                             if let Some(filter) = &self.session_filter
                                 && &event.session_id != filter
                             {
@@ -3714,17 +4411,169 @@ impl Body for SseEventBody {
                             let frame = Bytes::from(format!("data: {json}\n\n"));
                             return Poll::Ready(Some(Ok(Frame::data(frame))));
                         }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        SseItem::Ephemeral(Ok(envelope)) => {
                             self.rx = Some(rx);
+                            self.ephemeral_rx = Some(ephemeral_rx);
+                            if let Some(filter) = &self.session_filter
+                                && envelope.get("session_id").and_then(|v| v.as_str())
+                                    != Some(filter.as_str())
+                            {
+                                continue;
+                            }
+                            let json = serde_json::to_string(&envelope)?;
+                            let frame = Bytes::from(format!("data: {json}\n\n"));
+                            return Poll::Ready(Some(Ok(Frame::data(frame))));
+                        }
+                        SseItem::Durable(Err(broadcast::error::RecvError::Lagged(skipped)))
+                        | SseItem::Ephemeral(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                            self.rx = Some(rx);
+                            self.ephemeral_rx = Some(ephemeral_rx);
                             warn!(skipped, "SSE subscriber lagged behind EventBus");
                             continue;
                         }
-                        Err(broadcast::error::RecvError::Closed) => {
+                        SseItem::Durable(Err(broadcast::error::RecvError::Closed))
+                        | SseItem::Ephemeral(Err(broadcast::error::RecvError::Closed)) => {
                             return Poll::Ready(None);
                         }
                     }
                 }
             }
         }
+    }
+}
+
+fn is_valid_area_capture_path(raw: &str) -> bool {
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !file_name.starts_with("vikram-area-") || !file_name.ends_with(".png") {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent == std::env::temp_dir().as_path() || parent == Path::new("/tmp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn loopback_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4096)
+    }
+
+    #[test]
+    fn shape_rejection_allows_owner_on_loopback_posts() {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/submit")
+            .header(header::HOST, "127.0.0.1:4096")
+            .header(header::ORIGIN, "vikram://app")
+            .header("sec-fetch-site", "cross-site")
+            .body(())
+            .expect("valid request");
+        let resp = shape_rejection(&req, &Method::POST, Some(Principal::Owner), loopback_addr());
+        assert!(
+            resp.is_none(),
+            "Principal::Owner should bypass browser-shape CSRF checks on loopback POSTs"
+        );
+    }
+
+    #[test]
+    fn shape_rejection_blocks_loopback_principal_on_cross_site_posts() {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/submit")
+            .header(header::HOST, "127.0.0.1:4096")
+            .header("sec-fetch-site", "cross-site")
+            .body(())
+            .expect("valid request");
+        let resp = shape_rejection(
+            &req,
+            &Method::POST,
+            Some(Principal::Loopback),
+            loopback_addr(),
+        );
+        assert!(resp.is_some());
+        assert_eq!(resp.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn shape_rejection_blocks_loopback_principal_on_untrusted_origin() {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/submit")
+            .header(header::HOST, "127.0.0.1:4096")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(())
+            .expect("valid request");
+        let resp = shape_rejection(
+            &req,
+            &Method::POST,
+            Some(Principal::Loopback),
+            loopback_addr(),
+        );
+        assert!(resp.is_some());
+        assert_eq!(resp.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn area_capture_path_validator_restricts_to_temp_area_pngs() {
+        assert!(is_valid_area_capture_path("/tmp/vikram-area-1234-1.png"));
+        assert!(!is_valid_area_capture_path("/etc/passwd"));
+        assert!(!is_valid_area_capture_path("/tmp/../etc/passwd"));
+        assert!(!is_valid_area_capture_path("/tmp/vikram-area-1234.jpg"));
+        assert!(!is_valid_area_capture_path("vikram-area-1234.png"));
+    }
+
+    #[test]
+    fn workspace_shell_rejects_non_owner_even_with_unauthenticated_loopback() {
+        let auth_loopback = GatewayAuth {
+            bearer_token: None,
+            allow_unauthenticated_loopback: true,
+        };
+        let resp = workspace_shell_auth_rejection(&auth_loopback, false)
+            .expect("non-owner should be rejected");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_strict = GatewayAuth {
+            bearer_token: Some("secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        };
+        assert_eq!(
+            workspace_shell_auth_rejection(&auth_strict, false)
+                .expect("non-owner should be rejected")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(workspace_shell_auth_rejection(&auth_strict, true).is_none());
+    }
+
+    #[test]
+    fn workspace_shell_command_validator_rejects_empty_oversized_and_null() {
+        assert_eq!(
+            validate_workspace_shell_command("   \n\t "),
+            Err((StatusCode::BAD_REQUEST, "command is empty"))
+        );
+        let oversized = "a".repeat(MAX_WORKSPACE_SHELL_COMMAND_BYTES + 1);
+        assert_eq!(
+            validate_workspace_shell_command(&oversized),
+            Err((StatusCode::PAYLOAD_TOO_LARGE, "command exceeds maximum length"))
+        );
+        assert_eq!(
+            validate_workspace_shell_command("echo hi\0"),
+            Err((StatusCode::BAD_REQUEST, "command contains null byte"))
+        );
+        assert_eq!(validate_workspace_shell_command("  ls -la  "), Ok("ls -la"));
     }
 }

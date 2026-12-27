@@ -6,24 +6,28 @@ use crate::context::{
     AdaptiveCompaction, ContextAssembler, LcmManager, PromptCacheGuard, resolve_context_budget,
 };
 use crate::decider::{DecisionContext, DecisionQuestion, FastDecider, LocalHeuristicDecider};
-use crate::intent::classify_intent;
+use crate::intent::classify_intent_for;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::lookahead::{
     LookaheadStep, LookaheadVerdict, OutputAnomaly, classify_output_anomalies,
     evaluate_two_step_branch,
 };
 use crate::policy::{
-    CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain, StopDecision,
-    TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
+    ClaimGuardOutcome, CriticRequest, CriticVerdict, HookDecision, LoopHook, StopChain,
+    StopDecision, TurnPolicyConfig, TurnPolicyState, VerificationProvenance, VerifyRunner,
+    check_claim_vs_execution,
 };
-use crate::provider::{ChatMessage, Provider, ProviderError, Role, StopReason, ToolCall};
+use crate::provider::{
+    ChatMessage, Provider, ProviderError, RequestOptions, Role, StopReason, ToolCall, ToolChoice,
+    transcript_without_images,
+};
 use crate::stall::{StallMonitor, TurnTelemetry, is_mutating_edit_tool, is_verify_tool};
-use crate::step::{StepOutcome, StepParams, run_step};
+use crate::step::{StepOutcome, StepParams, run_step_with_options};
 use crate::tool::{SessionApprovals, ToolEffectClass, ToolRegistry};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vikram_kernel::{
@@ -31,6 +35,7 @@ use vikram_kernel::{
     KernelStore, LcmNodeRecord, OutcomeSummary, SessionBelief, SessionState, SharedBeliefStore,
     TokenUsage, TurnOutcome, classify_session_entity, now_ms,
 };
+use vikram_policy::TaintState;
 
 #[derive(Debug, Clone)]
 pub enum StepTransition {
@@ -59,6 +64,8 @@ pub struct TurnState {
     pub last_assistant_text: String,
     pub edited_paths: Vec<PathBuf>,
     pub has_compacted: bool,
+    pub acted: bool,
+    pub taint: Arc<StdMutex<TaintState>>,
 }
 
 impl TurnState {
@@ -85,6 +92,8 @@ impl TurnState {
             last_assistant_text: String::new(),
             edited_paths: Vec::new(),
             has_compacted: false,
+            acted: false,
+            taint: Arc::new(StdMutex::new(TaintState::new())),
         }
     }
 
@@ -114,6 +123,9 @@ pub struct TurnResult {
     pub output_anomalies: Vec<OutputAnomaly>,
     pub lookahead_warnings: Vec<String>,
     pub needs_replan: bool,
+    pub acted: bool,
+    pub claim_guard_triggered: bool,
+    pub hidden_failure_surfaced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,11 +201,16 @@ pub async fn run_turn_with_approvals(
         ctx.starting_step_seq,
         &ctx.config,
     );
+    let conversational = ctx
+        .config
+        .hooks
+        .iter()
+        .any(|hook| hook.is_conversational(&ctx.session_id));
     let intent = transcript
         .iter()
         .rev()
         .find(|message| matches!(message.role, Role::User))
-        .map(|message| classify_intent(&message.content))
+        .map(|message| classify_intent_for(&message.content, conversational))
         .unwrap_or_default();
     state.policy.apply_intent(intent);
 
@@ -201,6 +218,23 @@ pub async fn run_turn_with_approvals(
     let mut stall_monitor = StallMonitor::default();
     let mut telemetry = TurnTelemetry::default();
     let mut lookahead_warnings: Vec<String> = Vec::new();
+
+    if let Some(text) = transcript
+        .iter()
+        .rev()
+        .find(|message| matches!(message.role, Role::User))
+        .map(|message| message.content.clone())
+    {
+        state.policy.last_user_prompt = Some(text.clone());
+        state
+            .taint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_owner_prompt(&text);
+        ctx.bus
+            .publish(&ctx.session_id, ctx.epoch, EventMsg::UserPrompt { text })
+            .await?;
+    }
 
     ctx.bus
         .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
@@ -254,7 +288,8 @@ pub async fn run_turn_with_approvals(
 
         let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
         if let Some(last) = steers.last() {
-            state.policy.apply_intent(classify_intent(last));
+            state.policy.last_user_prompt = Some(last.clone());
+            state.policy.apply_intent(classify_intent_for(last, conversational));
         }
 
         let threshold = match &ctx.auto_compact_override {
@@ -419,34 +454,48 @@ pub async fn run_turn_with_approvals(
         }
 
         let volatile = state.policy.to_volatile_context();
-        let step_res = run_step(StepParams {
-            session_id: &ctx.session_id,
-            epoch: ctx.epoch,
-            step_num: state.step_num,
-            step_seq: state.step_seq,
-            workspace_root: ctx.workspace_root.clone(),
-            provider: ctx.provider,
-            registry: &ctx.registry,
-            assembler: ctx.assembler,
-            cache_guard: ctx.cache_guard,
-            volatile: &volatile,
-            transcript,
-            store: &ctx.store,
-            bus: &ctx.bus,
-            belief: Some(&ctx.belief),
-            locks: &ctx.locks,
-            stamps: &ctx.stamps,
-            lease: &ctx.lease,
-            approvals: Some(&approvals),
-            permissions: ctx.config.permissions,
-            reasoning: ctx.config.reasoning,
-            hooks: &ctx.config.hooks,
-            cancel: &ctx.cancel,
-            deadline: Some(deadline),
-            stream_silence_timeout: ctx.config.stream_silence_timeout,
-            max_output_tokens: ctx.config.max_output_tokens,
-            max_concurrency: ctx.config.max_concurrency,
-        })
+        let req_options = RequestOptions {
+            tool_choice: (state.policy.require_tool_choice_next_step
+                && !ctx.registry.active_tool_specs().is_empty())
+            .then_some(ToolChoice::Required),
+            response_format: None,
+            failover_locked: state.acted,
+        };
+        state.policy.require_tool_choice_next_step = false;
+        let step_res = crate::streaming_executor::scope_turn_taint(
+            Arc::clone(&state.taint),
+            run_step_with_options(
+                StepParams {
+                    session_id: &ctx.session_id,
+                    epoch: ctx.epoch,
+                    step_num: state.step_num,
+                    step_seq: state.step_seq,
+                    workspace_root: ctx.workspace_root.clone(),
+                    provider: ctx.provider,
+                    registry: &ctx.registry,
+                    assembler: ctx.assembler,
+                    cache_guard: ctx.cache_guard,
+                    volatile: &volatile,
+                    transcript,
+                    store: &ctx.store,
+                    bus: &ctx.bus,
+                    belief: Some(&ctx.belief),
+                    locks: &ctx.locks,
+                    stamps: &ctx.stamps,
+                    lease: &ctx.lease,
+                    approvals: Some(&approvals),
+                    permissions: ctx.config.permissions,
+                    reasoning: ctx.config.reasoning,
+                    hooks: &ctx.config.hooks,
+                    cancel: &ctx.cancel,
+                    deadline: Some(deadline),
+                    stream_silence_timeout: ctx.config.stream_silence_timeout,
+                    max_output_tokens: ctx.config.max_output_tokens,
+                    max_concurrency: ctx.config.max_concurrency,
+                },
+                req_options,
+            ),
+        )
         .await;
 
         persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript).await?;
@@ -477,6 +526,23 @@ pub async fn run_turn_with_approvals(
                     .observe_tool_results(&step_out.tool_calls, &step_out.tool_results);
                 for res in &step_out.tool_results {
                     state.record_edited_paths(&res.output.edited_paths);
+                    if !res.output.edited_paths.is_empty() {
+                        state.acted = true;
+                    }
+                }
+                if !state.acted {
+                    for call in &step_out.tool_calls {
+                        if ctx
+                            .registry
+                            .get(&call.name)
+                            .is_some_and(|t| {
+                                t.effect_class(&call.arguments) == ToolEffectClass::Mutating
+                            })
+                        {
+                            state.acted = true;
+                            break;
+                        }
+                    }
                 }
                 collect_lookahead_warnings(
                     &step_out.tool_calls,
@@ -703,6 +769,9 @@ pub async fn run_turn_with_approvals(
         output_anomalies,
         lookahead_warnings,
         needs_replan,
+        acted: state.acted,
+        claim_guard_triggered: state.policy.claim_guard_triggered,
+        hidden_failure_surfaced: state.policy.hidden_failure_surfaced,
     })
 }
 
@@ -783,9 +852,15 @@ async fn evaluate_step_transition(
         return Ok(StepTransition::NextStep);
     }
 
-    let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+            let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
     if let Some(last) = steers.last() {
-        state.policy.apply_intent(classify_intent(last));
+        state.policy.last_user_prompt = Some(last.clone());
+        let conversational = ctx
+            .config
+            .hooks
+            .iter()
+            .any(|hook| hook.is_conversational(&ctx.session_id));
+        state.policy.apply_intent(classify_intent_for(last, conversational));
     }
     if !steers.is_empty() {
         return Ok(StepTransition::NextStep);
@@ -897,6 +972,55 @@ async fn evaluate_step_transition(
                             )
                             .await?;
                         return Ok(StepTransition::VetoAndContinue(reason));
+                    }
+                }
+            }
+            match check_claim_vs_execution(&state.last_assistant_text, &state.policy) {
+                ClaimGuardOutcome::Ok => {}
+                ClaimGuardOutcome::UnverifiedActionClaim => {
+                    if state.policy.claim_guard_retries == 0
+                        && !ctx.registry.active_tool_specs().is_empty()
+                        && state.policy.veto_count < stop_chain.max_vetoes
+                    {
+                        state.policy.claim_guard_retries = 1;
+                        state.policy.require_tool_choice_next_step = true;
+                        let reason =
+                            "assistant claimed an action occurred without any verified tool call"
+                                .to_owned();
+                        state.policy.push_reminder(
+                            "policy.claim_guard",
+                            "[System Guard] Your previous response claimed an action occurred, but no tool ran. Call the appropriate tool now, or if no tool fits, state plainly that the action has not been done.",
+                        );
+                        state.policy.record_veto(reason.clone());
+                        ctx.bus
+                            .publish(
+                                &ctx.session_id,
+                                ctx.epoch,
+                                EventMsg::StopVetoed {
+                                    gate: "claim_vs_execution".to_owned(),
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await?;
+                        return Ok(StepTransition::VetoAndContinue(reason));
+                    }
+                    state.policy.claim_guard_triggered = true;
+                    state.last_assistant_text =
+                        "I haven't done that — no tool ran. Please state the action directly or try again."
+                            .to_owned();
+                }
+                ClaimGuardOutcome::HiddenFailure { failure_summary } => {
+                    state.policy.hidden_failure_surfaced = true;
+                    if state.policy.verified_tool_calls == 0 {
+                        state.last_assistant_text =
+                            format!("I couldn't do that. {failure_summary}");
+                    } else {
+                        let base = state.last_assistant_text.trim_end();
+                        state.last_assistant_text = if base.is_empty() {
+                            format!("One part didn't work: {failure_summary}")
+                        } else {
+                            format!("{base}\n\nNote: one part didn't work: {failure_summary}")
+                        };
                     }
                 }
             }
@@ -1029,7 +1153,10 @@ async fn persist_session_state(
     next_step_seq: u64,
     transcript: &[ChatMessage],
 ) -> Result<(), LoopError> {
-    let transcript_json = serde_json::to_string(transcript)?;
+    // Strip image payloads from the persisted copy only. The live `transcript` keeps them
+    // so remaining steps of the active turn can still see attached screenshots.
+    let persisted = transcript_without_images(transcript);
+    let transcript_json = serde_json::to_string(&persisted)?;
     store
         .save_session_state(session_id, next_step_seq, &transcript_json, now_ms())
         .await?;

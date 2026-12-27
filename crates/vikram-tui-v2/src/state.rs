@@ -7486,6 +7486,7 @@ fn apply_event_to_tab_fields(
     esc_interrupt_armed_until: Option<&mut Option<Instant>>,
 ) -> Option<TabUnread> {
     match &ev.msg {
+        EventMsg::UserPrompt { .. } => None,
         EventMsg::TurnStarted => {
             *route = Route::Session;
             *is_running = true;
@@ -7793,7 +7794,8 @@ fn apply_event_to_tab_fields(
         | EventMsg::LiveViewportUpdated { .. }
         | EventMsg::LiveViewportClosed
         | EventMsg::AmbientSignalPromoted { .. }
-        | EventMsg::TaskUpdated { .. } => None,
+        | EventMsg::TaskUpdated { .. }
+        | EventMsg::ReminderDue { .. } => None,
     }
 }
 

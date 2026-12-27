@@ -135,6 +135,7 @@ impl DuplexController {
         if let Some(token) = self.active_tts_cancel.take() {
             token.cancel();
         }
+        self.barge_gate.reset();
         self.phase = DuplexPhase::Listening;
     }
 
@@ -143,6 +144,7 @@ impl DuplexController {
         if let Some(token) = self.active_tts_cancel.take() {
             token.cancel();
         }
+        self.barge_gate.reset();
         self.phase = DuplexPhase::Thinking;
     }
 
@@ -150,6 +152,9 @@ impl DuplexController {
     pub fn start_speaking(&mut self) -> CancelToken {
         if let Some(prev) = self.active_tts_cancel.take() {
             prev.cancel();
+        }
+        if self.phase != DuplexPhase::Speaking {
+            self.barge_gate.reset();
         }
         let token = CancelToken::new();
         self.active_tts_cancel = Some(token.clone());
@@ -159,13 +164,33 @@ impl DuplexController {
 
     /// Feed a microphone RMS sample at `now`.
     ///
-    /// Returns `true` when [`BargeGate::feed`] fires during [`DuplexPhase::Speaking`],
-    /// cancelling the active TTS token and transitioning to [`DuplexPhase::Listening`].
+    /// Returns `true` when the speaking barge gate fires during audible playback, cancelling
+    /// the active TTS token and transitioning to [`DuplexPhase::Listening`].
     pub fn on_mic_rms(&mut self, rms: f32, now: Instant) -> bool {
+        self.on_mic_rms_with_output(rms, 0.0, now)
+    }
+
+    /// Feed a microphone RMS sample alongside the assistant's current playback level (`output_rms`).
+    ///
+    /// Barge-in only fires while the assistant is actually audible (`output_rms >= 0.01`) in
+    /// `Speaking`. Thinking and synthesis gaps never cancel the turn: ambient noise or the
+    /// user's own trailing utterance while no audio is playing must not interrupt the LLM
+    /// request. Uses [`BargeGate::feed_with_output`] so speaker echo is rejected while
+    /// sustained user speech over playback still cancels it.
+    pub fn on_mic_rms_with_output(&mut self, rms: f32, output_rms: f32, now: Instant) -> bool {
         if self.phase != DuplexPhase::Speaking {
             return false;
         }
-        if self.barge_gate.feed(rms, now) {
+        let out = if output_rms.is_finite() {
+            output_rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if out < 0.01 {
+            return false;
+        }
+        let fired = self.barge_gate.feed_with_output(rms, out, now);
+        if fired {
             if let Some(token) = self.active_tts_cancel.take() {
                 token.cancel();
             }
@@ -229,6 +254,22 @@ mod tests {
     }
 
     #[test]
+    fn thinking_and_silent_output_never_cancel_the_turn() {
+        let mut controller = DuplexController::new(BargeGate::new(0.02, Duration::from_millis(100)));
+        controller.start_thinking();
+        let t0 = Instant::now();
+        for i in 0..30 {
+            assert!(!controller.on_mic_rms_with_output(0.5, 0.0, t0 + Duration::from_millis(i * 25)));
+        }
+        assert_eq!(controller.phase(), DuplexPhase::Thinking);
+        controller.start_speaking();
+        for i in 0..30 {
+            assert!(!controller.on_mic_rms_with_output(0.5, 0.0, t0 + Duration::from_millis(i * 25)));
+        }
+        assert_eq!(controller.phase(), DuplexPhase::Speaking);
+    }
+
+    #[test]
     fn duplex_controller_barge_in_cancels_tts_and_switches_to_listening() {
         let gate = BargeGate::new(0.1, Duration::from_millis(150));
         let mut controller = DuplexController::new(gate);
@@ -249,12 +290,45 @@ mod tests {
         assert!(!token.is_cancelled());
 
         let t1 = t0 + Duration::from_millis(500);
-        assert!(!controller.on_mic_rms(0.5, t1));
-        assert!(!controller.on_mic_rms(0.5, t1 + Duration::from_millis(100)));
+        assert!(!controller.on_mic_rms_with_output(0.5, 0.5, t1));
+        assert!(!controller.on_mic_rms_with_output(0.5, 0.5, t1 + Duration::from_millis(100)));
         assert!(!token.is_cancelled());
 
         // Reaching sustain (150ms) triggers barge-in.
-        assert!(controller.on_mic_rms(0.5, t1 + Duration::from_millis(160)));
+        assert!(controller.on_mic_rms_with_output(0.5, 0.5, t1 + Duration::from_millis(160)));
+        assert!(token.is_cancelled());
+        assert_eq!(controller.phase(), DuplexPhase::Listening);
+    }
+
+    #[test]
+    fn duplex_controller_rejects_tts_echo_and_allows_loud_user_barge_in() {
+        let mut controller = DuplexController::new(BargeGate::laptop());
+        let token = controller.start_speaking();
+        let t0 = Instant::now();
+
+        for i in 0..15 {
+            assert!(!controller.on_mic_rms_with_output(
+                0.08,
+                0.50,
+                t0 + Duration::from_millis(i * 25),
+            ));
+        }
+        assert!(!token.is_cancelled());
+        assert_eq!(controller.phase(), DuplexPhase::Speaking);
+
+        let t1 = t0 + Duration::from_millis(450);
+        let mut barged = false;
+        for i in 0..12 {
+            if controller.on_mic_rms_with_output(
+                0.30,
+                0.50,
+                t1 + Duration::from_millis(i * 25),
+            ) {
+                barged = true;
+                break;
+            }
+        }
+        assert!(barged);
         assert!(token.is_cancelled());
         assert_eq!(controller.phase(), DuplexPhase::Listening);
     }

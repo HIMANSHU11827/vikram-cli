@@ -10,10 +10,12 @@ pub mod codemode;
 pub mod computer;
 pub mod db;
 pub mod doc;
+pub mod frame_ring;
 pub mod fs;
 pub mod git;
 pub mod git_snapshot;
 pub mod hands_guard;
+pub mod instant;
 pub mod lsp;
 pub mod marks;
 pub mod media;
@@ -27,6 +29,7 @@ pub mod session_search;
 pub mod shell;
 pub mod skill_create;
 pub mod skill_delete;
+pub mod skill_learning;
 pub mod system;
 pub mod tickets;
 pub mod time;
@@ -52,10 +55,20 @@ pub use checkpoint::{
 pub use codeindex::{CodeOutlineTool, CodeReferencesTool, CodeRepoMapTool, CodeSymbolsTool};
 pub use codemode::{CodeCallSpec, CodeExecuteTool, TransformSpec};
 pub use computer::{
-    CalmClickGuard, ChangeGate, ComputerClickTool, ComputerControlMode, ComputerController,
+    CalmClickGuard, ComputerClickTool, ComputerControlMode, ComputerController,
     ComputerFocusTool, ComputerGuideTool, ComputerKeyTool, ComputerScreenshotTool,
     ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool, DEFAULT_CALM_PRE_CLICK_MS,
-    FrameGateVerdict, GuideOverlayShape, GuideOverlayState,
+    GuideOverlayShape, GuideOverlayState,
+};
+pub use frame_ring::{
+    ChangeGate, DEFAULT_CHANGE_GATE_THRESHOLD, DEFAULT_FRAME_RING_CAPACITY, DEFAULT_HEARTBEAT_MS,
+    DEFAULT_THUMB_HEIGHT, DEFAULT_THUMB_WIDTH, FrameGateVerdict, FrameRing, ScreenFrame,
+    diff_score_luma, downsample_rgba_to_luma, downsample_rgba_to_luma_96x60,
+};
+pub use instant::{
+    DEFAULT_SCROLL_NOTCHES, InstantAction, MAX_OPEN_APP_CHARS, MAX_OPEN_URL_CHARS,
+    MAX_SCROLL_NOTCHES, MAX_SCROLL_PAGES, OpenTarget, ScrollAmount, ScrollDirection,
+    execute_instant_action, parse_instant_command,
 };
 pub use db::{DbQueryTool, DbTablesTool};
 pub use doc::DocReadTool;

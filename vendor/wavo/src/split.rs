@@ -82,6 +82,15 @@ pub(crate) fn append(out: &mut Transcript, mut part: Transcript, chars: bool) {
     }
   }
 
+  let prev_weight = out.tokens.len().max(1) as f32;
+  let part_weight = part.tokens.len().max(1) as f32;
+  out.avg_logprob = match (out.avg_logprob, part.avg_logprob) {
+    (Some(prev), Some(next)) => {
+      Some((prev * prev_weight + next * part_weight) / (prev_weight + part_weight))
+    }
+    (None, next) => next,
+    (prev, None) => prev,
+  };
   out.text += &part.text;
   out.tokens.extend(part.tokens);
 }
@@ -207,6 +216,7 @@ mod tests {
         .map(|(i, &piece)| crate::Token { id: i as u32, piece: piece.into(), ..Default::default() })
         .collect(),
       language: None,
+      avg_logprob: None,
     };
     let join = |chars, parts: &[(&str, &[&str])]| {
       let mut t = Transcript::default();

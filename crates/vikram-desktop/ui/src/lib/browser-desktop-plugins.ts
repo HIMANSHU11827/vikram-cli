@@ -45,7 +45,7 @@ export function createBrowserDesktopPluginsBridge({
   // The server resolves the folder and builds every path it returns from it, so a path is inside
   // exactly when it starts with the root and a separator. The loader asks for the root first.
   const inside = (path: string) =>
-    root !== null && (path === root || path.startsWith(`${root}/`) || path.startsWith(`${root}\\`))
+    Boolean(root) && (path === root || path.startsWith(`${root}/`) || path.startsWith(`${root}\\`))
 
   const isPluginWatchTarget = (urlOrPath: string) => {
     if (inside(urlOrPath)) {
@@ -63,11 +63,16 @@ export function createBrowserDesktopPluginsBridge({
 
   const readFile = (path: string) => get<HermesReadFileTextResult>('read', path)
 
-  const reconcile = () =>
-    api<{ refused?: { name: string; reason: string }[]; touched: string[] }>({
-      method: 'POST',
-      path: '/api/desktop-plugins/reconcile'
-    })
+  const reconcile = async () => {
+    try {
+      return await api<{ refused?: { name: string; reason: string }[]; touched: string[] }>({
+        method: 'POST',
+        path: '/api/desktop-plugins/reconcile'
+      })
+    } catch {
+      return { refused: [], touched: [] }
+    }
+  }
 
   return {
     adoptDesktopHalf: async ({ name, profile }) => {
@@ -80,7 +85,11 @@ export function createBrowserDesktopPluginsBridge({
       return { published, refused: [] }
     },
     desktopPluginsRoot: async () => {
-      root = (await api<{ root: string }>({ path: '/api/desktop-plugins/root' })).root
+      try {
+        root = (await api<{ root?: string }>({ path: '/api/desktop-plugins/root' }))?.root || ''
+      } catch {
+        root = ''
+      }
 
       return root
     },
@@ -101,9 +110,9 @@ export function createBrowserDesktopPluginsBridge({
     readPluginSource: readFile,
     // The server copies agent+desktop packages' desktop halves into the folder, as Electron does, and
     // names the ones it refused, so an install whose half was refused is not reported as installed.
-    reconcileDesktopPlugins: async () => (await reconcile()).touched,
+    reconcileDesktopPlugins: async () => (await reconcile()).touched ?? [],
     reconcileDesktopPluginsReport: async () => {
-      const { refused = [], touched } = await reconcile()
+      const { refused = [], touched = [] } = await reconcile()
 
       return { published: touched, refused }
     }

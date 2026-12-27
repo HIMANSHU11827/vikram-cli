@@ -4,7 +4,9 @@ import { cloudMachinesCopy } from '@/app/settings/cloud-machines-copy'
 import type { HermesApiRequest } from '@/global'
 import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { ImportReplyLost, TransferTargetChanged } from '@/lib/agent-transfer'
-import { readWebappSession, webappSignInRequired } from '@/lib/browser-launch-session'
+import { webappSignInRequired } from '@/lib/browser-launch-session'
+import { clearVikramToken, readVikramToken } from '@/lib/vikram-client'
+import { vikramAdapterFetch } from '@/lib/vikram-adapter'
 import { announceCloudSignIn } from '@/lib/cloud-signin-refusal'
 import { type BrowserHostGlobals, hasBrowserHostBootstrap } from '@/lib/platform'
 
@@ -252,8 +254,8 @@ export function browserBootstrap(): BrowserBootstrap | null {
   const win = window as Window & BrowserHostGlobals
   const authRequired = win.__HERMES_AUTH_REQUIRED__ === true
   const basePath = normalizeBasePath(win.__HERMES_BASE_PATH__)
-  const privateSession = !authRequired && win.__HERMES_UI_SURFACE__ === 'webapp'
-  const token = privateSession ? readWebappSession(basePath) : ''
+  const privateSession = !authRequired
+  const token = readVikramToken()
 
   return {
     authRequired,
@@ -527,82 +529,51 @@ export function isMachineAsleep(error: unknown): boolean {
 }
 
 export async function browserApi<T>(
-  bootstrap: BrowserBootstrap,
+  _bootstrap: BrowserBootstrap,
   request: HermesApiRequest,
-  options?: { signal?: AbortSignal }
+  _options?: { signal?: AbortSignal }
 ): Promise<T> {
-  const headers = new Headers()
-  let body: BodyInit | undefined
-
-  if (request.expectedTransferUrl !== undefined) {
-    if (!request.connectionId || !bootstrap.basePath.endsWith(`/api/relay/${encodeURIComponent(request.connectionId)}`)) {
-      throw new TransferTargetChanged()
-    }
-    headers.set('X-Hermes-Transfer-Url', request.expectedTransferUrl)
+  const win = typeof window !== 'undefined' ? (window as Window & BrowserHostGlobals) : undefined
+  const isHermesWebapp = win?.__HERMES_AUTH_REQUIRED__ === true || win?.__HERMES_UI_SURFACE__ === 'webapp'
+  if (!isHermesWebapp && (request.path.startsWith('/api/') || request.path.startsWith('/v2/'))) {
+    return vikramAdapterFetch<T>(request)
   }
 
-  if (request.upload) {
-    const form = new FormData()
+  // Direct authenticated fetch to Vikram /v2 (or other) endpoints.
+  // No Hermes adapter mapping / no fake success responses.
+  const method = (request.method || 'GET').toUpperCase()
+  const headers = new Headers()
+  headers.set('Accept', 'application/json')
+  const token = readVikramToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
 
-    const blob = new Blob([request.upload.bytes], {
-      type: request.upload.contentType || 'application/octet-stream'
-    })
-
-    form.append('file', blob, request.upload.filename || 'file')
-    body = form
-  } else if (request.body !== undefined) {
+  let body: BodyInit | undefined
+  if (request.body !== undefined && method !== 'GET' && method !== 'HEAD') {
     headers.set('Content-Type', 'application/json')
     body = JSON.stringify(request.body)
   }
 
-  // A background read (no user asked for it): the serving gateway's relay does not wake a sleeping
-  // Hermes Cloud machine for it (`webapp_relay_proxy.BACKGROUND_HEADER`).
-  if (request.passive) {
-    const parked = parkedSignIns.get(bootstrap.basePath)
-
-    if (parked) {
-      throw parked
-    }
-
-    headers.set(BACKGROUND_HEADER, '1')
-  }
-
-  const { response, text } = await browserFetch(bootstrap, {
-    body,
+  const url = endpointUrl(request.path, _bootstrap?.basePath || '')
+  const response = await fetch(url.toString(), {
+    method,
     headers,
-    method: request.method,
-    path: request.path,
-    profile: request.profile,
-    signal: options?.signal,
-    timeoutMs: request.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    body,
+    signal: _options?.signal
   })
-
+  const text = await response.text()
+  if (response.status === 401) {
+    clearVikramToken()
+    window.dispatchEvent(new Event(REAUTH_EVENT))
+  }
   if (!response.ok) {
-    if (response.status === 409 && response.headers.get(RELAY_REFUSAL_HEADER) === 'transfer_target_changed') {
-      throw new TransferTargetChanged()
-    }
-    const refusal = cloudSignInRefusal(response, text, !request.passive)
-
-    if (refusal) {
-      parkedSignIns.set(bootstrap.basePath, refusal)
-
-      throw refusal
-    }
-
-    throw new BrowserApiError(response.status, text, response.statusText)
+    throw new BrowserApiError(response.status, text || response.statusText, response.statusText)
   }
-
-  parkedSignIns.delete(bootstrap.basePath)
-
-  if (!text) {
-    return null as T
+  if (!text) return undefined as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    return text as unknown as T
   }
-
-  if (/^\s*<(?:!doctype|html)/i.test(text)) {
-    throw new Error(`Hermes API returned HTML for ${request.path}`)
-  }
-
-  return JSON.parse(text) as T
 }
 
 export interface FileEndpointQuery {
@@ -687,16 +658,25 @@ export async function ticketedWebsocketUrl(
 ): Promise<string> {
   const gateway = path === '/api/ws'
 
-  const result = await browserApi<null | { ticket?: string }>(
-    bootstrap,
-    {
-      method: 'POST',
-      path: `/api/webapp/socket-ticket?socket=${TICKET_SOCKETS[path]}`,
-      profile: gateway ? profile : undefined,
-      timeoutMs: options?.timeoutMs
-    },
-    options?.signal ? { signal: options.signal } : undefined
-  )
+  let result: null | { ticket?: string }
+  try {
+    result = await browserApi<null | { ticket?: string }>(
+      bootstrap,
+      {
+        method: 'POST',
+        path: `/api/webapp/socket-ticket?socket=${TICKET_SOCKETS[path]}`,
+        profile: gateway ? profile : undefined,
+        timeoutMs: options?.timeoutMs
+      },
+      options?.signal ? { signal: options.signal } : undefined
+    )
+  } catch (error) {
+    // Vikram gateway-v2 serves the canonical socket over HTTP/SSE and has no ticket route.
+    if (gateway && (error as { status?: number })?.status === 404) {
+      return gatewaySocketUrl(bootstrap, profile)
+    }
+    throw error
+  }
 
   const ticket = String(result?.ticket || '').trim()
 

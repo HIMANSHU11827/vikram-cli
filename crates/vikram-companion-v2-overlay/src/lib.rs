@@ -24,7 +24,7 @@ pub fn run_cli<I: Iterator<Item = String>>(args: I) -> ExitCode {
         match argv[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "vikram-companion-v2-overlay [--mode cursor|docked|notch] [--form sphere|blob|cursor] [--look NAME] [--gateway-v2 URL] [--exit-after-secs N]"
+                    "vikram-companion-v2-overlay [--mode cursor|docked|notch|both|sidebar] [--form sphere|blob|cursor|hologram] [--look NAME] [--gateway-v2 URL] [--exit-after-secs N]"
                 );
                 return ExitCode::SUCCESS;
             }

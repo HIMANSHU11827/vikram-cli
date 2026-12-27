@@ -139,7 +139,9 @@ pub(crate) fn redact_json_or_text(input: &str) -> String {
 /// Scrub secrets inside `EventMsg` variants before journaling or broadcasting.
 pub(crate) fn redact_event_msg(msg: &mut EventMsg) {
     match msg {
-        EventMsg::TextDelta { text } | EventMsg::ThinkingDelta { text } => {
+        EventMsg::UserPrompt { text }
+        | EventMsg::TextDelta { text }
+        | EventMsg::ThinkingDelta { text } => {
             *text = redact_secrets(text);
         }
         EventMsg::ToolCallAborted { reason, .. } => {
@@ -167,6 +169,9 @@ pub(crate) fn redact_event_msg(msg: &mut EventMsg) {
             if let Some(err) = error {
                 *err = redact_secrets(err);
             }
+        }
+        EventMsg::ReminderDue { text, .. } => {
+            *text = redact_secrets(text);
         }
         EventMsg::StopVetoed { reason, .. } => {
             *reason = redact_secrets(reason);

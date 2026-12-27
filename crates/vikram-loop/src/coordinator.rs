@@ -7,10 +7,13 @@ use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook, TurnPolicyConfig, VerifyRunner};
-use crate::provider::{ChatMessage, Provider, ReasoningMode};
+use crate::provider::{
+    ChatMessage, Provider, ReasoningMode, Role, sanitize_companion_transcript,
+    transcript_without_images,
+};
 use crate::tool::{SessionApprovals, ToolRegistry};
 use crate::turn::{TurnContext, run_turn_with_approvals};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -49,6 +52,7 @@ struct SessionControl {
     idle_tx: watch::Sender<bool>,
     active_cancel: Option<CancellationToken>,
     transcript: Vec<ChatMessage>,
+    step_transcript_lens: BTreeMap<u64, usize>,
     cache_guard: PromptCacheGuard,
     approvals: SessionApprovals,
 }
@@ -423,7 +427,11 @@ impl SessionCoordinator {
                 Ok(())
             }
             Op::Rewind { .. } | Op::Branch { .. } => {
-                let _ = tx.send(sub).await;
+                mark_op_enqueued(&control);
+                if tx.send(sub).await.is_err() {
+                    mark_op_finished(&control);
+                    return Err(LoopError::CoordinatorClosed);
+                }
                 Ok(())
             }
             Op::Shutdown => {
@@ -568,6 +576,7 @@ impl SessionCoordinator {
             idle_tx,
             active_cancel: None,
             transcript: Vec::new(),
+            step_transcript_lens: BTreeMap::new(),
             cache_guard: PromptCacheGuard::new(),
             approvals: SessionApprovals::new(),
         }));
@@ -644,7 +653,11 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                 Ok(saved_transcript) => {
                     let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
                     ctrl.step_seq = saved_step_seq;
-                    ctrl.transcript = saved_transcript;
+                    // Persisted transcripts from older builds may still contain image attachments
+                    // or stored startup greeting pairs; strip both on load.
+                    let cleaned = transcript_without_images(&saved_transcript);
+                    ctrl.transcript =
+                        sanitize_companion_transcript(&ctx.session_id, &cleaned);
                 }
                 Err(err) => {
                     warn!(session = %ctx.session_id, error = %err, "failed to deserialize saved transcript");
@@ -667,6 +680,9 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                 ctrl.approvals.clone()
             };
             for tuple in tuples {
+                if tuple.owner != ctx.session_id && tuple.owner != "global" {
+                    continue;
+                }
                 if let Some(action) = tuple.payload.get("action").and_then(|v| v.as_str()) {
                     approvals.approve_action(action).await;
                 } else if let Some(tool) = tuple.payload.get("tool").and_then(|v| v.as_str()) {
@@ -729,7 +745,8 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                                     ctx.control.lock().unwrap_or_else(|e| e.into_inner());
                                 ctrl.transcript = transcript.clone();
                             }
-                            if let Ok(json) = serde_json::to_string(&transcript)
+                            if let Ok(json) =
+                                serde_json::to_string(&transcript_without_images(&transcript))
                                 && let Err(err) = ctx
                                     .store
                                     .save_session_state(&ctx.session_id, step_seq, &json, now_ms())
@@ -761,13 +778,31 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                     .await
                 {
                     Ok(target) => {
-                        let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
-                        ctrl.step_seq = target.saturating_add(1);
-                        let keep = ctrl.step_seq as usize;
-                        if ctrl.transcript.len() > keep {
-                            ctrl.transcript.truncate(keep);
+                        let (next_seq, truncated_transcript) = {
+                            let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                            ctrl.step_seq = target.saturating_add(1);
+                            let exact_len = ctrl.step_transcript_lens.get(&target).copied();
+                            ctrl.step_transcript_lens.retain(|seq, _| *seq <= target);
+                            if let Some(keep) = exact_len {
+                                if ctrl.transcript.len() > keep {
+                                    ctrl.transcript.truncate(keep);
+                                }
+                            } else {
+                                let mut t = std::mem::take(&mut ctrl.transcript);
+                                truncate_transcript_to_step(&mut t, target);
+                                ctrl.transcript = t;
+                            }
+                            (ctrl.step_seq, ctrl.transcript.clone())
+                        };
+                        if let Ok(json) =
+                            serde_json::to_string(&transcript_without_images(&truncated_transcript))
+                            && let Err(err) = ctx
+                                .store
+                                .save_session_state(&ctx.session_id, next_seq, &json, now_ms())
+                                .await
+                        {
+                            warn!(session = %ctx.session_id, error = %err, "failed to persist rewound transcript");
                         }
-                        drop(ctrl);
                         tracing::info!(session = %ctx.session_id, target, "session rewound");
                     }
                     Err(err) => {
@@ -876,6 +911,9 @@ async fn run_user_prompt(
             Ok(res) => {
                 ctrl.step_seq = res.next_step_seq;
                 ctrl.transcript = res.transcript;
+                let seq = ctrl.step_seq;
+                let len = ctrl.transcript.len();
+                ctrl.step_transcript_lens.insert(seq, len);
             }
             Err(err) => {
                 warn!(session = %ctx.session_id, error = %err, "turn execution failed");
@@ -885,7 +923,19 @@ async fn run_user_prompt(
                 ctrl.transcript = transcript;
             }
         }
-        (ctrl.epoch, ctrl.step_seq, ctrl.transcript.clone())
+        // The in-flight transcript kept images for all steps of this turn; once the turn
+        // finishes, drop them from the at-rest transcript so later turns never re-send them.
+        for message in &mut ctrl.transcript {
+            message.clear_images();
+        }
+        if ctx.session_id == "companion" {
+            ctrl.transcript = sanitize_companion_transcript(&ctx.session_id, &ctrl.transcript);
+        }
+        (
+            ctrl.epoch,
+            ctrl.step_seq,
+            transcript_without_images(&ctrl.transcript),
+        )
     };
 
     if let Ok(json) = serde_json::to_string(&final_transcript)
@@ -906,6 +956,38 @@ async fn run_user_prompt(
     }
 
     mark_op_finished(&ctx.control);
+}
+
+/// Truncates `transcript` to the end of `target_step_seq` without assuming `transcript.len() == step_seq`
+/// and without splitting an `Assistant` `tool_calls` message from its `Tool` result messages.
+fn truncate_transcript_to_step(transcript: &mut Vec<ChatMessage>, target_step_seq: u64) {
+    if target_step_seq == 0 {
+        let leading_sys = transcript
+            .iter()
+            .take_while(|m| matches!(m.role, Role::System))
+            .count();
+        transcript.truncate(leading_sys);
+        return;
+    }
+
+    let mut steps_seen: u64 = 0;
+    let mut keep = transcript.len();
+    let mut i = 0;
+    while i < transcript.len() {
+        if matches!(transcript[i].role, Role::Assistant) {
+            steps_seen += 1;
+            if steps_seen == target_step_seq {
+                let mut j = i + 1;
+                while j < transcript.len() && matches!(transcript[j].role, Role::Tool) {
+                    j += 1;
+                }
+                keep = j;
+                break;
+            }
+        }
+        i += 1;
+    }
+    transcript.truncate(keep);
 }
 
 #[cfg(test)]
@@ -958,5 +1040,482 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn companion_session_uses_unified_stable_prefix() {
+        use crate::provider::CompletionRequest;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct CaptureProvider {
+            prefixes: Mutex<Vec<Vec<ChatMessage>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for CaptureProvider {
+            async fn stream(
+                &self,
+                req: CompletionRequest,
+                _cancel: CancellationToken,
+            ) -> Result<crate::provider::ProviderStream, crate::provider::ProviderError>
+            {
+                self.prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(req.prefix);
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(crate::provider::ProviderEvent::TextDelta("ok".into())),
+                    Ok(crate::provider::ProviderEvent::Finished {
+                        usage: vikram_kernel::TokenUsage::default(),
+                        stop_reason: crate::provider::StopReason::EndTurn,
+                    }),
+                ])))
+            }
+        }
+
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let provider = Arc::new(CaptureProvider::default());
+        let lease = CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1);
+
+        let cfg = CoordinatorConfig::new(
+            std::env::temp_dir(),
+            vec![ChatMessage::system("unified-identity-prefix")],
+        );
+
+        let coord = SessionCoordinator::new(
+            store,
+            bus,
+            belief,
+            provider.clone(),
+            registry,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            LcmManager::new(Arc::new(DeterministicSummarizer)),
+            lease,
+            None,
+            cfg,
+        );
+
+        coord
+            .submit(Submission {
+                id: "s-comp".into(),
+                session_id: "companion-1".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::UserPrompt {
+                    text: "hi".into(),
+                    delivery: DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+        coord.await_idle("companion-1").await;
+
+        let captured = provider.prefixes.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0][0].content, "unified-identity-prefix");
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn approval_rules_hydration_is_scoped_to_session_and_global() {
+        use vikram_kernel::BlackboardTuple;
+
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let created = now_ms();
+        store
+            .put_tuple(BlackboardTuple {
+                id: "rule-ses-a".into(),
+                space: "approval_rules".into(),
+                kind: "tool".into(),
+                payload: serde_json::json!({ "tool": "shell.a" }),
+                owner: "ses-a".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms: created,
+            })
+            .await
+            .unwrap();
+        store
+            .put_tuple(BlackboardTuple {
+                id: "rule-global".into(),
+                space: "approval_rules".into(),
+                kind: "tool".into(),
+                payload: serde_json::json!({ "tool": "shell.global" }),
+                owner: "global".into(),
+                expires_ms: i64::MAX as u64,
+                created_ms: created,
+            })
+            .await
+            .unwrap();
+
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let provider: Arc<dyn Provider> =
+            Arc::new(ScriptedProvider::new(Vec::<ScriptedResponse>::new()));
+        let lease = CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1);
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider,
+            registry,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            LcmManager::new(Arc::new(DeterministicSummarizer)),
+            lease,
+            None,
+            CoordinatorConfig::new(std::env::temp_dir(), vec![]),
+        );
+
+        let (_tx_b, _idle_b, mut loaded_b, control_b) = coord.ensure_session("ses-b");
+        while !*loaded_b.borrow() {
+            loaded_b.changed().await.unwrap();
+        }
+        let approvals_b = {
+            let ctrl = control_b.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.approvals.clone()
+        };
+        assert!(!approvals_b.is_tool_approved("shell.a").await);
+        assert!(approvals_b.is_tool_approved("shell.global").await);
+
+        let (_tx_a, _idle_a, mut loaded_a, control_a) = coord.ensure_session("ses-a");
+        while !*loaded_a.borrow() {
+            loaded_a.changed().await.unwrap();
+        }
+        let approvals_a = {
+            let ctrl = control_a.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.approvals.clone()
+        };
+        assert!(approvals_a.is_tool_approved("shell.a").await);
+        assert!(approvals_a.is_tool_approved("shell.global").await);
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_and_branch_track_pending_ops_and_truncate_transcript_by_step() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                crate::provider::ProviderEvent::TextDelta("step1".into()),
+                crate::provider::ProviderEvent::Finished {
+                    usage: Default::default(),
+                    stop_reason: crate::provider::StopReason::EndTurn,
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                crate::provider::ProviderEvent::TextDelta("step2".into()),
+                crate::provider::ProviderEvent::Finished {
+                    usage: Default::default(),
+                    stop_reason: crate::provider::StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let lease = CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1);
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider,
+            registry,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            LcmManager::new(Arc::new(DeterministicSummarizer)),
+            lease,
+            None,
+            CoordinatorConfig::new(std::env::temp_dir(), vec![]),
+        );
+
+        coord
+            .submit(Submission {
+                id: "s1".into(),
+                session_id: "ses-rw".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::UserPrompt {
+                    text: "first".into(),
+                    delivery: DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+        coord.await_idle("ses-rw").await;
+
+        // Simulate a multi-message step 1 (User + Assistant + 2 Tool messages = 4 messages)
+        // followed by turn 2 (User + Assistant = 2 messages -> total 6).
+        let (_tx, _idle, _loaded, control) = coord.ensure_session("ses-rw");
+        {
+            let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.transcript = vec![
+                ChatMessage::user("first"),
+                ChatMessage::assistant_tool_calls(
+                    "calling",
+                    vec![
+                        crate::provider::ToolCall {
+                            id: "t1".into(),
+                            name: "read".into(),
+                            arguments: serde_json::json!({}),
+                        },
+                        crate::provider::ToolCall {
+                            id: "t2".into(),
+                            name: "read".into(),
+                            arguments: serde_json::json!({}),
+                        },
+                    ],
+                ),
+                ChatMessage::tool_result("t1", "ok1"),
+                ChatMessage::tool_result("t2", "ok2"),
+                ChatMessage::user("second"),
+                ChatMessage::assistant("step2"),
+            ];
+            ctrl.step_seq = 2;
+            ctrl.step_transcript_lens.insert(1, 4);
+            ctrl.step_transcript_lens.insert(2, 6);
+        }
+
+        coord
+            .submit(Submission {
+                id: "s-br".into(),
+                session_id: "ses-rw".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::Branch {
+                    new_session_id: "ses-rw-branch".into(),
+                    from_step_seq: Some(1),
+                },
+            })
+            .await
+            .unwrap();
+        coord.await_idle("ses-rw").await;
+
+        coord
+            .submit(Submission {
+                id: "s-rw".into(),
+                session_id: "ses-rw".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::Rewind {
+                    target_step_seq: Some(1),
+                },
+            })
+            .await
+            .unwrap();
+        coord.await_idle("ses-rw").await;
+
+        let (pending_ops, step_seq, transcript_len) = {
+            let ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+            (ctrl.pending_ops, ctrl.step_seq, ctrl.transcript.len())
+        };
+        assert_eq!(pending_ops, 0);
+        assert_eq!(step_seq, 2);
+        // Must keep all 4 messages of step 1 (User + Assistant + 2 Tool), NOT truncate to 2.
+        assert_eq!(transcript_len, 4);
+
+        // Also verify structural fallback when step_transcript_lens has no entry.
+        let mut fallback_transcript = vec![
+            ChatMessage::user("first"),
+            ChatMessage::assistant_tool_calls(
+                "calling",
+                vec![crate::provider::ToolCall {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            ChatMessage::tool_result("t1", "ok1"),
+            ChatMessage::user("second"),
+            ChatMessage::assistant("step2"),
+        ];
+        truncate_transcript_to_step(&mut fallback_transcript, 1);
+        assert_eq!(fallback_transcript.len(), 3);
+
+        coord.shutdown().await;
+    }
+
+    fn sample_screenshot() -> crate::provider::ImageAttachment {
+        crate::provider::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+            label: Some("desktop screenshot".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn loading_persisted_session_strips_image_attachments() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let provider: Arc<dyn Provider> =
+            Arc::new(ScriptedProvider::new(Vec::<ScriptedResponse>::new()));
+        let lease = CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1);
+
+        let poisoned = vec![
+            ChatMessage::user_with_images("look at my screen", vec![sample_screenshot()]),
+            ChatMessage::assistant("here is what I see"),
+        ];
+        let poisoned_json = serde_json::to_string(&poisoned).unwrap();
+        store
+            .save_session_state("companion-poisoned", 4, &poisoned_json, now_ms())
+            .await
+            .unwrap();
+        let (_, stored_json) = store
+            .load_session_state("companion-poisoned")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: Vec<ChatMessage> = serde_json::from_str(&stored_json).unwrap();
+        assert!(
+            !stored[0].images.is_empty(),
+            "fixture must contain an image in persisted state"
+        );
+
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider,
+            registry,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            LcmManager::new(Arc::new(DeterministicSummarizer)),
+            lease,
+            None,
+            CoordinatorConfig::new(std::env::temp_dir(), vec![]),
+        );
+
+        let (_tx, _idle, mut loaded, control) = coord.ensure_session("companion-poisoned");
+        while !*loaded.borrow() {
+            loaded.changed().await.unwrap();
+        }
+        let transcript = {
+            let ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.transcript.clone()
+        };
+        assert_eq!(transcript.len(), 2);
+        assert_eq!(transcript[0].content, "look at my screen");
+        assert!(
+            transcript.iter().all(|m| m.images.is_empty()),
+            "loaded transcript must not retain persisted images"
+        );
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multimodal_image_is_available_during_turn_but_not_persisted_or_resent() {
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                crate::provider::ProviderEvent::TextDelta("first turn".into()),
+                crate::provider::ProviderEvent::Finished {
+                    usage: Default::default(),
+                    stop_reason: crate::provider::StopReason::EndTurn,
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                crate::provider::ProviderEvent::TextDelta("second turn".into()),
+                crate::provider::ProviderEvent::Finished {
+                    usage: Default::default(),
+                    stop_reason: crate::provider::StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let lease = CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1);
+
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider.clone(),
+            registry,
+            Arc::new(crate::locks::PathLockTable::new()),
+            Arc::new(crate::locks::FileStampTracker::new()),
+            LcmManager::new(Arc::new(DeterministicSummarizer)),
+            lease,
+            None,
+            CoordinatorConfig::new(std::env::temp_dir(), vec![]),
+        );
+
+        coord
+            .submit(Submission {
+                id: "s-mm-1".into(),
+                session_id: "companion-mm".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::UserPromptMultimodal {
+                    text: "what is on screen?".into(),
+                    images: vec![sample_screenshot()],
+                    delivery: DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+        coord.await_idle("companion-mm").await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].transcript.iter().any(|m| !m.images.is_empty()),
+            "the in-flight turn must still receive the attached screenshot"
+        );
+
+        let in_memory = coord.transcript("companion-mm");
+        assert!(
+            in_memory.iter().all(|m| m.images.is_empty()),
+            "completed turn transcript at rest must not retain images"
+        );
+
+        let (_, saved_json) = store
+            .load_session_state("companion-mm")
+            .await
+            .unwrap()
+            .expect("session state should be persisted");
+        let saved: Vec<ChatMessage> = serde_json::from_str(&saved_json).unwrap();
+        assert!(
+            saved
+                .iter()
+                .any(|m| m.role == Role::User && m.content == "what is on screen?"),
+            "saved transcript should retain the user text"
+        );
+        assert!(
+            saved.iter().all(|m| m.images.is_empty()),
+            "persisted transcript must not contain images"
+        );
+
+        coord
+            .submit(Submission {
+                id: "s-mm-2".into(),
+                session_id: "companion-mm".into(),
+                epoch: 0,
+                lease: None,
+                op: Op::UserPrompt {
+                    text: "continue".into(),
+                    delivery: DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+        coord.await_idle("companion-mm").await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].transcript.iter().all(|m| m.images.is_empty()),
+            "later turns must not re-send images from an earlier turn"
+        );
+
+        coord.shutdown().await;
     }
 }

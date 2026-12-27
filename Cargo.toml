@@ -33,6 +33,7 @@ members = [
     "crates/vikram-companion",
     "crates/vikram-companion-v2",
     "crates/vikram-companion-v2-overlay",
+    "crates/vikram-overlay",
     "crates/vikram-gpu",
     "crates/vikram-desktop",
     "crates/vikram-computer",
@@ -70,6 +71,7 @@ default-members = [
     "crates/vikram-companion",
     "crates/vikram-companion-v2",
     "crates/vikram-companion-v2-overlay",
+    "crates/vikram-overlay",
     "crates/vikram-gpu",
 ]
 
@@ -96,18 +98,14 @@ vikram-os = { path = "crates/vikram-os" }
 vikram-tui-v2 = { path = "crates/vikram-tui-v2" }
 vikram-store = { path = "crates/vikram-store" }
 vikram-runtime = { path = "crates/vikram-runtime" }
-vikram-tui = { path = "crates/vikram-tui" }
 vikram-skills = { path = "crates/vikram-skills" }
-vikram-mcp = { path = "crates/vikram-mcp" }
 vikram-daemon = { path = "crates/vikram-daemon" }
 vikram-evolution = { path = "crates/vikram-evolution" }
 vikram-sandbox = { path = "crates/vikram-sandbox" }
 vikram-codeindex = { path = "crates/vikram-codeindex" }
-vikram-acp = { path = "crates/vikram-acp" }
 vikram-terminals = { path = "crates/vikram-terminals" }
 vikram-gateway = { path = "crates/vikram-gateway" }
 vikram-events = { path = "crates/vikram-events" }
-vikram-computer = { path = "crates/vikram-computer" }
 vikram-tasks = { path = "crates/vikram-tasks" }
 vikram-voice = { path = "crates/vikram-voice" }
 vikram-link = { path = "crates/vikram-link" }

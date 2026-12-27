@@ -142,7 +142,7 @@ impl Tool for PlanUpdateTool {
     }
 
     fn description(&self) -> &str {
-        "Record or update the session task plan: `steps` is the structured checklist (pending/in_progress/done) kept current as work starts and finishes, and `document` is an optional markdown plan artifact (summary, scope, steps, tests/acceptance, risks) for a complex task. Provide `steps` and/or `document`. Update step statuses as work starts and finishes. Use when the task needs 3+ steps, touches multiple files, has ambiguous requirements, or has multiple valid approaches; skip for trivial single-step or fully-specified tasks. The turn cannot end while any step is still pending or in_progress, so keep the checklist truthful."
+        "Record or update the session task checklist (steps) and optional markdown plan document."
     }
 
     fn input_schema(&self) -> serde_json::Value {

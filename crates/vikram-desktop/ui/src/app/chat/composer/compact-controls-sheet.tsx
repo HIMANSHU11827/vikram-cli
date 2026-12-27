@@ -18,7 +18,7 @@ import { formatModelPillLabel } from '@/lib/model-status-label'
 import { reasoningEffortLabel } from '@/lib/reasoning-effort'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
-import type { ApprovalMode } from '@/store/approval-mode'
+import { type ApprovalMode, VIKRAM_APPROVAL_MODE_META } from '@/store/approval-mode'
 import { repoStatusForCwd } from '@/store/coding-status'
 import { $projectTree, $worktreeDialog, projectNameForCwd } from '@/store/projects'
 import { $currentCwd, $currentModelSource, $defaultReasoningEffort, setModelPickerOpen } from '@/store/session'
@@ -289,12 +289,6 @@ function useCompactControlsSummary({
   // Subscribed: the project tree loads, and projects get renamed, after the composer mounts.
   const projectName = useStoreSelector($projectTree, () => projectNameForCwd(effectiveCwd))
 
-  const approvalLabels: Record<ApprovalMode, string> = {
-    manual: t.shell.approvalMode.manual,
-    smart: t.shell.approvalMode.smart,
-    off: t.shell.approvalMode.off
-  }
-
   const currentModel = model.model || viewModel
 
   const customPillLabel = useComposerModelPillLabel({
@@ -304,7 +298,7 @@ function useCompactControlsSummary({
   })
 
   return {
-    approvalLabel: approvalMode ? approvalLabels[approvalMode] : t.shell.approvalMode.unread,
+    approvalLabel: approvalMode ? VIKRAM_APPROVAL_MODE_META[approvalMode].label : t.shell.approvalMode.unread,
     approvalMode,
     effortLabel: resolveEffortSummaryLabel({
       defaultEffort,
@@ -322,7 +316,7 @@ function useCompactControlsSummary({
       runtimeId,
       serviceTier
     }),
-    nonDefaultApproval: approvalMode !== 'smart',
+    nonDefaultApproval: approvalMode !== 'accept edit',
     pinnedOverride: view.kind === 'primary' && !runtimeId && modelSource === 'manual' && Boolean(currentModel.trim()),
     projectLabel: effectiveCwd ? projectName || pathLeaf(effectiveCwd) : null
   }
@@ -383,13 +377,13 @@ export function ComposerCompactControlsTrigger({
           <span
             className={cn(
               'inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[0.6875rem] leading-none font-medium',
-              summary.approvalMode === 'off'
+              summary.approvalMode === 'bypass'
                 ? 'bg-(--ui-accent)/18 text-foreground'
                 : 'bg-(--chrome-action-hover) text-foreground'
             )}
             data-testid="composer-compact-approval-badge"
           >
-            {summary.approvalMode === 'off' ? (
+            {summary.approvalMode === 'bypass' ? (
               <ShieldOff className="size-2.5 shrink-0" />
             ) : (
               <Shield className="size-2.5 shrink-0 opacity-80" />
@@ -439,9 +433,9 @@ export function ComposerCompactKeyboardControlsButton({
     return null
   }
 
-  const nonDefaultApproval = approvalMode !== 'smart'
+  const nonDefaultApproval = approvalMode !== 'accept edit'
 
-  const approvalLabel = approvalMode ? t.shell.approvalMode[approvalMode] : t.shell.approvalMode.unread
+  const approvalLabel = approvalMode ? VIKRAM_APPROVAL_MODE_META[approvalMode].label : t.shell.approvalMode.unread
 
   const ariaLabel = nonDefaultApproval
     ? `${t.composer.sessionControls} · ${t.shell.approvalMode.title}: ${approvalLabel}`

@@ -1,7 +1,9 @@
 use crate::ComputerError;
-use crate::accessibility::ElementTable;
+use crate::accessibility::{
+    ClickIdentityVerdict, ElementIdentitySnapshot, ElementIdentityVerifier, ElementTable,
+};
 use crate::capture::{CapturedFrame, Capturer, ChangeGate};
-use crate::input::{DryRunExecutor, InputExecutor};
+use crate::input::InputExecutor;
 use crate::safety::{SafetyGate, Verdict};
 use std::sync::Mutex;
 
@@ -83,6 +85,33 @@ impl ComputerUseSession {
 
     pub fn perceive(&self) -> Vec<crate::accessibility::Element> {
         self.elements.elements.clone()
+    }
+
+    /// Captures a pre-click identity snapshot for element `id` (or 1-based `#N` index).
+    pub fn snapshot_element_identity(&self, target: &str) -> Option<ElementIdentitySnapshot> {
+        let id = target.trim().trim_start_matches('#');
+        let el = self
+            .elements
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .or_else(|| {
+                id.parse::<usize>()
+                    .ok()
+                    .and_then(|n| self.elements.elements.get(n.saturating_sub(1)))
+            })?;
+        Some(ElementIdentityVerifier::snapshot(el))
+    }
+
+    /// Verifies that the element at `(px, py)` (or matching `before.target_id`) still has the
+    /// same role and name/label after a click or UI settle, catching popup/button swaps.
+    pub fn verify_click_identity(
+        &self,
+        before: &ElementIdentitySnapshot,
+        px: i32,
+        py: i32,
+    ) -> ClickIdentityVerdict {
+        ElementIdentityVerifier::verify_at_point(before, &self.elements, px, py)
     }
 
     pub fn act(&mut self, command: &str) -> Result<String, String> {
@@ -208,6 +237,7 @@ impl Capturer for DryRunCapturer {
 mod tests {
     use super::*;
     use crate::accessibility::Element;
+    use crate::input::DryRunExecutor;
 
     #[test]
     fn capture_and_perceive() {

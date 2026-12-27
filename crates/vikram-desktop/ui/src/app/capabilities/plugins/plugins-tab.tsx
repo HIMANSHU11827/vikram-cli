@@ -22,6 +22,7 @@ import type { ProfileScope } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { AlertTriangle, CheckCircle2, FolderOpen, Loader2, Monitor, MoreHorizontal, Package, RefreshCw, Trash2 } from '@/lib/icons'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { queryClient } from '@/lib/query-client'
 import { cn } from '@/lib/utils'
 import {
@@ -71,7 +72,13 @@ import { CatalogSwitch } from '../catalog/catalog-switch'
 import { DesktopHalfMismatchNotice, DesktopHalfRefusalNotice } from './desktop-half-mismatch'
 import { useDesktopPluginToggle } from './desktop-toggle'
 import { PluginFolderAccess } from './plugin-folder-access'
-import { mergePluginPackages, type PackageKind, type PluginPackage } from './plugin-packages'
+import {
+  agentPackageName,
+  desktopPackageName,
+  mergePluginPackages,
+  type PackageKind,
+  type PluginPackage
+} from './plugin-packages'
 import { PluginPageAccess } from './plugin-page-access'
 import {
   removableAgentPlugin,
@@ -951,9 +958,38 @@ export const PluginsTab = memo(function PluginsTab({
   // user-toggleable, and never agent-owned copies. This is the same inventory
   // the classic page lists — a unified package's desktop half joins its agent
   // package, and a standalone desktop plugin keeps its own row.
+  const browserHosted = isBrowserHostedDesktop()
+  const visibleDesktopRecords = useMemo(() => {
+    const records = Object.values(desktopRecords)
+
+    if (!browserHosted) {
+      return records
+    }
+
+    const agentKeys = new Set(
+      agentRows.flatMap(row =>
+        [row.key, row.name, agentPackageName(row)].filter(Boolean).map(value => value!.toLowerCase())
+      )
+    )
+
+    return records.filter(record => {
+      if (record.kind !== 'bundled') {
+        return true
+      }
+
+      const pkg = desktopPackageName(record)
+
+      return (
+        agentKeys.has(record.id.toLowerCase()) ||
+        agentKeys.has(record.name.toLowerCase()) ||
+        (pkg ? agentKeys.has(pkg.toLowerCase()) : false)
+      )
+    })
+  }, [agentRows, browserHosted, desktopRecords])
+
   const packages = useMemo(
-    () => mergePluginPackages(Object.values(desktopRecords), agentRows.filter(isDesktopRelevantPlugin)),
-    [agentRows, desktopRecords]
+    () => mergePluginPackages(visibleDesktopRecords, agentRows.filter(isDesktopRelevantPlugin)),
+    [agentRows, visibleDesktopRecords]
   )
 
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)

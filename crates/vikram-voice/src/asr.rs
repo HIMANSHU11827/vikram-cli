@@ -231,6 +231,16 @@ pub fn resolve_model_in(dir: &Path, config: &VoiceConfig) -> Result<PathBuf> {
     }
 }
 
+/// Download a wavo hub ASR model (for example `whisper-base` for Hindi/multilingual or
+/// `whisper-base.en`) into the voice models directory. Progress is printed by the caller.
+pub fn pull_voice_model(name: &str) -> Result<PathBuf> {
+    let config = VoiceConfig::load()?;
+    let dir = config.models_dir.clone().unwrap_or_else(models_dir);
+    let hub = hub(&dir);
+    hub.pull(name, |_progress| std::ops::ControlFlow::Continue(()))
+        .map_err(|err| VoiceError::Helper(format!("pull voice model `{name}`: {err}")))
+}
+
 pub fn resolve_model(config: &VoiceConfig) -> Result<PathBuf> {
     let dir = config.models_dir.clone().unwrap_or_else(models_dir);
     resolve_model_in(&dir, config)

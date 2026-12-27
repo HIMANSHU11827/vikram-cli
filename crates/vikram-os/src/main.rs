@@ -236,13 +236,17 @@ enum Command {
 
     /// Launch the desktop companion overlay with live voice capture and TTS.
     Companion {
-        /// Placement mode (`docked` or `cursor`).
+        /// Placement mode (`docked`, `cursor`, `notch`, or `both`).
         #[arg(long, default_value = "docked")]
         mode: String,
 
-        /// Drawn body form (`sphere`, `blob`, or `cursor`).
-        #[arg(long, default_value = "sphere")]
+        /// Drawn body form (`companion`, `sphere`, `blob`, or `cursor`).
+        #[arg(long, default_value = "companion")]
         form: String,
+
+        /// Companion look/skin: classic, jarvis, glayos, ultren, anime, sarah, adrian, or rita. Omit to reuse the picked look.
+        #[arg(long)]
+        look: Option<String>,
 
         /// Gateway listen address for the V2 SSE stream.
         #[arg(long, default_value = "127.0.0.1:4096")]
@@ -443,6 +447,34 @@ enum VoiceAction {
         #[arg(long)]
         run: bool,
     },
+    /// Inspect or change voice.json settings (eagerness, engine, language, barge, wake, ...).
+    Config {
+        #[command(subcommand)]
+        action: VoiceConfigAction,
+    },
+    /// Download or list local voice models.
+    Model {
+        #[command(subcommand)]
+        action: VoiceModelAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceModelAction {
+    /// Pull a wavo hub model by name (e.g. `whisper-base`, multilingual).
+    Pull { name: String },
+    /// List models already downloaded in the wavo cache.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceConfigAction {
+    /// Print the full effective voice configuration.
+    List,
+    /// Print one setting, e.g. `eot_eagerness`.
+    Get { key: String },
+    /// Set one setting, e.g. `eot_eagerness patient` or `barge_in on`.
+    Set { key: String, value: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1134,6 +1166,7 @@ async fn async_main(cli: Cli) {
                     session_id,
                     output_format,
                     verify_runner: verify,
+                    cancel: None,
                 },
             )
             .await;
@@ -1406,6 +1439,31 @@ async fn async_main(cli: Cli) {
                 exit_with(err);
             }
         }
+        Command::Voice {
+            action: VoiceAction::Config { action },
+        } => {
+            let res = match action {
+                VoiceConfigAction::List => commands::voice_config_list(),
+                VoiceConfigAction::Get { key } => commands::voice_config_get(&key),
+                VoiceConfigAction::Set { key, value } => {
+                    commands::voice_config_set(&key, &value)
+                }
+            };
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Voice {
+            action: VoiceAction::Model { action },
+        } => {
+            let res = match action {
+                VoiceModelAction::Pull { name } => commands::voice_model_pull(&name).await,
+                VoiceModelAction::List => commands::voice_model_list(),
+            };
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
         Command::Cactus { action } => {
             let res = match action {
                 CactusAction::Status => commands::cactus_status().await,
@@ -1582,12 +1640,21 @@ async fn async_main(cli: Cli) {
                     Command::Companion {
                         mode,
                         form,
+                        look,
                         bind,
                         token,
                         no_voice,
                     } => {
-                        commands::companion(&app, &mode, &form, &bind, token.as_deref(), !no_voice)
-                            .await
+                        commands::companion(
+                            &app,
+                            &mode,
+                            &form,
+                            look.as_deref(),
+                            &bind,
+                            token.as_deref(),
+                            !no_voice,
+                        )
+                        .await
                     }
                     _ => Ok(()),
                 };
@@ -1847,6 +1914,12 @@ async fn async_main(cli: Cli) {
                     } => commands::voice_listen(&app, max_ms, run).await,
                     Command::Voice {
                         action: VoiceAction::Status,
+                    }
+                    | Command::Voice {
+                        action: VoiceAction::Config { .. },
+                    }
+                    | Command::Voice {
+                        action: VoiceAction::Model { .. },
                     }
                     | Command::Subagent { .. }
                     | Command::Provider { .. }
@@ -2448,6 +2521,42 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
+        let config_set = Cli::try_parse_from([
+            "vikram-os", "voice", "config", "set", "eot_eagerness", "patient",
+        ])
+        .expect("voice config set parse");
+        assert!(matches!(
+            config_set.command,
+            Some(Command::Voice {
+                action: VoiceAction::Config {
+                    action: VoiceConfigAction::Set { key, value }
+                }
+            }) if key == "eot_eagerness" && value == "patient"
+        ));
+        let model_pull = Cli::try_parse_from([
+            "vikram-os", "voice", "model", "pull", "whisper-base",
+        ])
+        .expect("voice model pull parse");
+        assert!(matches!(
+            model_pull.command,
+            Some(Command::Voice {
+                action: VoiceAction::Model {
+                    action: VoiceModelAction::Pull { name }
+                }
+            }) if name == "whisper-base"
+        ));
+
+        let config_list = Cli::try_parse_from(["vikram-os", "voice", "config", "list"])
+            .expect("voice config list parse");
+        assert!(matches!(
+            config_list.command,
+            Some(Command::Voice {
+                action: VoiceAction::Config {
+                    action: VoiceConfigAction::List
+                }
+            })
+        ));
+
         let listen_run =
             Cli::try_parse_from(["vikram-os", "voice", "listen", "--max-ms", "5000", "--run"])
                 .expect("voice listen --run parse");
@@ -2469,12 +2578,14 @@ mod tests {
             Some(Command::Companion {
                 mode,
                 form,
+                look,
                 bind,
                 token,
                 no_voice,
             }) => {
                 assert_eq!(mode, "docked");
-                assert_eq!(form, "sphere");
+                assert_eq!(form, "companion");
+                assert_eq!(look, None);
                 assert_eq!(bind, "127.0.0.1:4096");
                 assert_eq!(token, None);
                 assert!(!no_voice);
@@ -2489,17 +2600,21 @@ mod tests {
             "cursor",
             "--form",
             "sphere",
+            "--look",
+            "ember",
         ])
         .expect("companion cursor");
         match cursor.command {
             Some(Command::Companion {
                 mode,
                 form,
+                look,
                 no_voice,
                 ..
             }) => {
                 assert_eq!(mode, "cursor");
                 assert_eq!(form, "sphere");
+                assert_eq!(look.as_deref(), Some("ember"));
                 assert!(!no_voice);
             }
             other => panic!("unexpected command: {other:?}"),

@@ -14,4 +14,5 @@ tokio.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 vikram-contracts = { path = "../vikram-contracts" }
 vikram-events = { path = "../vikram-events" }
+vikram-kernel.workspace = true
 vikram-memory = { path = "../vikram-memory" }

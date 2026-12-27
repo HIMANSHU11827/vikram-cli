@@ -27,7 +27,7 @@ export const enDesktopCommands: DesktopCommandNotices = {
   historyHeader: count => `Conversation history (${count} messages):`,
   historyEmpty: 'No messages yet.',
   historyYou: 'You',
-  historyHermes: 'Hermes',
+  historyHermes: 'Vikram',
   saveUsage: 'usage: /save [json|md|html] [filename] [redact]',
   backupUsage: 'usage: /backup export [profile] | /backup import — /backup snapshot runs in the terminal',
   saveLegacyRefused:

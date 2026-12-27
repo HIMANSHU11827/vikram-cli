@@ -24,9 +24,21 @@
       "@hermes/shared/color": ["../shared/src/color.ts"],
       "@hermes/shared/i18n": ["../shared/src/i18n.ts"],
       "@hermes/shared/translucency": ["../shared/src/translucency.ts"],
+      "@hermes/shared/*": ["../shared/src/*.ts"],
       "@hermes/shared": ["../shared/src/index.ts"]
     }
   },
   "include": ["src", "../shared/src"],
-  "exclude": ["e2e", "electron", "playwright.config.ts"]
+  "exclude": [
+    "e2e",
+    "electron",
+    "playwright.config.ts",
+    "vitest.config.ts",
+    "vitest.setup.ts",
+    "vitest.node-setup.ts",
+    "vitest.hermes-python.ts",
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx",
+    "../shared/src/**/*.test.ts"
+  ]
 }

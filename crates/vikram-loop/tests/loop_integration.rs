@@ -1059,6 +1059,13 @@ async fn test_5_durable_effect_log_crash_replay_and_awakeable_across_reopen() {
     // Initial execution on step_seq = 1
     {
         let store = KernelStore::open(&db_path).await.unwrap();
+        let phase1_last_seq = store
+            .list_events("ses-aa-1", 0)
+            .await
+            .unwrap()
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let bus = EventBus::new(store.clone());
         let mut ex = StreamingToolExecutor::new(
             "ses-replay",
@@ -1086,6 +1093,13 @@ async fn test_5_durable_effect_log_crash_replay_and_awakeable_across_reopen() {
     // Reopen SQLite WAL store (crash recovery) and replay step_seq = 1
     let awakeable_id = {
         let store = KernelStore::open(&db_path).await.unwrap();
+        let phase1_last_seq = store
+            .list_events("ses-aa-1", 0)
+            .await
+            .unwrap()
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let bus = EventBus::new(store.clone());
         let mut ex = StreamingToolExecutor::new(
             "ses-replay",
@@ -1805,6 +1819,13 @@ async fn test_8_persistent_transcript_monotonic_step_seq_and_tool_receipts_acros
     // Run 1: execute mutating tool call with identical args.
     let (saved_step_seq, saved_transcript) = {
         let store = KernelStore::open(&db_path).await.unwrap();
+        let phase1_last_seq = store
+            .list_events("ses-aa-1", 0)
+            .await
+            .unwrap()
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let bus = EventBus::new(store.clone());
         let provider = Arc::new(ScriptedProvider::new(vec![
             ScriptedResponse::events(vec![
@@ -3289,6 +3310,13 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
     // Phase 1: Approve tool with ApprovalDecision::AllowAlways
     {
         let store = KernelStore::open(&db_path).await.unwrap();
+        let phase1_last_seq = store
+            .list_events("ses-aa-1", 0)
+            .await
+            .unwrap()
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let bus = EventBus::new(store.clone());
         let belief = SharedBeliefStore::new();
         let mut rx = bus.subscribe();
@@ -3379,6 +3407,13 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
     // Phase 2: Reopen KernelStore and start a brand-new SessionCoordinator & new session.
     {
         let store = KernelStore::open(&db_path).await.unwrap();
+        let phase1_last_seq = store
+            .list_events("ses-aa-1", 0)
+            .await
+            .unwrap()
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
         let bus = EventBus::new(store.clone());
         let belief = SharedBeliefStore::new();
 
@@ -3426,7 +3461,7 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
         coord
             .submit(Submission {
                 id: "sub-aa-2".into(),
-                session_id: "ses-aa-2".into(),
+                session_id: "ses-aa-1".into(),
                 epoch: 0,
                 lease: None,
                 op: Op::UserPrompt {
@@ -3437,12 +3472,12 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
             .await
             .unwrap();
 
-        timeout(Duration::from_secs(2), coord.await_idle("ses-aa-2"))
+        timeout(Duration::from_secs(2), coord.await_idle("ses-aa-1"))
             .await
             .unwrap();
         assert_eq!(executions.load(Ordering::SeqCst), 1);
 
-        let events = store.list_events("ses-aa-2", 0).await.unwrap();
+        let events = store.list_events("ses-aa-1", phase1_last_seq).await.unwrap();
         assert!(
             !events
                 .iter()
@@ -5062,4 +5097,218 @@ async fn plan_document_satisfies_plan_requirement_and_renders_in_context() {
         suffix.contains("# Plan") && suffix.contains("refactor sandbox gate"),
         "{suffix}"
     );
+}
+
+#[tokio::test]
+async fn turn_claim_guard_reprompts_with_tool_choice_required_and_tracks_acted() {
+    let dir = TempDir::new().unwrap();
+    let registry = ToolRegistry::new();
+    registry.register_core(Arc::new(EchoMutatingTool));
+    let registry = Arc::new(registry);
+
+    // Step 1: assistant claims it created a file without calling any tool.
+    // Step 2: re-prompted with ToolChoice::Required, assistant calls echo_mutating.
+    // Step 3: assistant finishes with "Done."
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("I've created the output file.".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "call_1".into(),
+                name: "echo_mutating".into(),
+                arguments: serde_json::json!({ "msg": "ok" }),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Done.".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::default();
+    let mut transcript = vec![ChatMessage::user("Create the output file")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-claim-guard".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &LcmManager::default(),
+            store,
+            bus,
+            belief: SharedBeliefStore::new(),
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig {
+                proactive_compact_tokens: None,
+                ..Default::default()
+            },
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert!(res.acted, "mutating tool executed so acted must be true");
+    let opts = provider.recorded_options();
+    assert_eq!(opts.len(), 3);
+    assert_eq!(opts[0].tool_choice, None);
+    assert!(!opts[0].failover_locked);
+    assert_eq!(opts[1].tool_choice, Some(vikram_loop::ToolChoice::Required));
+    assert!(!opts[1].failover_locked);
+    assert!(opts[2].failover_locked, "failover must lock once acted == true");
+}
+
+struct EchoMutatingTool;
+
+#[async_trait::async_trait]
+impl vikram_loop::Tool for EchoMutatingTool {
+    fn name(&self) -> &str {
+        "echo_mutating"
+    }
+    fn description(&self) -> &str {
+        "Mutating test tool"
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": { "msg": { "type": "string" } } })
+    }
+    fn effect_class(&self, _input: &serde_json::Value) -> vikram_loop::ToolEffectClass {
+        vikram_loop::ToolEffectClass::Mutating
+    }
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: vikram_loop::ToolContext,
+    ) -> Result<vikram_loop::ToolOutput, vikram_loop::ToolError> {
+        Ok(vikram_loop::ToolOutput::ok("ok"))
+    }
+}
+
+#[tokio::test]
+async fn turn_surfaces_hidden_tool_failure_when_prose_omits_it() {
+    let dir = TempDir::new().unwrap();
+    let registry = ToolRegistry::new();
+    registry.register_core(Arc::new(FailingTool));
+    let registry = Arc::new(registry);
+
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "call_fail".into(),
+                name: "failing_tool".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Everything succeeded!".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::default();
+    let mut transcript = vec![ChatMessage::user("Run the failing tool")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-hidden-fail".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &LcmManager::default(),
+            store,
+            bus,
+            belief: SharedBeliefStore::new(),
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig {
+                proactive_compact_tokens: None,
+                ..Default::default()
+            },
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert!(res.hidden_failure_surfaced);
+    assert!(
+        res.final_text.contains("disk quota exceeded"),
+        "expected real failure summary in final_text, got: {}",
+        res.final_text
+    );
+}
+
+struct FailingTool;
+
+#[async_trait::async_trait]
+impl vikram_loop::Tool for FailingTool {
+    fn name(&self) -> &str {
+        "failing_tool"
+    }
+    fn description(&self) -> &str {
+        "Always returns an error"
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+    fn effect_class(&self, _input: &serde_json::Value) -> vikram_loop::ToolEffectClass {
+        vikram_loop::ToolEffectClass::PureRead
+    }
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: vikram_loop::ToolContext,
+    ) -> Result<vikram_loop::ToolOutput, vikram_loop::ToolError> {
+        Ok(vikram_loop::ToolOutput::error("disk quota exceeded"))
+    }
 }

@@ -221,6 +221,7 @@ impl Whisper {
     let mut a = self.lock();
     let mut seek = 0;
     let (mut text, mut tokens) = (Vec::new(), Vec::new());
+    let (mut logprob_sum, mut logprob_tokens) = (0.0f64, 0.0f64);
     while seek < total {
       let frames = (total - seek).min(window);
       let mut chunk = mel[seek * mels..(seek + frames) * mels].to_vec();
@@ -236,12 +237,17 @@ impl Whisper {
       };
       let logits = if prompt.len() > 1 { self.steps(&mut a, &prompt[1..], 1)? } else { sot };
       let (generated, logprob) =
-        search::decode(&self.ids, logits, prompt.len(), no_speech > NO_SPEECH, |token, pos| {
+        search::decode(&self.ids, logits, prompt.len(), true, |token, pos| {
           self.steps(&mut a, &[token], pos)
         })?;
       if no_speech > NO_SPEECH && logprob < LOGPROB {
         seek += frames;
         continue;
+      }
+      let emitted = generated.iter().filter(|&&id| id < self.ids.eot).count();
+      if emitted > 0 {
+        logprob_sum += logprob as f64 * emitted as f64;
+        logprob_tokens += emitted as f64;
       }
       let (segments, advance) = search::retrieve(&self.ids, &generated, frames);
       for s in segments {
@@ -260,7 +266,8 @@ impl Whisper {
       seek += if advance == 0 { frames } else { advance };
     }
     let text = tokenizer::trim(&String::from_utf8_lossy(&text)).to_string();
-    Ok((Transcript { text, tokens, language: None }, language))
+    let avg_logprob = (logprob_tokens > 0.0).then(|| (logprob_sum / logprob_tokens) as f32);
+    Ok((Transcript { text, tokens, language: None, avg_logprob }, language))
   }
 
   /// The logits of the language tokens on SOT, in the order of `general.languages`, and the

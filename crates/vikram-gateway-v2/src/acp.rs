@@ -525,6 +525,16 @@ fn event_to_acp_notification(event: &Event) -> Option<Value> {
             "state": state,
             "error": error,
         }),
+        EventMsg::ReminderDue {
+            commitment_id,
+            text,
+            due_at,
+        } => json!({
+            "sessionUpdate": "reminder_due",
+            "commitmentId": commitment_id,
+            "text": text,
+            "dueAt": due_at,
+        }),
         EventMsg::ApprovalRequested {
             request_id,
             tool,

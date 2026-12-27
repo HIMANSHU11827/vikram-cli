@@ -5,13 +5,14 @@
 //! plays through a linked cpal stream. Playback is bounded by the WAV's duration plus slack
 //! and stops within one poll interval of a cancel.
 
+use crate::aec::RenderReference;
 use crate::cancel::CancelToken;
 use crate::capture::{device_name, match_device, mix_to_mono, ordered_names, resample};
 use crate::session::Player;
 use crate::{HelperPlayer, Result, VoiceConfig, VoiceError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
@@ -164,6 +165,44 @@ impl Drop for LevelGuard {
     }
 }
 
+/// Clears the shared render reference when playback ends (normally, cancelled, or failed), so a
+/// later barge-in monitor never treats the last reply as still playing.
+struct RenderGuard(Option<Arc<Mutex<RenderReference>>>);
+
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        if let Some(sink) = &self.0 {
+            sink.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+    }
+}
+
+/// Hand the mono samples of one just-filled output buffer to the shared render reference.
+///
+/// Runs inside the audio callback, so it uses `try_lock` and skips the push when the monitor is
+/// reading rather than blocking playback. The samples are written at the output device's rate;
+/// interleaved device channels are downmixed by taking the first channel (mono is duplicated
+/// across every channel by `interleave_mono`).
+fn publish_render<T: AudioSample>(
+    data: &[T],
+    channels: usize,
+    scratch: &mut Vec<f32>,
+    sink: &Arc<Mutex<RenderReference>>,
+    device_rate: u32,
+) {
+    let Ok(mut reference) = sink.try_lock() else {
+        return;
+    };
+    scratch.clear();
+    let stride = channels.max(1);
+    for frame in data.chunks(stride) {
+        scratch.push(frame[0].to_norm_f32());
+    }
+    reference.push_with_rate(scratch, device_rate);
+}
+
 /// Fill each callback from the precomputed frames; flip `done` on the callback
 /// *after* the last audio buffer, so the already-filled device quantum is played
 /// rather than cut by dropping the stream.
@@ -171,23 +210,35 @@ fn writer<T>(
     frames: Arc<Vec<T>>,
     done: Arc<AtomicBool>,
     level: Option<Arc<AtomicU32>>,
+    channels: usize,
+    render: Option<Arc<Mutex<RenderReference>>>,
+    device_rate: u32,
 ) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + use<T>
 where
     T: AudioSample,
 {
     let mut next = 0;
     let mut drained = false;
+    let mut scratch: Vec<f32> = Vec::new();
     move |data, _| {
         if drained {
             for slot in data.iter_mut() {
                 *slot = T::EQUILIBRIUM;
             }
             store_level(&level, 0.0);
+            if let Some(sink) = &render
+                && let Ok(mut reference) = sink.try_lock()
+            {
+                reference.clear();
+            }
             done.store(true, Ordering::SeqCst);
             return;
         }
         drained = fill(&frames, &mut next, data);
         store_level(&level, rms_level(data));
+        if let Some(sink) = &render {
+            publish_render(data, channels, &mut scratch, sink, device_rate);
+        }
     }
 }
 
@@ -195,6 +246,8 @@ where
 pub struct CpalPlayer {
     device: Option<String>,
     level: Option<Arc<AtomicU32>>,
+    /// Optional shared sink receiving the played mono samples (the echo canceller's reference).
+    render: Option<Arc<Mutex<RenderReference>>>,
 }
 
 impl CpalPlayer {
@@ -202,6 +255,7 @@ impl CpalPlayer {
         Self {
             device: config.output_device.clone(),
             level: None,
+            render: None,
         }
     }
 
@@ -212,6 +266,23 @@ impl CpalPlayer {
 
     pub fn set_level_sink(&mut self, level: Option<Arc<AtomicU32>>) {
         self.level = level;
+    }
+
+    /// Attach (or detach) the shared render-reference sink that receives the mono samples
+    /// actually written to the output device, tagged with the device sample rate.
+    pub fn set_render_sink(&mut self, sink: Option<Arc<Mutex<RenderReference>>>) {
+        self.render = sink;
+    }
+
+    /// Builder form of [`Self::set_render_sink`].
+    pub fn with_render_sink(mut self, sink: Arc<Mutex<RenderReference>>) -> Self {
+        self.render = Some(sink);
+        self
+    }
+
+    /// The attached render sink, if any.
+    pub fn render_sink(&self) -> Option<Arc<Mutex<RenderReference>>> {
+        self.render.clone()
     }
 }
 
@@ -226,6 +297,7 @@ impl Player for CpalPlayer {
 
     fn play_cancellable(&mut self, wav: &[u8], cancel: &CancelToken) -> Result<()> {
         let _reset = LevelGuard(self.level.clone());
+        let _render_reset = RenderGuard(self.render.clone());
         cancel.check()?;
         let (samples, rate, channels) = decode_wav(wav)?;
         let mono = mix_to_mono(&samples, channels.max(1) as usize);
@@ -271,6 +343,7 @@ impl CpalPlayer {
         let frames = interleave_mono(&resample(mono, rate, device_rate), device_channels);
         let done = Arc::new(AtomicBool::new(false));
         let level = self.level.clone();
+        let render = self.render.clone();
         let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
         let err_fn = move |err: cpal::Error| {
             let _ = err_tx.send(err.to_string());
@@ -282,7 +355,14 @@ impl CpalPlayer {
         let stream = match supported.sample_format() {
             cpal::SampleFormat::I16 => device.build_output_stream(
                 stream_config,
-                writer(Arc::new(frames), done.clone(), level),
+                writer(
+                    Arc::new(frames),
+                    done.clone(),
+                    level,
+                    device_channels,
+                    render,
+                    device_rate,
+                ),
                 err_fn,
                 None,
             ),
@@ -297,6 +377,9 @@ impl CpalPlayer {
                     ),
                     done.clone(),
                     level,
+                    device_channels,
+                    render,
+                    device_rate,
                 ),
                 err_fn,
                 None,
@@ -312,6 +395,9 @@ impl CpalPlayer {
                     ),
                     done.clone(),
                     level,
+                    device_channels,
+                    render,
+                    device_rate,
                 ),
                 err_fn,
                 None,
@@ -388,6 +474,22 @@ impl DevicePlayer {
     pub fn set_level_sink(&mut self, level: Option<Arc<AtomicU32>>) {
         if let Self::BuiltIn(player) = self {
             player.set_level_sink(level);
+        }
+    }
+
+    /// Attach (or detach) the shared render-reference sink on the built-in cpal player. Helper
+    /// playback has no sample-level hook, so this is a no-op there.
+    pub fn set_render_sink(&mut self, sink: Option<Arc<Mutex<RenderReference>>>) {
+        if let Self::BuiltIn(player) = self {
+            player.set_render_sink(sink);
+        }
+    }
+
+    /// The attached render sink on the built-in path; `None` on the helper path.
+    pub fn render_sink(&self) -> Option<Arc<Mutex<RenderReference>>> {
+        match self {
+            Self::BuiltIn(player) => player.render_sink(),
+            Self::Helper(_) => None,
         }
     }
 }
@@ -533,6 +635,75 @@ mod tests {
         assert_eq!(f32::from_bits(sink.load(Ordering::Relaxed)), 0.0);
         player.set_level_sink(None);
         assert!(!player.reports_level());
+    }
+
+    #[test]
+    fn render_sink_receives_mono_samples_at_the_device_rate_without_blocking() {
+        let sink = Arc::new(Mutex::new(RenderReference::new(48_000, 2.0)));
+        let mut scratch = Vec::new();
+        // Stereo interleaved i16 with the mono signal duplicated across channels: one mono
+        // sample per frame reaches the render reference at the device's rate.
+        let interleaved: Vec<i16> = vec![16_384, 16_384, -16_384, -16_384];
+        publish_render(&interleaved, 2, &mut scratch, &sink, 48_000);
+        {
+            let reference = sink.lock().unwrap();
+            assert_eq!(reference.sample_rate(), 48_000);
+            let snapshot = reference.snapshot();
+            assert_eq!(snapshot.len(), 2);
+            assert!((snapshot[0] - 0.5).abs() < 1e-3, "{:?}", snapshot);
+            assert!((snapshot[1] + 0.5).abs() < 1e-3, "{:?}", snapshot);
+        }
+
+        // While the monitor holds the lock, the audio callback path skips the push instead of
+        // blocking (a `lock()` here would deadlock the test).
+        let guard = sink.lock().unwrap();
+        let before = guard.total_pushed();
+        publish_render(&[0i16; 8], 1, &mut scratch, &sink, 44_100);
+        assert_eq!(guard.total_pushed(), before);
+        assert_eq!(guard.sample_rate(), 48_000, "a skipped push changes nothing");
+        drop(guard);
+
+        // The next successful push with the real device rate updates the rate and drops stale
+        // samples from the old rate.
+        publish_render(&[0.0f32, 0.25], 1, &mut scratch, &sink, 44_100);
+        let reference = sink.lock().unwrap();
+        assert_eq!(reference.sample_rate(), 44_100);
+        assert_eq!(reference.snapshot(), vec![0.0, 0.25]);
+    }
+
+    #[test]
+    fn render_guard_clears_the_sink_when_playback_ends() {
+        let sink = Arc::new(Mutex::new(RenderReference::new(16_000, 1.0)));
+        sink.lock().unwrap().push(&[0.5; 100]);
+        assert!(!sink.lock().unwrap().is_empty());
+        {
+            let _guard = RenderGuard(Some(Arc::clone(&sink)));
+        }
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "playback end must not leave stale render audio for the AEC"
+        );
+    }
+
+    #[test]
+    fn render_sink_can_be_attached_to_the_built_in_player_and_is_absent_on_helper() {
+        let sink = Arc::new(Mutex::new(RenderReference::new(16_000, 1.0)));
+        let mut player =
+            CpalPlayer::open(&VoiceConfig::default()).with_render_sink(Arc::clone(&sink));
+        assert!(player.render_sink().is_some());
+        player.set_render_sink(None);
+        assert!(player.render_sink().is_none());
+
+        let mut helper = DevicePlayer::Helper(HelperPlayer::new(&VoiceConfig::default()));
+        helper.set_render_sink(Some(Arc::clone(&sink)));
+        assert!(
+            helper.render_sink().is_none(),
+            "the helper path has no sample-level callback and no-ops the sink"
+        );
+
+        let mut built_in = DevicePlayer::BuiltIn(CpalPlayer::open(&VoiceConfig::default()));
+        built_in.set_render_sink(Some(Arc::clone(&sink)));
+        assert!(built_in.render_sink().is_some());
     }
 
     #[test]

@@ -71,11 +71,21 @@ impl GumStore {
         }
     }
 
-    /// Update the active window and optional inferred task from desktop/a11y signals.
+    /// Update the active window and optional inferred task from desktop/a11y signals,
+    /// transitioning `FlowState` when the window indicates a call, idle lock, or focus context.
     pub async fn observe_window(&self, window: impl Into<String>, active_task: Option<String>) {
         let window = window.into();
+        let trimmed = window.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let inferred_flow = infer_flow_from_window(trimmed);
         let mut guard = self.inner.write().await;
-        tracing::trace!(window = %window, task = ?active_task, "gum observed active window");
+        tracing::trace!(window = %trimmed, task = ?active_task, ?inferred_flow, "gum observed active window");
+        if guard.flow_state != inferred_flow {
+            tracing::debug!(from = ?guard.flow_state, to = ?inferred_flow, window = %trimmed, "gum flow state inferred from window");
+            guard.flow_state = inferred_flow;
+        }
         guard.active_window = Some(window);
         if active_task.is_some() {
             guard.active_task = active_task;
@@ -155,5 +165,97 @@ impl GumStore {
             active_task: guard.active_task.clone(),
             propositions,
         }
+    }
+}
+
+/// Infer a coarse [`FlowState`] from an active desktop window title or class.
+pub fn infer_flow_from_window(window: &str) -> FlowState {
+    let lower = window.trim().to_ascii_lowercase();
+    if [
+        "zoom",
+        "google meet",
+        "microsoft teams",
+        "webex",
+        "jitsi",
+        "facetime",
+        "huddle",
+        "in call",
+        "meeting",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return FlowState::InCall;
+    }
+
+    if [
+        "hyprlock",
+        "swaylock",
+        "i3lock",
+        "xscreensaver",
+        "gnome-screensaver",
+        "screensaver",
+        "lock screen",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return FlowState::Idle;
+    }
+
+    if [
+        "neovim",
+        "nvim",
+        "vim",
+        "emacs",
+        "vscode",
+        "visual studio code",
+        "cursor",
+        "zed",
+        "rustrover",
+        "intellij",
+        "clion",
+        "goland",
+        "pycharm",
+        "helix",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return FlowState::DeepFocus;
+    }
+
+    FlowState::Active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gum_store_transitions_flow_state_on_window_and_flow_observations() {
+        let gum = GumStore::new();
+        assert_eq!(gum.snapshot().await.flow_state, FlowState::Active);
+
+        gum.observe_window("neovim", Some("editing gum.rs".into()))
+            .await;
+        let snap = gum.snapshot().await;
+        assert_eq!(snap.flow_state, FlowState::DeepFocus);
+        assert_eq!(snap.active_window.as_deref(), Some("neovim"));
+        assert_eq!(snap.active_task.as_deref(), Some("editing gum.rs"));
+
+        gum.observe_window("Zoom Meeting", None).await;
+        assert_eq!(gum.snapshot().await.flow_state, FlowState::InCall);
+
+        gum.observe_window("hyprlock", None).await;
+        assert_eq!(gum.snapshot().await.flow_state, FlowState::Idle);
+
+        gum.observe_window("Firefox", None).await;
+        assert_eq!(gum.snapshot().await.flow_state, FlowState::Active);
+
+        // Empty window observations are ignored without clobbering state.
+        gum.observe_flow(FlowState::DeepFocus).await;
+        gum.observe_window("   ", None).await;
+        assert_eq!(gum.snapshot().await.flow_state, FlowState::DeepFocus);
     }
 }

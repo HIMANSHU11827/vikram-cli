@@ -1,3 +1,4 @@
+use crate::aec::{DEFAULT_RENDER_REFERENCE_SECS, RenderReference};
 use crate::cancel::CancelToken;
 use crate::capture::DeviceSource;
 use crate::cloud_stt::CloudRecognizer;
@@ -130,6 +131,10 @@ impl Captioner for AsrEngine {
 
 /// Turn the model's reply text into WAV bytes.
 pub trait Synthesizer: Send {
+    /// Warm up the synthesizer (e.g. spawn a resident Piper worker) so the first
+    /// spoken reply has no process-startup cold-start.
+    fn warm(&self) {}
+
     fn synthesize(&self, text: &str) -> Result<Vec<u8>>;
 
     /// Synthesize with cooperative cancellation. Engines that can abort mid-run (a helper
@@ -824,6 +829,27 @@ impl HelperSynth {
 }
 
 impl Synthesizer for HelperSynth {
+    fn warm(&self) {
+        if self.resident_disabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(voice) = self.voice.as_deref() else {
+            return;
+        };
+        if which(&self.helper).is_none() {
+            return;
+        }
+        let mut guard = self.resident.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.is_some() {
+            return;
+        }
+        if let Ok(worker) =
+            ResidentPiper::spawn(&self.helper, voice, &self.length_scale(), self.volume)
+        {
+            *guard = Some(worker);
+        }
+    }
+
     fn synthesize(&self, text: &str) -> Result<Vec<u8>> {
         self.synthesize_cancellable(text, &CancelToken::new())
     }
@@ -973,6 +999,13 @@ impl VoiceSynth {
 }
 
 impl Synthesizer for VoiceSynth {
+    fn warm(&self) {
+        match self {
+            Self::Local(local) => local.warm(),
+            Self::Cloud { local, .. } | Self::Compatible { local, .. } => local.warm(),
+        }
+    }
+
     fn synthesize(&self, text: &str) -> Result<Vec<u8>> {
         self.synthesize_cancellable(text, &CancelToken::new())
     }
@@ -1331,6 +1364,30 @@ impl VoiceSession {
         self.player.set_level_sink(Some(level));
     }
 
+    /// A fresh shared playback-reference buffer sized for this session's configured sample rate.
+    ///
+    /// Attach it to the built-in player with [`Self::set_render_sink`] and pass clones of the
+    /// same `Arc` to [`crate::BargeMonitor::start_with_aec`] so the barge-in monitor can echo
+    /// cancel the assistant's own playback out of the microphone.
+    pub fn render_reference(&self) -> Arc<Mutex<RenderReference>> {
+        Arc::new(Mutex::new(RenderReference::new(
+            u32::from(self.config.sample_rate),
+            DEFAULT_RENDER_REFERENCE_SECS,
+        )))
+    }
+
+    /// Attach the shared render-reference sink to the built-in cpal player: every output
+    /// callback writes the mono samples it hands to the device (tagged with the device's real
+    /// sample rate) into it. The helper playback path has no sample-level hook and no-ops this.
+    pub fn set_render_sink(&mut self, sink: Arc<Mutex<RenderReference>>) {
+        self.player.set_render_sink(Some(sink));
+    }
+
+    /// The render sink attached to the built-in player, if any (`None` on the helper path).
+    pub fn render_sink(&self) -> Option<Arc<Mutex<RenderReference>>> {
+        self.player.render_sink()
+    }
+
     fn start_with_capture(config: VoiceConfig, require_capture: bool) -> Result<Self> {
         config.validate()?;
         if !config.enabled {
@@ -1365,6 +1422,7 @@ where
     /// Pays the one-time recognizer model load before the first take so the first utterance is
     /// not slowed by model download or GPU kernel compilation.
     pub fn prewarm(&mut self) -> Result<()> {
+        self.synth.warm();
         self.recognizer.warm()
     }
 }
@@ -1552,6 +1610,24 @@ where
     /// recognizer that does not capture local audio never fires it.
     pub fn listen_live_tapped<F: FnMut(&str), G: FnMut(f32)>(
         &mut self,
+        on_partial: F,
+        on_level: G,
+    ) -> Result<Option<String>>
+    where
+        R: Captioner,
+    {
+        self.listen_live_tapped_with_prefix(&[], on_partial, on_level)
+    }
+
+    /// [`Self::listen_live_tapped`] with raw microphone samples prepended to the new take.
+    ///
+    /// The companion uses this after a barge-in: the barge monitor retains the ~1.2 s of
+    /// microphone audio leading to the interruption, so the next listen prepends it and the
+    /// interrupted words reach partial captions and the final transcription instead of being
+    /// lost before capture opens. The prefix's levels do not fire `on_level`.
+    pub fn listen_live_tapped_with_prefix<F: FnMut(&str), G: FnMut(f32)>(
+        &mut self,
+        prefix: &[i16],
         mut on_partial: F,
         mut on_level: G,
     ) -> Result<Option<String>>
@@ -1564,11 +1640,37 @@ where
             return self.listen_once();
         }
         self.phase = VoicePhase::Capturing;
-        let turn = self.listen_live_turn(&mut on_partial, &mut on_level);
+        let turn = self.listen_live_turn(prefix, &mut on_partial, &mut on_level);
         if turn.is_err() {
             self.phase = VoicePhase::Idle;
         }
         turn
+    }
+
+    /// Capture one utterance while streaming mic RMS levels via `on_level`, without running
+    /// intermediate partial ASR decodes. Cuts per-utterance ASR work to a single final decode.
+    pub fn listen_tapped<G: FnMut(f32)>(&mut self, mut on_level: G) -> Result<Option<String>> {
+        if !self.config.stt_enabled {
+            return Err(VoiceError::SttDisabled);
+        }
+        if !self.recognizer.captures_audio() {
+            return self.listen_once();
+        }
+        self.phase = VoicePhase::Capturing;
+        let max_ms = self.config.max_record_ms;
+        let pcm = self
+            .source
+            .record_streaming(max_ms, &self.cancel, &mut |chunk: &[i16]| {
+                on_level(chunk_rms(chunk));
+            });
+        let pcm = match pcm {
+            Ok(pcm) => pcm,
+            Err(err) => {
+                self.phase = VoicePhase::Idle;
+                return Err(err);
+            }
+        };
+        self.transcribe_take(pcm)
     }
 
     fn listen_turn(&mut self) -> Result<Option<String>> {
@@ -1633,11 +1735,12 @@ where
             return Ok(None);
         };
         self.phase = VoicePhase::Transcribing;
-        let take = &pcm[start..end];
+        let mut take = pcm[start..end].to_vec();
+        crate::dsp::condition_for_stt(&mut take, self.config.sample_rate, true);
         let turn = if local_only {
-            self.recognizer.transcribe_local(take, &self.cancel)
+            self.recognizer.transcribe_local(&take, &self.cancel)
         } else {
-            self.recognizer.transcribe_cancellable(take, &self.cancel)
+            self.recognizer.transcribe_cancellable(&take, &self.cancel)
         };
         self.phase = VoicePhase::Idle;
         turn
@@ -1645,6 +1748,7 @@ where
 
     fn listen_live_turn(
         &mut self,
+        prefix: &[i16],
         on_partial: &mut dyn FnMut(&str),
         on_level: &mut dyn FnMut(f32),
     ) -> Result<Option<String>>
@@ -1675,7 +1779,7 @@ where
             cancel,
             ..
         } = self;
-        let mut buffer: Vec<i16> = Vec::new();
+        let mut buffer: Vec<i16> = prefix.to_vec();
         let mut caption = String::new();
         let mut next_at = 0usize;
         let mut caption_due = Instant::now();
@@ -1729,7 +1833,10 @@ where
         if let Some(err) = caption_error {
             self.note(&format!("live captions are unavailable: {err}"));
         }
-        let turn = self.transcribe_take(pcm)?;
+        let mut combined = Vec::with_capacity(prefix.len() + pcm.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(&pcm);
+        let turn = self.transcribe_take(combined)?;
         if let Some(text) = &turn
             && *text != caption
         {
@@ -1965,21 +2072,25 @@ where
                     }
                 }
             });
-            while let Ok(wav) = rx.recv() {
-                match wav {
-                    Ok(wav) => {
-                        if wav.is_empty() {
-                            return Err(VoiceError::InvalidAudio(
-                                "synthesizer produced no audio".into(),
-                            ));
+            let result = (|| -> Result<()> {
+                while let Ok(wav) = rx.recv() {
+                    match wav {
+                        Ok(wav) => {
+                            if wav.is_empty() {
+                                return Err(VoiceError::InvalidAudio(
+                                    "synthesizer produced no audio".into(),
+                                ));
+                            }
+                            play_cancel.check()?;
+                            player.play_cancellable(&wav, &play_cancel)?;
                         }
-                        play_cancel.check()?;
-                        player.play_cancellable(&wav, &play_cancel)?;
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => return Err(err),
                 }
-            }
-            play_cancel.check()
+                play_cancel.check()
+            })();
+            drop(rx);
+            result
         })
     }
 
@@ -2015,23 +2126,27 @@ where
                 }
             });
             // Receiving in order is what keeps playback in order: one channel, one producer.
-            for _ in chunks {
-                match rx.recv() {
-                    Ok(Ok(wav)) => {
-                        if wav.is_empty() {
-                            return Err(VoiceError::InvalidAudio(
-                                "synthesizer produced no audio".into(),
-                            ));
+            let result = (|| -> Result<()> {
+                for _ in chunks {
+                    match rx.recv() {
+                        Ok(Ok(wav)) => {
+                            if wav.is_empty() {
+                                return Err(VoiceError::InvalidAudio(
+                                    "synthesizer produced no audio".into(),
+                                ));
+                            }
+                            player.play_cancellable(&wav, &play_cancel)?;
                         }
-                        player.play_cancellable(&wav, &play_cancel)?;
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => break,
                     }
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => break,
                 }
-            }
-            // A worker that stopped without a word stopped for the cancel token; calling that
-            // success would report an interrupted reply as fully spoken.
-            play_cancel.check()
+                // A worker that stopped without a word stopped for the cancel token; calling that
+                // success would report an interrupted reply as fully spoken.
+                play_cancel.check()
+            })();
+            drop(rx);
+            result
         })
     }
 
@@ -3202,6 +3317,45 @@ mod tests {
     }
 
     #[test]
+    fn live_listen_with_prefix_includes_pre_roll_in_final_take() {
+        struct PrefixRecognizer {
+            saw_prefix: bool,
+            prefix_sample: i16,
+        }
+        impl Recognizer for PrefixRecognizer {
+            fn transcribe(&mut self, pcm: &[i16]) -> Result<Option<String>> {
+                self.saw_prefix = pcm.iter().any(|s| *s >= self.prefix_sample);
+                Ok(Some(if self.saw_prefix { "interrupted words" } else { "missing prefix" }.to_owned()))
+            }
+        }
+        impl Captioner for PrefixRecognizer {
+            fn transcribe_partial(&mut self, _: &[i16]) -> Result<String> {
+                Ok(String::new())
+            }
+        }
+        let config = VoiceConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut prefix = vec![0i16; 4_800];
+        prefix.extend((0..4_800).map(|i| ((i as f64 * 0.08).sin() * 16_000.0) as i16));
+        prefix.extend(vec![0i16; 1_600]);
+        let silent_chunks = vec![vec![0i16; 160]; 40];
+        let mut session = VoiceSession::with_parts(
+            config,
+            StreamingSource(silent_chunks),
+            PrefixRecognizer {
+                saw_prefix: false,
+                prefix_sample: 10_000,
+            },
+            FakeSynth(b"RIFFfake".to_vec()),
+            FakePlayer(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let heard = session.listen_live_tapped_with_prefix(&prefix, |_| {}, |_| {});
+        assert_eq!(heard.unwrap().as_deref(), Some("interrupted words"));
+    }
+
+    #[test]
     fn live_captions_arrive_while_the_operator_is_still_speaking() {
         let (mut session, caption_calls) = live_session(spoken_chunks(), Some("hello vikram"));
         let mut captions: Vec<String> = Vec::new();
@@ -3562,6 +3716,23 @@ mod tests {
         ));
         assert!(spoken.lock().unwrap().is_empty());
         assert!(played.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn streaming_does_not_deadlock_when_player_fails_with_full_queue() {
+        struct FailingPlayer;
+        impl Player for FailingPlayer {
+            fn play(&mut self, _wav: &[u8]) -> Result<()> {
+                Err(VoiceError::NoDevice("speaker unplugged".into()))
+            }
+        }
+        let spoken = Arc::new(Mutex::new(Vec::new()));
+        let mut session = streaming_session(EchoSynth(spoken.clone()), FailingPlayer);
+        let err = session
+            .speak_streaming("One. Two. Three. Four. Five. Six.")
+            .unwrap_err();
+        assert!(matches!(err, VoiceError::NoDevice(_)), "{err:?}");
+        assert_eq!(session.phase(), VoicePhase::Idle);
     }
 
     #[test]

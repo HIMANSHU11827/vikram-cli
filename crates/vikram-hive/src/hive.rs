@@ -401,7 +401,11 @@ impl HiveOrchestrator {
                 }
             }
 
-            if wave_tasks.is_empty() {
+            let has_active_tasks = graph
+                .tasks()
+                .iter()
+                .any(|t| t.status == crate::dag::TaskStatus::Running);
+            if wave_tasks.is_empty() && !has_active_tasks {
                 return Err(first_conflict.unwrap_or_else(|| {
                     HiveError::InvalidInput("no ready tasks could acquire path leases".to_owned())
                 }));
@@ -543,6 +547,13 @@ impl HiveOrchestrator {
                             })
                             .await;
 
+                        let member = members_by_id[task.member_id.as_str()];
+                        let uses_worktree = match &member.kind {
+                            HiveMemberKind::Bot { .. } => !task.writable_paths.is_empty(),
+                            HiveMemberKind::Subagent { spec } => {
+                                spec.use_worktree || !task.writable_paths.is_empty()
+                            }
+                        };
                         let merged = if let Some(ref branch) = sub_res.worktree_branch {
                             let has_changes = sub_res.diff_summary.is_some();
                             let merge_ok = if has_changes {
@@ -575,6 +586,11 @@ impl HiveOrchestrator {
                             };
                             let _ = wt_mgr.delete_branch_if_exists(repo_root, branch).await;
                             merge_ok
+                        } else if task.writable_paths.is_empty() && !uses_worktree {
+                            // Read-only task completed without a worktree branch; mark succeeded in the DAG
+                            // so downstream tasks are unblocked while keeping `merged: false` on the report.
+                            graph.mark_merged(&task.id)?;
+                            false
                         } else {
                             graph.mark_failed(
                                 &task.id,
@@ -1117,6 +1133,370 @@ impl Tool for HiveStatusTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command as StdCommand;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+    use vikram_kernel::{SharedBeliefStore, TokenUsage};
+    use vikram_loop::{
+        CompletionRequest, ProviderError, ProviderEvent, ProviderStream, Role, ScriptedProvider,
+        ScriptedResponse, StopReason, ToolCall,
+    };
+    use vikram_tools::{FsReadTool, FsWriteTool};
+
+    fn init_temp_git_repo() -> TempDir {
+        let dir = TempDir::new().expect("create temp dir");
+        let root = dir.path();
+
+        let run = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@vikram.local"]);
+        run(&["config", "user.name", "Vikram Test"]);
+        std::fs::write(root.join("README.md"), "# Vikram Hive Test\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "initial commit"]);
+
+        dir
+    }
+
+    fn tool_registry_fs() -> Arc<ToolRegistry> {
+        let reg = ToolRegistry::with_builtins();
+        reg.register_core(Arc::new(FsReadTool));
+        reg.register_core(Arc::new(FsWriteTool));
+        Arc::new(reg)
+    }
+
+    fn root_lease(repo_root: &Path) -> CapabilityLease {
+        let now = now_ms();
+        CapabilityLease::new_root(
+            now,
+            now + 600_000,
+            None,
+            vec![repo_root.to_path_buf()],
+            true,
+            4,
+        )
+    }
+
+    struct PassWorkspaceCheck;
+
+    #[async_trait]
+    impl WorkspaceCheck for PassWorkspaceCheck {
+        async fn verify(&self, _repo_root: &Path) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DagTestProvider {
+        calls: AtomicUsize,
+    }
+
+    impl DagTestProvider {
+        async fn respond(
+            req: CompletionRequest,
+            cancel: CancellationToken,
+            events: Vec<ProviderEvent>,
+        ) -> std::result::Result<ProviderStream, ProviderError> {
+            ScriptedProvider::new(vec![ScriptedResponse::events(events)])
+                .stream(req, cancel)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl Provider for DagTestProvider {
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+            cancel: CancellationToken,
+        ) -> std::result::Result<ProviderStream, ProviderError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let sys = req
+                .prefix
+                .first()
+                .map(|m| m.content.as_str())
+                .unwrap_or_default();
+            let first_user = req
+                .transcript
+                .first()
+                .map(|m| m.content.as_str())
+                .unwrap_or_default();
+
+            if sys.contains("adversarial code reviewer") {
+                return Self::respond(
+                    req,
+                    cancel,
+                    vec![
+                        ProviderEvent::TextDelta(
+                            r#"{"verdict":"approve","notes":"verified"}"#.to_owned(),
+                        ),
+                        ProviderEvent::Finished {
+                            stop_reason: StopReason::EndTurn,
+                            usage: TokenUsage::default(),
+                        },
+                    ],
+                )
+                .await;
+            }
+
+            let has_tool_result = req.transcript.iter().any(|m| m.role == Role::Tool);
+            if has_tool_result {
+                return Self::respond(
+                    req,
+                    cancel,
+                    vec![
+                        ProviderEvent::TextDelta("wrote file".to_owned()),
+                        ProviderEvent::Finished {
+                            stop_reason: StopReason::EndTurn,
+                            usage: TokenUsage::default(),
+                        },
+                    ],
+                )
+                .await;
+            }
+
+            let header = first_user.lines().next().unwrap_or_default();
+            if header.contains("Task `t-read`") {
+                return Self::respond(
+                    req,
+                    cancel,
+                    vec![
+                        ProviderEvent::TextDelta("inspected repo".to_owned()),
+                        ProviderEvent::Finished {
+                            stop_reason: StopReason::EndTurn,
+                            usage: TokenUsage::default(),
+                        },
+                    ],
+                )
+                .await;
+            }
+
+            let path = if header.contains("Task `t-a`") {
+                "shared/a.txt"
+            } else if header.contains("Task `t-b`") {
+                "shared/sub.txt"
+            } else {
+                "out.txt"
+            };
+
+            Self::respond(
+                req,
+                cancel,
+                vec![
+                    ProviderEvent::ToolCallComplete(ToolCall {
+                        id: format!("call-{n}"),
+                        name: "fs.write".to_owned(),
+                        arguments: serde_json::json!({
+                            "path": path,
+                            "content": format!("written by {path}\n"),
+                        }),
+                    }),
+                    ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage: TokenUsage::default(),
+                    },
+                ],
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_dag_task_unblocks_downstream_mutating_task() {
+        let dir = init_temp_git_repo();
+        let repo_root = dir.path();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::default();
+        let lease = root_lease(repo_root);
+        let reg = tool_registry_fs();
+
+        let hive = HiveDefinition {
+            id: "hive-ro-dag".to_owned(),
+            name: "ro-dag".to_owned(),
+            description: "Read-only task feeding downstream mutating task".to_owned(),
+            members: vec![
+                HiveMember {
+                    id: "m-read".to_owned(),
+                    role: "researcher".to_owned(),
+                    kind: HiveMemberKind::Subagent {
+                        spec: SubagentSpec {
+                            name: "reader".to_owned(),
+                            objective: String::new(),
+                            model_hint: None,
+                            allowed_tools: Some(HashSet::from(["fs.read".to_owned()])),
+                            writable_roots: Vec::new(),
+                            use_worktree: false,
+                            max_steps: 4,
+                        },
+                    },
+                },
+                HiveMember {
+                    id: "m-write".to_owned(),
+                    role: "writer".to_owned(),
+                    kind: HiveMemberKind::Subagent {
+                        spec: SubagentSpec {
+                            name: "writer".to_owned(),
+                            objective: String::new(),
+                            model_hint: None,
+                            allowed_tools: Some(HashSet::from(["fs.write".to_owned()])),
+                            writable_roots: vec![PathBuf::from("out.txt")],
+                            use_worktree: true,
+                            max_steps: 4,
+                        },
+                    },
+                },
+            ],
+            created_ms: now_ms(),
+        };
+
+        let mut graph = TaskGraph::new();
+        graph
+            .add_task(HiveTask::new("t-read", "Inspect", "m-read", "Inspect repo"))
+            .unwrap();
+        graph
+            .add_task(
+                HiveTask::new("t-write", "Write", "m-write", "Write out.txt")
+                    .with_depends_on(vec!["t-read".to_owned()])
+                    .with_writable_paths(vec![PathBuf::from("out.txt")]),
+            )
+            .unwrap();
+
+        let provider = DagTestProvider::default();
+        let report = HiveOrchestrator
+            .execute(
+                &hive,
+                &mut graph,
+                "out.txt exists",
+                &lease,
+                repo_root,
+                "main",
+                &provider,
+                reg,
+                store.clone(),
+                bus,
+                belief,
+                &PassWorkspaceCheck,
+                SandboxProfile::Off,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(report.completed, "expected completed mission, got {report:?}");
+        assert!(matches!(report.verdict, Verdict::Approve { .. }));
+        assert!(graph.all_merged());
+        assert_eq!(report.task_reports.len(), 2);
+        let read_rep = report
+            .task_reports
+            .iter()
+            .find(|r| r.task_id == "t-read")
+            .unwrap();
+        let write_rep = report
+            .task_reports
+            .iter()
+            .find(|r| r.task_id == "t-write")
+            .unwrap();
+        assert!(!read_rep.merged);
+        assert!(write_rep.merged);
+        assert!(repo_root.join("out.txt").exists());
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlapping_writable_paths_serialize_across_waves() {
+        let dir = init_temp_git_repo();
+        let repo_root = dir.path();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::default();
+        let lease = root_lease(repo_root);
+        let reg = tool_registry_fs();
+
+        let make_writer = |id: &str| HiveMember {
+            id: id.to_owned(),
+            role: "writer".to_owned(),
+            kind: HiveMemberKind::Subagent {
+                spec: SubagentSpec {
+                    name: id.to_owned(),
+                    objective: String::new(),
+                    model_hint: None,
+                    allowed_tools: Some(HashSet::from(["fs.write".to_owned()])),
+                    writable_roots: vec![PathBuf::from("shared")],
+                    use_worktree: true,
+                    max_steps: 4,
+                },
+            },
+        };
+
+        let hive = HiveDefinition {
+            id: "hive-lease-waves".to_owned(),
+            name: "lease-waves".to_owned(),
+            description: "Serialize overlapping writable paths across waves".to_owned(),
+            members: vec![make_writer("m-a"), make_writer("m-b")],
+            created_ms: now_ms(),
+        };
+
+        let mut graph = TaskGraph::new();
+        graph
+            .add_task(
+                HiveTask::new("t-a", "Write A", "m-a", "Write shared/a.txt")
+                    .with_writable_paths(vec![PathBuf::from("shared")]),
+            )
+            .unwrap();
+        graph
+            .add_task(
+                HiveTask::new("t-b", "Write B", "m-b", "Write shared/sub.txt")
+                    .with_writable_paths(vec![PathBuf::from("shared/sub.txt")]),
+            )
+            .unwrap();
+
+        let provider = DagTestProvider::default();
+        let report = HiveOrchestrator
+            .execute(
+                &hive,
+                &mut graph,
+                "Both shared/a.txt and shared/sub.txt exist",
+                &lease,
+                repo_root,
+                "main",
+                &provider,
+                reg,
+                store.clone(),
+                bus,
+                belief,
+                &PassWorkspaceCheck,
+                SandboxProfile::Off,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(report.completed, "expected completed mission, got {report:?}");
+        assert!(matches!(report.verdict, Verdict::Approve { .. }));
+        assert!(graph.all_merged());
+        assert_eq!(report.task_reports.len(), 2);
+        assert!(report.task_reports.iter().all(|r| r.merged));
+        assert!(repo_root.join("shared/a.txt").exists());
+        assert!(repo_root.join("shared/sub.txt").exists());
+
+        store.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn hive_registry_with_bus_emits_created_updated_and_removed() {

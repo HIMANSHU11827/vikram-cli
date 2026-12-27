@@ -2,6 +2,7 @@ import { skillCatalogInstallIdentifier } from '@hermes/shared'
 import { queryOptions, useQuery } from '@tanstack/react-query'
 
 import { CATALOG_ORIGIN } from '@/lib/plugin-catalog'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { queryClient } from '@/lib/query-client'
 
 import { curatedFeaturedRank, curationOwnsArtwork, officialCatalogArtwork } from './catalog-curation'
@@ -240,6 +241,10 @@ export function parseCatalog(kind: CatalogKind, data: unknown): CatalogEntry[] {
 }
 
 export async function fetchCatalog(kind: CatalogKind): Promise<CatalogEntry[]> {
+  if (isBrowserHostedDesktop()) {
+    return []
+  }
+
   // Bound inactivity, not total transfer time: a large skills snapshot can
   // take minutes on a healthy slow connection. Headers and each body chunk
   // get the same deadline; an actually stalled download still terminates.
@@ -334,6 +339,10 @@ export function useCatalog(kind: CatalogKind, wanted = true) {
 
 /** Warm a catalog while the browser is idle so switching tabs doesn't pay the fetch + parse. */
 export function prefetchCatalogWhenIdle(kind: CatalogKind) {
+  if (isBrowserHostedDesktop()) {
+    return () => {}
+  }
+
   const prefetch = () => void queryClient.prefetchQuery(catalogQuery(kind))
 
   if (typeof window.requestIdleCallback === 'function') {

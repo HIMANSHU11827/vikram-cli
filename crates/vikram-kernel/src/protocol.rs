@@ -324,6 +324,9 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventMsg {
+    UserPrompt {
+        text: String,
+    },
     TurnStarted,
     StepStarted {
         step: u32,
@@ -428,6 +431,13 @@ pub enum EventMsg {
         title: String,
         state: String,
         error: Option<String>,
+    },
+    /// A scheduled reminder/commitment came due (P1-C). The task record with kind
+    /// `reminder` is written by the same delivery call.
+    ReminderDue {
+        commitment_id: String,
+        text: String,
+        due_at: i64,
     },
 }
 

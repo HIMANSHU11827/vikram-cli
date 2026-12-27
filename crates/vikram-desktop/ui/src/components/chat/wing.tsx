@@ -79,7 +79,7 @@ export function Wing({ className }: { className?: string }) {
   usePointerPull(ref)
 
   return (
-    <div aria-label="Hermes Agent" className={cn('brand-wing', className)} ref={ref} role="img">
+    <div aria-label="Vikram" className={cn('brand-wing', className)} ref={ref} role="img">
       <span />
       <span />
       <span />

@@ -14,6 +14,9 @@ use vikram_kernel::{Event, EventMsg, KernelStore, TurnOutcome};
 
 pub const MAX_MEMORY_LINES: usize = 200;
 
+/// Default bounded TTL (7 days) for ephemeral session facts consolidated by [`Dreamer`].
+pub const DEFAULT_SESSION_FACT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DreamReport {
     pub oriented_files: usize,
@@ -115,14 +118,18 @@ impl Dreamer {
         let events = store.list_events(session_id, watermark).await?;
         let gathered_events = events.len();
         let max_seq = events.iter().map(|ev| ev.seq).max().unwrap_or(watermark);
-        let signals = extract_signals(store, session_id, &events, now_ms).await?;
+        let mut signals = extract_signals(store, session_id, &events, now_ms).await?;
+        // Never consolidate assistant greeting chatter into durable memory.
+        signals.retain(|signal| !crate::is_greeting_memory_line(&signal.summary_line));
 
         // Phase 3: Consolidate (Knowledge Graph + Session Markdown + MEMORY.md)
         let subject = format!("session:{session_id}");
+        let scope = format!("session:{session_id}");
+        let expires_at_ms = Some(now_ms.saturating_add(DEFAULT_SESSION_FACT_TTL_MS));
         let mut facts_consolidated = 0usize;
         for sig in &signals {
             let clean_object = scrub_secrets(&sig.object);
-            kg.assert_fact(
+            kg.assert_fact_scoped(
                 &subject,
                 &sig.predicate,
                 &clean_object,
@@ -130,15 +137,18 @@ impl Dreamer {
                 sig.valid_from_ms,
                 now_ms,
                 &sig.source_uri,
+                &scope,
+                expires_at_ms,
             )
             .await?;
             facts_consolidated += 1;
         }
 
-        let mut updated_memory = if existing_memory.trim().is_empty() {
+        let cleaned_existing = crate::strip_greeting_memory_lines(&existing_memory);
+        let mut updated_memory = if cleaned_existing.trim().is_empty() {
             "# MEMORY\n".to_owned()
         } else {
-            existing_memory.clone()
+            cleaned_existing
         };
         if !updated_memory.ends_with('\n') {
             updated_memory.push('\n');
@@ -336,7 +346,8 @@ async fn extract_signals(
                     summary_line: format!("error: {clean_msg}"),
                 });
             }
-            EventMsg::TurnStarted
+            EventMsg::UserPrompt { .. }
+            | EventMsg::TurnStarted
             | EventMsg::StepStarted { .. }
             | EventMsg::TextDelta { .. }
             | EventMsg::ThinkingDelta { .. }
@@ -353,6 +364,7 @@ async fn extract_signals(
             | EventMsg::LiveViewportClosed
             | EventMsg::AmbientSignalPromoted { .. }
             | EventMsg::TaskUpdated { .. }
+            | EventMsg::ReminderDue { .. }
             | EventMsg::AskUserRequested { .. } => {}
         }
     }
@@ -1226,6 +1238,68 @@ mod tests {
                 last_run_ms: Some(6_000),
             }
         );
+
+        kg.shutdown().await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dreamer_consolidates_session_facts_with_session_scope_and_bounded_ttl() {
+        let dir = TempDir::new().unwrap();
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let kg = BiTemporalStore::open_in_memory().await.unwrap();
+        let memfs = MemFs::init(dir.path()).await.unwrap();
+
+        store
+            .append_event(
+                "ses-scoped",
+                1,
+                5_000,
+                &EventMsg::TextDelta {
+                    text: "scoped session memory check".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let run_at = 10_000u64;
+        let dreamer = Dreamer::new();
+        let report = dreamer
+            .run_cycle(&store, "ses-scoped", &kg, &memfs, run_at)
+            .await
+            .unwrap();
+        assert_eq!(report.facts_consolidated, 1);
+
+        let expected_scope = "session:ses-scoped";
+        let expected_expiry = run_at + DEFAULT_SESSION_FACT_TTL_MS;
+
+        let scoped_hits = kg
+            .query_at_scoped("scoped", run_at, 10, &[expected_scope.to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(scoped_hits.len(), 1);
+        assert_eq!(scoped_hits[0].scope, expected_scope);
+        assert_eq!(scoped_hits[0].expires_at_ms, Some(expected_expiry));
+
+        // Not leaked into global scope.
+        let global_hits = kg
+            .query_at_scoped("scoped", run_at, 10, &["global".to_owned()])
+            .await
+            .unwrap();
+        assert!(global_hits.is_empty());
+
+        // After TTL elapses, the fact expires and is soft-tombstoned on the next cycle.
+        assert!(
+            kg.query_at("scoped", expected_expiry, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let purge_report = dreamer
+            .run_cycle(&store, "ses-scoped", &kg, &memfs, expected_expiry + 1)
+            .await
+            .unwrap();
+        assert_eq!(purge_report.expired_tombstoned, 1);
 
         kg.shutdown().await.unwrap();
         store.shutdown().await.unwrap();

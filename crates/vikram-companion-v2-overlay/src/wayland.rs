@@ -43,7 +43,8 @@ use vikram_companion_v2::render_scene;
 use vikram_companion_v2::theme::{BodyForm, HitAction, HitRect, Look, MenuCmd, PlacementMode};
 
 use crate::sse::{
-    GatewayMsg, SseClient, answer_ask_user, resolve_approval, submit_interrupt, submit_prompt,
+    GatewayMsg, SseClient, answer_ask_user, fetch_permissions, resolve_approval, set_permission,
+    submit_interrupt, submit_prompt,
 };
 use crate::state::{CompanionState, GatewayStatus};
 
@@ -150,10 +151,12 @@ pub fn run(spec: LaunchSpec) -> Result<(), String> {
         pen_drawing: false,
         drag_orb: None,
         ask_drag: None,
+        notch_drag: None,
         pressed_action: None,
         press_origin: [0.0, 0.0],
         dragging: false,
     };
+    app.refresh_permissions();
 
     while !app.exit {
         event_loop
@@ -190,6 +193,7 @@ struct App {
     pen_drawing: bool,
     drag_orb: Option<([f32; 2], [f32; 2], bool)>,
     ask_drag: Option<([f32; 2], [f32; 2], bool)>,
+    notch_drag: Option<([f32; 2], [f32; 2], bool)>,
     pressed_action: Option<HitAction>,
     press_origin: [f32; 2],
     dragging: bool,
@@ -258,6 +262,19 @@ impl App {
         let t = self.started_at.elapsed().as_secs_f32();
         let scene = self.state.to_scene(w as f32, h as f32, t, now_ms);
         let frame = render_scene(&scene, w, h);
+        // Keep the stored Notch position in sync with the clamped capsule rect so a drag or
+        // window resize cannot leave the capsule off-screen.
+        if self.notch_mode()
+            && self.state.notch_pos.is_some()
+            && let Some(rect) = frame
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.action == HitAction::Notch)
+                .map(|h| h.rect)
+        {
+            self.state.notch_pos = Some([rect.x, rect.y]);
+        }
         let hits_changed = frame.hits != self.hits;
         self.hits = frame.hits;
 
@@ -316,6 +333,10 @@ impl App {
         }
     }
 
+    fn notch_mode(&self) -> bool {
+        matches!(self.state.mode, PlacementMode::Notch | PlacementMode::Both)
+    }
+
     fn press_pointer(&mut self, px: f32, py: f32) {
         let Some(action) = self.hit_at(px, py) else {
             if self.state.ask_bar_open {
@@ -328,6 +349,9 @@ impl App {
         self.pressed_action = Some(action.clone());
         self.press_origin = [px, py];
         self.dragging = false;
+        self.drag_orb = None;
+        self.ask_drag = None;
+        self.notch_drag = None;
         self.state.press(action.clone());
         match &action {
             HitAction::AskBar => {
@@ -339,6 +363,17 @@ impl App {
                     .orb_pos
                     .unwrap_or([self.width as f32 - 76.0, self.height as f32 - 76.0]);
                 self.drag_orb = Some(([px, py], cur, false));
+            }
+            // Sidebar reuses `HitAction::Notch` for its panel, so only Notch/Both drag the capsule.
+            HitAction::Notch if self.notch_mode() => {
+                let start_pos = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| h.action == HitAction::Notch)
+                    .map(|h| [h.rect.x, h.rect.y])
+                    .unwrap_or([(self.width as f32 - 172.0) * 0.5, 10.0]);
+                self.notch_drag = Some(([px, py], start_pos, false));
             }
             _ => {}
         }
@@ -360,8 +395,13 @@ impl App {
             self.redraw_now();
             return;
         }
+        if let Some((_, _, true)) = self.notch_drag.take() {
+            self.redraw_now();
+            return;
+        }
         self.ask_drag = None;
         self.drag_orb = None;
+        self.notch_drag = None;
 
         let Some(action) = pressed else {
             self.redraw_now();
@@ -450,6 +490,13 @@ impl App {
                         self.state.mode = self.state.mode.next();
                         self.state.pinned_orb = None;
                     }
+                    MenuCmd::CyclePermission => {
+                        if let Some(next) = self.state.next_permission_value() {
+                            self.send_permission(next);
+                        } else {
+                            self.refresh_permissions();
+                        }
+                    }
                     MenuCmd::CycleForm => {
                         self.state.form = self.state.form.next();
                     }
@@ -474,6 +521,30 @@ impl App {
                 }
             }
         }
+    }
+
+    fn refresh_permissions(&self) {
+        let Some(url) = self.gateway_url.clone() else {
+            return;
+        };
+        let token = self.gateway_token.clone();
+        let tx = self.sse_tx.clone();
+        std::thread::spawn(move || {
+            let result = fetch_permissions(&url, token.as_deref());
+            let _ = tx.send(GatewayMsg::Permissions(result));
+        });
+    }
+
+    fn send_permission(&self, permission: String) {
+        let Some(url) = self.gateway_url.clone() else {
+            return;
+        };
+        let token = self.gateway_token.clone();
+        let tx = self.sse_tx.clone();
+        std::thread::spawn(move || {
+            let result = set_permission(&url, token.as_deref(), &permission);
+            let _ = tx.send(GatewayMsg::Permissions(result));
+        });
     }
 
     fn send_approval(&mut self, req_id: String, allow: bool) {
@@ -832,6 +903,14 @@ impl PointerHandler for App {
                                 self.state.orb_pos = self.state.pinned_orb;
                             }
                         }
+                    } else if let Some((start_ptr, start_pos, ref mut moved)) = self.notch_drag {
+                        let dx = px - start_ptr[0];
+                        let dy = py - start_ptr[1];
+                        if *moved || dx.hypot(dy) > 6.0 {
+                            *moved = true;
+                            self.dragging = true;
+                            self.state.notch_pos = Some([start_pos[0] + dx, start_pos[1] + dy]);
+                        }
                     } else if let Some(origin) =
                         self.pressed_action.as_ref().map(|_| self.press_origin)
                     {
@@ -847,9 +926,14 @@ impl PointerHandler for App {
                     self.dragging = false;
                     self.drag_orb = None;
                     self.ask_drag = None;
+                    self.notch_drag = None;
                     self.state.menu_open = !self.state.menu_open;
+                    let menu_opened = self.state.menu_open;
                     self.state.menu_pos = [px - 90.0, py - 140.0];
                     self.state.close_ask_bar();
+                    if menu_opened {
+                        self.refresh_permissions();
+                    }
                     changed = true;
                 }
                 PointerEventKind::Press { button: 272, .. } => {

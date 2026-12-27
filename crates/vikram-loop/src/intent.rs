@@ -116,6 +116,19 @@ pub fn classify_intent(prompt: &str) -> IntentAssessment {
     classify_task(prompt).assessment()
 }
 
+/// Like [`classify_intent`], but companion/voice conversation turns never require a coding plan
+/// or durable goal: long conversational utterances are not multi-file engineering tasks.
+pub fn classify_intent_for(prompt: &str, conversational: bool) -> IntentAssessment {
+    if !conversational {
+        return classify_intent(prompt);
+    }
+    let intent = classify_intent(prompt);
+    if matches!(intent.task_class, TaskClass::Complex | TaskClass::Durable) {
+        return TaskClass::Standard.assessment();
+    }
+    intent
+}
+
 const COMPLEX_MARKERS: &[&str] = &[
     "refactor",
     "redesign",
@@ -422,6 +435,22 @@ pub fn classify_task(prompt: &str) -> TaskClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversational_prompts_never_require_a_plan_or_goal() {
+        let long = "Refactor the sandbox gate across all crates and then explain the changes to me";
+        assert!(classify_intent(long).plan_requirement);
+        let companion = classify_intent_for(long, true);
+        assert!(!companion.plan_requirement);
+        assert!(!companion.goal_expected);
+        assert_eq!(companion.task_class, TaskClass::Standard);
+
+        let question = "What is the time?";
+        assert_eq!(
+            classify_intent_for(question, true),
+            classify_intent_for(question, false)
+        );
+    }
 
     #[test]
     fn classifies_pure_questions() {

@@ -5,7 +5,7 @@ pub mod anthropic;
 pub mod cactus;
 pub mod catalog;
 pub mod openai;
-pub mod request_shape;
+pub mod param_breaker;
 pub mod retry;
 pub mod router;
 pub mod sse;
@@ -20,15 +20,13 @@ use vikram_loop::Provider;
 pub use anthropic::{AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_VERSION};
 pub use cactus::{CactusConfig, CactusProvider, EnsureReadyFn};
 pub use openai::{OpenAiConfig, OpenAiProvider};
-pub use request_shape::{
-    RepairReport, ShapeIssue, repair_request_parts, repair_request_shape, strip_images_from_parts,
-    validate_request_shape,
+pub use param_breaker::{
+    OPTIONAL_PARAMS, UnsupportedParamCache, detect_rejected_params, is_param_rejection_error,
 };
 pub use retry::{
-    ClassifiedError, FailoverReason, HttpErrorClassification, RetryPolicy, SLEEP_OVERRUN_TOLERANCE,
-    classify_failover, classify_http_error, classify_http_response, extract_error_summary,
-    is_context_overflow_message, is_output_limit_overflow, is_policy_refusal_message,
-    is_retryable_status, parse_retry_after, shrink_output_tokens, sleep_overran, unreachable_delay,
+    HttpErrorClassification, RetryPolicy, classify_http_error, classify_http_response,
+    extract_error_summary, is_context_overflow_message, is_policy_refusal_message,
+    is_retryable_status, parse_retry_after,
 };
 pub use router::{
     FallbackPolicy, FallbackProvider, ModelRouter, RoutedProvider, SwappableProvider,
@@ -1752,5 +1750,139 @@ mod tests {
                 "data": "/9j/4AAQ",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn openai_422_param_breaker_caches_and_strips_per_model() {
+        use vikram_loop::{RequestOptions, ToolChoice};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let srv = tokio::spawn(async move {
+            // Attempt 1: 422 rejecting tool_choice & response_format
+            // Attempt 2 (retry): 200 OK
+            // Call 2 (subsequent request on same model): 200 OK (already stripped!)
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                recorded_srv.lock().await.push(req);
+
+                let raw = if idx == 0 {
+                    let body = r#"{"error":{"message":"Unprocessable Entity: unsupported parameters tool_choice and response_format"}}"#;
+                    format!(
+                        "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                };
+                sock.write_all(raw.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let mut cfg = OpenAiConfig::new("sk-test", format!("http://{addr}/v1"), "custom-model-v1");
+        cfg.retry_policy = RetryPolicy::no_retries();
+        let provider = OpenAiProvider::new(cfg);
+
+        let opts = RequestOptions {
+            tool_choice: Some(ToolChoice::Required),
+            response_format: Some(json!({ "type": "json_object" })),
+            failover_locked: false,
+        };
+
+        let mut stream1 = provider
+            .stream_with_options(sample_request(), opts.clone(), CancellationToken::new())
+            .await
+            .expect("422 should strip rejected params and succeed on retry");
+        while stream1.next().await.is_some() {}
+
+        let mut stream2 = provider
+            .stream_with_options(sample_request(), opts, CancellationToken::new())
+            .await
+            .expect("second call should succeed immediately with stripped params");
+        while stream2.next().await.is_some() {}
+
+        srv.await.unwrap();
+        let reqs = recorded.lock().await;
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].body.get("tool_choice").is_some());
+        assert!(reqs[0].body.get("response_format").is_some());
+        // Retry and subsequent request both stripped them
+        assert!(reqs[1].body.get("tool_choice").is_none());
+        assert!(reqs[1].body.get("response_format").is_none());
+        assert!(reqs[2].body.get("tool_choice").is_none());
+        assert!(reqs[2].body.get("response_format").is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_provider_locks_failover_once_acted_is_true() {
+        use vikram_loop::RequestOptions;
+
+        let primary = Arc::new(ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("step1".to_owned()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::error(ProviderError::Stream("primary transient 503".to_owned())),
+        ]));
+        let backup = Arc::new(ScriptedProvider::new(vec![ScriptedResponse::events(
+            vec![
+                ProviderEvent::TextDelta("backup".to_owned()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ],
+        )]));
+
+        let fallback = FallbackProvider::new(vec![
+            Arc::clone(&primary) as Arc<dyn Provider>,
+            Arc::clone(&backup) as Arc<dyn Provider>,
+        ]);
+
+        // Step 1 succeeds on primary (index 0 is pinned).
+        let mut s1 = fallback
+            .stream_with_options(
+                sample_request(),
+                RequestOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while s1.next().await.is_some() {}
+        assert_eq!(fallback.active_provider_index(), Some(0));
+
+        // Step 2: acted == true (failover_locked), primary errors -> MUST NOT fall back to backup.
+        let err = fallback
+            .stream_with_options(
+                sample_request(),
+                RequestOptions {
+                    failover_locked: true,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("acted failover lock must surface primary error without switching providers");
+        assert!(matches!(err, ProviderError::Stream(_)));
+        assert!(fallback.is_acted());
+        assert_eq!(backup.recorded_requests().len(), 0);
     }
 }

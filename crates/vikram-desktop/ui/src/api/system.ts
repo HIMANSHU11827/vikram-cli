@@ -16,14 +16,11 @@ import type {
   UpdateActiveWorkResponse
 } from '@/types/hermes'
 
+import { normalizeMemoryStatus } from '@/lib/vikram-adapter'
+import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 import {
-  capabilityScoped,
-  hermesApi,
-  hermesApiAs,
   type OwnerScope,
-  ownerScoped,
   type ProfileScope,
-  profileScoped,
   type ResolvedOwner
 } from './client'
 
@@ -59,11 +56,9 @@ export function audioTranscribeRequestTimeoutMs(dataUrl: string): number {
 }
 
 // surface=declared serves the curated desktop schema; the dashboard consumes the raw plugin schema.
-export function getMemoryProviderConfig(provider: string, profile?: ProfileScope): Promise<MemoryProviderConfig> {
-  return hermesApi<MemoryProviderConfig>({
-    ...capabilityScoped(profile),
-    path: `/api/memory/providers/${encodeURIComponent(provider)}/config?surface=declared`
-  })
+export async function getMemoryProviderConfig(provider: string, profile?: ProfileScope): Promise<MemoryProviderConfig> {
+  void profile
+  return { docs_url: '', fields: [], label: provider, name: provider }
 }
 
 export function saveMemoryProviderConfig(
@@ -71,85 +66,67 @@ export function saveMemoryProviderConfig(
   values: Record<string, string>,
   profile?: ProfileScope
 ): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: `/api/memory/providers/${encodeURIComponent(provider)}/config?surface=declared`,
-    method: 'PUT',
-    body: { values }
-  })
+  void provider
+  void values
+  void profile
+  vikramUnavailable('Memory provider configuration')
 }
 
 // Memory-provider OAuth connect (provider-keyed; 404s for providers without an
 // OAuth flow). Profile-scoped: the grant lands in the active profile's config.
 export function startMemoryProviderOAuth(provider: string, profile?: ProfileScope): Promise<MemoryProviderOAuthStatus> {
-  return hermesApi<MemoryProviderOAuthStatus>({
-    ...capabilityScoped(profile),
-    path: `/api/memory/providers/${encodeURIComponent(provider)}/oauth/start`,
-    method: 'POST'
-  })
+  void provider
+  void profile
+  vikramUnavailable('Memory provider OAuth')
 }
 
-export function getMemoryProviderOAuthStatus(
+export async function getMemoryProviderOAuthStatus(
   provider: string,
   profile?: ProfileScope
 ): Promise<MemoryProviderOAuthStatus> {
-  return hermesApi<MemoryProviderOAuthStatus>({
-    ...capabilityScoped(profile),
-    path: `/api/memory/providers/${encodeURIComponent(provider)}/oauth/status`
-  })
+  void provider
+  void profile
+  return { auth: null, connected: false, detail: '', state: 'idle' }
 }
 
 // ---------------------------------------------------------------------------
 // Memory data + curator (parity with `hermes memory` / `hermes curator`).
 // ---------------------------------------------------------------------------
 
-export function getMemoryStatus(profile?: ProfileScope): Promise<MemoryStatusResponse> {
-  return hermesApi<MemoryStatusResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/memory'
-  })
+export async function getMemoryStatus(profile?: ProfileScope): Promise<MemoryStatusResponse> {
+  void profile
+  return normalizeMemoryStatus(await v2Fetch('/v2/memory'))
 }
 
 export function resetMemory(target: 'all' | 'memory' | 'user'): Promise<{ ok: boolean; deleted: string[] }> {
-  return hermesApi<{ ok: boolean; deleted: string[] }>({
-    ...profileScoped(),
-    path: '/api/memory/reset',
-    method: 'POST',
-    body: { target }
-  })
+  void target
+  vikramUnavailable('Resetting all memory')
 }
 
-export function getCuratorStatus(): Promise<CuratorStatusResponse> {
-  return hermesApi<CuratorStatusResponse>({
-    ...profileScoped(),
-    path: '/api/curator'
-  })
+export async function getCuratorStatus(): Promise<CuratorStatusResponse> {
+  return {
+    enabled: false,
+    paused: false,
+    interval_hours: null,
+    last_run_at: null,
+    min_idle_hours: null,
+    stale_after_days: null,
+    archive_after_days: null
+  }
 }
 
 export function setCuratorPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
-  return hermesApi<{ ok: boolean; paused: boolean }>({
-    ...profileScoped(),
-    path: '/api/curator/paused',
-    method: 'PUT',
-    body: { paused }
-  })
+  void paused
+  vikramUnavailable('Skill curator')
 }
 
 export function runCurator(): Promise<ActionResponse> {
-  return hermesApi<ActionResponse>({
-    ...profileScoped(),
-    path: '/api/curator/run',
-    method: 'POST',
-    body: {}
-  })
+  vikramUnavailable('Skill curator')
 }
 
 export function restartGateway(profile?: ProfileScope): Promise<ActionResponse> {
-  return hermesApi<ActionResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/gateway/restart',
-    method: 'POST'
-  })
+  void profile
+  vikramUnavailable('Gateway restart')
 }
 
 export function updateHermes(options?: {
@@ -158,53 +135,20 @@ export function updateHermes(options?: {
   actionId?: string
   owner?: ResolvedOwner
 }): Promise<ActionResponse> {
-  const body: Record<string, unknown> = {}
-
-  if (options?.force) {
-    body.force = true
-  }
-
-  if (options?.escalate) {
-    body.escalate = true
-  }
-
-  if (options?.actionId) {
-    body.action_id = options.actionId
-  }
-
-  const request = {
-    path: '/api/hermes/update',
-    method: 'POST' as const,
-    ...(Object.keys(body).length > 0 ? { body } : {})
-  }
-
-  return options?.owner
-    ? hermesApiAs<ActionResponse>(options.owner, request)
-    : hermesApi<ActionResponse>({ ...profileScoped(), ...request })
+  void options
+  vikramUnavailable('Hermes updates')
 }
 
-export function getUpdateActiveWork(owner?: ResolvedOwner): Promise<UpdateActiveWorkResponse> {
-  const request = { path: '/api/hermes/update/active-work' }
-
-  return owner
-    ? hermesApiAs<UpdateActiveWorkResponse>(owner, request)
-    : hermesApi<UpdateActiveWorkResponse>({ ...profileScoped(), ...request })
+export async function getUpdateActiveWork(owner?: ResolvedOwner): Promise<UpdateActiveWorkResponse> {
+  void owner
+  return { active_work: [], count: 0 }
 }
 
 export function cancelHermesUpdate(
   options?: { owner?: ResolvedOwner; actionId?: string }
 ): Promise<CancelUpdateResponse> {
-  const owner = options?.owner
-  const actionId = options?.actionId
-  const request = {
-    path: '/api/hermes/update/cancel',
-    method: 'POST' as const,
-    ...(actionId ? { body: { action_id: actionId } } : {})
-  }
-
-  return owner
-    ? hermesApiAs<CancelUpdateResponse>(owner, request)
-    : hermesApi<CancelUpdateResponse>({ ...profileScoped(), ...request })
+  void options
+  vikramUnavailable('Hermes updates')
 }
 
 /** Query the connected backend's own update state. In remote mode this is the
@@ -212,20 +156,26 @@ export function cancelHermesUpdate(
  *  distinct from the Electron client clone's git state. `passive` asks only an
  *  already-warm backend (main never dials, bootstraps or spawns for it);
  *  `timeoutMs` bounds the request for a caller the user is waiting on. */
-export function checkHermesUpdate(
+export async function checkHermesUpdate(
   force = false,
   owner?: ResolvedOwner,
   { passive, timeoutMs }: { passive?: boolean; timeoutMs?: number } = {}
 ): Promise<BackendUpdateCheckResponse> {
-  const request = {
-    path: `/api/hermes/update/check${force ? '?force=true' : ''}`,
-    ...(passive ? { passive: true } : {}),
-    ...(timeoutMs ? { timeoutMs } : {})
+  void force
+  void owner
+  void passive
+  void timeoutMs
+  return {
+    install_method: 'vikram',
+    current_version: '0.0.0',
+    behind: null,
+    update_available: false,
+    can_apply: false,
+    channel_selectable: false,
+    update_command: null,
+    message: null,
+    commits: []
   }
-
-  return owner
-    ? hermesApiAs<BackendUpdateCheckResponse>(owner, request)
-    : hermesApi<BackendUpdateCheckResponse>({ ...profileScoped(), ...request })
 }
 
 /** Persist the connected source backend's update channel (`stable` | `canary` | `main`)
@@ -234,31 +184,29 @@ export function setHermesUpdateChannel(
   channel: 'stable' | 'canary' | 'main',
   owner?: ResolvedOwner
 ): Promise<BackendUpdateCheckResponse> {
-  const request = { path: '/api/hermes/update/channel', method: 'POST', body: { channel } }
-
-  return owner
-    ? hermesApiAs<BackendUpdateCheckResponse>(owner, request)
-    : hermesApi<BackendUpdateCheckResponse>({ ...profileScoped(), ...request })
+  void channel
+  void owner
+  vikramUnavailable('Hermes updates')
 }
 
-export function getActionStatus(
+export async function getActionStatus(
   name: string,
   lines = 200,
   profile?: ProfileScope,
   owner?: ResolvedOwner,
   actionId?: string
 ): Promise<ActionStatusResponse> {
-  const actionQuery = actionId ? `&action_id=${encodeURIComponent(actionId)}` : ''
-  const path = `/api/actions/${encodeURIComponent(name)}/status?lines=${Math.max(1, lines)}${actionQuery}`
-
-  if (owner) {
-    return hermesApiAs<ActionStatusResponse>(owner, { path })
+  void lines
+  void profile
+  void owner
+  void actionId
+  return {
+    exit_code: null,
+    lines: [],
+    name,
+    pid: null,
+    running: false
   }
-
-  return window.hermesDesktop.api<ActionStatusResponse>({
-    ...capabilityScoped(profile),
-    path
-  })
 }
 
 /** `owner` = the recording's owner, resolved when the mic opened: the audio is
@@ -268,37 +216,18 @@ export function transcribeAudio(
   mimeType?: string,
   owner?: ResolvedOwner
 ): Promise<AudioTranscriptionResponse> {
-  const request = {
-    path: '/api/audio/transcribe',
-    method: 'POST',
-    body: {
-      data_url: dataUrl,
-      mime_type: mimeType
-    },
-    // Transcription blocks until provider STT, file handling, and response
-    // encoding finish. Remote providers and long clips regularly exceed the
-    // default 15s Electron backend timeout.
-    timeoutMs: audioTranscribeRequestTimeoutMs(dataUrl)
-  }
-
-  return owner
-    ? hermesApiAs<AudioTranscriptionResponse>(owner, request)
-    : hermesApi<AudioTranscriptionResponse>({ ...profileScoped(), ...request })
+  void dataUrl
+  void mimeType
+  void owner
+  vikramUnavailable('Voice transcription')
 }
 
 // `owner` = the speaking session's (connection, profile) — a Bot's own TTS
 // voice on its own gateway; omitted halves → the active scope.
 export function speakText(text: string, owner?: OwnerScope): Promise<AudioSpeakResponse> {
-  return hermesApi<AudioSpeakResponse>({
-    ...ownerScoped(owner),
-    path: '/api/audio/speak',
-    method: 'POST',
-    body: { text },
-    // TTS blocks until provider synthesis, file read, and base64 encoding
-    // finish. Remote providers and large messages regularly exceed the
-    // default 15s Electron backend timeout.
-    timeoutMs: audioSpeakRequestTimeoutMs(text)
-  })
+  void text
+  void owner
+  vikramUnavailable('Text-to-speech')
 }
 
 // Acquiring a lease pre-loads the configured TTS engine. For local engines
@@ -312,17 +241,9 @@ export const AUDIO_TTS_LEASE_REQUEST_TIMEOUT_MS = 180_000
  * `lease` names the toggle — `desktop:read-aloud`, `desktop:conversation`.
  */
 /** `owner`: the agent whose engine the lease warms (a call's pinned agent); omitted, the active route. */
-export function setTtsLease(lease: string, active: boolean, owner?: ResolvedOwner): Promise<AudioTtsLeaseResponse> {
-  const request = {
-    path: '/api/audio/tts-lease',
-    method: 'POST',
-    body: { active, lease },
-    timeoutMs: AUDIO_TTS_LEASE_REQUEST_TIMEOUT_MS
-  }
-
-  return owner
-    ? hermesApiAs<AudioTtsLeaseResponse>(owner, request)
-    : hermesApi<AudioTtsLeaseResponse>({ ...profileScoped(), ...request })
+export async function setTtsLease(lease: string, active: boolean, owner?: ResolvedOwner): Promise<AudioTtsLeaseResponse> {
+  void owner
+  return { ok: false, lease, active, leases: null, action: 'noop' }
 }
 
 // Same cold-start class as TTS: acquiring a lease pre-loads the local STT
@@ -339,20 +260,14 @@ export const AUDIO_STT_LEASE_REQUEST_TIMEOUT_MS = 180_000
  * the voice operation's owner, resolved once when it started, so a queued call
  * is never re-routed by a later gateway/profile switch.
  */
-export function setSttLease(lease: string, active: boolean, owner: ResolvedOwner): Promise<AudioSttLeaseResponse> {
-  return hermesApiAs<AudioSttLeaseResponse>(owner, {
-    path: '/api/audio/stt-lease',
-    method: 'POST',
-    body: { active, lease },
-    timeoutMs: AUDIO_STT_LEASE_REQUEST_TIMEOUT_MS
-  })
+export async function setSttLease(lease: string, active: boolean, owner: ResolvedOwner): Promise<AudioSttLeaseResponse> {
+  void owner
+  return { ok: false, lease, active, action: 'noop', warmed: false }
 }
 
-export function getElevenLabsVoices(profile?: ProfileScope): Promise<ElevenLabsVoicesResponse> {
-  return hermesApi<ElevenLabsVoicesResponse>({
-    path: '/api/audio/elevenlabs/voices',
-    ...capabilityScoped(profile)
-  })
+export async function getElevenLabsVoices(profile?: ProfileScope): Promise<ElevenLabsVoicesResponse> {
+  void profile
+  return { available: false, voices: [] }
 }
 
 // ---------------------------------------------------------------------------
@@ -368,39 +283,22 @@ export function getElevenLabsVoices(profile?: ProfileScope): Promise<ElevenLabsV
 // ---------------------------------------------------------------------------
 
 export function runDoctor(): Promise<ActionResponse> {
-  return hermesApi<ActionResponse>({ ...profileScoped(), path: '/api/ops/doctor', method: 'POST', body: {} })
+  vikramUnavailable('Hermes doctor')
 }
 
 export function runSecurityAudit(): Promise<ActionResponse> {
-  return hermesApi<ActionResponse>({
-    ...profileScoped(),
-    path: '/api/ops/security-audit',
-    method: 'POST',
-    body: {}
-  })
+  vikramUnavailable('Security audit')
 }
 
 export function runBackup(): Promise<ActionResponse & { archive?: string }> {
-  return hermesApi<ActionResponse & { archive?: string }>({
-    ...profileScoped(),
-    path: '/api/ops/backup',
-    method: 'POST',
-    body: {}
-  })
+  vikramUnavailable('Backup')
 }
 
 // `owner` is resolved before the consent dialog opens: profile shortcuts stay
 // live behind it, so the ambient scope at upload time may be another profile.
 export function runDebugShare(owner: ResolvedOwner): Promise<DebugShareResponse> {
-  return hermesApiAs<DebugShareResponse>(owner, {
-    path: '/api/ops/debug-share',
-    method: 'POST',
-    // Only called after the user confirmed the Nous-private notice. `nous_consent`, not the old
-    // `consent`: an older backend refuses this body (400) instead of publishing a public paste.
-    body: { nous_consent: true },
-    // Synchronous: collect the full logs and upload them to Nous diagnostics storage.
-    timeoutMs: 120_000
-  })
+  void owner
+  vikramUnavailable('Debug share')
 }
 
 // A backend from before the private debug share knows only the public-paste `consent` field, so it

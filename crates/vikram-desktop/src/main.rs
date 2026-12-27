@@ -1,5 +1,6 @@
 mod artifacts;
 mod config_api;
+mod hermes;
 mod cron;
 mod gateway_config;
 mod import_sessions;
@@ -66,6 +67,7 @@ pub(crate) struct Shared {
 pub(crate) struct DesktopState {
     backend: Result<Arc<Shared>, String>,
     _hold: Mutex<Option<BootHold>>,
+    pub(crate) hermes: Arc<Mutex<Option<Result<Arc<hermes::HermesBackend>, String>>>>,
 }
 
 impl DesktopState {
@@ -2136,6 +2138,7 @@ async fn trigger_fire(
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
         .setup(|app| {
             let (backend, hold) = match boot_client() {
@@ -2153,9 +2156,42 @@ fn main() {
                 }
                 Err(error) => (Err(error), None),
             };
+            let hermes_slot = Arc::new(Mutex::new(None));
+            {
+                let slot = Arc::clone(&hermes_slot);
+                let app_handle = app.handle().clone();
+                let workspace = backend
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| s.client.workspace_root().ok())
+                    .unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                std::thread::Builder::new()
+                    .name("hermes-backend".into())
+                    .spawn(move || {
+                        let started = hermes::start(workspace);
+                        let ui_port = started
+                            .as_ref()
+                            .ok()
+                            .and_then(|b| b.info.get("uiPort").and_then(Value::as_u64));
+                        *slot.lock().unwrap() = Some(started);
+                        if let Some(port) = ui_port {
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                if let Ok(url) = format!("http://127.0.0.1:{port}/").parse::<tauri::Url>() {
+                                    if let Err(err) = window.navigate(url) {
+                                        eprintln!("[hermes-ui] navigate failed: {err}");
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .expect("spawn hermes backend");
+            }
             app.manage(DesktopState {
                 backend,
                 _hold: Mutex::new(hold),
+                hermes: hermes_slot,
             });
             v3_gateway::spawn_v3_sse_bridge(app.handle().clone());
             Ok(())
@@ -2290,7 +2326,16 @@ fn main() {
             workspace_api::workspace_git_review,
             workspace_api::workspace_read_file,
             workspace_api::workspace_run_shell,
-            workspace_api::set_workspace
+            workspace_api::set_workspace,
+            hermes::hermes_bootstrap,
+            hermes::hermes_api,
+            hermes::hermes_ui_prefs,
+            hermes::hermes_trash_path,
+            hermes::hermes_read_file,
+            hermes::hermes_dir_list,
+            hermes::hermes_write_file,
+            hermes::hermes_window,
+            hermes::hermes_info
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Vikram desktop");

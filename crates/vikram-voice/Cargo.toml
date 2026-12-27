@@ -13,6 +13,9 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 cpal = { version = "0.18", features = ["pipewire"] }
+# WebRTC Audio Processing, pure Rust port: AEC3 echo cancellation for the barge-in monitor,
+# with optional noise suppression / AGC. BSD-3-Clause.
+sonora = "0.3.0"
 hound = "3.5"
 # The opt-in cloud voice. `ureq` is blocking by design and already compiled for wavo's `hub`
 # feature, so this adds no crate to the build; `reqwest`'s blocking client panics when built

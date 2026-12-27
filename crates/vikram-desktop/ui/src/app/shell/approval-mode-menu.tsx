@@ -1,6 +1,5 @@
 import { useStore } from '@nanostores/react'
 import { computed } from 'nanostores'
-import { useMemo } from 'react'
 
 import type { StatusbarItem } from '@/app/shell/statusbar-controls'
 import { findGroup, findGroupOfPane } from '@/components/pane-shell/tree/model'
@@ -28,7 +27,9 @@ import {
   approvalModeIn,
   approvalModeRead,
   type ApprovalOwner,
-  setApprovalModeForOwner
+  setApprovalModeForOwner,
+  VIKRAM_APPROVAL_MODE_META,
+  VIKRAM_APPROVAL_MODES
 } from '@/store/approval-mode'
 import { $lastApprovalContentPane, isApprovalContentPane } from '@/store/session-focus'
 
@@ -89,28 +90,7 @@ export function useApprovalModeStatusbarItem(
   const mode = approvalModeIn(modes, owner)
   const requestGateway = useApprovalOwnerRequester(owner)
   const hasProfileTarget = !useStore($showsPerProfileWorkspace)
-
-  const labels = useMemo<Record<ApprovalMode, string>>(
-    () => ({ manual: copy.manual, smart: copy.smart, off: copy.off }),
-    [copy.manual, copy.off, copy.smart]
-  )
-
-  const descriptions = useMemo<Record<ApprovalMode, string>>(
-    () => ({
-      manual: copy.manualDescription,
-      smart: copy.smartDescription,
-      off: copy.offDescription
-    }),
-    [copy.manualDescription, copy.offDescription, copy.smartDescription]
-  )
-
-  // The shell (and this chip) mount before the gateway socket opens at boot, and a sync issued
-  // that early rejects with "Hermes gateway unavailable", leaving the chip on its optimistic
-  // 'smart' default until some later session event reconciles it. Gate on the open socket and
-  // re-run when it opens (or a reconnect lands), the same way useStatusSnapshot does.
   const ownerOpen = useApprovalOwnerSync(owner, gatewayState === 'open', routeIdentity)
-  // The safety indicator never shows a mode it has not read: while the owner's gateway is down, or
-  // before its first read lands, it says so instead of a cached or assumed mode.
   const read = ownerOpen && approvalModeRead(modes, owner)
 
   if (!hasProfileTarget) {
@@ -141,11 +121,13 @@ export function useApprovalModeStatusbarItem(
         }}
         value={read ? mode : ''}
       >
-        {(['manual', 'smart', 'off'] as const).map(value => (
+        {VIKRAM_APPROVAL_MODES.map(value => (
           <DropdownMenuRadioItem className="items-start gap-2" key={value} value={value}>
             <span className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-xs text-foreground">{labels[value]}</span>
-              <span className="text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{descriptions[value]}</span>
+              <span className="text-xs text-foreground">{VIKRAM_APPROVAL_MODE_META[value].label}</span>
+              <span className="text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">
+                {VIKRAM_APPROVAL_MODE_META[value].description}
+              </span>
             </span>
           </DropdownMenuRadioItem>
         ))}
@@ -168,14 +150,14 @@ export function useApprovalModeStatusbarItem(
 
   return {
     // `approval-mode-off` is the redesign bar's hook: its chip rule restyles every chip alike (portal-status-bar.css).
-    className: mode === 'off' ? 'approval-mode-off bg-(--chrome-action-hover) text-foreground' : undefined,
-    icon: mode === 'off' ? <ShieldOff className="size-3.5" /> : <Shield className="size-3.5 opacity-70" />,
+    className: mode === 'bypass' ? 'approval-mode-off bg-(--chrome-action-hover) text-foreground' : undefined,
+    icon: mode === 'bypass' ? <ShieldOff className="size-3.5" /> : <Shield className="size-3.5 opacity-70" />,
     id: 'approval-mode',
-    label: labels[mode],
+    label: VIKRAM_APPROVAL_MODE_META[mode].label,
     menuAlign: 'end',
     menuClassName: 'w-72 p-1',
     menuContent: menu,
-    title: copy.ariaLabel(labels[mode]),
+    title: copy.ariaLabel(VIKRAM_APPROVAL_MODE_META[mode].label),
     variant: 'menu'
   }
 }

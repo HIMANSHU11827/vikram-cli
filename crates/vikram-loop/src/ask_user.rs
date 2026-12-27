@@ -44,6 +44,12 @@ impl PendingQuestionRegistry {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(request_id);
     }
+
+    /// Whether `request_id` is still waiting for an answer.
+    pub fn is_pending(&self, request_id: &str) -> bool {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.contains_key(request_id)
+    }
 }
 
 struct RegistryGuard<'a> {

@@ -347,6 +347,7 @@ fn extract_event_text(msg: &EventMsg) -> Option<(&'static str, String)> {
             label,
         } => Some(("awakeable", format!("{awakeable_id}: {label}"))),
         EventMsg::StopVetoed { gate, reason } => Some(("stop_veto", format!("{gate}: {reason}"))),
+        EventMsg::UserPrompt { text } => Some(("user_prompt", text.clone())),
         EventMsg::TurnFinished { outcome, .. } => match outcome {
             TurnOutcome::BudgetExhausted { reason } => {
                 Some(("turn_finished", format!("budget_exhausted: {reason}")))
@@ -385,7 +386,8 @@ fn extract_event_text(msg: &EventMsg) -> Option<(&'static str, String)> {
         | EventMsg::LiveViewportUpdated { .. }
         | EventMsg::LiveViewportClosed
         | EventMsg::AmbientSignalPromoted { .. }
-        | EventMsg::TaskUpdated { .. } => None,
+        | EventMsg::TaskUpdated { .. }
+        | EventMsg::ReminderDue { .. } => None,
     }
 }
 

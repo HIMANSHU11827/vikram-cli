@@ -1,46 +1,60 @@
 import type { LocalCatalogModel, LocalHardware, LocalModelsStatus, LocalRuntimeJob } from '@/types/hermes'
 
-import { hermesApi, profileScoped } from './client'
+import { vikramUnavailable } from '@/lib/vikram-client'
 
 export interface LocalModelsScope {
   connectionId: string | null
   profile: string
 }
 
-// The desktop surface of the managed llama.cpp runtime: status/catalog
-// reads, download/install/activate jobs, and server control.
+// Managed local llama.cpp runtime is not available in Vikram; reads return
+// clean disabled/empty state and mutating actions fail explicitly.
 
-export function getLocalModelsStatus(scope?: LocalModelsScope): Promise<LocalModelsStatus> {
-  return hermesApi<LocalModelsStatus>({
-    ...(scope ?? profileScoped()),
-    path: '/api/local-models/status'
-  })
+export async function getLocalModelsStatus(scope?: LocalModelsScope): Promise<LocalModelsStatus> {
+  void scope
+  return {
+    enabled: false,
+    tag: '',
+    configured_tag: '',
+    update_available: false,
+    runtime_installed: false,
+    runtime_backend: null,
+    server_running: false,
+    server_base_url: null,
+    active_model_id: null,
+    loaded_models: {},
+    models: [],
+    models_dir: ''
+  }
 }
 
-export function getLocalHardware(scope?: LocalModelsScope): Promise<LocalHardware> {
-  return hermesApi<LocalHardware>({
-    ...(scope ?? profileScoped()),
-    path: '/api/local-models/hardware'
-  })
+export async function getLocalHardware(scope?: LocalModelsScope): Promise<LocalHardware> {
+  void scope
+  return {
+    uma: false,
+    vram_total_bytes: 0,
+    vram_usable_bytes: 0,
+    ram_total_bytes: 0,
+    ram_available_bytes: 0,
+    vram_label: '',
+    gpu_name: null,
+    gpu_util_percent: null,
+    vram_used_bytes: null
+  }
 }
 
-export function getLocalCatalog(scope?: LocalModelsScope): Promise<{ models: LocalCatalogModel[] }> {
-  return hermesApi<{ models: LocalCatalogModel[] }>({
-    ...(scope ?? profileScoped()),
-    path: '/api/local-models/catalog'
-  })
+export async function getLocalCatalog(scope?: LocalModelsScope): Promise<{ models: LocalCatalogModel[] }> {
+  void scope
+  return { models: [] }
 }
 
 export function installLocalRuntime(
   backend?: string,
   scope?: LocalModelsScope
 ): Promise<{ backend: string; job_id: string; tag: string }> {
-  return hermesApi<{ backend: string; job_id: string; tag: string }>({
-    ...(scope ?? profileScoped()),
-    body: { backend: backend ?? null },
-    method: 'POST',
-    path: '/api/local-models/runtime/install'
-  })
+  void backend
+  void scope
+  vikramUnavailable('Local model runtime')
 }
 
 export interface QuickstartResponse {
@@ -53,98 +67,78 @@ export interface QuickstartResponse {
 }
 
 export function quickstartLocalModels(modelId?: string, scope?: LocalModelsScope): Promise<QuickstartResponse> {
-  return hermesApi<QuickstartResponse>({
-    ...(scope ?? profileScoped()),
-    body: { model_id: modelId ?? null },
-    method: 'POST',
-    path: '/api/local-models/quickstart'
-  })
+  void modelId
+  void scope
+  vikramUnavailable('Local model runtime')
 }
 
 export function downloadLocalModel(
   modelId: string,
   scope?: LocalModelsScope
 ): Promise<{ already_downloaded?: boolean; job_id: null | string }> {
-  return hermesApi<{ already_downloaded?: boolean; job_id: null | string }>({
-    ...(scope ?? profileScoped()),
-    body: { model_id: modelId },
-    method: 'POST',
-    path: '/api/local-models/download'
-  })
+  void modelId
+  void scope
+  vikramUnavailable('Local model downloads')
 }
 
 export function deleteLocalModel(modelId: string, scope?: LocalModelsScope): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...(scope ?? profileScoped()),
-    method: 'DELETE',
-    path: `/api/local-models/models/${encodeURIComponent(modelId)}`
-  })
+  void modelId
+  void scope
+  vikramUnavailable('Deleting local models')
 }
 
-export function getLocalRuntimeJob(jobId: string, scope?: LocalModelsScope): Promise<LocalRuntimeJob> {
-  return hermesApi<LocalRuntimeJob>({
-    ...(scope ?? profileScoped()),
-    path: `/api/local-models/jobs/${encodeURIComponent(jobId)}`
-  })
+export async function getLocalRuntimeJob(jobId: string, scope?: LocalModelsScope): Promise<LocalRuntimeJob> {
+  void scope
+  return {
+    job_id: jobId,
+    kind: 'model-download',
+    target: '',
+    model_id: null,
+    status: 'error',
+    phase: '',
+    detail: '',
+    total_bytes: null,
+    done_bytes: 0,
+    error: 'Local model runtime is not available in Vikram'
+  }
 }
 
-export function getLocalModelsJobs(scope?: LocalModelsScope): Promise<{ jobs: LocalRuntimeJob[] }> {
-  return hermesApi<{ jobs: LocalRuntimeJob[] }>({
-    ...(scope ?? profileScoped()),
-    path: '/api/local-models/jobs'
-  })
+export async function getLocalModelsJobs(scope?: LocalModelsScope): Promise<{ jobs: LocalRuntimeJob[] }> {
+  void scope
+  return { jobs: [] }
 }
 
-// Pause/resume a download-phase job (catalog model, quickstart, runtime
-// install/update, HF-browsed). The backend answers {ok, paused} /
-// {ok, resumed} — a false flag (no live download handle, e.g. a
-// quickstart engine leg) is reported to the caller, not treated as success.
 export function pauseLocalDownload(jobId: string, scope?: LocalModelsScope): Promise<{ ok: boolean; paused: boolean }> {
-  return hermesApi<{ ok: boolean; paused: boolean }>({
-    ...(scope ?? profileScoped()),
-    body: { job_id: jobId },
-    method: 'POST',
-    path: '/api/local-models/download/pause'
-  })
+  void jobId
+  void scope
+  vikramUnavailable('Local model downloads')
 }
 
 export function resumeLocalDownload(
   jobId: string,
   scope?: LocalModelsScope
 ): Promise<{ ok: boolean; resumed: boolean }> {
-  return hermesApi<{ ok: boolean; resumed: boolean }>({
-    ...(scope ?? profileScoped()),
-    body: { job_id: jobId },
-    method: 'POST',
-    path: '/api/local-models/download/resume'
-  })
+  void jobId
+  void scope
+  vikramUnavailable('Local model downloads')
 }
 
 export function activateLocalModel(modelId: string, scope?: LocalModelsScope): Promise<{ job_id: string }> {
-  return hermesApi<{ job_id: string }>({
-    ...(scope ?? profileScoped()),
-    body: { model_id: modelId },
-    method: 'POST',
-    path: '/api/local-models/activate'
-  })
+  void modelId
+  void scope
+  vikramUnavailable('Local model activation')
 }
 
 export function ejectLocalModel(modelId: string, scope?: LocalModelsScope): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...(scope ?? profileScoped()),
-    body: { model_id: modelId },
-    method: 'POST',
-    path: '/api/local-models/eject'
-  })
+  void modelId
+  void scope
+  vikramUnavailable('Local model ejection')
 }
 
 export function setLocalServer(action: 'start' | 'stop', scope?: LocalModelsScope): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...(scope ?? profileScoped()),
-    body: { action },
-    method: 'POST',
-    path: '/api/local-models/server'
-  })
+  void action
+  void scope
+  vikramUnavailable('Local model server')
 }
 
 // ── Hugging Face browser + sideload ─────────────────────────────
@@ -164,22 +158,21 @@ export interface HFFileGroup {
   fit: 'fits-gpu' | 'needs-ram' | 'too-big' | 'unknown'
 }
 
-export function searchHFModels(
+export async function searchHFModels(
   q: string,
   limit: number = 20,
   scope?: LocalModelsScope
 ): Promise<{ hits: HFSearchHit[] }> {
-  return hermesApi<{ hits: HFSearchHit[] }>({
-    ...(scope ?? profileScoped()),
-    path: `/api/local-models/search?q=${encodeURIComponent(q)}&limit=${limit}`
-  })
+  void q
+  void limit
+  void scope
+  return { hits: [] }
 }
 
-export function listHFRepoFiles(repo: string, scope?: LocalModelsScope): Promise<{ files: HFFileGroup[] }> {
-  return hermesApi<{ files: HFFileGroup[] }>({
-    ...(scope ?? profileScoped()),
-    path: `/api/local-models/search/files?repo=${encodeURIComponent(repo)}`
-  })
+export async function listHFRepoFiles(repo: string, scope?: LocalModelsScope): Promise<{ files: HFFileGroup[] }> {
+  void repo
+  void scope
+  return { files: [] }
 }
 
 export function downloadBrowsedModel(
@@ -187,22 +180,17 @@ export function downloadBrowsedModel(
   paths: string[],
   scope?: LocalModelsScope
 ): Promise<{ already_downloaded?: boolean; job_id: null | string; model_id: string }> {
-  return hermesApi<{ already_downloaded?: boolean; job_id: null | string; model_id: string }>({
-    ...(scope ?? profileScoped()),
-    body: { paths, repo },
-    method: 'POST',
-    path: '/api/local-models/download-browsed'
-  })
+  void repo
+  void paths
+  void scope
+  vikramUnavailable('Local model downloads')
 }
 
 export function sideloadLocalModel(
   path: string,
   scope?: LocalModelsScope
 ): Promise<{ already_present?: boolean; model_id: string; ok: boolean }> {
-  return hermesApi<{ already_present?: boolean; model_id: string; ok: boolean }>({
-    ...(scope ?? profileScoped()),
-    body: { path },
-    method: 'POST',
-    path: '/api/local-models/sideload'
-  })
+  void path
+  void scope
+  vikramUnavailable('Sideloading local models')
 }

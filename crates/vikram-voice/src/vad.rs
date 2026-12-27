@@ -42,22 +42,78 @@ pub struct BargeGate {
     sustain: Duration,
     loud: Duration,
     last: Option<(Instant, bool)>,
+    echo_estimate: f32,
+    echo_scale: f32,
+    echo_margin: f32,
 }
 
 impl BargeGate {
     pub fn new(gate: f32, sustain: Duration) -> Self {
+        Self::with_echo_aware(gate, sustain, 0.0, 0.0)
+    }
+
+    /// Build an echo-aware barge-in gate that raises its effective threshold above
+    /// a running estimate of the assistant's own playback level (`echo_estimate * echo_scale + echo_margin`).
+    pub fn with_echo_aware(
+        gate: f32,
+        sustain: Duration,
+        echo_scale: f32,
+        echo_margin: f32,
+    ) -> Self {
         Self {
             gate,
             sustain,
             loud: Duration::ZERO,
             last: None,
+            echo_estimate: 0.0,
+            echo_scale: echo_scale.max(0.0),
+            echo_margin: echo_margin.max(0.0),
         }
+    }
+
+    /// Preset tuned for laptop microphones and open laptop speakers:
+    /// low idle threshold (`0.006`), `200ms` sustain, and echo-aware speaker rejection.
+    pub fn laptop() -> Self {
+        Self::with_echo_aware(0.006, Duration::from_millis(200), 0.35, 0.012)
+    }
+
+    /// Drop accumulated loud credit, history and echo estimate; called on phase changes so
+    /// stale energy from a previous state never fires a later gate decision.
+    pub fn reset(&mut self) {
+        self.loud = Duration::ZERO;
+        self.last = None;
+        self.echo_estimate = 0.0;
+    }
+
+    /// Current effective threshold including the running speaker-echo estimate.
+    pub fn effective_gate(&self) -> f32 {
+        let echo_gate = if self.echo_estimate > 0.001 && (self.echo_scale > 0.0 || self.echo_margin > 0.0) {
+            self.echo_estimate * self.echo_scale + self.echo_margin
+        } else {
+            0.0
+        };
+        self.gate.max(echo_gate)
     }
 
     /// Offer one chunk's level at `now`. True once accumulated loud time reaches the
     /// sustain the gate was built with, and on every later feed while it stays there.
     pub fn feed(&mut self, rms: f32, now: Instant) -> bool {
-        let above = rms > self.gate;
+        self.feed_with_output(rms, 0.0, now)
+    }
+
+    /// Offer one chunk's mic RMS alongside the current assistant playback level (`output_rms`).
+    pub fn feed_with_output(&mut self, rms: f32, output_rms: f32, now: Instant) -> bool {
+        let out = if output_rms.is_finite() {
+            output_rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Fast attack so sudden TTS syllables raise the echo floor immediately;
+        // slower release so room reverberation tail doesn't drop the gate too early.
+        let alpha = if out > self.echo_estimate { 0.35 } else { 0.08 };
+        self.echo_estimate = (1.0 - alpha) * self.echo_estimate + alpha * out;
+
+        let above = rms > self.effective_gate();
         if let Some((previous_at, previous_above)) = self.last {
             let gap = now.saturating_duration_since(previous_at);
             if gap > self.sustain {
@@ -134,6 +190,24 @@ pub fn detect_speech(
     hangover_ms: u64,
     sample_rate: u16,
 ) -> Option<(usize, usize)> {
+    detect_speech_u32(
+        pcm,
+        absolute,
+        ratio,
+        min_speech_ms,
+        hangover_ms,
+        u32::from(sample_rate),
+    )
+}
+
+pub(crate) fn detect_speech_u32(
+    pcm: &[i16],
+    absolute: f32,
+    ratio: f32,
+    min_speech_ms: u64,
+    hangover_ms: u64,
+    sample_rate: u32,
+) -> Option<(usize, usize)> {
     if pcm.is_empty() || sample_rate == 0 {
         return None;
     }
@@ -144,8 +218,8 @@ pub fn detect_speech(
     let frames = frame_rms(pcm, frame);
     let gate = speech_gate(&frames, absolute, ratio);
     let voiced: Vec<bool> = frames.iter().map(|rms| *rms >= gate).collect();
-    let min_frames = (((min_speech_ms * sample_rate as u64) / 1000) as usize / frame).max(1);
-    let hangover_frames = ((hangover_ms * sample_rate as u64) / 1000) as usize / frame;
+    let min_frames = (((min_speech_ms * u64::from(sample_rate)) / 1000) as usize / frame).max(1);
+    let hangover_frames = ((hangover_ms * u64::from(sample_rate)) / 1000) as usize / frame;
 
     let mut start_frame = None;
     let mut run = 0usize;
@@ -176,7 +250,8 @@ pub fn detect_speech(
         }
     }
 
-    let start = start_frame * frame;
+    let pre_roll_frames = ((40 * u64::from(sample_rate)) / 1000) as usize / frame;
+    let start = start_frame.saturating_sub(pre_roll_frames) * frame;
     let end = ((last_voiced + 1 + hangover_frames) * frame).min(pcm.len());
     (start < end).then_some((start, end))
 }
@@ -193,6 +268,22 @@ pub fn speech_present(
     min_speech_ms: u64,
     sample_rate: u16,
 ) -> bool {
+    speech_present_u32(
+        pcm,
+        absolute,
+        ratio,
+        min_speech_ms,
+        u32::from(sample_rate),
+    )
+}
+
+pub(crate) fn speech_present_u32(
+    pcm: &[i16],
+    absolute: f32,
+    ratio: f32,
+    min_speech_ms: u64,
+    sample_rate: u32,
+) -> bool {
     if pcm.is_empty() || sample_rate == 0 {
         return false;
     }
@@ -202,7 +293,7 @@ pub fn speech_present(
     }
     let frames = frame_rms(pcm, frame);
     let gate = speech_gate(&frames, absolute, ratio);
-    let min_frames = (((min_speech_ms * sample_rate as u64) / 1000) as usize / frame).max(1);
+    let min_frames = (((min_speech_ms * u64::from(sample_rate)) / 1000) as usize / frame).max(1);
     let mut run = 0usize;
     for rms in frames {
         if rms >= gate {
@@ -255,6 +346,230 @@ pub fn trim_silence(
     match (first, last) {
         (Some(start), Some(end)) if start < end => (start, (end + hangover * frame).min(pcm.len())),
         _ => (0, 0),
+    }
+}
+
+/// Convert linear RMS (0..=1) to dBFS, clamped at `-120.0` dB.
+pub fn rms_to_db(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return -120.0;
+    }
+    (20.0 * rms.max(1e-6).log10()).clamp(-120.0, 0.0)
+}
+
+/// Configuration for [`NoiseEscapeVad`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseEscapeConfig {
+    /// Initial adaptive noise floor in dBFS.
+    pub initial_noise_db: f32,
+    /// Margin above `noise_db` required for speech energy.
+    pub speech_margin_db: f32,
+    /// Consecutive speech duration required to trigger [`NoiseEscapeEvent::SpeechStart`].
+    pub start_ms: u64,
+    /// Quiet duration below threshold required to close an utterance normally.
+    pub hangover_ms: u64,
+    /// Duration of steady post-speech noise before force-closing and raising `noise_db`.
+    pub noise_escape_ms: u64,
+    /// Maximum dB spread for post-speech audio to count as steady noise.
+    pub noise_escape_band_db: f32,
+    /// Minimum drop below peak speech dB for post-speech audio to be treated as background noise.
+    pub noise_escape_drop_db: f32,
+    /// EMA smoothing factor for adaptive noise floor updates (`0.05` => `0.95 * old + 0.05 * db`).
+    pub noise_ema_alpha: f32,
+}
+
+impl NoiseEscapeConfig {
+    /// Tuned for quiet/noisy laptop microphones: lower initial floor (`-60 dBFS`) and
+    /// `8.5 dB` speech margin so soft speech opens the gate without triggering on fans.
+    pub fn laptop() -> Self {
+        Self {
+            initial_noise_db: -60.0,
+            speech_margin_db: 8.5,
+            start_ms: 80,
+            hangover_ms: 450,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for NoiseEscapeConfig {
+    fn default() -> Self {
+        Self {
+            initial_noise_db: -55.0,
+            speech_margin_db: 10.0,
+            start_ms: 90,
+            hangover_ms: 500,
+            noise_escape_ms: 750,
+            noise_escape_band_db: 6.0,
+            noise_escape_drop_db: 10.0,
+            noise_ema_alpha: 0.05,
+        }
+    }
+}
+
+/// Frame-by-frame transition emitted by [`NoiseEscapeVad`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseEscapeEvent {
+    Silence,
+    SpeechStart,
+    Speaking,
+    SpeechEnd { noise_escaped: bool },
+}
+
+/// Adaptive energy VAD with steady-noise escape (inspired by Freefall's `EnergyVAD`).
+///
+/// Tracks an adaptive noise floor (`noise_db = 0.95 * noise_db + 0.05 * db`), requires
+/// `start_ms` (90ms) of speech to open an utterance, and closes after `hangover_ms` (500ms)
+/// of silence — or after `750ms` of steady post-speech noise within `6.0 dB` and at least
+/// `10.0 dB` below peak speech, raising `noise_db` so steady fans/HVAC don't hold the mic open.
+#[derive(Debug, Clone)]
+pub struct NoiseEscapeVad {
+    config: NoiseEscapeConfig,
+    noise_db: f32,
+    speaking: bool,
+    speech_run_ms: u64,
+    trigger_peak_db: f32,
+    peak_speech_db: f32,
+    hangover_elapsed_ms: u64,
+    escape_elapsed_ms: u64,
+    escape_min_db: f32,
+    escape_max_db: f32,
+}
+
+impl Default for NoiseEscapeVad {
+    fn default() -> Self {
+        Self::new(NoiseEscapeConfig::default())
+    }
+}
+
+impl NoiseEscapeVad {
+    pub fn new(config: NoiseEscapeConfig) -> Self {
+        Self {
+            noise_db: config.initial_noise_db,
+            config,
+            speaking: false,
+            speech_run_ms: 0,
+            trigger_peak_db: f32::NEG_INFINITY,
+            peak_speech_db: f32::NEG_INFINITY,
+            hangover_elapsed_ms: 0,
+            escape_elapsed_ms: 0,
+            escape_min_db: f32::INFINITY,
+            escape_max_db: f32::NEG_INFINITY,
+        }
+    }
+
+    pub fn noise_db(&self) -> f32 {
+        self.noise_db
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
+    pub fn peak_speech_db(&self) -> f32 {
+        self.peak_speech_db
+    }
+
+    /// Process one frame given its level in dBFS and duration in milliseconds.
+    pub fn feed_db(&mut self, db: f32, frame_ms: u64) -> NoiseEscapeEvent {
+        let db = if db.is_finite() {
+            db.clamp(-120.0, 0.0)
+        } else {
+            -120.0
+        };
+        let threshold = self.noise_db + self.config.speech_margin_db;
+
+        if !self.speaking {
+            if db >= threshold {
+                self.speech_run_ms += frame_ms;
+                self.trigger_peak_db = self.trigger_peak_db.max(db);
+                if self.speech_run_ms >= self.config.start_ms {
+                    self.speaking = true;
+                    self.peak_speech_db = self.trigger_peak_db;
+                    self.hangover_elapsed_ms = 0;
+                    self.reset_escape_window();
+                    return NoiseEscapeEvent::SpeechStart;
+                }
+            } else {
+                self.speech_run_ms = 0;
+                self.trigger_peak_db = f32::NEG_INFINITY;
+                let alpha = self.config.noise_ema_alpha;
+                self.noise_db = (1.0 - alpha) * self.noise_db + alpha * db;
+            }
+            return NoiseEscapeEvent::Silence;
+        }
+
+        self.peak_speech_db = self.peak_speech_db.max(db);
+
+        if db < threshold {
+            self.hangover_elapsed_ms += frame_ms;
+            if self.hangover_elapsed_ms >= self.config.hangover_ms {
+                self.close_utterance();
+                return NoiseEscapeEvent::SpeechEnd {
+                    noise_escaped: false,
+                };
+            }
+        } else {
+            self.hangover_elapsed_ms = 0;
+        }
+
+        if db <= self.peak_speech_db - self.config.noise_escape_drop_db {
+            let new_min = self.escape_min_db.min(db);
+            let new_max = self.escape_max_db.max(db);
+            if new_max - new_min <= self.config.noise_escape_band_db {
+                self.escape_min_db = new_min;
+                self.escape_max_db = new_max;
+                self.escape_elapsed_ms += frame_ms;
+                if self.escape_elapsed_ms >= self.config.noise_escape_ms {
+                    self.noise_db = self.noise_db.max(self.escape_max_db);
+                    self.close_utterance();
+                    return NoiseEscapeEvent::SpeechEnd {
+                        noise_escaped: true,
+                    };
+                }
+            } else {
+                self.escape_min_db = db;
+                self.escape_max_db = db;
+                self.escape_elapsed_ms = frame_ms;
+            }
+        } else {
+            self.reset_escape_window();
+        }
+
+        NoiseEscapeEvent::Speaking
+    }
+
+    /// Process one frame given its linear RMS (`0..=1`) and duration in milliseconds.
+    pub fn feed_rms(&mut self, rms: f32, frame_ms: u64) -> NoiseEscapeEvent {
+        self.feed_db(rms_to_db(rms), frame_ms)
+    }
+
+    /// Process a PCM chunk at `sample_rate` Hz.
+    pub fn feed_pcm(&mut self, pcm: &[i16], sample_rate: u16) -> NoiseEscapeEvent {
+        if pcm.is_empty() || sample_rate == 0 {
+            return if self.speaking {
+                NoiseEscapeEvent::Speaking
+            } else {
+                NoiseEscapeEvent::Silence
+            };
+        }
+        let frame_ms = ((pcm.len() as u64) * 1000 / sample_rate as u64).max(1);
+        self.feed_rms(chunk_rms(pcm), frame_ms)
+    }
+
+    fn reset_escape_window(&mut self) {
+        self.escape_elapsed_ms = 0;
+        self.escape_min_db = f32::INFINITY;
+        self.escape_max_db = f32::NEG_INFINITY;
+    }
+
+    fn close_utterance(&mut self) {
+        self.speaking = false;
+        self.speech_run_ms = 0;
+        self.trigger_peak_db = f32::NEG_INFINITY;
+        self.peak_speech_db = f32::NEG_INFINITY;
+        self.hangover_elapsed_ms = 0;
+        self.reset_escape_window();
     }
 }
 
@@ -431,5 +746,131 @@ mod tests {
             "playback or a clipped mic puts the floor above LOUD_FLOOR"
         );
         assert!(!is_loud(&[], 16_000), "an empty take is not loud");
+    }
+
+    #[test]
+    fn noise_escape_vad_triggers_after_start_ms_and_adapts_noise_floor() {
+        let mut vad = NoiseEscapeVad::default();
+        let initial = vad.noise_db();
+
+        // Quiet frames adapt noise_db via 0.95 * noise_db + 0.05 * db.
+        assert_eq!(vad.feed_db(-50.0, 30), NoiseEscapeEvent::Silence);
+        let expected = 0.95 * initial + 0.05 * -50.0;
+        assert!((vad.noise_db() - expected).abs() < 1e-4);
+
+        // Brief 60ms burst (< 90ms start_ms) does not open an utterance.
+        assert_eq!(vad.feed_db(-20.0, 30), NoiseEscapeEvent::Silence);
+        assert_eq!(vad.feed_db(-20.0, 30), NoiseEscapeEvent::Silence);
+        assert!(!vad.is_speaking());
+
+        // Silence resets the trigger run.
+        assert_eq!(vad.feed_db(-55.0, 30), NoiseEscapeEvent::Silence);
+
+        // Sustained 90ms speech opens the utterance on the 3rd 30ms frame.
+        assert_eq!(vad.feed_db(-20.0, 30), NoiseEscapeEvent::Silence);
+        assert_eq!(vad.feed_db(-20.0, 30), NoiseEscapeEvent::Silence);
+        assert_eq!(vad.feed_db(-20.0, 30), NoiseEscapeEvent::SpeechStart);
+        assert!(vad.is_speaking());
+    }
+
+    #[test]
+    fn noise_escape_vad_closes_on_hangover_ms() {
+        let mut vad = NoiseEscapeVad::default();
+        for _ in 0..3 {
+            vad.feed_db(-20.0, 30);
+        }
+        assert!(vad.is_speaking());
+
+        // 480ms of quiet (< 500ms hangover_ms) keeps the utterance open.
+        for _ in 0..16 {
+            assert_eq!(vad.feed_db(-60.0, 30), NoiseEscapeEvent::Speaking);
+        }
+        assert!(vad.is_speaking());
+
+        // Reaching 500ms closes normally without noise escape.
+        assert_eq!(
+            vad.feed_db(-60.0, 20),
+            NoiseEscapeEvent::SpeechEnd {
+                noise_escaped: false
+            }
+        );
+        assert!(!vad.is_speaking());
+    }
+
+    #[test]
+    fn noise_escape_vad_escapes_steady_fan_and_raises_noise_db() {
+        let mut vad = NoiseEscapeVad::default();
+        // Start speech at -15 dB (peak_speech_db = -15.0).
+        for _ in 0..3 {
+            vad.feed_db(-15.0, 30);
+        }
+        assert!(vad.is_speaking());
+        let noise_before = vad.noise_db();
+
+        // Steady HVAC/fan at -36..-33 dB:
+        // - Above speech threshold (-55 + 10 = -45 dB), so normal hangover won't close it.
+        // - >= 10 dB below peak speech (-15 - 10 = -25 dB).
+        // - Spread is 3 dB (<= 6.0 dB).
+        let fan_levels = [-35.0, -34.0, -36.0, -33.0, -35.0];
+        for step in 0..24 {
+            let db = fan_levels[step % fan_levels.len()];
+            assert_eq!(vad.feed_db(db, 30), NoiseEscapeEvent::Speaking);
+        }
+        // 24 * 30 = 720ms; next 30ms frame reaches 750ms and triggers noise escape.
+        assert_eq!(
+            vad.feed_db(-34.0, 30),
+            NoiseEscapeEvent::SpeechEnd {
+                noise_escaped: true
+            }
+        );
+        assert!(!vad.is_speaking());
+        assert!(
+            vad.noise_db() > noise_before && vad.noise_db() >= -33.0,
+            "noise_db should rise to cover the steady fan: {}",
+            vad.noise_db()
+        );
+
+        // Subsequent fan frames no longer re-open the mic.
+        assert_eq!(vad.feed_db(-34.0, 30), NoiseEscapeEvent::Silence);
+        assert!(!vad.is_speaking());
+    }
+
+    #[test]
+    fn echo_aware_barge_gate_ignores_tts_echo_and_allows_real_voice() {
+        let mut gate = BargeGate::laptop();
+        let t0 = Instant::now();
+
+        // Assistant speaking loudly on laptop speakers (output_rms = 0.50);
+        // mic picks up ~0.08 acoustic echo. Must NOT barge in.
+        for i in 0..20 {
+            let now = t0 + Duration::from_millis(i * 25);
+            assert!(
+                !gate.feed_with_output(0.08, 0.50, now),
+                "TTS echo at step {i} must not self-interrupt (effective_gate={})",
+                gate.effective_gate()
+            );
+        }
+
+        // Real user speaks clearly over the laptop speakers (mic_rms = 0.28) for >200ms.
+        let t1 = t0 + Duration::from_millis(550);
+        let mut barged = false;
+        for i in 0..12 {
+            let now = t1 + Duration::from_millis(i * 25);
+            if gate.feed_with_output(0.28, 0.50, now) {
+                barged = true;
+                break;
+            }
+        }
+        assert!(barged, "sustained user voice above echo must barge in");
+    }
+
+    #[test]
+    fn laptop_barge_gate_triggers_on_quiet_mic_when_assistant_silent() {
+        let mut gate = BargeGate::laptop();
+        let t0 = Instant::now();
+        // Quiet laptop mic speech (~0.010 RMS) while assistant is silent (output_rms = 0.0).
+        assert!(!gate.feed_with_output(0.010, 0.0, t0));
+        assert!(!gate.feed_with_output(0.010, 0.0, t0 + Duration::from_millis(100)));
+        assert!(gate.feed_with_output(0.010, 0.0, t0 + Duration::from_millis(210)));
     }
 }

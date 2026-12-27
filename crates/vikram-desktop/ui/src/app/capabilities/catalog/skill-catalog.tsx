@@ -6,6 +6,7 @@ import { Loader } from '@/components/ui/loader'
 import { getOfficialSkills, getSkillHubUpdates, type ProfileScope, profileScopeKey } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { memoArgs } from '@/lib/memo-args'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { HUB_SOURCES_KEY, installHubSkill, notifyHubActionFailed, OFFICIAL_SKILLS_KEY } from '@/store/hub-actions'
 import { notify } from '@/store/notifications'
 import { usePortalShell } from '@/store/shell-variant'
@@ -239,6 +240,8 @@ function ScopedSkillCatalog({
     }
   }, [])
 
+  const browserHosted = isBrowserHostedDesktop()
+
   const {
     data: officialData,
     error: officialError,
@@ -246,6 +249,7 @@ function ScopedSkillCatalog({
   } = useQuery({
     queryKey: [...OFFICIAL_SKILLS_KEY, profileScopeKey(profile)],
     queryFn: () => getOfficialSkills(profile),
+    enabled: !browserHosted,
     staleTime: 60_000,
     retry: false
   })
@@ -283,7 +287,12 @@ function ScopedSkillCatalog({
     retry: false
   })
 
-  const catalog = installedSkillCatalog(skills, hubData, officialData, updatesData)
+  const catalog = installedSkillCatalog(
+    skills,
+    hubData,
+    browserHosted ? undefined : officialData,
+    updatesData
+  )
 
   const installIdentifier = (entry: CatalogEntry) => catalog.officialFor(entry)?.identifier ?? entry.installIdentifier
 

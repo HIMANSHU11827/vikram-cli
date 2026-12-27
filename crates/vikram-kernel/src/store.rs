@@ -4,16 +4,20 @@ use crate::KernelError;
 use crate::capability::{ToolReceipt, sha256_hex};
 use crate::protocol::{DeliveryMode, Event, EventMsg};
 use crate::redact::{redact_event_msg, redact_json_or_text, redact_json_value};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use vikram_contracts::ids::{EffectId, SessionId};
 use vikram_contracts::journal::{EffectEntry, EffectRegistration, EffectState};
 
 const STORE_CHANNEL_CAPACITY: usize = 512;
+const READ_POOL_SIZE: usize = 4;
+pub const DEFAULT_CLAIM_LEASE_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
@@ -406,6 +410,11 @@ enum DbCommand {
         now_ms: u64,
         reply: oneshot::Sender<Result<usize, KernelError>>,
     },
+    #[cfg(test)]
+    StallWriter {
+        duration: std::time::Duration,
+        reply: oneshot::Sender<()>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -416,14 +425,59 @@ enum DbTarget {
     Memory,
 }
 
+#[derive(Debug)]
+struct ReaderPool {
+    conns: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl ReaderPool {
+    fn open(path: &Path) -> Result<Self, KernelError> {
+        let mut conns = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+            conns.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            conns,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.conns.len();
+        for offset in 0..self.conns.len() {
+            let idx = (start + offset) % self.conns.len();
+            if let Ok(guard) = self.conns[idx].try_lock() {
+                return f(&guard);
+            }
+        }
+        let guard = self.conns[start]
+            .lock()
+            .map_err(|_| KernelError::InvalidState("reader connection mutex poisoned".to_owned()))?;
+        f(&guard)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct KernelStore {
     tx: mpsc::Sender<DbCommand>,
+    readers: Option<Arc<ReaderPool>>,
 }
 
 impl KernelStore {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
-        Self::spawn_actor(DbTarget::File(path.as_ref().to_path_buf())).await
+        let path_buf = path.as_ref().to_path_buf();
+        let mut store = Self::spawn_actor(DbTarget::File(path_buf.clone())).await?;
+        let readers = tokio::task::spawn_blocking(move || ReaderPool::open(&path_buf))
+            .await
+            .map_err(|_| KernelError::StoreClosed)??;
+        store.readers = Some(Arc::new(readers));
+        Ok(store)
     }
 
     pub async fn open_in_memory() -> Result<Self, KernelError> {
@@ -451,17 +505,22 @@ impl KernelStore {
                 let mut waiters: HashMap<String, Vec<oneshot::Sender<serde_json::Value>>> =
                     HashMap::new();
 
+                let mut shutdown_reply = None;
                 while let Some(cmd) = rx.blocking_recv() {
                     if let DbCommand::Shutdown { reply } = cmd {
-                        let _ = reply.send(());
+                        shutdown_reply = Some(reply);
                         break;
                     }
                     handle_command(&mut conn, &mut waiters, cmd);
                 }
+                drop(rx);
+                if let Some(reply) = shutdown_reply {
+                    let _ = reply.send(());
+                }
             })?;
 
         init_rx.await.map_err(|_| KernelError::StoreClosed)??;
-        Ok(Self { tx })
+        Ok(Self { tx, readers: None })
     }
 
     async fn call<T>(
@@ -474,6 +533,23 @@ impl KernelStore {
             .await
             .map_err(|_| KernelError::StoreClosed)?;
         reply_rx.await.map_err(|_| KernelError::StoreClosed)?
+    }
+
+    async fn read_query<T: Send + 'static>(
+        &self,
+        read_fn: impl FnOnce(&Connection) -> Result<T, KernelError> + Send + 'static,
+        build_cmd: impl FnOnce(oneshot::Sender<Result<T, KernelError>>) -> DbCommand,
+    ) -> Result<T, KernelError> {
+        if let Some(readers) = &self.readers {
+            if self.tx.is_closed() {
+                return Err(KernelError::StoreClosed);
+            }
+            let readers = Arc::clone(readers);
+            return tokio::task::spawn_blocking(move || readers.with_conn(read_fn))
+                .await
+                .map_err(|_| KernelError::StoreClosed)?;
+        }
+        self.call(build_cmd).await
     }
 
     pub async fn append_event(
@@ -503,11 +579,15 @@ impl KernelStore {
         since_seq: u64,
     ) -> Result<Vec<Event>, KernelError> {
         let session_id = session_id.to_owned();
-        self.call(|reply| DbCommand::ListEvents {
-            session_id,
-            since_seq,
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        self.read_query(
+            move |conn| db_list_events(conn, &read_session_id, since_seq),
+            |reply| DbCommand::ListEvents {
+                session_id,
+                since_seq,
+                reply,
+            },
+        )
         .await
     }
 
@@ -519,12 +599,17 @@ impl KernelStore {
     ) -> Result<Option<String>, KernelError> {
         let session_id = session_id.to_owned();
         let op_hash = op_hash.to_owned();
-        self.call(|reply| DbCommand::LookupEffect {
-            session_id,
-            step_seq,
-            op_hash,
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        let read_op_hash = op_hash.clone();
+        self.read_query(
+            move |conn| db_lookup_effect(conn, &read_session_id, step_seq, &read_op_hash),
+            |reply| DbCommand::LookupEffect {
+                session_id,
+                step_seq,
+                op_hash,
+                reply,
+            },
+        )
         .await
     }
 
@@ -560,12 +645,17 @@ impl KernelStore {
     ) -> Result<Option<EffectEntry>, KernelError> {
         let session_id = session_id.to_owned();
         let effect_key = effect_key.to_owned();
-        self.call(|reply| DbCommand::LookupEffectEntry {
-            session_id,
-            step_seq,
-            effect_key,
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        let read_effect_key = effect_key.clone();
+        self.read_query(
+            move |conn| load_effect_entry(conn, &read_session_id, step_seq, &read_effect_key),
+            |reply| DbCommand::LookupEffectEntry {
+                session_id,
+                step_seq,
+                effect_key,
+                reply,
+            },
+        )
         .await
     }
 
@@ -778,12 +868,24 @@ impl KernelStore {
     ) -> Result<Vec<AwakeableRecord>, KernelError> {
         let session_id = session_id.map(str::to_owned);
         let label_prefix = label_prefix.map(str::to_owned);
-        self.call(|reply| DbCommand::ListDueAwakeables {
-            now_ms,
-            session_id,
-            label_prefix,
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        let read_label_prefix = label_prefix.clone();
+        self.read_query(
+            move |conn| {
+                db_list_due_awakeables(
+                    conn,
+                    now_ms,
+                    read_session_id.as_deref(),
+                    read_label_prefix.as_deref(),
+                )
+            },
+            |reply| DbCommand::ListDueAwakeables {
+                now_ms,
+                session_id,
+                label_prefix,
+                reply,
+            },
+        )
         .await
     }
 
@@ -827,7 +929,12 @@ impl KernelStore {
 
     pub async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, KernelError> {
         let id = id.to_owned();
-        self.call(|reply| DbCommand::GetTask { id, reply }).await
+        let read_id = id.clone();
+        self.read_query(
+            move |conn| db_get_task(conn, &read_id),
+            |reply| DbCommand::GetTask { id, reply },
+        )
+        .await
     }
 
     pub async fn delete_task(&self, id: &str) -> Result<bool, KernelError> {
@@ -842,11 +949,16 @@ impl KernelStore {
     ) -> Result<Vec<TaskRecord>, KernelError> {
         let session_id = session_id.map(str::to_owned);
         let state = state.map(str::to_owned);
-        self.call(|reply| DbCommand::ListTasks {
-            session_id,
-            state,
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        let read_state = state.clone();
+        self.read_query(
+            move |conn| db_list_tasks(conn, read_session_id.as_deref(), read_state.as_deref()),
+            |reply| DbCommand::ListTasks {
+                session_id,
+                state,
+                reply,
+            },
+        )
         .await
     }
 
@@ -855,10 +967,14 @@ impl KernelStore {
         awakeable_id: &str,
     ) -> Result<Option<AwakeableRecord>, KernelError> {
         let awakeable_id = awakeable_id.to_owned();
-        self.call(|reply| DbCommand::GetAwakeable {
-            awakeable_id,
-            reply,
-        })
+        let read_id = awakeable_id.clone();
+        self.read_query(
+            move |conn| db_get_awakeable(conn, &read_id),
+            |reply| DbCommand::GetAwakeable {
+                awakeable_id,
+                reply,
+            },
+        )
         .await
     }
 
@@ -885,8 +1001,12 @@ impl KernelStore {
 
     pub async fn get_artifact(&self, uri: &str) -> Result<Option<Vec<u8>>, KernelError> {
         let uri = uri.to_owned();
-        self.call(|reply| DbCommand::GetArtifact { uri, reply })
-            .await
+        let read_uri = uri.clone();
+        self.read_query(
+            move |conn| db_get_artifact(conn, &read_uri),
+            |reply| DbCommand::GetArtifact { uri, reply },
+        )
+        .await
     }
 
     pub async fn put_lcm_node(&self, node: LcmNodeRecord) -> Result<(), KernelError> {
@@ -896,8 +1016,12 @@ impl KernelStore {
 
     pub async fn get_lcm_node(&self, node_id: &str) -> Result<Option<LcmNodeRecord>, KernelError> {
         let node_id = node_id.to_owned();
-        self.call(|reply| DbCommand::GetLcmNode { node_id, reply })
-            .await
+        let read_node_id = node_id.clone();
+        self.read_query(
+            move |conn| db_get_lcm_node(conn, &read_node_id),
+            |reply| DbCommand::GetLcmNode { node_id, reply },
+        )
+        .await
     }
 
     pub async fn list_lcm_nodes(
@@ -905,8 +1029,12 @@ impl KernelStore {
         session_id: &str,
     ) -> Result<Vec<LcmNodeRecord>, KernelError> {
         let session_id = session_id.to_owned();
-        self.call(|reply| DbCommand::ListLcmNodes { session_id, reply })
-            .await
+        let read_session_id = session_id.clone();
+        self.read_query(
+            move |conn| db_list_lcm_nodes(conn, &read_session_id),
+            |reply| DbCommand::ListLcmNodes { session_id, reply },
+        )
+        .await
     }
 
     pub async fn put_tuple(&self, tuple: BlackboardTuple) -> Result<(), KernelError> {
@@ -922,12 +1050,17 @@ impl KernelStore {
     ) -> Result<Vec<BlackboardTuple>, KernelError> {
         let space = space.to_owned();
         let kind = kind.map(str::to_owned);
-        self.call(|reply| DbCommand::QueryTuples {
-            space,
-            kind,
-            now_ms,
-            reply,
-        })
+        let read_space = space.clone();
+        let read_kind = kind.clone();
+        self.read_query(
+            move |conn| db_query_tuples(conn, &read_space, read_kind.as_deref(), now_ms),
+            |reply| DbCommand::QueryTuples {
+                space,
+                kind,
+                now_ms,
+                reply,
+            },
+        )
         .await
     }
 
@@ -957,8 +1090,12 @@ impl KernelStore {
         session_id: &str,
     ) -> Result<Vec<ToolReceipt>, KernelError> {
         let session_id = session_id.to_owned();
-        self.call(|reply| DbCommand::ListToolReceipts { session_id, reply })
-            .await
+        let read_session_id = session_id.clone();
+        self.read_query(
+            move |conn| db_list_tool_receipts(conn, &read_session_id),
+            |reply| DbCommand::ListToolReceipts { session_id, reply },
+        )
+        .await
     }
 
     pub async fn save_session_state(
@@ -985,13 +1122,20 @@ impl KernelStore {
         session_id: &str,
     ) -> Result<Option<(u64, String)>, KernelError> {
         let session_id = session_id.to_owned();
-        self.call(|reply| DbCommand::LoadSessionState { session_id, reply })
-            .await
+        let read_session_id = session_id.clone();
+        self.read_query(
+            move |conn| db_load_session_state(conn, &read_session_id),
+            |reply| DbCommand::LoadSessionState { session_id, reply },
+        )
+        .await
     }
 
     pub async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, KernelError> {
-        self.call(|reply| DbCommand::ListSessions { limit, reply })
-            .await
+        self.read_query(
+            move |conn| db_list_sessions(conn, limit),
+            |reply| DbCommand::ListSessions { limit, reply },
+        )
+        .await
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), KernelError> {
@@ -1098,11 +1242,15 @@ impl KernelStore {
         session_id: &str,
     ) -> Result<Vec<TranscriptEntry>, KernelError> {
         let session_id = session_id.to_owned();
-        self.call(|reply| DbCommand::ReadTranscriptPath {
-            session_id,
-            leaf_id: None,
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        self.read_query(
+            move |conn| db_read_transcript_path(conn, &read_session_id, None),
+            |reply| DbCommand::ReadTranscriptPath {
+                session_id,
+                leaf_id: None,
+                reply,
+            },
+        )
         .await
     }
 
@@ -1114,19 +1262,28 @@ impl KernelStore {
     ) -> Result<Vec<TranscriptEntry>, KernelError> {
         let session_id = session_id.to_owned();
         let leaf_id = leaf_id.to_owned();
-        self.call(|reply| DbCommand::ReadTranscriptPath {
-            session_id,
-            leaf_id: Some(leaf_id),
-            reply,
-        })
+        let read_session_id = session_id.clone();
+        let read_leaf_id = leaf_id.clone();
+        self.read_query(
+            move |conn| db_read_transcript_path(conn, &read_session_id, Some(&read_leaf_id)),
+            |reply| DbCommand::ReadTranscriptPath {
+                session_id,
+                leaf_id: Some(leaf_id),
+                reply,
+            },
+        )
         .await
     }
 
     /// The session's current leaf entry id, or `None` when the session has no transcript yet.
     pub async fn transcript_leaf(&self, session_id: &str) -> Result<Option<String>, KernelError> {
         let session_id = session_id.to_owned();
-        self.call(|reply| DbCommand::TranscriptLeaf { session_id, reply })
-            .await
+        let read_session_id = session_id.clone();
+        self.read_query(
+            move |conn| transcript_leaf(conn, &read_session_id),
+            |reply| DbCommand::TranscriptLeaf { session_id, reply },
+        )
+        .await
     }
 
     pub async fn claim_session_execution(
@@ -1162,8 +1319,11 @@ impl KernelStore {
     }
 
     pub async fn list_suspended_sessions(&self) -> Result<Vec<(String, String, u64)>, KernelError> {
-        self.call(|reply| DbCommand::ListSuspendedSessions { reply })
-            .await
+        self.read_query(
+            db_list_suspended_sessions,
+            |reply| DbCommand::ListSuspendedSessions { reply },
+        )
+        .await
     }
 
     pub async fn force_release_stale_claim(&self, session_id: &str) -> Result<bool, KernelError> {
@@ -1189,6 +1349,19 @@ impl KernelStore {
     pub async fn sweep_expired_session_claims(&self, now_ms: u64) -> Result<usize, KernelError> {
         self.call(|reply| DbCommand::SweepExpiredSessionClaims { now_ms, reply })
             .await
+    }
+
+    #[cfg(test)]
+    async fn stall_writer_for_test(&self, duration: std::time::Duration) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(DbCommand::StallWriter {
+                duration,
+                reply: reply_tx,
+            })
+            .await;
+        let _ = reply_rx.await;
     }
 
     pub async fn shutdown(&self) -> Result<(), KernelError> {
@@ -1501,38 +1674,7 @@ fn handle_command(
             since_seq,
             reply,
         } => {
-            let res = (|| -> Result<Vec<Event>, KernelError> {
-                let mut stmt = conn.prepare(
-                    "SELECT seq, session_id, epoch, ts_ms, payload_json
-                     FROM journal_events
-                     WHERE session_id = ?1 AND seq > ?2
-                     ORDER BY seq ASC",
-                )?;
-                let rows = stmt.query_map(params![session_id, since_seq as i64], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                })?;
-
-                let mut events = Vec::new();
-                for row in rows {
-                    let (seq, ses, epoch, ts_ms, payload_json) = row?;
-                    let msg: EventMsg = serde_json::from_str(&payload_json)?;
-                    events.push(Event {
-                        seq: seq.max(0) as u64,
-                        session_id: ses,
-                        epoch: epoch.max(0) as u64,
-                        ts_ms: ts_ms.max(0) as u64,
-                        msg,
-                    });
-                }
-                Ok(events)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_events(conn, &session_id, since_seq));
         }
 
         DbCommand::LookupEffect {
@@ -1541,17 +1683,7 @@ fn handle_command(
             op_hash,
             reply,
         } => {
-            let res = conn
-                .query_row(
-                    "SELECT result_json FROM effect_log
-                     WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3
-                     AND state = 'settled'",
-                    params![session_id, step_seq as i64, op_hash],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(KernelError::from);
-            let _ = reply.send(res);
+            let _ = reply.send(db_lookup_effect(conn, &session_id, step_seq, &op_hash));
         }
 
         DbCommand::BeginEffect {
@@ -1820,29 +1952,12 @@ fn handle_command(
             label_prefix,
             reply,
         } => {
-            let res = (|| -> Result<Vec<AwakeableRecord>, KernelError> {
-                let prefix = label_prefix.map(|p| format!("{p}%"));
-                let mut stmt = conn.prepare(
-                    "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms
-                     FROM awakeables
-                     WHERE status = 'pending'
-                       AND due_ms IS NOT NULL
-                       AND due_ms <= ?1
-                       AND (?2 IS NULL OR session_id = ?2)
-                       AND (?3 IS NULL OR label LIKE ?3 ESCAPE '\\')
-                     ORDER BY due_ms ASC, created_ms ASC, rowid ASC",
-                )?;
-                let rows = stmt.query_map(
-                    params![now_ms as i64, session_id, prefix],
-                    awakeable_record_from_row,
-                )?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
-                }
-                Ok(out)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_due_awakeables(
+                conn,
+                now_ms,
+                session_id.as_deref(),
+                label_prefix.as_deref(),
+            ));
         }
 
         DbCommand::ResolveAwakeable {
@@ -1935,17 +2050,7 @@ fn handle_command(
         }
 
         DbCommand::GetTask { id, reply } => {
-            let res = (|| -> Result<Option<TaskRecord>, KernelError> {
-                conn.query_row(
-                    "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
-                     FROM tasks WHERE id = ?1",
-                    params![id],
-                    row_to_task,
-                )
-                .optional()
-                .map_err(KernelError::from)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_get_task(conn, &id));
         }
 
         DbCommand::ClaimNextInbox {
@@ -2046,41 +2151,18 @@ fn handle_command(
             state,
             reply,
         } => {
-            let res = (|| -> Result<Vec<TaskRecord>, KernelError> {
-                let mut stmt = conn.prepare(
-                    "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
-                     FROM tasks
-                     WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR state = ?2)
-                     ORDER BY updated_ms ASC",
-                )?;
-                let rows = stmt
-                    .query_map(params![session_id, state], row_to_task)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_tasks(
+                conn,
+                session_id.as_deref(),
+                state.as_deref(),
+            ));
         }
 
         DbCommand::GetAwakeable {
             awakeable_id,
             reply,
         } => {
-            let res = (|| -> Result<Option<AwakeableRecord>, KernelError> {
-                let row = conn
-                    .query_row(
-                        "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms
-                         FROM awakeables WHERE id = ?1",
-                        params![awakeable_id],
-                        awakeable_record_from_row,
-                    )
-                    .optional()?;
-
-                match row {
-                    None => Ok(None),
-                    Some(record) => Ok(Some(record)),
-                }
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_get_awakeable(conn, &awakeable_id));
         }
 
         DbCommand::PutArtifact {
@@ -2102,15 +2184,7 @@ fn handle_command(
         }
 
         DbCommand::GetArtifact { uri, reply } => {
-            let res = conn
-                .query_row(
-                    "SELECT content FROM artifacts WHERE uri = ?1",
-                    params![uri],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-                .map_err(KernelError::from);
-            let _ = reply.send(res);
+            let _ = reply.send(db_get_artifact(conn, &uri));
         }
 
         DbCommand::PutLcmNode { node, reply } => {
@@ -2137,104 +2211,11 @@ fn handle_command(
         }
 
         DbCommand::GetLcmNode { node_id, reply } => {
-            let res = (|| -> Result<Option<LcmNodeRecord>, KernelError> {
-                let row = conn
-                    .query_row(
-                        "SELECT node_id, session_id, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms
-                         FROM lcm_nodes WHERE node_id = ?1",
-                        params![node_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, String>(5)?,
-                                row.get::<_, i64>(6)?,
-                                row.get::<_, i64>(7)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-
-                match row {
-                    None => Ok(None),
-                    Some((
-                        node_id,
-                        session_id,
-                        depth,
-                        summary,
-                        child_ids_json,
-                        raw_artifact_uri,
-                        token_estimate,
-                        created_ms,
-                    )) => {
-                        let child_ids: Vec<String> = serde_json::from_str(&child_ids_json)?;
-                        Ok(Some(LcmNodeRecord {
-                            node_id,
-                            session_id,
-                            depth: depth.max(0) as u32,
-                            summary,
-                            child_ids,
-                            raw_artifact_uri,
-                            token_estimate: token_estimate.max(0) as u64,
-                            created_ms: created_ms.max(0) as u64,
-                        }))
-                    }
-                }
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_get_lcm_node(conn, &node_id));
         }
 
         DbCommand::ListLcmNodes { session_id, reply } => {
-            let res = (|| -> Result<Vec<LcmNodeRecord>, KernelError> {
-                let mut stmt = conn.prepare(
-                    "SELECT node_id, session_id, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms
-                     FROM lcm_nodes
-                     WHERE session_id = ?1
-                     ORDER BY depth ASC, created_ms ASC",
-                )?;
-                let rows = stmt.query_map(params![session_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                    ))
-                })?;
-
-                let mut nodes = Vec::new();
-                for row in rows {
-                    let (
-                        node_id,
-                        session_id,
-                        depth,
-                        summary,
-                        child_ids_json,
-                        raw_artifact_uri,
-                        token_estimate,
-                        created_ms,
-                    ) = row?;
-                    let child_ids: Vec<String> = serde_json::from_str(&child_ids_json)?;
-                    nodes.push(LcmNodeRecord {
-                        node_id,
-                        session_id,
-                        depth: depth.max(0) as u32,
-                        summary,
-                        child_ids,
-                        raw_artifact_uri,
-                        token_estimate: token_estimate.max(0) as u64,
-                        created_ms: created_ms.max(0) as u64,
-                    });
-                }
-                Ok(nodes)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_lcm_nodes(conn, &session_id));
         }
 
         DbCommand::PutTuple { tuple, reply } => {
@@ -2265,56 +2246,7 @@ fn handle_command(
             now_ms,
             reply,
         } => {
-            let res = (|| -> Result<Vec<BlackboardTuple>, KernelError> {
-                let mut stmt = match kind {
-                    Some(_) => conn.prepare(
-                        "SELECT id, space, kind, payload_json, owner, expires_ms, created_ms
-                         FROM blackboard_tuples
-                         WHERE space = ?1 AND expires_ms > ?2 AND kind = ?3
-                         ORDER BY created_ms ASC",
-                    )?,
-                    None => conn.prepare(
-                        "SELECT id, space, kind, payload_json, owner, expires_ms, created_ms
-                         FROM blackboard_tuples
-                         WHERE space = ?1 AND expires_ms > ?2
-                         ORDER BY created_ms ASC",
-                    )?,
-                };
-
-                let map_row = |row: &rusqlite::Row<'_>| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                    ))
-                };
-
-                let rows = match kind {
-                    Some(ref k) => stmt.query_map(params![space, now_ms as i64, k], map_row)?,
-                    None => stmt.query_map(params![space, now_ms as i64], map_row)?,
-                };
-
-                let mut tuples = Vec::new();
-                for row in rows {
-                    let (id, space, kind, payload_json, owner, expires_ms, created_ms) = row?;
-                    let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
-                    tuples.push(BlackboardTuple {
-                        id,
-                        space,
-                        kind,
-                        payload,
-                        owner,
-                        expires_ms: expires_ms.max(0) as u64,
-                        created_ms: created_ms.max(0) as u64,
-                    });
-                }
-                Ok(tuples)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_query_tuples(conn, &space, kind.as_deref(), now_ms));
         }
 
         DbCommand::DeleteTuple { id, reply } => {
@@ -2352,41 +2284,7 @@ fn handle_command(
         }
 
         DbCommand::ListToolReceipts { session_id, reply } => {
-            let res = (|| -> Result<Vec<ToolReceipt>, KernelError> {
-                let mut stmt = conn.prepare(
-                    "SELECT receipt_id, lease_id, tool, input_hash, output_hash, ts_ms, ok
-                     FROM tool_receipts
-                     WHERE session_id = ?1
-                     ORDER BY ts_ms ASC, rowid ASC",
-                )?;
-                let rows = stmt.query_map(params![session_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                    ))
-                })?;
-
-                let mut receipts = Vec::new();
-                for row in rows {
-                    let (receipt_id, lease_id, tool, input_hash, output_hash, ts_ms, ok) = row?;
-                    receipts.push(ToolReceipt {
-                        receipt_id,
-                        lease_id,
-                        tool,
-                        input_hash,
-                        output_hash,
-                        ts_ms: ts_ms.max(0) as u64,
-                        ok: ok != 0,
-                    });
-                }
-                Ok(receipts)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_tool_receipts(conn, &session_id));
         }
 
         DbCommand::SaveSessionState {
@@ -2414,62 +2312,11 @@ fn handle_command(
         }
 
         DbCommand::LoadSessionState { session_id, reply } => {
-            let res = conn
-                .query_row(
-                    "SELECT next_step_seq, transcript_json
-                     FROM session_state
-                     WHERE session_id = ?1",
-                    params![session_id],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()
-                .map(|opt| opt.map(|(seq, json)| (seq.max(0) as u64, json)))
-                .map_err(KernelError::from);
-            let _ = reply.send(res);
+            let _ = reply.send(db_load_session_state(conn, &session_id));
         }
 
         DbCommand::ListSessions { limit, reply } => {
-            let res = (|| -> Result<Vec<SessionSummary>, KernelError> {
-                let capped = limit.max(1) as i64;
-                let mut stmt = conn.prepare(
-                    "SELECT session_id, COUNT(*), MAX(ts_ms)
-                     FROM journal_events
-                     GROUP BY session_id
-                     ORDER BY MAX(ts_ms) DESC, MAX(seq) DESC
-                     LIMIT ?1",
-                )?;
-                let mut preview_stmt = conn.prepare(
-                    "SELECT payload_json
-                     FROM journal_events
-                     WHERE session_id = ?1
-                     ORDER BY seq ASC
-                     LIMIT 24",
-                )?;
-                let rows = stmt.query_map(params![capped], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })?;
-
-                let mut sessions = Vec::new();
-                for row in rows {
-                    let (session_id, count, last_ts) = row?;
-                    let raw_events = preview_stmt
-                        .query_map(params![&session_id], |r| r.get::<_, String>(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    let preview = extract_session_preview(&session_id, &raw_events);
-                    sessions.push(SessionSummary {
-                        session_id,
-                        event_count: count.max(0) as u64,
-                        last_ts_ms: last_ts.max(0) as u64,
-                        preview,
-                    });
-                }
-                Ok(sessions)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_sessions(conn, limit));
         }
 
         DbCommand::DeleteSession { session_id, reply } => {
@@ -2518,6 +2365,14 @@ fn handle_command(
                 )?;
                 deleted += tx.execute(
                     "DELETE FROM session_transcript_heads WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM tasks WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                deleted += tx.execute(
+                    "DELETE FROM session_claims WHERE session_id = ?1",
                     params![session_id],
                 )?;
 
@@ -2834,14 +2689,11 @@ fn handle_command(
             leaf_id,
             reply,
         } => {
-            let res = (|| -> Result<Vec<TranscriptEntry>, KernelError> {
-                let leaf = match leaf_id {
-                    Some(id) => Some(id),
-                    None => transcript_leaf(conn, &session_id)?,
-                };
-                read_transcript_path(conn, &session_id, leaf.as_deref())
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_read_transcript_path(
+                conn,
+                &session_id,
+                leaf_id.as_deref(),
+            ));
         }
 
         DbCommand::TranscriptLeaf { session_id, reply } => {
@@ -2856,10 +2708,13 @@ fn handle_command(
             reply,
         } => {
             let res = (|| -> Result<bool, KernelError> {
+                let lease_expiry = claimed_ms
+                    .saturating_add(DEFAULT_CLAIM_LEASE_MS)
+                    .min(i64::MAX as u64) as i64;
                 let changed = conn.execute(
-                    "INSERT OR IGNORE INTO session_claims (session_id, run_id, claimed_ms)
-                     VALUES (?1, ?2, ?3)",
-                    params![session_id, run_id, claimed_ms as i64],
+                    "INSERT OR IGNORE INTO session_claims (session_id, run_id, claimed_ms, lease_expiry)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![session_id, run_id, claimed_ms as i64, lease_expiry],
                 )?;
                 Ok(changed > 0)
             })();
@@ -2882,23 +2737,7 @@ fn handle_command(
         }
 
         DbCommand::ListSuspendedSessions { reply } => {
-            let res = (|| -> Result<Vec<SuspendedSessionClaim>, KernelError> {
-                let mut stmt = conn.prepare(
-                    "SELECT session_id, run_id, claimed_ms
-                     FROM session_claims
-                     ORDER BY claimed_ms ASC",
-                )?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        let session_id: String = row.get(0)?;
-                        let run_id: String = row.get(1)?;
-                        let claimed_ms: i64 = row.get(2)?;
-                        Ok((session_id, run_id, claimed_ms.max(0) as u64))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })();
-            let _ = reply.send(res);
+            let _ = reply.send(db_list_suspended_sessions(conn));
         }
 
         DbCommand::ForceReleaseStaleClaim { session_id, reply } => {
@@ -2939,8 +2778,427 @@ fn handle_command(
             let _ = reply.send(res);
         }
 
+        #[cfg(test)]
+        DbCommand::StallWriter { duration, reply } => {
+            std::thread::sleep(duration);
+            let _ = reply.send(());
+        }
+
         DbCommand::Shutdown { .. } => {}
     }
+}
+
+fn db_list_events(
+    conn: &Connection,
+    session_id: &str,
+    since_seq: u64,
+) -> Result<Vec<Event>, KernelError> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, session_id, epoch, ts_ms, payload_json
+         FROM journal_events
+         WHERE session_id = ?1 AND seq > ?2
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id, since_seq as i64], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+
+    let mut events = Vec::new();
+    for row in rows {
+        let (seq, ses, epoch, ts_ms, payload_json) = row?;
+        let msg: EventMsg = serde_json::from_str(&payload_json)?;
+        events.push(Event {
+            seq: seq.max(0) as u64,
+            session_id: ses,
+            epoch: epoch.max(0) as u64,
+            ts_ms: ts_ms.max(0) as u64,
+            msg,
+        });
+    }
+    Ok(events)
+}
+
+fn db_lookup_effect(
+    conn: &Connection,
+    session_id: &str,
+    step_seq: u64,
+    op_hash: &str,
+) -> Result<Option<String>, KernelError> {
+    conn.query_row(
+        "SELECT result_json FROM effect_log
+         WHERE session_id = ?1 AND step_seq = ?2 AND op_hash = ?3
+         AND state = 'settled'",
+        params![session_id, step_seq as i64, op_hash],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(KernelError::from)
+}
+
+fn db_list_due_awakeables(
+    conn: &Connection,
+    now_ms: u64,
+    session_id: Option<&str>,
+    label_prefix: Option<&str>,
+) -> Result<Vec<AwakeableRecord>, KernelError> {
+    let prefix = label_prefix.map(|p| format!("{p}%"));
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms
+         FROM awakeables
+         WHERE status = 'pending'
+           AND due_ms IS NOT NULL
+           AND due_ms <= ?1
+           AND (?2 IS NULL OR session_id = ?2)
+           AND (?3 IS NULL OR label LIKE ?3 ESCAPE '\\')
+         ORDER BY due_ms ASC, created_ms ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![now_ms as i64, session_id, prefix],
+        awakeable_record_from_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn db_get_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>, KernelError> {
+    conn.query_row(
+        "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
+         FROM tasks WHERE id = ?1",
+        params![id],
+        row_to_task,
+    )
+    .optional()
+    .map_err(KernelError::from)
+}
+
+fn db_list_tasks(
+    conn: &Connection,
+    session_id: Option<&str>,
+    state: Option<&str>,
+) -> Result<Vec<TaskRecord>, KernelError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, title, kind, state, progress, result_json, error, created_ms, updated_ms
+         FROM tasks
+         WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR state = ?2)
+         ORDER BY updated_ms ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![session_id, state], row_to_task)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn db_get_awakeable(
+    conn: &Connection,
+    awakeable_id: &str,
+) -> Result<Option<AwakeableRecord>, KernelError> {
+    conn.query_row(
+        "SELECT id, session_id, label, status, payload_json, created_ms, resolved_ms, due_ms
+         FROM awakeables WHERE id = ?1",
+        params![awakeable_id],
+        awakeable_record_from_row,
+    )
+    .optional()
+    .map_err(KernelError::from)
+}
+
+fn db_get_artifact(conn: &Connection, uri: &str) -> Result<Option<Vec<u8>>, KernelError> {
+    conn.query_row(
+        "SELECT content FROM artifacts WHERE uri = ?1",
+        params![uri],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .map_err(KernelError::from)
+}
+
+fn db_get_lcm_node(
+    conn: &Connection,
+    node_id: &str,
+) -> Result<Option<LcmNodeRecord>, KernelError> {
+    let row = conn
+        .query_row(
+            "SELECT node_id, session_id, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms
+             FROM lcm_nodes WHERE node_id = ?1",
+            params![node_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    match row {
+        None => Ok(None),
+        Some((
+            node_id,
+            session_id,
+            depth,
+            summary,
+            child_ids_json,
+            raw_artifact_uri,
+            token_estimate,
+            created_ms,
+        )) => {
+            let child_ids: Vec<String> = serde_json::from_str(&child_ids_json)?;
+            Ok(Some(LcmNodeRecord {
+                node_id,
+                session_id,
+                depth: depth.max(0) as u32,
+                summary,
+                child_ids,
+                raw_artifact_uri,
+                token_estimate: token_estimate.max(0) as u64,
+                created_ms: created_ms.max(0) as u64,
+            }))
+        }
+    }
+}
+
+fn db_list_lcm_nodes(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<LcmNodeRecord>, KernelError> {
+    let mut stmt = conn.prepare(
+        "SELECT node_id, session_id, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms
+         FROM lcm_nodes
+         WHERE session_id = ?1
+         ORDER BY depth ASC, created_ms ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    })?;
+
+    let mut nodes = Vec::new();
+    for row in rows {
+        let (
+            node_id,
+            session_id,
+            depth,
+            summary,
+            child_ids_json,
+            raw_artifact_uri,
+            token_estimate,
+            created_ms,
+        ) = row?;
+        let child_ids: Vec<String> = serde_json::from_str(&child_ids_json)?;
+        nodes.push(LcmNodeRecord {
+            node_id,
+            session_id,
+            depth: depth.max(0) as u32,
+            summary,
+            child_ids,
+            raw_artifact_uri,
+            token_estimate: token_estimate.max(0) as u64,
+            created_ms: created_ms.max(0) as u64,
+        });
+    }
+    Ok(nodes)
+}
+
+fn db_query_tuples(
+    conn: &Connection,
+    space: &str,
+    kind: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<BlackboardTuple>, KernelError> {
+    let mut stmt = match kind {
+        Some(_) => conn.prepare(
+            "SELECT id, space, kind, payload_json, owner, expires_ms, created_ms
+             FROM blackboard_tuples
+             WHERE space = ?1 AND expires_ms > ?2 AND kind = ?3
+             ORDER BY created_ms ASC",
+        )?,
+        None => conn.prepare(
+            "SELECT id, space, kind, payload_json, owner, expires_ms, created_ms
+             FROM blackboard_tuples
+             WHERE space = ?1 AND expires_ms > ?2
+             ORDER BY created_ms ASC",
+        )?,
+    };
+
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    };
+
+    let rows = match kind {
+        Some(k) => stmt.query_map(params![space, now_ms as i64, k], map_row)?,
+        None => stmt.query_map(params![space, now_ms as i64], map_row)?,
+    };
+
+    let mut tuples = Vec::new();
+    for row in rows {
+        let (id, space, kind, payload_json, owner, expires_ms, created_ms) = row?;
+        let payload: serde_json::Value = serde_json::from_str(&payload_json)?;
+        tuples.push(BlackboardTuple {
+            id,
+            space,
+            kind,
+            payload,
+            owner,
+            expires_ms: expires_ms.max(0) as u64,
+            created_ms: created_ms.max(0) as u64,
+        });
+    }
+    Ok(tuples)
+}
+
+fn db_list_tool_receipts(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<ToolReceipt>, KernelError> {
+    let mut stmt = conn.prepare(
+        "SELECT receipt_id, lease_id, tool, input_hash, output_hash, ts_ms, ok
+         FROM tool_receipts
+         WHERE session_id = ?1
+         ORDER BY ts_ms ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    })?;
+
+    let mut receipts = Vec::new();
+    for row in rows {
+        let (receipt_id, lease_id, tool, input_hash, output_hash, ts_ms, ok) = row?;
+        receipts.push(ToolReceipt {
+            receipt_id,
+            lease_id,
+            tool,
+            input_hash,
+            output_hash,
+            ts_ms: ts_ms.max(0) as u64,
+            ok: ok != 0,
+        });
+    }
+    Ok(receipts)
+}
+
+fn db_load_session_state(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<(u64, String)>, KernelError> {
+    conn.query_row(
+        "SELECT next_step_seq, transcript_json
+         FROM session_state
+         WHERE session_id = ?1",
+        params![session_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+    .map(|opt| opt.map(|(seq, json)| (seq.max(0) as u64, json)))
+    .map_err(KernelError::from)
+}
+
+fn db_list_sessions(conn: &Connection, limit: usize) -> Result<Vec<SessionSummary>, KernelError> {
+    let capped = limit.max(1) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT session_id, COUNT(*), MAX(ts_ms)
+         FROM journal_events
+         GROUP BY session_id
+         ORDER BY MAX(ts_ms) DESC, MAX(seq) DESC
+         LIMIT ?1",
+    )?;
+    let mut preview_stmt = conn.prepare(
+        "SELECT payload_json
+         FROM journal_events
+         WHERE session_id = ?1
+         ORDER BY seq ASC
+         LIMIT 24",
+    )?;
+    let rows = stmt.query_map(params![capped], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+
+    let mut sessions = Vec::new();
+    for row in rows {
+        let (session_id, count, last_ts) = row?;
+        let raw_events = preview_stmt
+            .query_map(params![&session_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let preview = extract_session_preview(&session_id, &raw_events);
+        sessions.push(SessionSummary {
+            session_id,
+            event_count: count.max(0) as u64,
+            last_ts_ms: last_ts.max(0) as u64,
+            preview,
+        });
+    }
+    Ok(sessions)
+}
+
+fn db_read_transcript_path(
+    conn: &Connection,
+    session_id: &str,
+    leaf_id: Option<&str>,
+) -> Result<Vec<TranscriptEntry>, KernelError> {
+    let leaf = match leaf_id {
+        Some(id) => Some(id.to_owned()),
+        None => transcript_leaf(conn, session_id)?,
+    };
+    read_transcript_path(conn, session_id, leaf.as_deref())
+}
+
+fn db_list_suspended_sessions(conn: &Connection) -> Result<Vec<SuspendedSessionClaim>, KernelError> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, run_id, claimed_ms
+         FROM session_claims
+         ORDER BY claimed_ms ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            let session_id: String = row.get(0)?;
+            let run_id: String = row.get(1)?;
+            let claimed_ms: i64 = row.get(2)?;
+            Ok((session_id, run_id, claimed_ms.max(0) as u64))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4798,5 +5056,296 @@ mod tests {
         assert_eq!(store.sweep_expired_session_claims(3_000).await.unwrap(), 1);
 
         store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_session_execution_populates_lease_expiry_and_expires_after_default_lease() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("default-lease.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        let claimed_ms = 10_000;
+        assert!(
+            store
+                .claim_session_execution("ses-default-lease", "run-1", claimed_ms)
+                .await
+                .unwrap()
+        );
+
+        // Before DEFAULT_CLAIM_LEASE_MS elapses, the claim is not swept.
+        assert_eq!(
+            store
+                .sweep_expired_session_claims(claimed_ms + DEFAULT_CLAIM_LEASE_MS - 1)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            !store
+                .claim_session_execution("ses-default-lease", "run-2", claimed_ms + 1_000)
+                .await
+                .unwrap()
+        );
+
+        // At claimed_ms + DEFAULT_CLAIM_LEASE_MS, the claim is swept and can be reclaimed.
+        assert_eq!(
+            store
+                .sweep_expired_session_claims(claimed_ms + DEFAULT_CLAIM_LEASE_MS)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .claim_session_execution(
+                    "ses-default-lease",
+                    "run-2",
+                    claimed_ms + DEFAULT_CLAIM_LEASE_MS
+                )
+                .await
+                .unwrap()
+        );
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_session_removes_tasks_and_session_claims() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("delete-session.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        store
+            .put_task(TaskRecord {
+                id: "task-1".to_owned(),
+                session_id: Some("ses-del".to_owned()),
+                title: "Background job".to_owned(),
+                kind: "subagent".to_owned(),
+                state: "running".to_owned(),
+                progress: None,
+                result: None,
+                error: None,
+                created_ms: 100,
+                updated_ms: 100,
+            })
+            .await
+            .unwrap();
+        store
+            .put_task(TaskRecord {
+                id: "task-other".to_owned(),
+                session_id: Some("ses-keep".to_owned()),
+                title: "Other job".to_owned(),
+                kind: "subagent".to_owned(),
+                state: "running".to_owned(),
+                progress: None,
+                result: None,
+                error: None,
+                created_ms: 100,
+                updated_ms: 100,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_session_execution("ses-del", "run-del", 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_session_execution("ses-keep", "run-keep", 100)
+                .await
+                .unwrap()
+        );
+
+        store.delete_session("ses-del").await.unwrap();
+
+        assert!(store.get_task("task-1").await.unwrap().is_none());
+        assert!(store.get_task("task-other").await.unwrap().is_some());
+        let suspended = store.list_suspended_sessions().await.unwrap();
+        assert_eq!(suspended.len(), 1);
+        assert_eq!(suspended[0].0, "ses-keep");
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_store_concurrent_reads_do_not_queue_behind_busy_writer() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("dual-path-reads.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        store
+            .append_event("ses-fast", 1, 100, &EventMsg::TurnStarted)
+            .await
+            .unwrap();
+        store
+            .save_session_state("ses-fast", 2, "{\"ok\":true}", 100)
+            .await
+            .unwrap();
+        store
+            .put_task(TaskRecord {
+                id: "task-fast".to_owned(),
+                session_id: Some("ses-fast".to_owned()),
+                title: "Fast read task".to_owned(),
+                kind: "subagent".to_owned(),
+                state: "running".to_owned(),
+                progress: None,
+                result: None,
+                error: None,
+                created_ms: 100,
+                updated_ms: 100,
+            })
+            .await
+            .unwrap();
+        let uri = store.put_artifact(b"hello wal").await.unwrap();
+        store
+            .put_tuple(BlackboardTuple {
+                id: "tup-fast".to_owned(),
+                space: "team".to_owned(),
+                kind: "note".to_owned(),
+                payload: serde_json::json!({"v": 1}),
+                owner: "agent".to_owned(),
+                expires_ms: 999_999,
+                created_ms: 100,
+            })
+            .await
+            .unwrap();
+        store
+            .append_transcript_entry(
+                "ses-fast",
+                TranscriptEntryKind::Message,
+                &serde_json::json!({"role": "user", "text": "hi"}),
+                100,
+            )
+            .await
+            .unwrap();
+        store
+            .begin_effect(
+                "ses-fast",
+                1,
+                "eff-1",
+                &serde_json::json!({"op": "ping"}),
+                100,
+            )
+            .await
+            .unwrap();
+        store
+            .create_awakeable_with_payload("ses-fast", "commitment:1", 100, None, Some(50))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_session_execution("ses-fast", "run-fast", 100)
+                .await
+                .unwrap()
+        );
+
+        // Block the single writer thread for 250ms.
+        let writer_store = store.clone();
+        let stall_handle = tokio::spawn(async move {
+            writer_store
+                .stall_writer_for_test(std::time::Duration::from_millis(250))
+                .await;
+        });
+        // Give the stall command a moment to enter the actor thread.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let start = std::time::Instant::now();
+        let (
+            events,
+            state,
+            task,
+            tasks,
+            sessions,
+            artifact,
+            tuples,
+            transcript,
+            leaf,
+            effect,
+            due,
+            suspended,
+        ) = tokio::join!(
+            store.list_events("ses-fast", 0),
+            store.load_session_state("ses-fast"),
+            store.get_task("task-fast"),
+            store.list_tasks(Some("ses-fast"), None),
+            store.list_sessions(10),
+            store.get_artifact(&uri),
+            store.query_tuples("team", Some("note"), 200),
+            store.transcript_path("ses-fast"),
+            store.transcript_leaf("ses-fast"),
+            store.lookup_effect_entry("ses-fast", 1, "eff-1"),
+            store.list_due_awakeables(100, Some("ses-fast"), Some("commitment:")),
+            store.list_suspended_sessions(),
+        );
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "reads took {elapsed:?} and appeared to queue behind the stalled writer"
+        );
+        assert_eq!(events.unwrap().len(), 1);
+        assert_eq!(state.unwrap().unwrap().0, 2);
+        assert_eq!(task.unwrap().unwrap().id, "task-fast");
+        assert_eq!(tasks.unwrap().len(), 1);
+        assert_eq!(sessions.unwrap().len(), 1);
+        assert_eq!(artifact.unwrap().unwrap(), b"hello wal");
+        assert_eq!(tuples.unwrap().len(), 1);
+        assert_eq!(transcript.unwrap().len(), 1);
+        assert!(leaf.unwrap().is_some());
+        assert!(effect.unwrap().is_some());
+        assert_eq!(due.unwrap().len(), 1);
+        assert_eq!(suspended.unwrap().len(), 1);
+
+        stall_handle.await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_store_wal_read_your_writes_and_shutdown_consistency() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("wal-ryw.db");
+        let store = KernelStore::open(&db_path).await.unwrap();
+
+        for i in 1..=25u64 {
+            let seq = store
+                .append_event("ses-ryw", 1, 1000 + i, &EventMsg::TurnStarted)
+                .await
+                .unwrap();
+            assert_eq!(seq, i);
+            // Immediate read via the read-only pool must observe the committed write.
+            let events = store.list_events("ses-ryw", i - 1).await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].seq, i);
+        }
+
+        // Concurrent readers + writer.
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let s = store.clone();
+            readers.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    let evs = s.list_events("ses-ryw", 0).await.unwrap();
+                    assert!(evs.len() >= 25);
+                }
+            }));
+        }
+        for i in 26..=35u64 {
+            store
+                .append_event("ses-ryw", 1, 1000 + i, &EventMsg::TurnStarted)
+                .await
+                .unwrap();
+        }
+        for r in readers {
+            r.await.unwrap();
+        }
+        assert_eq!(store.list_events("ses-ryw", 0).await.unwrap().len(), 35);
+
+        store.shutdown().await.unwrap();
+        assert!(matches!(
+            store.list_events("ses-ryw", 0).await,
+            Err(KernelError::StoreClosed)
+        ));
     }
 }

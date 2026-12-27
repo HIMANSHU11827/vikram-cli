@@ -1,5 +1,6 @@
 import type {
   MessagingCatalogInstallResponse,
+  MessagingPlatformInfo,
   MessagingPlatformsResponse,
   MessagingPlatformTestResponse,
   MessagingPlatformUpdate,
@@ -19,17 +20,74 @@ import type {
   WebhooksResponse
 } from '@/types/webhooks'
 
-import { capabilityScoped, hermesApi, type ProfileScope } from './client'
+import { type ProfileScope } from './client'
+import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 
-export function getMessagingPlatforms(profile?: ProfileScope): Promise<MessagingPlatformsResponse> {
-  return hermesApi<MessagingPlatformsResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/messaging/platforms'
-  })
+type V2PlatformRow = {
+  [key: string]: unknown
+  configured?: boolean
+  description?: null | string
+  docs_url?: null | string
+  enabled?: boolean
+  envKey?: string
+  env_vars?: MessagingPlatformInfo['env_vars'] | null
+  gateway_running?: boolean | null
+  id?: string
+  name?: string
 }
 
-// Clones the plugin and resolves its Python dependencies on the backend: minutes, not the default deadline.
-const CATALOG_INSTALL_TIMEOUT_MS = 300_000
+type V2PlatformsReply = {
+  available?: MessagingPlatformsResponse['available']
+  platforms?: V2PlatformRow[] | null
+}
+
+/** The v2 list endpoint serves a lean summary per platform; the rich Messaging
+ *  UI filters over `env_vars` and reads fields the summary omits. Fill the rich
+ *  contract at the edge so an omitted/null field never reaches a render `.filter`. */
+function mapV2Platform(row: V2PlatformRow): MessagingPlatformInfo {
+  const id = String(row.id ?? '')
+  const name = String(row.name ?? row.id ?? '')
+  const configured = Boolean(row.configured)
+  const enabled = Boolean(row.enabled)
+  const envVars =
+    Array.isArray(row.env_vars) && row.env_vars.length > 0
+      ? row.env_vars
+      : typeof row.envKey === 'string' && row.envKey.trim()
+        ? [
+            {
+              name: row.envKey.trim(),
+              label: `${name} Token`,
+              description: `Credential stored in ${row.envKey.trim()}`,
+              required: true,
+              secret: true,
+              is_set: configured,
+              value: ''
+            }
+          ]
+        : []
+  return {
+    ...row,
+    configured,
+    description: typeof row.description === 'string' ? row.description : '',
+    docs_url: typeof row.docs_url === 'string' ? row.docs_url : '',
+    enabled,
+    env_vars: envVars,
+    gateway_running: typeof row.gateway_running === 'boolean' ? row.gateway_running : true,
+    id,
+    name,
+    state: configured ? (enabled ? 'connected' : 'configured') : 'not_configured'
+  } as unknown as MessagingPlatformInfo
+}
+
+export async function getMessagingPlatforms(profile?: ProfileScope): Promise<MessagingPlatformsResponse> {
+  void profile
+  const result = await v2Fetch<V2PlatformsReply>('/v2/platforms')
+
+  return {
+    platforms: (Array.isArray(result?.platforms) ? result.platforms : []).map(mapV2Platform),
+    available: Array.isArray(result?.available) ? result.available : []
+  }
+}
 
 /** Install and enable catalog platform `name` into the profile (the catalog install every surface uses).
  *  A refusal resolves `ok: false` with the reason and the terminal command. */
@@ -37,12 +95,11 @@ export function installMessagingCatalogPlatform(
   name: string,
   profile?: ProfileScope
 ): Promise<MessagingCatalogInstallResponse> {
-  return hermesApi<MessagingCatalogInstallResponse>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/catalog/${encodeURIComponent(name)}/install`,
-    method: 'POST',
-    body: {},
-    timeoutMs: CATALOG_INSTALL_TIMEOUT_MS
+  void name
+  void profile
+  return Promise.resolve({
+    ok: false,
+    error: 'Catalog platform install is not available in Vikram'
   })
 }
 
@@ -64,28 +121,56 @@ export interface MessagingPlatformUpdateResponse {
   platform: string
 }
 
-export function updateMessagingPlatform(
+export async function updateMessagingPlatform(
   platformId: string,
   body: MessagingPlatformUpdate,
   profile?: ProfileScope
 ): Promise<MessagingPlatformUpdateResponse> {
-  return hermesApi<MessagingPlatformUpdateResponse>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/platforms/${encodeURIComponent(platformId)}`,
-    method: 'PUT',
-    body
-  })
+  void profile
+  const envVars = (body as { env_vars?: Record<string, unknown> }).env_vars
+  if (envVars && typeof envVars === 'object') {
+    for (const [key, val] of Object.entries(envVars)) {
+      const value = typeof val === 'string' ? val.trim() : ''
+      if (!value) continue
+      await v2Fetch('/v2/platforms/credential', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: platformId, key, value })
+      })
+    }
+  }
+  if (typeof body.enabled === 'boolean') {
+    await v2Fetch('/v2/platforms/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: platformId, enabled: body.enabled })
+    })
+  }
+  return {
+    ok: true,
+    platform: platformId,
+    hot_served: true,
+    live: {
+      applied: true,
+      state: body.enabled === false ? 'configured' : 'connected'
+    }
+  }
 }
 
-export function testMessagingPlatform(
+export async function testMessagingPlatform(
   platformId: string,
   profile?: ProfileScope
 ): Promise<MessagingPlatformTestResponse> {
-  return hermesApi<MessagingPlatformTestResponse>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/platforms/${encodeURIComponent(platformId)}/test`,
-    method: 'POST'
-  })
+  void profile
+  const res = await getMessagingPlatforms()
+  const row = res.platforms.find(p => p.id === platformId)
+  const ok = Boolean(row?.configured)
+  return {
+    ok,
+    platform: platformId,
+    state: ok ? (row?.enabled ? 'connected' : 'configured') : 'not_configured',
+    detail: ok ? 'Credential configured in Vikram' : 'Credential not set yet'
+  } as unknown as MessagingPlatformTestResponse
 }
 
 // -- Team Gateway account links -----------------------------------------------
@@ -94,22 +179,20 @@ export function testMessagingPlatform(
 // backend (a profile may point at another host); the relay itself serves that gateway's own profile.
 
 export function getRelayLinks(profile?: ProfileScope): Promise<RelayLinksResponse> {
-  return hermesApi<RelayLinksResponse>({ ...capabilityScoped(profile), path: '/api/messaging/relay' })
+  void profile
+  return Promise.resolve({ platforms: [] })
 }
 
 export function requestRelayLink(platform: string, profile?: ProfileScope): Promise<RelayLinkCode> {
-  return hermesApi<RelayLinkCode>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/relay/${encodeURIComponent(platform)}/link`,
-    method: 'POST'
-  })
+  void platform
+  void profile
+  vikramUnavailable('Relay links')
 }
 
 export function getRelayLinkState(code: string, profile?: ProfileScope): Promise<RelayLinkCodeState> {
-  return hermesApi<RelayLinkCodeState>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/relay/link/${encodeURIComponent(code)}`
-  })
+  void code
+  void profile
+  vikramUnavailable('Relay link status')
 }
 
 export function unlinkRelayAccount(
@@ -117,11 +200,10 @@ export function unlinkRelayAccount(
   platformUserId: string,
   profile?: ProfileScope
 ): Promise<{ unlinked: boolean }> {
-  return hermesApi<{ unlinked: boolean }>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/relay/${encodeURIComponent(platform)}/accounts/${encodeURIComponent(platformUserId)}`,
-    method: 'DELETE'
-  })
+  void platform
+  void platformUserId
+  void profile
+  vikramUnavailable('Relay account unlink')
 }
 
 // -- Telegram QR onboarding ---------------------------------------------------
@@ -133,22 +215,18 @@ export function startTelegramOnboarding(
   botName?: string,
   profile?: ProfileScope
 ): Promise<TelegramOnboardingStartResponse> {
-  return hermesApi<TelegramOnboardingStartResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/messaging/telegram/onboarding/start',
-    method: 'POST',
-    body: botName ? { bot_name: botName } : {}
-  })
+  void botName
+  void profile
+  vikramUnavailable('Telegram QR onboarding')
 }
 
 export function getTelegramOnboardingStatus(
   pairingId: string,
   profile?: ProfileScope
 ): Promise<TelegramOnboardingStatusResponse> {
-  return hermesApi<TelegramOnboardingStatusResponse>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/telegram/onboarding/${encodeURIComponent(pairingId)}`
-  })
+  void pairingId
+  void profile
+  vikramUnavailable('Telegram QR onboarding')
 }
 
 export function applyTelegramOnboarding(
@@ -156,22 +234,16 @@ export function applyTelegramOnboarding(
   allowedUserIds: string[],
   profile?: ProfileScope
 ): Promise<TelegramOnboardingApplyResponse> {
-  const scope = capabilityScoped(profile)
-
-  return hermesApi<TelegramOnboardingApplyResponse>({
-    ...scope,
-    path: `/api/messaging/telegram/onboarding/${encodeURIComponent(pairingId)}/apply`,
-    method: 'POST',
-    body: { allowed_user_ids: allowedUserIds, profile: scope.profile }
-  })
+  void pairingId
+  void allowedUserIds
+  void profile
+  vikramUnavailable('Telegram QR onboarding')
 }
 
 export function cancelTelegramOnboarding(pairingId: string, profile?: ProfileScope): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: `/api/messaging/telegram/onboarding/${encodeURIComponent(pairingId)}`,
-    method: 'DELETE'
-  })
+  void pairingId
+  void profile
+  vikramUnavailable('Telegram QR onboarding')
 }
 
 // -- Pairing (who may DM the bot) --------------------------------------------
@@ -182,10 +254,8 @@ export function cancelTelegramOnboarding(pairingId: string, profile?: ProfileSco
 // a row they can already see.
 
 export function getPairing(profile?: ProfileScope): Promise<PairingResponse> {
-  return hermesApi<PairingResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/pairing'
-  })
+  void profile
+  return Promise.resolve({ pending: [], approved: [] })
 }
 
 export function approvePairing(
@@ -193,27 +263,17 @@ export function approvePairing(
   requestId: string,
   profile?: ProfileScope
 ): Promise<{ ok: boolean; user: PairingUser }> {
-  const scope = capabilityScoped(profile)
-
-  return hermesApi<{ ok: boolean; user: PairingUser }>({
-    ...scope,
-    path: '/api/pairing/approve',
-    method: 'POST',
-    // These endpoints read the profile off the body, not the query string —
-    // the request scope alone would approve into the wrong profile's store.
-    body: { platform, request_id: requestId, profile: scope.profile }
-  })
+  void platform
+  void requestId
+  void profile
+  vikramUnavailable('Pairing')
 }
 
 export function revokePairing(platform: string, userId: string, profile?: ProfileScope): Promise<{ ok: boolean }> {
-  const scope = capabilityScoped(profile)
-
-  return hermesApi<{ ok: boolean }>({
-    ...scope,
-    path: '/api/pairing/revoke',
-    method: 'POST',
-    body: { platform, user_id: userId, profile: scope.profile }
-  })
+  void platform
+  void userId
+  void profile
+  vikramUnavailable('Pairing')
 }
 
 // -- Webhooks (subscription CRUD) --------------------------------------------
@@ -225,35 +285,25 @@ export function revokePairing(platform: string, userId: string, profile?: Profil
  *  ambient request scope. Keyed explicitly so a view that survives an active
  *  profile switch keeps talking to the profile it belongs to (#71352). */
 export function getWebhooks(profile?: ProfileScope): Promise<WebhooksResponse> {
-  return hermesApi<WebhooksResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/webhooks'
-  })
+  void profile
+  return Promise.resolve({ base_url: '', enabled: false, subscriptions: [] })
 }
 
 export function enableWebhooks(profile?: ProfileScope): Promise<WebhookEnableResponse> {
-  return hermesApi<WebhookEnableResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/webhooks/enable',
-    method: 'POST'
-  })
+  void profile
+  vikramUnavailable('Webhooks')
 }
 
 export function createWebhook(body: WebhookCreatePayload, profile?: ProfileScope): Promise<WebhookCreateResponse> {
-  return hermesApi<WebhookCreateResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/webhooks',
-    method: 'POST',
-    body
-  })
+  void body
+  void profile
+  vikramUnavailable('Webhooks')
 }
 
 export function deleteWebhook(name: string, profile?: ProfileScope): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: `/api/webhooks/${encodeURIComponent(name)}`,
-    method: 'DELETE'
-  })
+  void name
+  void profile
+  vikramUnavailable('Webhooks')
 }
 
 export function setWebhookEnabled(
@@ -261,10 +311,8 @@ export function setWebhookEnabled(
   enabled: boolean,
   profile?: ProfileScope
 ): Promise<{ enabled: boolean; name: string; ok: boolean }> {
-  return hermesApi<{ enabled: boolean; name: string; ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: `/api/webhooks/${encodeURIComponent(name)}/enabled`,
-    method: 'PUT',
-    body: { enabled }
-  })
+  void name
+  void enabled
+  void profile
+  vikramUnavailable('Webhooks')
 }

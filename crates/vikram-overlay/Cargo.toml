@@ -1,0 +1,16 @@
+[package]
+name = "vikram-overlay"
+description = "GTK + WebKit2GTK transparent desktop overlay for Vikram Companion."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+gtk = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_22"] }
+javascriptcore-rs = "1.1"
+serde.workspace = true
+serde_json.workspace = true

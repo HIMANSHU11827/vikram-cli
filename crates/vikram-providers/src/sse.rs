@@ -255,10 +255,9 @@ pub(crate) fn spawn_sse_provider_stream<M: SseEventMapper>(
                     }
                 }
                 Some(Err(err)) => {
+                    tracing::debug!(provider = label, error = %err, "SSE byte stream failed");
                     let _ = tx
-                        .send(Err(ProviderError::Stream(format!(
-                            "{label} SSE byte stream error: {err}"
-                        ))))
+                        .send(Err(crate::retry::classify_transport_error(err)))
                         .await;
                     return;
                 }

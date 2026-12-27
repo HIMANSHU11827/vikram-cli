@@ -39,6 +39,54 @@ impl Default for EotConfig {
     }
 }
 
+/// Turn-taking eagerness profile. `Patient` waits longer through hesitation and pauses,
+/// `Balanced` is everyday conversation, and `Responsive` endpoints clear sentences sooner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EotEagerness {
+    Patient,
+    #[default]
+    Balanced,
+    Responsive,
+}
+
+impl EotEagerness {
+    /// Parse `patient`, `balanced`, `responsive`; empty means balanced. Case-insensitive.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "balanced" => Some(Self::Balanced),
+            "patient" => Some(Self::Patient),
+            "responsive" => Some(Self::Responsive),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Patient => "patient",
+            Self::Balanced => "balanced",
+            Self::Responsive => "responsive",
+        }
+    }
+
+    pub fn config(self) -> EotConfig {
+        match self {
+            Self::Patient => EotConfig {
+                fast_silence_ms: 420,
+                normal_silence_ms: 1_050,
+                max_hold_silence_ms: 2_200,
+                min_speech_ms: 180,
+            },
+            Self::Balanced => EotConfig::default(),
+            Self::Responsive => EotConfig {
+                fast_silence_ms: 170,
+                normal_silence_ms: 380,
+                max_hold_silence_ms: 900,
+                min_speech_ms: 150,
+            },
+        }
+    }
+}
+
 /// Predicts whether the user has finished their turn from partial text and timing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EotPredictor {
@@ -49,6 +97,11 @@ impl EotPredictor {
     /// Create a predictor with the given [`EotConfig`].
     pub fn new(config: EotConfig) -> Self {
         Self { config }
+    }
+
+    /// Create a predictor from a turn-taking eagerness profile.
+    pub fn with_eagerness(eagerness: EotEagerness) -> Self {
+        Self::new(eagerness.config())
     }
 
     /// Return the active configuration.
@@ -113,9 +166,22 @@ fn is_incomplete_trailing_word(text: &str) -> bool {
             | "of"
             | "with"
             | "um"
+            | "umm"
             | "uh"
+            | "uhh"
+            | "hmm"
             | "wait"
-    )
+            | "actually"
+            | "like"
+    ) || trailing_hesitation_phrase(trimmed)
+}
+
+fn trailing_hesitation_phrase(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+    ["let me think", "you know", "i mean", "hold on", "no wait", "no, wait"]
+        .iter()
+        .any(|phrase| trimmed.ends_with(phrase))
 }
 
 fn has_terminal_punctuation(text: &str) -> bool {
@@ -125,6 +191,21 @@ fn has_terminal_punctuation(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eagerness_presets_shift_endpoint_timing() {
+        let patient = EotPredictor::with_eagerness(EotEagerness::Patient);
+        let balanced = EotPredictor::with_eagerness(EotEagerness::Balanced);
+        let responsive = EotPredictor::with_eagerness(EotEagerness::Responsive);
+        assert!(patient.config().normal_silence_ms > balanced.config().normal_silence_ms);
+        assert!(balanced.config().normal_silence_ms > responsive.config().normal_silence_ms);
+        assert!(patient.config().max_hold_silence_ms > responsive.config().max_hold_silence_ms);
+        assert_eq!(EotEagerness::parse(" Patient "), Some(EotEagerness::Patient));
+        assert_eq!(EotEagerness::parse(""), Some(EotEagerness::Balanced));
+        assert_eq!(EotEagerness::parse("fast"), None);
+        assert_eq!(EotEagerness::default(), EotEagerness::Balanced);
+        assert_eq!(responsive.evaluate("What time is it?", 400, 170), EotVerdict::FastEndpointReady);
+    }
 
     #[test]
     fn defaults_match_spec() {
@@ -182,6 +263,20 @@ mod tests {
             predictor.evaluate("Tell me a joke", 500, 650),
             EotVerdict::EndpointReady
         );
+    }
+
+    #[test]
+    fn incomplete_thought_holds_then_merges_with_continuation() {
+        let predictor = EotPredictor::default();
+        let first = "I want to build an AI...";
+        assert_eq!(predictor.evaluate(first, 700, 650), EotVerdict::Hold);
+        let with_filler = format!("{first} Umm...");
+        assert_eq!(predictor.evaluate(&with_filler, 900, 650), EotVerdict::Hold);
+        let complete = format!("{with_filler} that can independently operate my computer.");
+        assert!(matches!(
+            predictor.evaluate(&complete, 1300, 650),
+            EotVerdict::EndpointReady | EotVerdict::FastEndpointReady
+        ));
     }
 
     #[test]

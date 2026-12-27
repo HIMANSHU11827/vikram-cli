@@ -6,6 +6,7 @@ import { capabilityScoped } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import type { HermesGateway, ProfileScope } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $freeTierStatus } from '@/store/free-tier'
 import { $freeTierSignIn, $openAppWindows } from '@/store/free-tier-sign-in'
 
@@ -16,6 +17,7 @@ import { useAgentCapabilityCopy } from '../ui/agent-capability-copy'
 import { AddServerDialog } from './add-dialog'
 import { AgentConnectors } from './agent-connectors'
 import { ConnectorsDirectory } from './connectors-directory'
+import { ConnectorsSplitView } from './connectors-split-view'
 import { $abandonedConnects } from './data/account-operations'
 import { claimRouteLink } from './data/deep-link'
 import { useHostedActions } from './data/hosted-actions'
@@ -236,6 +238,12 @@ export function ConnectorsTab({
     },
     [navigate, pathname, profile, search]
   )
+
+  const browserHosted = isBrowserHostedDesktop()
+
+  if (browserHosted && !agentLayout) {
+    return <ConnectorsSplitView agentControls={agentControls} profile={profile} />
+  }
 
   return (
     <div

@@ -33,6 +33,7 @@ impl Rect {
 pub enum MenuCmd {
     Ask,
     CycleMode,
+    CyclePermission,
     CycleForm,
     CycleLook,
     Clear,
@@ -139,15 +140,19 @@ pub enum PlacementMode {
     Cursor,
     Docked,
     Notch,
+    /// Notch capsule and floating orb together (legacy `notch+orb` / `both`).
+    Both,
     Sidebar,
 }
 
 impl PlacementMode {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let folded = s.trim().to_ascii_lowercase();
+        match folded.as_str() {
             "cursor" => Some(Self::Cursor),
             "docked" => Some(Self::Docked),
             "notch" => Some(Self::Notch),
+            "both" | "notch+orb" | "notch orb" | "notch-only" | "notch_only" => Some(Self::Both),
             "sidebar" | "game" => Some(Self::Sidebar),
             _ => None,
         }
@@ -158,6 +163,7 @@ impl PlacementMode {
             Self::Cursor => "cursor",
             Self::Docked => "docked",
             Self::Notch => "notch",
+            Self::Both => "both",
             Self::Sidebar => "sidebar",
         }
     }
@@ -166,7 +172,8 @@ impl PlacementMode {
         match self {
             Self::Cursor => Self::Docked,
             Self::Docked => Self::Notch,
-            Self::Notch => Self::Sidebar,
+            Self::Notch => Self::Both,
+            Self::Both => Self::Sidebar,
             Self::Sidebar => Self::Cursor,
         }
     }
@@ -256,12 +263,12 @@ impl Look {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "vikram" | "classic" => Some(Self::Vikram),
-            "ember" | "jarvis" => Some(Self::Ember),
+            "ember" => Some(Self::Ember),
             "tide" => Some(Self::Tide),
-            "orchid" | "glayos" => Some(Self::Orchid),
+            "orchid" => Some(Self::Orchid),
             "glacier" => Some(Self::Glacier),
             "solar" => Some(Self::Solar),
-            "rose" | "ultren" => Some(Self::Rose),
+            "rose" => Some(Self::Rose),
             "cobalt" => Some(Self::Cobalt),
             _ => None,
         }
@@ -380,4 +387,82 @@ pub mod glass {
     pub const CLOSE_PRESSED_BG: [u8; 4] = [202, 66, 78, 250];
     pub const CLOSE_HOVER_BORDER: [u8; 4] = [248, 130, 136, 255];
     pub const CLOSE_TEXT: [u8; 4] = [255, 244, 245, 255];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_mode_both_parses_legacy_aliases_and_round_trips() {
+        for alias in [
+            "both",
+            "notch+orb",
+            "notch orb",
+            "notch-only",
+            "notch_only",
+            " BOTH ",
+        ] {
+            assert_eq!(
+                PlacementMode::parse(alias),
+                Some(PlacementMode::Both),
+                "{alias}"
+            );
+        }
+        assert_eq!(PlacementMode::Both.as_str(), "both");
+        assert_eq!(PlacementMode::parse("both").unwrap().as_str(), "both");
+        assert_eq!(PlacementMode::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn placement_mode_cycle_includes_both_between_notch_and_sidebar() {
+        assert_eq!(PlacementMode::Cursor.next(), PlacementMode::Docked);
+        assert_eq!(PlacementMode::Docked.next(), PlacementMode::Notch);
+        assert_eq!(PlacementMode::Notch.next(), PlacementMode::Both);
+        assert_eq!(PlacementMode::Both.next(), PlacementMode::Sidebar);
+        assert_eq!(PlacementMode::Sidebar.next(), PlacementMode::Cursor);
+    }
+
+    #[test]
+    fn placement_mode_canonical_names_remain_accepted() {
+        assert_eq!(PlacementMode::parse("cursor"), Some(PlacementMode::Cursor));
+        assert_eq!(PlacementMode::parse("docked"), Some(PlacementMode::Docked));
+        assert_eq!(PlacementMode::parse("notch"), Some(PlacementMode::Notch));
+        assert_eq!(
+            PlacementMode::parse("sidebar"),
+            Some(PlacementMode::Sidebar)
+        );
+        assert_eq!(PlacementMode::parse("game"), Some(PlacementMode::Sidebar));
+    }
+
+    #[test]
+    fn look_canonical_names_round_trip() {
+        for look in [
+            Look::Vikram,
+            Look::Ember,
+            Look::Tide,
+            Look::Orchid,
+            Look::Glacier,
+            Look::Solar,
+            Look::Rose,
+            Look::Cobalt,
+        ] {
+            assert_eq!(Look::parse(look.as_str()), Some(look), "{look:?}");
+        }
+    }
+
+    #[test]
+    fn look_classic_alias_maps_to_vikram() {
+        assert_eq!(Look::parse("classic"), Some(Look::Vikram));
+    }
+
+    #[test]
+    fn look_rejects_third_party_aliases() {
+        for alias in [
+            "jarvis", "JARVIS", " Jarvis ", "glayos", "GLAYOS", " Glayos ", "ultren", "ULTREN",
+            " Ultren ",
+        ] {
+            assert_eq!(Look::parse(alias), None, "{alias}");
+        }
+    }
 }

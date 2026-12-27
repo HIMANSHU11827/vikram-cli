@@ -647,8 +647,16 @@ export async function loadArtifactsForSessions(
           }
         }
 
-        // Legacy backends ignore pagination and return the full transcript.
-        if (!page.pagination || page.messages.length === 0 || page.messages.length < page.pagination.limit) {
+        // Legacy backends ignore pagination and return the full transcript. A
+        // modern backend (and the v2 shim) returns the whole transcript with
+        // `has_more: false` even on a full page; honor that explicit end instead
+        // of re-requesting the same rows forever (v2 ignores `offset`).
+        if (
+          !page.pagination ||
+          page.messages.length === 0 ||
+          page.messages.length < page.pagination.limit ||
+          page.pagination.has_more === false
+        ) {
           break
         }
 

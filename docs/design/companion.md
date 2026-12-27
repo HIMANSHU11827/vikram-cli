@@ -1,5 +1,12 @@
 # The Vikram companion — the renderer and the desktop overlay
 
+> **Historical / legacy path.** The shipping desktop companion is now the Roamies UI port hosted
+> by `crates/vikram-overlay` (GTK + WebKit2GTK) with `ui/vikram-shim.js` + `ui/vikram-bridge.js`
+> talking to gateway v2. The pure-Rust `vikram-companion-v2` / `vikram-companion-v2-overlay`
+> renderer described below is kept but is no longer the default (`VIKRAM_COMPANION_V2=1`).
+> See [`docs/companion/README.md`](../companion/README.md) and
+> [`NOTICE-ROAMIES.md`](../../NOTICE-ROAMIES.md).
+
 **Implemented** — both crates build, render and are tested (48 + 164 tests passing); the only things below that are not behaviour are the ink layer, keyboard interaction and reduced-motion, which are labelled as design.
 > Verified against `101895d` on 2026-11-27.
 

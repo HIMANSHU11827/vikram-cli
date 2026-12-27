@@ -106,8 +106,15 @@ impl Decision {
 /// runtime expresses differently (Gemini `auto_edit`, goose `approve`, OpenHands `ConfirmRisky`,
 /// Codex's per-command `Decision`); VIKRAM uses its own short names for the same shapes.
 ///
-/// A mode is not a permission list. Rules are evaluated inside every mode, deny-first, and the
-/// mandatory floor applies underneath all of them — see `docs/research/security/`.
+/// A mode is not a permission list. Rules are evaluated inside every mode by the allow-first
+/// evaluator (no rule matched means allow), and the narrow hard-BLOCK floor — secret-file reads,
+/// credential-store/persistence writes, authority-minting verbs from untrusted content, and the
+/// delegation depth cap — applies underneath all of them. The selected mode then decides where
+/// prompts remain: `Plan`/`AllowList`/`AutoSafe` tighten allows, destructive allows become
+/// prompts, and `Unattended` refuses prompts. This enum carries one legacy eighth mode,
+/// [`PermissionMode::AutoSafe`]; the v2 runtime's governing method is the seven postures in
+/// `vikram-loop` (`AutoSafe`'s job folded into the shared danger floor there). See
+/// `docs/research/security/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PermissionMode {
     /// Reads run; anything gated prompts.

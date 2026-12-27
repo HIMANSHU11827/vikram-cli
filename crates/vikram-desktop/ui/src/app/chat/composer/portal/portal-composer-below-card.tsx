@@ -62,9 +62,9 @@ export function PortalComposerBelowCard({
   // Simple mode has no status bar: warn while approvals are off, and while the agent's gateway is
   // down, since its mode cannot be read then (an Off agent must not lose its warning to a drop).
   const approvalsUnknown = approvalMode === null && !ownerOpen
-  const approvalsOff = !advanced && !hudMode && (approvalMode === 'off' || approvalsUnknown)
+  const approvalsOff = !advanced && !hudMode && (approvalMode === 'bypass' || approvalsUnknown)
   const approvalCopy = t.shell.approvalMode
-  const approvalsOffLabel = `${t.shell.statusbar.toggleApprovalMode} ${(approvalsUnknown ? approvalCopy.unread : approvalCopy.off).toLowerCase()}`
+  const approvalsOffLabel = `${t.shell.statusbar.toggleApprovalMode} ${(approvalsUnknown ? approvalCopy.unread : 'Bypass').toLowerCase()}`
   return (
     <>
       {conversationActive && (

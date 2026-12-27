@@ -96,7 +96,7 @@ impl Tool for TimeNowTool {
     }
 
     fn description(&self) -> &str {
-        "Report the current UTC date, ISO-8601 timestamp, weekday, and Unix seconds/milliseconds. Use when the task depends on the actual date or time, such as timestamps, schedules, or date-sensitive assumptions; it reports UTC only, so do not use it to infer the user's local timezone."
+        "Return the current UTC date, ISO-8601 timestamp, weekday, and Unix epoch time."
     }
 
     fn input_schema(&self) -> Value {

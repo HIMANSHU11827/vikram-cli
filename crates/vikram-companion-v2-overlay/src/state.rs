@@ -2,7 +2,7 @@
 //! promotes bullet/long replies into the Research Card, tracks background agents, and
 //! drives animated teal screen ink.
 
-use crate::sse::GatewayMsg;
+use crate::sse::{GatewayMsg, PermissionState};
 use serde_json::Value;
 use vikram_companion_v2::CompanionScene;
 use vikram_companion_v2::charts::{ChartCard, ChartKind, default_tone_for_index};
@@ -62,6 +62,9 @@ pub struct CompanionState {
     pub connection_status: Option<GatewayStatus>,
     pub menu_open: bool,
     pub menu_pos: [f32; 2],
+    pub permission: Option<PermissionState>,
+    pub permission_error: Option<String>,
+    pub notch_pos: Option<[f32; 2]>,
     pub pinned_orb: Option<[f32; 2]>,
     pub agents: Vec<AgentRow>,
     pub ink_shapes: Vec<InkShape>,
@@ -76,6 +79,7 @@ pub struct CompanionState {
     pub live_viewport_at_ms: u64,
     pub done_at_ms: Option<u64>,
     pub voice_level: f32,
+    pub voice_level_at_ms: u64,
     pub cursor_pos: Option<[f32; 2]>,
     pub orb_pos: Option<[f32; 2]>,
     pub hovered: Option<HitAction>,
@@ -111,6 +115,9 @@ impl Default for CompanionState {
             connection_status: None,
             menu_open: false,
             menu_pos: [240.0, 200.0],
+            permission: None,
+            permission_error: None,
+            notch_pos: None,
             pinned_orb: None,
             agents: Vec::new(),
             ink_shapes: Vec::new(),
@@ -125,6 +132,7 @@ impl Default for CompanionState {
             live_viewport_at_ms: 0,
             done_at_ms: None,
             voice_level: 0.0,
+            voice_level_at_ms: 0,
             cursor_pos: None,
             orb_pos: None,
             hovered: None,
@@ -236,6 +244,45 @@ impl CompanionState {
         self.pinned_orb = None;
     }
 
+    /// Label displayed in the context menu for the current permission posture.
+    pub fn permission_label(&self) -> String {
+        if self.permission_error.is_some() {
+            return "unavailable".to_owned();
+        }
+        self.permission
+            .as_ref()
+            .map(|state| state.label.clone())
+            .unwrap_or_else(|| "Accept edit".to_owned())
+    }
+
+    /// Applies a `/v2/permissions` response without touching gateway connectivity state.
+    pub fn apply_permission_state(&mut self, result: Result<PermissionState, String>) {
+        match result {
+            Ok(state) => {
+                self.permission = Some(state);
+                self.permission_error = None;
+            }
+            Err(err) => {
+                self.permission_error = Some(err);
+            }
+        }
+    }
+
+    /// Next posture value in gateway order, wrapping around; `None` until options load.
+    pub fn next_permission_value(&self) -> Option<String> {
+        let state = self.permission.as_ref()?;
+        if state.options.is_empty() {
+            return None;
+        }
+        let current = state
+            .options
+            .iter()
+            .position(|option| option.value == state.permission)
+            .unwrap_or(state.options.len() - 1);
+        let next = (current + 1) % state.options.len();
+        Some(state.options[next].value.clone())
+    }
+
     pub fn absorb(&mut self, msg: GatewayMsg, now_ms: u64) {
         match msg {
             GatewayMsg::Ready => {
@@ -243,6 +290,9 @@ impl CompanionState {
             }
             GatewayMsg::Disconnected(err) => {
                 self.connection_status = Some(GatewayStatus::Disconnected(err));
+            }
+            GatewayMsg::Permissions(result) => {
+                self.apply_permission_state(result);
             }
             GatewayMsg::Event {
                 session_id,
@@ -680,6 +730,124 @@ impl CompanionState {
                     });
                 }
             }
+            "voice" => {
+                let voice_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match voice_type {
+                    "state" => match payload.get("state").and_then(Value::as_str) {
+                        Some("listening") => {
+                            self.mood = Mood::Listening;
+                            self.speech_text.clear();
+                            self.done_at_ms = None;
+                        }
+                        Some("processing") | Some("thinking") => {
+                            self.mood = Mood::Thinking;
+                        }
+                        Some("interrupted") => {
+                            self.mood = Mood::Neutral;
+                        }
+                        Some("idle") => {
+                            if self.mood == Mood::Listening {
+                                self.mood = Mood::Neutral;
+                            }
+                        }
+                        _ => {}
+                    },
+                    "partial" | "final" => {
+                        if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                self.speech_text = trimmed.to_owned();
+                                self.done_at_ms = None;
+                                self.mood = if voice_type == "final" {
+                                    Mood::Thinking
+                                } else {
+                                    Mood::Listening
+                                };
+                            }
+                        }
+                    }
+                    "level" => {
+                        if let Some(level) = payload
+                            .get("v")
+                            .or_else(|| payload.get("level"))
+                            .and_then(Value::as_f64)
+                            .filter(|level| level.is_finite())
+                        {
+                            self.voice_level = (level as f32).clamp(0.0, 1.0);
+                            self.voice_level_at_ms = now_ms;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "live" => {
+                if payload.get("on").and_then(Value::as_bool) == Some(false) {
+                    self.mood = Mood::Neutral;
+                }
+            }
+            "voice_level" => {
+                let raw = payload
+                    .get("level")
+                    .or_else(|| payload.get("rms"))
+                    .or_else(|| payload.get("voice_level"))
+                    .and_then(Value::as_f64);
+                if let Some(level) = raw
+                    && level.is_finite()
+                {
+                    self.voice_level = (level as f32).clamp(0.0, 1.0);
+                    self.voice_level_at_ms = now_ms;
+                }
+            }
+            "pet_frame" => {
+                let mood = payload
+                    .get("mood")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase);
+                let mapped = match mood.as_deref() {
+                    Some("calm") => Some(Mood::Neutral),
+                    Some("listening") => Some(Mood::Listening),
+                    Some("thinking" | "working") => Some(Mood::Thinking),
+                    Some("alert") => Some(Mood::Upset),
+                    Some("happy") => Some(Mood::Happy),
+                    Some("sleeping") => Some(Mood::Tired),
+                    _ => None,
+                };
+                if let Some(next_mood) = mapped {
+                    let active_streaming = self.mood == Mood::Speaking && self.voice_level > 0.01;
+                    let active_turn = self.done_at_ms.is_none()
+                        && (self.mood == Mood::Thinking || self.mood == Mood::Speaking);
+                    if !active_streaming && !active_turn {
+                        self.mood = next_mood;
+                    }
+                }
+            }
+            "reminder_due" => {
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = text {
+                    let mut emote = Emote::None;
+                    let cleaned = extract_emotes(text, &mut emote);
+                    self.active_session = Some(session_id);
+                    self.research_title = Some("REMINDER".to_owned());
+                    self.research_items = vec![cleaned.trim().to_owned()];
+                    self.research_sources.clear();
+                    self.card_dismissed = false;
+                    self.bubble_dismissed = false;
+                    self.status_tag = None;
+                    self.done_at_ms = None;
+                    self.speech_text = cleaned.trim().to_owned();
+                    self.mood = Mood::Happy;
+                    self.emote = if emote == Emote::None {
+                        Emote::Note
+                    } else {
+                        emote
+                    };
+                }
+            }
             _ => {}
         }
     }
@@ -707,6 +875,9 @@ impl CompanionState {
         if self.live_viewport.is_some() && now_ms.saturating_sub(self.live_viewport_at_ms) >= 15_000
         {
             self.live_viewport = None;
+        }
+        if self.voice_level > 0.0 && now_ms.saturating_sub(self.voice_level_at_ms) >= 300 {
+            self.voice_level = 0.0;
         }
         if let Some(done) = self.done_at_ms
             && self.voice_level <= 0.01
@@ -830,6 +1001,8 @@ impl CompanionState {
             connection_ok,
             menu_open: self.menu_open,
             menu_pos: self.menu_pos,
+            permission_label: self.permission_label(),
+            notch_pos: self.notch_pos,
             agents: self.agents.clone(),
             ink_shapes: self.ink_shapes.clone(),
             guide_shapes: self.guide_shapes.clone(),
@@ -1702,5 +1875,312 @@ mod tests {
         assert!(st.click_pulse_at(100 + ACTIVATED_HOLD_MS).is_some());
         st.tick(100 + CLICK_PULSE_MS);
         assert!(st.click_pulse_at(100 + CLICK_PULSE_MS).is_none());
+    }
+
+    fn permission_fixture(current: &str) -> crate::sse::PermissionState {
+        crate::sse::PermissionState {
+            permission: current.to_owned(),
+            label: current.to_owned(),
+            options: vec![
+                crate::sse::PermissionOption {
+                    value: "ask".into(),
+                    label: "Ask".into(),
+                },
+                crate::sse::PermissionOption {
+                    value: "accept edit".into(),
+                    label: "Accept edit".into(),
+                },
+                crate::sse::PermissionOption {
+                    value: "plan".into(),
+                    label: "Plan".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn permissions_absorb_fetch_state_and_cycle_with_wraparound() {
+        let mut st = CompanionState::default();
+        assert_eq!(st.permission_label(), "Accept edit");
+        assert_eq!(st.next_permission_value(), None);
+
+        st.absorb(
+            GatewayMsg::Permissions(Ok(permission_fixture("accept edit"))),
+            10,
+        );
+        assert_eq!(st.permission_label(), "accept edit");
+        assert!(!matches!(
+            st.connection_status,
+            Some(GatewayStatus::Disconnected(_))
+        ));
+        assert_eq!(st.next_permission_value().as_deref(), Some("plan"));
+
+        st.apply_permission_state(Ok(permission_fixture("plan")));
+        assert_eq!(st.next_permission_value().as_deref(), Some("ask"));
+
+        st.apply_permission_state(Ok(permission_fixture("ask")));
+        assert_eq!(st.next_permission_value().as_deref(), Some("accept edit"));
+    }
+
+    #[test]
+    fn permission_errors_do_not_mark_gateway_offline() {
+        let mut st = CompanionState::default();
+        st.absorb(GatewayMsg::Permissions(Ok(permission_fixture("plan"))), 10);
+        st.absorb(
+            GatewayMsg::Permissions(Err("HTTP 403: forbidden".into())),
+            20,
+        );
+        assert_eq!(st.permission_label(), "unavailable");
+        assert!(st.connection_status.is_none());
+
+        st.apply_permission_state(Ok(permission_fixture("accept edit")));
+        assert_eq!(st.permission_label(), "accept edit");
+        assert!(st.permission_error.is_none());
+    }
+
+    #[test]
+    fn voice_level_clamps_and_decays_after_stale() {
+        let mut st = CompanionState::default();
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 1,
+                kind: "voice_level".into(),
+                payload: json!({"level": 1.7}),
+            },
+            100,
+        );
+        assert_eq!(st.voice_level, 1.0);
+        let scene = st.to_scene(800.0, 600.0, 0.0, 100);
+        assert!((scene.voice_level - 1.0).abs() < f32::EPSILON);
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 2,
+                kind: "voice_level".into(),
+                payload: json!({"level": "not-a-number"}),
+            },
+            200,
+        );
+        assert_eq!(st.voice_level, 1.0);
+        assert_eq!(st.voice_level_at_ms, 100);
+
+        st.tick(399);
+        assert_eq!(st.voice_level, 1.0);
+        st.tick(400);
+        assert_eq!(st.voice_level, 0.0);
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 3,
+                kind: "voice_level".into(),
+                payload: json!({"rms": -0.4}),
+            },
+            500,
+        );
+        assert_eq!(st.voice_level, 0.0);
+    }
+
+    #[test]
+    fn voice_events_track_listening_partial_and_processing_state() {
+        let mut st = CompanionState::default();
+        let event = |payload: Value| GatewayMsg::Event {
+            session_id: "companion".into(),
+            ts_ms: 1,
+            kind: "voice".into(),
+            payload,
+        };
+        st.absorb(event(json!({"type": "state", "state": "listening"})), 100);
+        assert_eq!(st.mood, Mood::Listening);
+        st.absorb(event(json!({"type": "partial", "text": "hel"})), 120);
+        assert_eq!(st.mood, Mood::Listening);
+        assert_eq!(st.speech_text, "hel");
+        st.absorb(event(json!({"type": "final", "text": "hello vikram"})), 150);
+        assert_eq!(st.mood, Mood::Thinking);
+        assert_eq!(st.speech_text, "hello vikram");
+        st.absorb(event(json!({"type": "state", "state": "interrupted"})), 180);
+        assert_eq!(st.mood, Mood::Neutral);
+    }
+
+    #[test]
+    fn pet_frame_maps_mood_but_preserves_active_turn() {
+        let mut st = CompanionState::default();
+        for (raw, expected) in [
+            ("calm", Mood::Neutral),
+            ("listening", Mood::Listening),
+            ("thinking", Mood::Thinking),
+            ("working", Mood::Thinking),
+            ("alert", Mood::Upset),
+            ("happy", Mood::Happy),
+            ("sleeping", Mood::Tired),
+        ] {
+            st.mood = Mood::Neutral;
+            st.done_at_ms = None;
+            st.absorb(
+                GatewayMsg::Event {
+                    session_id: "companion".into(),
+                    ts_ms: 1,
+                    kind: "pet_frame".into(),
+                    payload: json!({"mood": raw}),
+                },
+                10,
+            );
+            assert_eq!(st.mood, expected, "{raw}");
+        }
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 2,
+                kind: "text_delta".into(),
+                payload: json!({"text": "Speaking"}),
+            },
+            20,
+        );
+        st.voice_level = 0.6;
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 3,
+                kind: "pet_frame".into(),
+                payload: json!({"mood": "sleeping"}),
+            },
+            30,
+        );
+        assert_eq!(st.mood, Mood::Speaking);
+
+        st.voice_level = 0.0;
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 4,
+                kind: "turn_finished".into(),
+                payload: json!({}),
+            },
+            40,
+        );
+        assert_eq!(st.mood, Mood::Happy);
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 5,
+                kind: "pet_frame".into(),
+                payload: json!({"mood": "calm"}),
+            },
+            50,
+        );
+        assert_eq!(st.mood, Mood::Neutral);
+    }
+
+    #[test]
+    fn reminder_due_sets_persistent_card_and_speech() {
+        let mut st = CompanionState::default();
+        st.research_sources.push("old".to_owned());
+        st.card_dismissed = true;
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 1,
+                kind: "reminder_due".into(),
+                payload: json!({"text": "  [hype] Stand up and stretch  "}),
+            },
+            1_000,
+        );
+        assert_eq!(st.active_session.as_deref(), Some("companion"));
+        assert_eq!(st.research_title.as_deref(), Some("REMINDER"));
+        assert_eq!(st.research_items, vec!["Stand up and stretch".to_owned()]);
+        assert!(st.research_sources.is_empty());
+        assert!(!st.card_dismissed);
+        assert!(!st.bubble_dismissed);
+        assert_eq!(st.mood, Mood::Happy);
+        assert_eq!(st.emote, Emote::Hype);
+
+        let scene = st.to_scene(800.0, 600.0, 0.0, 1_000);
+        assert_eq!(scene.research_title.as_deref(), Some("REMINDER"));
+        assert_eq!(scene.speech_text, "Stand up and stretch");
+
+        st.tick(21_000);
+        let scene = st.to_scene(800.0, 600.0, 0.0, 21_000);
+        assert_eq!(st.research_title.as_deref(), Some("REMINDER"));
+        assert_eq!(st.research_items, vec!["Stand up and stretch".to_owned()]);
+        assert_eq!(scene.speech_text, "Stand up and stretch");
+        assert_eq!(st.mood, Mood::Happy);
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 2,
+                kind: "reminder_due".into(),
+                payload: json!({"text": "   "}),
+            },
+            22_000,
+        );
+        assert_eq!(st.research_title.as_deref(), Some("REMINDER"));
+        assert_eq!(st.research_items.len(), 1);
+
+        st.dismiss_bubble();
+        assert!(
+            st.to_scene(800.0, 600.0, 0.0, 22_000)
+                .speech_text
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn greeting_speaks_then_holds_bubble_before_neutral() {
+        let mut st = CompanionState::default();
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 1,
+                kind: "text_delta".into(),
+                payload: json!({"text": "Hi, I'm Vikram."}),
+            },
+            100,
+        );
+        assert_eq!(st.mood, Mood::Speaking);
+        assert_eq!(
+            st.to_scene(800.0, 600.0, 0.0, 100).speech_text,
+            "Hi, I'm Vikram."
+        );
+
+        st.absorb(
+            GatewayMsg::Event {
+                session_id: "companion".into(),
+                ts_ms: 2,
+                kind: "turn_finished".into(),
+                payload: json!({}),
+            },
+            200,
+        );
+        assert_eq!(st.mood, Mood::Happy);
+        assert_eq!(
+            st.to_scene(800.0, 600.0, 0.0, 200).speech_text,
+            "Hi, I'm Vikram."
+        );
+
+        st.tick(200 + BUBBLE_HOLD_MS + 1_000);
+        assert_eq!(st.mood, Mood::Neutral);
+        assert!(
+            st.to_scene(800.0, 600.0, 0.0, 200 + BUBBLE_HOLD_MS + 1_000)
+                .speech_text
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn both_mode_scene_forwards_notch_position_and_permission_label() {
+        let mut st = CompanionState {
+            mode: PlacementMode::Both,
+            notch_pos: Some([420.0, 260.0]),
+            ..CompanionState::default()
+        };
+        st.apply_permission_state(Ok(permission_fixture("plan")));
+        let scene = st.to_scene(1280.0, 720.0, 0.0, 10);
+        assert_eq!(scene.mode, PlacementMode::Both);
+        assert_eq!(scene.notch_pos, Some([420.0, 260.0]));
+        assert_eq!(scene.permission_label, "plan");
     }
 }

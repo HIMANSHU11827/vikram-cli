@@ -10,11 +10,14 @@
 //! Model weights are operator-downloaded files, never bundled.
 
 mod asr;
+pub mod aec;
 mod audio;
+pub mod barge_monitor;
 mod cancel;
 mod capture;
 mod cloud_stt;
 mod cloud_tts;
+mod dsp;
 mod duplex;
 mod echo;
 mod engines;
@@ -22,6 +25,7 @@ mod eot;
 mod helpers;
 pub mod recovery;
 mod piper;
+mod piper_default;
 mod player;
 pub mod providers;
 pub mod realtime;
@@ -33,12 +37,17 @@ pub mod speech;
 mod vad;
 mod webspeech;
 
+pub use aec::{AecConfig, AecProcessor, DEFAULT_RENDER_REFERENCE_SECS, RenderReference};
 pub use asr::{
     AsrBackend, AsrEngine, DEFAULT_MODEL, WavoRecognizer, effective_asr_engine,
-    effective_cactus_enabled, models_dir, probe_asr, resolve_model, resolve_model_in,
+    effective_cactus_enabled, models_dir, probe_asr, pull_voice_model, resolve_model,
+    resolve_model_in,
 };
+pub use audio::{AudioStreamDiagnostics, InputTranscript, Transcript, Vad, VadState};
+pub use barge_monitor::{BargeMonitor, BargeMonitorState};
 pub use cancel::{CancelToken, TurnFirewall};
 pub use capture::{CpalSource, DeviceSource, input_devices, probe_capture};
+pub use dsp::condition_for_stt;
 pub use cloud_stt::{
     CloudRecognizer, CloudSttRequest, GOOGLE_ENDPOINT, HttpSttTransport, SttTransport,
     probe_cloud_stt, stt_endpoint_of, stt_model_of,
@@ -57,8 +66,14 @@ pub use engines::{
     CactusModelFile, CactusPull, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_status_lines,
     cactus_whistle_ready, pull_cactus,
 };
-pub use eot::{EotConfig, EotPredictor, EotVerdict};
+pub use eot::{EotConfig, EotEagerness, EotPredictor, EotVerdict};
 pub use helpers::{first_available, missing_tool_message, probe, which};
+pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
+pub use piper_default::{
+    DEFAULT_PIPER_VOICE_CONFIG_FILE, DEFAULT_PIPER_VOICE_CONFIG_URL, DEFAULT_PIPER_VOICE_FILE,
+    DEFAULT_PIPER_VOICE_URL, DefaultVoiceDownload, default_piper_voice_path,
+    ensure_default_piper_voice,
+};
 pub use providers::{
     RealtimeProviderConfig, RealtimeProviderKind, RealtimeProviderRegistry,
 };
@@ -76,7 +91,8 @@ pub use session::{
 pub use sfx::{SfxKind, play_chime, synthesize_chime};
 pub use speech::{SpeechSplitter, clean_for_speech};
 pub use vad::{
-    BargeGate, chunk_rms, detect_speech, is_silent, noise_floor, speech_gate, trim_silence,
+    BargeGate, NoiseEscapeConfig, NoiseEscapeEvent, NoiseEscapeVad, chunk_rms, detect_speech,
+    is_silent, noise_floor, rms_to_db, speech_gate, speech_present, trim_silence,
 };
 /// The download type the CLI needs to pull a model by name.
 pub use wavo::hub::Hub;
@@ -295,6 +311,48 @@ impl std::fmt::Display for AsrEngineChoice {
     }
 }
 
+/// Microphone tuning preset for VAD thresholds and hangover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MicProfile {
+    #[default]
+    Auto,
+    Laptop,
+    Headset,
+    Studio,
+}
+
+impl MicProfile {
+    /// Parse `auto`, `laptop`, `headset`, or `studio`; case and surrounding spaces don't matter.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "laptop" => Some(Self::Laptop),
+            "headset" => Some(Self::Headset),
+            "studio" => Some(Self::Studio),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name for config serialization and status output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Laptop => "laptop",
+            Self::Headset => "headset",
+            Self::Studio => "studio",
+        }
+    }
+
+    pub const NAMES: &'static str = "auto, laptop, headset, studio";
+}
+
+impl std::fmt::Display for MicProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Every quantization name an older `voice.json` may hold, for errors that tell the operator
 /// what to type. wavo's hub now publishes only the pinned Q8_0 file per model (F16 for its
 /// voice activity detector), so a hub download ignores this name; the field stays so an older
@@ -390,8 +448,9 @@ pub struct VoiceConfig {
     /// Spoken language for synthesis (`en`, `en-gb`, `de`). None leaves the helper's own default,
     /// which on a fresh machine is whatever espeak-ng was built for.
     pub tts_language: Option<String>,
-    /// Which synthesizer speaks: `vikram` (the default — the en_GB medium piper voice in
-    /// `models/piper`, falling back to espeak-ng), `elevenlabs`, or the OpenAI-compatible
+    /// Which synthesizer speaks: `vikram` (the default — the JARVIS Piper voice
+    /// `en_GB-jarvis-high.onnx` in `models/piper`, auto-downloaded on first companion/voice
+    /// run, falling back to an existing voice or espeak-ng), `elevenlabs`, or the OpenAI-compatible
     /// `openai`/`custom`. `local` is still accepted as an alias for `vikram`, so an older
     /// `voice.json` keeps loading. Vikram stays the default because it needs no key, no network
     /// and no billing.
@@ -425,6 +484,8 @@ pub struct VoiceConfig {
     /// short wait here keeps the loop responsive. `0` disables the early stop.
     pub no_speech_timeout_ms: u64,
     pub sample_rate: u16,
+    /// Microphone tuning preset (`auto`, `laptop`, `headset`, `studio`).
+    pub mic_profile: MicProfile,
     pub rms_threshold: f32,
     pub hangover_ms: u64,
     /// A run shorter than this is a click, not a word.
@@ -432,9 +493,12 @@ pub struct VoiceConfig {
     /// How far above the measured noise floor a frame must sit to count as voiced.
     pub floor_ratio: f32,
     /// Energy-triggered barge-in (companion only): sustained microphone energy over a
-    /// playing reply stops the playback and the take becomes the next turn. Opt-in because
-    /// on open speakers the microphone hears the reply itself, which no energy gate can
-    /// tell from the operator — headphones are the honest use. Default off.
+    /// playing reply stops the playback and the take becomes the next turn. The concurrent
+    /// microphone half is [`barge_monitor::BargeMonitor`], which feeds mic RMS plus the
+    /// assistant's output level into `DuplexController::on_mic_rms_with_output` while TTS
+    /// plays. Opt-in because on open speakers the microphone hears the reply itself, which
+    /// no energy gate can tell from the operator — headphones are the honest use. Default
+    /// off, and an older `voice.json` without the key keeps it off.
     pub barge_in: bool,
     /// Wake-word gating (companion ears only): when on, an utterance is submitted only
     /// if it starts with [`Self::wake_word`] (after an optional hey/hi/ok/okay), or it
@@ -445,6 +509,9 @@ pub struct VoiceConfig {
     /// utterance. `"vikram"` by default; may be a longer phrase such as
     /// `"assistant vikram"`. Must be non-blank while [`Self::wake_enabled`] is on.
     pub wake_word: String,
+    /// Turn-taking eagerness: `patient`, `balanced` (default), or `responsive`. Controls how
+    /// long the companion waits through pauses and hesitation before replying.
+    pub eot_eagerness: String,
     /// Input device name, matched case-insensitively against cpal's list. None = default.
     pub input_device: Option<String>,
     /// Output device name. None = default.
@@ -496,6 +563,7 @@ impl Default for VoiceConfig {
             max_record_ms: 8_000,
             no_speech_timeout_ms: 2_000,
             sample_rate: 16_000,
+            mic_profile: MicProfile::Auto,
             rms_threshold: 0.01,
             hangover_ms: 200,
             min_speech_ms: 250,
@@ -503,6 +571,7 @@ impl Default for VoiceConfig {
             barge_in: false,
             wake_enabled: false,
             wake_word: "vikram".into(),
+            eot_eagerness: "balanced".into(),
             input_device: None,
             output_device: None,
         }
@@ -510,6 +579,51 @@ impl Default for VoiceConfig {
 }
 
 impl VoiceConfig {
+    /// Apply tuned VAD thresholds for the given [`MicProfile`].
+    pub fn apply_mic_profile(&mut self, profile: MicProfile) {
+        self.mic_profile = profile;
+        match profile {
+            MicProfile::Auto => {}
+            MicProfile::Laptop => {
+                self.rms_threshold = 0.004;
+                self.floor_ratio = 2.2;
+                self.hangover_ms = 300;
+                self.min_speech_ms = 180;
+            }
+            MicProfile::Headset => {
+                self.rms_threshold = 0.008;
+                self.floor_ratio = 2.5;
+                self.hangover_ms = 220;
+                self.min_speech_ms = 200;
+            }
+            MicProfile::Studio => {
+                self.rms_threshold = 0.01;
+                self.floor_ratio = 2.5;
+                self.hangover_ms = 200;
+                self.min_speech_ms = 250;
+            }
+        }
+    }
+
+    /// Apply companion defaults: enables voice, sets `asr_language` to `"en"` when unset,
+    /// and resolves [`MicProfile::Auto`] to [`MicProfile::Laptop`] with tuned thresholds.
+    pub fn apply_companion_defaults(&mut self) {
+        self.enabled = true;
+        self.stt_enabled = true;
+        self.tts_enabled = true;
+        // The companion is full-duplex: keep the mic monitor armed during reply playback so
+        // user speech can interrupt (see barge_monitor::BargeMonitor).
+        self.barge_in = true;
+        if self.asr_language.is_none() {
+            self.asr_language = Some("en".to_owned());
+        }
+        if self.mic_profile == MicProfile::Auto {
+            self.apply_mic_profile(MicProfile::Laptop);
+        } else if self.mic_profile == MicProfile::Laptop && self.rms_threshold == 0.01 {
+            self.apply_mic_profile(MicProfile::Laptop);
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.max_record_ms == 0 {
             return Err(VoiceError::Config("max_record_ms must be positive".into()));
@@ -651,6 +765,12 @@ impl VoiceConfig {
                 )));
             }
         }
+        if EotEagerness::parse(&self.eot_eagerness).is_none() {
+            return Err(VoiceError::Config(format!(
+                "eot_eagerness `{}` is not one of: patient, balanced, responsive",
+                self.eot_eagerness.trim()
+            )));
+        }
         if self.wake_enabled && self.wake_word.trim().is_empty() {
             return Err(VoiceError::Config(
                 "wake_word is empty while wake_enabled is on; name the phrase that wakes \
@@ -754,6 +874,7 @@ impl StageStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceStatus {
     pub enabled: bool,
+    pub mic_profile: MicProfile,
     pub capture: StageStatus,
     pub asr: StageStatus,
     pub tts: StageStatus,
@@ -1094,6 +1215,7 @@ mod tests {
     fn runtime_notes_are_reported_not_swallowed() {
         let status = VoiceStatus {
             enabled: true,
+            mic_profile: MicProfile::Laptop,
             capture: StageStatus::Ready("built-in cpal".into()),
             asr: StageStatus::Ready("built-in wavo".into()),
             tts: StageStatus::Degraded("no piper voice; using espeak-ng".into()),
@@ -1475,6 +1597,28 @@ mod tests {
     }
 
     #[test]
+    fn barge_in_is_off_by_default_and_an_older_config_keeps_it_off() {
+        let config = VoiceConfig::default();
+        assert!(
+            !config.barge_in,
+            "energy barge-in is opt-in so open speakers cannot self-interrupt"
+        );
+        config.validate().expect("the defaults are valid");
+
+        let older: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(!older.barge_in, "an older voice.json inherits barge-in off");
+
+        let on = VoiceConfig {
+            barge_in: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains("\"barge_in\":true"), "{json}");
+        let parsed: VoiceConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.barge_in, "an explicit opt-in round-trips");
+    }
+
+    #[test]
     fn wake_gating_is_off_and_named_vikram_by_default() {
         let config = VoiceConfig::default();
         assert!(
@@ -1540,5 +1684,29 @@ mod tests {
         let parsed: VoiceConfig = serde_json::from_str(&text).unwrap();
         assert!(parsed.enabled);
         assert_eq!(parsed.floor_ratio, 3.0);
+    }
+
+    #[test]
+    fn mic_profile_round_trips_and_older_voice_json_defaults_to_auto() {
+        let older: VoiceConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.mic_profile, MicProfile::Auto);
+        assert_eq!(older.rms_threshold, 0.01);
+
+        let mut cfg = older;
+        cfg.apply_companion_defaults();
+        assert_eq!(cfg.mic_profile, MicProfile::Laptop);
+        assert_eq!(cfg.rms_threshold, 0.004);
+        assert_eq!(cfg.floor_ratio, 2.2);
+        assert_eq!(cfg.hangover_ms, 300);
+        assert_eq!(cfg.min_speech_ms, 180);
+        assert_eq!(cfg.asr_language.as_deref(), Some("en"));
+        assert_eq!(cfg.asr_keywords, "Vikram");
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"mic_profile\":\"laptop\""), "{json}");
+        let parsed: VoiceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.mic_profile, MicProfile::Laptop);
+        assert_eq!(MicProfile::parse("HEADSET"), Some(MicProfile::Headset));
+        assert_eq!(MicProfile::parse("unknown"), None);
     }
 }

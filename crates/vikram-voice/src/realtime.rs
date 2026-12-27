@@ -114,19 +114,19 @@ impl InputArbitration {
     pub fn new() -> Self { Self::default() }
 
     pub fn suspend(&self) {
-        *self.status.lock().unwrap() = ArbitrationStatus::Suspended;
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ArbitrationStatus::Suspended;
     }
 
     pub fn resume(&self) {
-        *self.status.lock().unwrap() = ArbitrationStatus::Active;
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ArbitrationStatus::Active;
     }
 
     pub fn expire(&self) {
-        *self.status.lock().unwrap() = ArbitrationStatus::Expired;
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ArbitrationStatus::Expired;
     }
 
     pub fn status(&self) -> ArbitrationStatus {
-        *self.status.lock().unwrap()
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -204,9 +204,9 @@ impl Default for SleepController {
 
 impl SleepController {
     pub fn new() -> Self { Self::default() }
-    pub fn sleep(&self) { *self.sleeping.lock().unwrap() = true; }
-    pub fn wake(&self) { *self.sleeping.lock().unwrap() = false; }
-    pub fn is_sleeping(&self) -> bool { *self.sleeping.lock().unwrap() }
+    pub fn sleep(&self) { *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = true; }
+    pub fn wake(&self) { *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = false; }
+    pub fn is_sleeping(&self) -> bool { *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
 pub struct RealtimeSessionRuntime {
@@ -231,21 +231,21 @@ impl RealtimeSessionRuntime {
     }
 
     pub fn start(&self) {
-        *self.active.lock().unwrap() = true;
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.emit("session_started");
     }
 
     pub fn deactivate(&self) {
-        *self.active.lock().unwrap() = false;
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.emit("session_deactivated");
     }
 
     pub fn close(&self) {
-        *self.active.lock().unwrap() = false;
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.emit("session_closed");
     }
 
-    pub fn is_active(&self) -> bool { *self.active.lock().unwrap() }
+    pub fn is_active(&self) -> bool { *self.active.lock().unwrap_or_else(|e| e.into_inner()) }
 
     fn emit(&self, name: &str) {
         let ev = VikramEvent::new(EventKind::Voice, name, EventContext::empty(), serde_json::json!({}));

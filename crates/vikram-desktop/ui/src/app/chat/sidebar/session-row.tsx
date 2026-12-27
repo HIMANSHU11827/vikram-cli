@@ -160,7 +160,8 @@ function SidebarSessionRowImpl({
     toolCallCount: t.sidebar.toolCallCount
   })
 
-  const timestamp = session.last_active || session.started_at
+  const rawTimestamp = session.last_active || session.started_at || Date.now() / 1000
+  const timestamp = Number.isFinite(rawTimestamp) ? rawTimestamp : Date.now() / 1000
   const age = formatAge(timestamp, r)
   const timestampDate = new Date(timestamp * 1000)
   const absoluteAge = formatMessageTimestamp(timestampDate, t.assistant.thread)

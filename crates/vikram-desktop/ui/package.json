@@ -7,6 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 5174",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4174",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
@@ -81,14 +82,18 @@
     "use-stick-to-bottom": "1.1.6",
     "vfile": "6.0.3",
     "web-haptics": "0.0.6",
-    "yaml": "2.9.1"
+    "yaml": "2.9.1",
+    "@assistant-ui/tap": "0.9.8"
   },
   "devDependencies": {
     "@babel/core": "8.1.5",
     "@rolldown/plugin-babel": "0.2.4",
     "@tailwindcss/node": "4.3.5",
     "@tailwindcss/vite": "4.3.5",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/babel__core": "7.20.5",
+    "@types/d3-force": "^3.0.10",
     "@types/js-yaml": "4.0.9",
     "@types/node": "22.20.7",
     "@types/qrcode": "1.5.6",
@@ -96,7 +101,14 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
     "babel-plugin-react-compiler": "1.0.0",
+    "bippy": "^0.7.3",
+    "jsdom": "^29.1.1",
     "typescript": "6.0.3",
-    "vite": "8.4.1"
+    "vite": "8.4.1",
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "@assistant-ui/tap": "0.9.8",
+    "@assistant-ui/react-markdown": "0.14.26"
   }
 }

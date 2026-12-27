@@ -8,7 +8,7 @@
 
 use crate::cancel::CancelToken;
 use crate::session::AudioSource;
-use crate::vad::detect_speech;
+use crate::vad::{detect_speech_u32, speech_present_u32};
 use crate::{HelperSource, Result, VoiceConfig, VoiceError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::Arc;
@@ -38,7 +38,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// how long an operator may breathe before the turn is theirs to end. A comma, a breath or a
 /// mind-change pause in ordinary speech routinely passes 200 ms, and ending there hands the
 /// recogniser half a sentence.
-const END_PAUSE_MS: u64 = 500;
+const END_PAUSE_MS: u64 = 260;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SilenceStop {
@@ -65,12 +65,12 @@ impl SilenceStop {
     /// True once `pcm` already contains a sustained speech run, so the pre-speech wait stops
     /// only when the speaker has really not started talking.
     fn speech_started(&self, pcm: &[i16], sample_rate: u32) -> bool {
-        crate::vad::speech_present(
+        speech_present_u32(
             pcm,
             self.absolute,
             self.ratio,
             self.min_speech_ms,
-            sample_rate as u16,
+            sample_rate,
         )
     }
 
@@ -79,13 +79,13 @@ impl SilenceStop {
     /// opening are the take's pre-roll and the first syllable is never clipped. `None` means
     /// speech has not started, or is still going.
     fn keep(&self, pcm: &[i16], sample_rate: u32) -> Option<usize> {
-        let (_, end) = detect_speech(
+        let (_, end) = detect_speech_u32(
             pcm,
             self.absolute,
             self.ratio,
             self.min_speech_ms,
             self.end_pause_ms,
-            sample_rate as u16,
+            sample_rate,
         )?;
         // `end` is clamped to what has arrived, so this is also the test for "the pause has
         // fully arrived": until then the take is still open.
@@ -94,7 +94,8 @@ impl SilenceStop {
         }
         // `end` carries the whole end pause, which is only how long the take waited; the take
         // keeps the trim hangover after the last voiced frame, not the silence that proved it.
-        let waited = ((self.end_pause_ms - self.hangover_ms) as u32 * sample_rate / 1_000) as usize;
+        let waited = ((self.end_pause_ms.saturating_sub(self.hangover_ms) * u64::from(sample_rate))
+            / 1_000) as usize;
         Some(end.saturating_sub(waited))
     }
 }
@@ -188,7 +189,7 @@ pub fn input_devices() -> Result<Vec<String>> {
 }
 
 /// The configured input device, or the host default when none is configured.
-fn open_input(configured: Option<&str>) -> Result<cpal::Device> {
+pub(crate) fn open_input(configured: Option<&str>) -> Result<cpal::Device> {
     let host = cpal::default_host();
     let Some(requested) = configured.map(str::trim).filter(|name| !name.is_empty()) else {
         return host
@@ -231,12 +232,15 @@ pub(crate) fn resample(pcm: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
     if from_rate == to_rate || pcm.is_empty() {
         return pcm.to_vec();
     }
+    if from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
     let step = f64::from(from_rate) / f64::from(to_rate);
     let out_len = ((pcm.len() as f64) / step).floor() as usize;
     (0..out_len)
         .map(|i| {
             let at = i as f64 * step;
-            let left = at.floor() as usize;
+            let left = (at.floor() as usize).min(pcm.len() - 1);
             let right = (left + 1).min(pcm.len() - 1);
             let frac = at - at.floor();
             let delta = i32::from(pcm[right]) - i32::from(pcm[left]);
@@ -374,7 +378,7 @@ enum LiveMsg {
 
 /// Build and start an input stream that delivers mono i16 chunks at the device's own rate.
 /// Returns the running stream and the channel a stream error arrives on.
-fn start_mono_stream(
+pub(crate) fn start_mono_stream(
     device: &cpal::Device,
     format: cpal::SampleFormat,
     stream_config: cpal::StreamConfig,
@@ -1263,5 +1267,31 @@ mod tests {
             finish_streaming(Ok(vec![1, 2]), Ok(())).unwrap(),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn resample_handles_zero_sample_rates_without_panicking() {
+        assert!(resample(&[100, 200], 0, 16_000).is_empty());
+        assert!(resample(&[100, 200], 16_000, 0).is_empty());
+    }
+
+    #[test]
+    fn silence_stop_handles_high_sample_rates_above_u16_max() {
+        let rate = 96_000u32;
+        let stop = SilenceStop {
+            absolute: 0.05,
+            ratio: 2.0,
+            min_speech_ms: 100,
+            hangover_ms: 100,
+            end_pause_ms: 260,
+            no_speech_ms: 1_000,
+        };
+        // 150ms silence + 200ms speech + 400ms trailing silence at 96 kHz.
+        let mut pcm = vec![0i16; (rate as usize * 150) / 1000];
+        pcm.extend(vec![10_000i16; (rate as usize * 200) / 1000]);
+        pcm.extend(vec![0i16; (rate as usize * 400) / 1000]);
+        assert!(stop.speech_started(&pcm, rate));
+        let keep = stop.keep(&pcm, rate).expect("speech end should be detected at 96 kHz");
+        assert!(keep < pcm.len() && keep > (rate as usize * 350) / 1000);
     }
 }

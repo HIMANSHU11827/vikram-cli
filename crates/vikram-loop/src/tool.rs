@@ -294,6 +294,24 @@ impl ToolRegistry {
         guard.deferred.insert(name, tool);
     }
 
+    /// Demotes registered core tools into the deferred registry so they remain
+    /// executable and discoverable via `tools.search` without inflating `core_tool_specs`.
+    pub fn defer_core_tools(&self, names: &[&str]) -> usize {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut moved = 0usize;
+        for &name in names {
+            if let Some(tool) = guard.core.remove(name) {
+                guard.core_order.retain(|n| n != name);
+                if !guard.deferred.contains_key(name) {
+                    guard.deferred_order.push(name.to_owned());
+                }
+                guard.deferred.insert(name.to_owned(), tool);
+                moved += 1;
+            }
+        }
+        moved
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard
@@ -364,23 +382,64 @@ fn search_and_activate_locked(
     query: &str,
     limit: usize,
 ) -> Vec<ToolSpec> {
-    let needle = query.trim().to_ascii_lowercase();
+    let trimmed = query.trim().to_ascii_lowercase();
+    let needle = trimmed
+        .strip_suffix(".*")
+        .or_else(|| trimmed.strip_suffix('*'))
+        .unwrap_or(&trimmed);
     let max = limit.max(1);
 
-    let mut matched_names = Vec::new();
-    for name in &guard.deferred_order {
+    let tokens: Vec<&str> = needle
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(|t| {
+            t.trim()
+                .strip_suffix(".*")
+                .or_else(|| t.trim().strip_suffix('*'))
+                .unwrap_or(t.trim())
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, name) in guard.deferred_order.iter().enumerate() {
         if let Some(tool) = guard.deferred.get(name) {
-            let matches = needle.is_empty()
-                || tool.name().to_ascii_lowercase().contains(&needle)
-                || tool.description().to_ascii_lowercase().contains(&needle);
-            if matches {
-                matched_names.push(name.clone());
-                if matched_names.len() >= max {
+            if tokens.is_empty() {
+                scored.push((1, idx, name.clone()));
+                if scored.len() >= max {
                     break;
                 }
+                continue;
+            }
+            let tool_name_lower = tool.name().to_ascii_lowercase();
+            let desc_lower = tool.description().to_ascii_lowercase();
+            let mut score = 0usize;
+            if tool_name_lower.contains(needle)
+                || desc_lower.contains(needle)
+                || matches_category_alias(needle, &tool_name_lower)
+            {
+                score += 100;
+            }
+            for &tok in &tokens {
+                if tool_name_lower.contains(tok) {
+                    score += 3;
+                } else if matches_category_alias(tok, &tool_name_lower) {
+                    score += 2;
+                } else if desc_lower.contains(tok) {
+                    score += 1;
+                }
+            }
+            if score > 0 {
+                scored.push((score, idx, name.clone()));
             }
         }
     }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let matched_names: Vec<String> = scored
+        .into_iter()
+        .take(max)
+        .map(|(_, _, name)| name)
+        .collect();
 
     let mut specs = Vec::with_capacity(matched_names.len());
     for name in matched_names {
@@ -392,6 +451,42 @@ fn search_and_activate_locked(
         }
     }
     specs
+}
+
+fn matches_category_alias(needle: &str, tool_name_lower: &str) -> bool {
+    match needle {
+        "skills" => tool_name_lower.starts_with("skill.") || tool_name_lower.starts_with("skills."),
+        "bots" => {
+            tool_name_lower.starts_with("bot.")
+                || tool_name_lower.starts_with("subagent.")
+                || tool_name_lower.starts_with("hive.")
+        }
+        "companion" => matches!(
+            tool_name_lower,
+            "draw"
+                | "plan_steps"
+                | "open"
+                | "remember_commitment"
+                | "update_commitment"
+                | "show_list"
+                | "pin_avatar"
+                | "see_photo"
+                | "snooze_reminder"
+                | "list_commitments"
+                | "start_focus"
+                | "stop_focus"
+                | "schedule_job"
+                | "list_jobs"
+                | "about_vikram"
+                | "about_roamies"
+                | "send_agent"
+                | "stop_agent"
+                | "agent_report"
+                | "sync_memory"
+                | "export_diagnostics"
+        ),
+        _ => false,
+    }
 }
 
 /// Built-in `tools.search` tool that discovers deferred tools and promotes them
@@ -413,7 +508,7 @@ impl Tool for ToolsSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search deferred workspace tools by keyword and activate matching tool schemas. Use when you need a capability not present in the active tool list (external MCP tools, deferred workspace tools); skip when an already active tool covers the job."
+        "Search and load deferred tools by category or name prefix (e.g. browser, computer, git, process, code, lsp, db, ticket, media, cron, skills, bots, companion, mcp)."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -446,7 +541,7 @@ impl Tool for ToolsSearchTool {
         let limit = input
             .get("limit")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX).min(64))
             .unwrap_or(5);
 
         let Some(state) = self.state.upgrade() else {
@@ -1877,5 +1972,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::Cancelled));
+    }
+
+    #[test]
+    fn defer_core_tools_moves_tools_and_supports_wildcard_search() {
+        struct DummyTool(&'static str);
+        #[async_trait]
+        impl Tool for DummyTool {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                "dummy specialized tool"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn effect_class(&self, _: &serde_json::Value) -> ToolEffectClass {
+                ToolEffectClass::PureRead
+            }
+            fn conflict_key(&self, _: &serde_json::Value) -> Option<String> {
+                None
+            }
+            async fn execute(
+                &self,
+                _: serde_json::Value,
+                _: ToolContext,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::ok("ok"))
+            }
+        }
+
+        let registry = ToolRegistry::with_builtins();
+        registry.register_core(Arc::new(DummyTool("fs.read")));
+        registry.register_core(Arc::new(DummyTool("browser.navigate")));
+        registry.register_core(Arc::new(DummyTool("browser.click")));
+
+        let moved = registry.defer_core_tools(&["browser.navigate", "browser.click", "missing"]);
+        assert_eq!(moved, 2);
+
+        let core_names: Vec<String> = registry
+            .core_tool_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(core_names.contains(&"fs.read".to_owned()));
+        assert!(!core_names.contains(&"browser.navigate".to_owned()));
+        assert!(registry.get("browser.navigate").is_some());
+
+        let found = registry.search_and_activate("browser.*", 5);
+        assert_eq!(found.len(), 2);
+        let active_names: Vec<String> = registry
+            .active_tool_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(active_names.contains(&"browser.navigate".to_owned()));
+        assert!(active_names.contains(&"browser.click".to_owned()));
+
+        registry.register_deferred(Arc::new(DummyTool("media.play")));
+        let multi = registry.search_and_activate("media play audio", 5);
+        assert!(multi.iter().any(|s| s.name == "media.play"));
+        let multi_browser = registry.search_and_activate("browser open", 5);
+        assert!(multi_browser.iter().any(|s| s.name == "browser.navigate"));
     }
 }

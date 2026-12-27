@@ -719,6 +719,48 @@ mod tests {
     }
 
     #[test]
+    fn memory_note_writes_user_and_memory_files_with_secrets_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::config::lock_security_env();
+        let home = dir.path().join("home");
+        unsafe { std::env::set_var("VIKRAM_HOME", &home) };
+        let ctx = ToolContext::default();
+
+        let user = MemoryNote
+            .run(
+                &json!({"target": "user", "note": "Call me Captain; prefer short answers"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(user.ok, "{}", user.content);
+        assert_eq!(user.content, "noted in user");
+
+        let memory = MemoryNote
+            .run(&json!({"note": "Project deadline is Friday"}), &ctx)
+            .unwrap();
+        assert!(memory.ok, "{}", memory.content);
+        assert_eq!(memory.content, "noted in memory");
+
+        let secret = format!("sk-ant-{}-leakykey123456", "api03");
+        let redacted = MemoryNote
+            .run(
+                &json!({"target": "user", "note": format!("API key {secret}")}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(redacted.ok, "{}", redacted.content);
+
+        let user_text = std::fs::read_to_string(home.join("memories/USER.md")).unwrap();
+        assert!(user_text.contains("Call me Captain; prefer short answers"));
+        assert!(user_text.contains("[REDACTED]"));
+        assert!(!user_text.contains(&secret), "secret leaked into USER.md");
+
+        let memory_text = std::fs::read_to_string(home.join("memories/MEMORY.md")).unwrap();
+        assert!(memory_text.contains("Project deadline is Friday"));
+        assert!(!memory_text.contains("Call me Captain"));
+    }
+
+    #[test]
     fn delete_removes_the_key_and_reports_missing_keys_honestly() {
         let dir = tempfile::tempdir().unwrap();
         let _env = crate::config::lock_security_env();

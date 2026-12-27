@@ -547,7 +547,8 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection> {
             tx_to_ms INTEGER,
             source_uri TEXT NOT NULL,
             scope TEXT NOT NULL DEFAULT 'global',
-            expires_at_ms INTEGER
+            expires_at_ms INTEGER,
+            access_count INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS idx_kg_facts_subject_pred
             ON kg_facts(subject, predicate, valid_to_ms, tx_to_ms);
@@ -586,6 +587,12 @@ fn open_and_migrate(target: DbTarget) -> Result<Connection> {
     }
     if !column_exists(&conn, "kg_facts", "expires_at_ms")? {
         conn.execute("ALTER TABLE kg_facts ADD COLUMN expires_at_ms INTEGER", [])?;
+    }
+    if !column_exists(&conn, "kg_facts", "access_count")? {
+        conn.execute(
+            "ALTER TABLE kg_facts ADD COLUMN access_count INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
     }
 
     conn.execute_batch(
@@ -965,6 +972,18 @@ fn scope_filter_clause(
     Some(format!("AND {column} IN ({})", placeholders.join(", ")))
 }
 
+fn record_fact_accesses(conn: &Connection, facts: &[KgFact]) -> Result<()> {
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let mut stmt =
+        conn.prepare_cached("UPDATE kg_facts SET access_count = access_count + 1 WHERE id = ?1")?;
+    for fact in facts {
+        stmt.execute(params![&fact.id])?;
+    }
+    Ok(())
+}
+
 fn query_at_sync(
     conn: &Connection,
     query: &str,
@@ -978,38 +997,44 @@ fn query_at_sync(
 
     let trimmed = query.trim();
     let as_of = as_of_valid_ms as i64;
-    let limit_i64 = limit as i64;
+    let candidate_limit_i64 = (limit.saturating_mul(4)).max(limit).min(500) as i64;
 
     if trimmed.is_empty() {
         let scope_clause = scope_filter_clause("scope", scopes, 3).unwrap_or_default();
         let sql = format!(
             "SELECT id, subject, predicate, object, confidence,
                     valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri,
-                    scope, expires_at_ms
+                    scope, expires_at_ms, access_count
              FROM kg_facts
              WHERE valid_from_ms <= ?1
                AND (valid_to_ms IS NULL OR valid_to_ms > ?1)
                AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
                {scope_clause}
-             ORDER BY confidence * CASE
-                        WHEN valid_from_ms >= ?1 - 86400000 THEN 1.0
-                        WHEN valid_from_ms >= ?1 - 604800000 THEN 0.85
-                        WHEN valid_from_ms >= ?1 - 2592000000 THEN 0.6
-                        ELSE 0.35
-                      END DESC,
-                      confidence DESC, valid_from_ms DESC, rowid DESC
+             ORDER BY valid_from_ms DESC, confidence DESC, rowid DESC
              LIMIT ?2"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut binds: Vec<SqlValue> = vec![SqlValue::Integer(as_of), SqlValue::Integer(limit_i64)];
+        let mut binds: Vec<SqlValue> =
+            vec![SqlValue::Integer(as_of), SqlValue::Integer(candidate_limit_i64)];
         binds.extend(scopes.iter().cloned().map(SqlValue::Text));
-        let rows = stmt.query_map(params_from_iter(binds), row_to_fact)?;
-        return rows
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(MemoryError::from);
+        let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let fact = row_to_fact(row)?;
+            let access_count = row.get::<_, i64>(12)?.max(1) as u32;
+            Ok((fact, access_count))
+        })?;
+        let candidates = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut ranked: Vec<KgFact> =
+            rank_by_act_r(candidates, as_of_valid_ms, DEFAULT_ACT_R_DECAY)
+                .into_iter()
+                .take(limit)
+                .map(|(fact, _)| fact)
+                .collect();
+        ranked.truncate(limit);
+        record_fact_accesses(conn, &ranked)?;
+        return Ok(ranked);
     }
 
-    let mut results = Vec::new();
+    let mut fts_scored: Vec<(KgFact, f64)> = Vec::new();
     let mut seen_ids = HashSet::new();
 
     if let Some(fts_query) = escape_fts5_query(trimmed) {
@@ -1017,7 +1042,7 @@ fn query_at_sync(
         let sql = format!(
             "SELECT f.id, f.subject, f.predicate, f.object, f.confidence,
                     f.valid_from_ms, f.valid_to_ms, f.tx_from_ms, f.tx_to_ms, f.source_uri,
-                    f.scope, f.expires_at_ms
+                    f.scope, f.expires_at_ms, f.access_count, bm25(kg_facts_fts)
              FROM kg_facts_fts fts
              JOIN kg_facts f ON f.id = fts.id
              WHERE kg_facts_fts MATCH ?1
@@ -1025,30 +1050,34 @@ fn query_at_sync(
                AND (f.valid_to_ms IS NULL OR f.valid_to_ms > ?2)
                AND (f.expires_at_ms IS NULL OR f.expires_at_ms > ?2)
                {scope_clause}
-             ORDER BY bm25(kg_facts_fts) ASC,
-                      f.confidence * CASE
-                        WHEN f.valid_from_ms >= ?2 - 86400000 THEN 1.0
-                        WHEN f.valid_from_ms >= ?2 - 604800000 THEN 0.85
-                        WHEN f.valid_from_ms >= ?2 - 2592000000 THEN 0.6
-                        ELSE 0.35
-                      END DESC,
-                      f.confidence DESC, f.valid_from_ms DESC
+             ORDER BY bm25(kg_facts_fts) ASC, f.valid_from_ms DESC
              LIMIT ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut binds: Vec<SqlValue> = vec![
             SqlValue::Text(fts_query),
             SqlValue::Integer(as_of),
-            SqlValue::Integer(limit_i64),
+            SqlValue::Integer(candidate_limit_i64),
         ];
         binds.extend(scopes.iter().cloned().map(SqlValue::Text));
 
-        match stmt.query_map(params_from_iter(binds), row_to_fact) {
+        match stmt.query_map(params_from_iter(binds), |row| {
+            let fact = row_to_fact(row)?;
+            let access_count = row.get::<_, i64>(12)?.max(1) as u32;
+            let bm25_raw = row.get::<_, f64>(13)?;
+            Ok((fact, access_count, bm25_raw))
+        }) {
             Ok(rows) => {
                 for row in rows {
-                    let fact = row?;
+                    let (fact, access_count, bm25_raw) = row?;
                     if seen_ids.insert(fact.id.clone()) {
-                        results.push(fact);
+                        let age_secs =
+                            as_of_valid_ms.saturating_sub(fact.valid_from_ms) as f64 / 1000.0;
+                        let activation =
+                            act_r_activation(access_count, age_secs, DEFAULT_ACT_R_DECAY);
+                        // SQLite bm25() is negative for better matches; negate so higher is better.
+                        let combined_score = (-bm25_raw) + activation;
+                        fts_scored.push((fact, combined_score));
                     }
                 }
             }
@@ -1058,13 +1087,26 @@ fn query_at_sync(
         }
     }
 
+    fts_scored.sort_by(|(a_fact, a_score), (b_fact, b_score)| {
+        b_score
+            .total_cmp(a_score)
+            .then_with(|| b_fact.confidence.total_cmp(&a_fact.confidence))
+            .then_with(|| b_fact.valid_from_ms.cmp(&a_fact.valid_from_ms))
+    });
+
+    let mut results: Vec<KgFact> = fts_scored
+        .into_iter()
+        .take(limit)
+        .map(|(fact, _)| fact)
+        .collect();
+
     if results.len() < limit {
         let like_pattern = escape_like_pattern(trimmed);
         let scope_clause = scope_filter_clause("scope", scopes, 4).unwrap_or_default();
         let sql = format!(
             "SELECT id, subject, predicate, object, confidence,
                     valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri,
-                    scope, expires_at_ms
+                    scope, expires_at_ms, access_count
              FROM kg_facts
              WHERE valid_from_ms <= ?2
                AND (valid_to_ms IS NULL OR valid_to_ms > ?2)
@@ -1075,34 +1117,39 @@ fn query_at_sync(
                    OR object LIKE ?1 ESCAPE '\\'
                )
                {scope_clause}
-             ORDER BY confidence * CASE
-                        WHEN valid_from_ms >= ?2 - 86400000 THEN 1.0
-                        WHEN valid_from_ms >= ?2 - 604800000 THEN 0.85
-                        WHEN valid_from_ms >= ?2 - 2592000000 THEN 0.6
-                        ELSE 0.35
-                      END DESC,
-                      confidence DESC, valid_from_ms DESC, rowid DESC
+             ORDER BY valid_from_ms DESC, confidence DESC, rowid DESC
              LIMIT ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut binds: Vec<SqlValue> = vec![
             SqlValue::Text(like_pattern),
             SqlValue::Integer(as_of),
-            SqlValue::Integer(limit_i64),
+            SqlValue::Integer(candidate_limit_i64),
         ];
         binds.extend(scopes.iter().cloned().map(SqlValue::Text));
-        let rows = stmt.query_map(params_from_iter(binds), row_to_fact)?;
+        let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let fact = row_to_fact(row)?;
+            let access_count = row.get::<_, i64>(12)?.max(1) as u32;
+            Ok((fact, access_count))
+        })?;
+        let mut like_candidates = Vec::new();
         for row in rows {
-            let fact = row?;
+            let (fact, access_count) = row?;
             if seen_ids.insert(fact.id.clone()) {
-                results.push(fact);
-                if results.len() >= limit {
-                    break;
-                }
+                like_candidates.push((fact, access_count));
             }
+        }
+        let needed = limit - results.len();
+        for (fact, _) in
+            rank_by_act_r(like_candidates, as_of_valid_ms, DEFAULT_ACT_R_DECAY)
+                .into_iter()
+                .take(needed)
+        {
+            results.push(fact);
         }
     }
 
+    record_fact_accesses(conn, &results)?;
     Ok(results)
 }
 
@@ -1985,5 +2032,65 @@ mod tests {
         assert_eq!(ids, vec!["fresh-high", "fresh-low", "stale-low"]);
         assert!(ranked[0].1 > ranked[1].1);
         assert!(ranked[1].1 > ranked[2].1);
+    }
+
+    #[tokio::test]
+    async fn query_at_ranks_with_live_act_r_and_bm25_and_updates_access_count() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+
+        // Insert a fact that gets accessed repeatedly so its ACT-R frequency term rises.
+        let boosted = store
+            .assert_fact(
+                "user",
+                "compiler_flag",
+                "rust_target_native_alpha",
+                0.85,
+                1_000,
+                1_000,
+                "test",
+            )
+            .await
+            .unwrap();
+
+        // Query it several times to boost its access_count before inserting a newer sibling.
+        for _ in 0..5 {
+            let hits = store
+                .query_at("rust_target_native_alpha", 2_000, 10)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, boosted.id);
+        }
+
+        // Insert a slightly newer fact with the same query token and higher confidence,
+        // but only 1 access. At t = 2_500 both are very recent, so ACT-R frequency
+        // (`ln(6)` vs `ln(1)`) lets `boosted` outrank `unaccessed` in FTS5 + empty queries.
+        let unaccessed = store
+            .assert_fact(
+                "user",
+                "linker_flag",
+                "rust_target_native_beta",
+                0.95,
+                2_000,
+                2_000,
+                "test",
+            )
+            .await
+            .unwrap();
+
+        let fts_ranked = store
+            .query_at("rust_target_native", 2_500, 10)
+            .await
+            .unwrap();
+        assert_eq!(fts_ranked.len(), 2);
+        assert_eq!(fts_ranked[0].id, boosted.id);
+        assert_eq!(fts_ranked[1].id, unaccessed.id);
+
+        let empty_ranked = store.query_at("", 2_500, 10).await.unwrap();
+        assert_eq!(empty_ranked.len(), 2);
+        assert_eq!(empty_ranked[0].id, boosted.id);
+        assert_eq!(empty_ranked[1].id, unaccessed.id);
+
+        store.shutdown().await.unwrap();
     }
 }

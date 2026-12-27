@@ -1,5 +1,9 @@
 # Vikram UI design language — the companion core
 
+> **Historical / legacy path.** The shipping companion overlay now renders the copied Roamies UI
+> (AGPL-3.0) in `crates/vikram-overlay/ui`; this document describes the earlier pure-Rust
+> `vikram-companion-v2` design language. See [`docs/companion/README.md`](../companion/README.md).
+
 **Partial** — the palette, grid, dither, bloom, mood and sphere/reticle rules are implemented and tested in `crates/vikram-companion`; the ink layer, reduced-motion handling, keyboard summon and bubble/card placement precedence are specified here and do not exist in code.
 > Verified against `101895d` on 2026-11-27.
 

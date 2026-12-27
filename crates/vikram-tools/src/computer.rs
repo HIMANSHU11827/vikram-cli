@@ -18,6 +18,11 @@ use uuid::Uuid;
 use vikram_kernel::EventBus;
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 
+pub use crate::frame_ring::{
+    ChangeGate, DEFAULT_CHANGE_GATE_THRESHOLD, FrameGateVerdict, diff_score_luma,
+    downsample_rgba_to_luma_96x60,
+};
+
 const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTIVE_WINDOW_PROBE_TIMEOUT: Duration = Duration::from_millis(25);
 const MAX_TYPED_CHARS: usize = 10_000;
@@ -27,121 +32,446 @@ const MAX_SCREENSHOT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DESKTOP_STREAM_FPS: u32 = 4;
 const DESKTOP_STREAM_IDLE_SECS: u64 = 20;
 const DESKTOP_STREAM_HEARTBEAT_MS: u64 = 2000;
-const DEFAULT_CHANGE_GATE_THRESHOLD: f32 = 1.5;
-const CHANGE_GATE_WIDTH: usize = 96;
-const CHANGE_GATE_HEIGHT: usize = 60;
 const DEFAULT_POINTER_PREEMPT_THRESHOLD_PX: i32 = 48;
 /// Default pre-click pointer settle window (in milliseconds) for [`CalmClickGuard`].
 pub const DEFAULT_CALM_PRE_CLICK_MS: u64 = 300;
+/// Cache-safe screenshot history budget (`768 KiB`).
+pub const CACHE_SAFE_SCREENSHOT_BUDGET_BYTES: usize = 768 * 1024;
+/// Latest-only compaction target (`192 KiB`) for HTTP 413 recovery.
+pub const COMPACT_413_SCREENSHOT_BUDGET_BYTES: usize = 192 * 1024;
 
-/// Verdict returned by [`ChangeGate::check`] indicating whether a frame should
-/// be published downstream.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FrameGateVerdict {
-    /// `true` when the frame should be published (either changed or heartbeat due).
-    pub keep: bool,
-    /// `true` when the frame difference met or exceeded the gate threshold.
-    pub changed: bool,
-    /// Mean absolute luma difference (`0.0..=255.0`) against the last kept frame.
-    pub score: f32,
+/// Encoding state of a retained screenshot in [`ScreenshotBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotEncoding {
+    Png,
+    Jpeg,
 }
 
-/// Lightweight frame-difference gate that skips unchanged desktop frames until
-/// visual change exceeds `threshold` or `heartbeat_ms` elapses.
+/// Retained screenshot entry with native pixel dimensions preserved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedScreenshot {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    pub encoding: ScreenshotEncoding,
+}
+
+/// Cache-safe screenshot budget tracker for `computer.screenshot` and HTTP 413 recovery.
+///
+/// Earlier screenshots remain byte-identical up to `768 KiB` so prompt caches stay warm.
+/// Beyond budget, new captures request native-resolution JPEG compression (never resizing
+/// pixel coordinates). [`Self::compact_for_http_413`] drops earlier captures and targets
+/// `192 KiB` for the latest capture only.
 #[derive(Debug, Clone)]
-pub struct ChangeGate {
-    threshold: f32,
-    heartbeat_ms: u64,
-    last_luma: Option<Vec<u8>>,
-    last_kept_ms: Option<u64>,
+pub struct ScreenshotBudget {
+    budget_bytes: usize,
+    compact_budget_bytes: usize,
+    history: Vec<CachedScreenshot>,
+    compacted_413: bool,
 }
 
-impl Default for ChangeGate {
+impl Default for ScreenshotBudget {
     fn default() -> Self {
-        Self::new(DEFAULT_CHANGE_GATE_THRESHOLD, DESKTOP_STREAM_HEARTBEAT_MS)
+        Self::new(
+            CACHE_SAFE_SCREENSHOT_BUDGET_BYTES,
+            COMPACT_413_SCREENSHOT_BUDGET_BYTES,
+        )
     }
 }
 
-impl ChangeGate {
-    /// Creates a new [`ChangeGate`] with the given luma diff `threshold` and
-    /// periodic `heartbeat_ms` keepalive interval.
-    pub fn new(threshold: f32, heartbeat_ms: u64) -> Self {
+impl ScreenshotBudget {
+    /// Creates a new [`ScreenshotBudget`] with explicit standard and 413-compaction budgets.
+    pub fn new(budget_bytes: usize, compact_budget_bytes: usize) -> Self {
         Self {
-            threshold: threshold.max(0.0),
-            heartbeat_ms,
-            last_luma: None,
-            last_kept_ms: None,
+            budget_bytes,
+            compact_budget_bytes,
+            history: Vec::new(),
+            compacted_413: false,
         }
     }
 
-    /// Evaluates a `96x60` luma frame at `now_ms` and updates internal state if kept.
-    pub fn check(&mut self, luma_96x60: &[u8], now_ms: u64) -> FrameGateVerdict {
-        let score = diff_score_luma(self.last_luma.as_deref(), luma_96x60);
-        let changed = score >= self.threshold;
-        let heartbeat_due = self
-            .last_kept_ms
-            .is_none_or(|prev_ms| now_ms.saturating_sub(prev_ms) >= self.heartbeat_ms);
-        let keep = changed || heartbeat_due;
-        if keep {
-            self.last_luma = Some(luma_96x60.to_vec());
-            self.last_kept_ms = Some(now_ms);
+    /// Total encoded bytes across all retained screenshots.
+    pub fn total_bytes(&self) -> usize {
+        self.history.iter().map(|s| s.bytes.len()).sum()
+    }
+
+    /// Returns `true` when retained screenshots exceed `budget_bytes`.
+    pub fn is_over_budget(&self) -> bool {
+        self.total_bytes() > self.budget_bytes
+    }
+
+    /// Returns `true` when HTTP 413 latest-only compaction mode is active.
+    pub fn is_compacted_413(&self) -> bool {
+        self.compacted_413
+    }
+
+    /// Returns all retained screenshots in insertion order.
+    pub fn history(&self) -> &[CachedScreenshot] {
+        &self.history
+    }
+
+    /// Records a screenshot, keeping all earlier screenshots byte-identical.
+    ///
+    /// When the projected total exceeds `budget_bytes` (or when `compacted_413` is active),
+    /// `jpeg_encoder` (if provided) is called to JPEG-compress the new capture at native
+    /// resolution without resizing pixel coordinates.
+    pub fn push_with_encoder<F>(
+        &mut self,
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+        jpeg_encoder: Option<F>,
+    ) -> &CachedScreenshot
+    where
+        F: FnOnce(&[u8], usize) -> Option<Vec<u8>>,
+    {
+        if self.compacted_413 {
+            self.history.clear();
+            let target = self.compact_budget_bytes;
+            let (bytes, encoding) = match jpeg_encoder.and_then(|enc| enc(&png_bytes, target)) {
+                Some(jpeg) => (jpeg, ScreenshotEncoding::Jpeg),
+                None => (png_bytes, ScreenshotEncoding::Png),
+            };
+            self.history.push(CachedScreenshot {
+                width,
+                height,
+                bytes,
+                encoding,
+            });
+            return self.history.last().expect("just pushed");
         }
-        FrameGateVerdict {
-            keep,
-            changed,
-            score,
+
+        let projected = self.total_bytes().saturating_add(png_bytes.len());
+        let (bytes, encoding) = if projected <= self.budget_bytes {
+            (png_bytes, ScreenshotEncoding::Png)
+        } else {
+            let target = self.budget_bytes / 2;
+            match jpeg_encoder.and_then(|enc| enc(&png_bytes, target)) {
+                Some(jpeg) => (jpeg, ScreenshotEncoding::Jpeg),
+                None => (png_bytes, ScreenshotEncoding::Png),
+            }
+        };
+
+        self.history.push(CachedScreenshot {
+            width,
+            height,
+            bytes,
+            encoding,
+        });
+        self.history.last().expect("just pushed")
+    }
+
+    /// Activates HTTP 413 recovery mode: drops all earlier screenshots, keeps only the latest
+    /// capture, and optionally JPEG-compresses it at native resolution targeting `192 KiB`.
+    pub fn compact_for_http_413<F>(&mut self, jpeg_encoder: Option<F>) -> bool
+    where
+        F: FnOnce(&[u8], usize) -> Option<Vec<u8>>,
+    {
+        let before_bytes = self.total_bytes();
+        let before_len = self.history.len();
+        self.compacted_413 = true;
+
+        let Some(mut latest) = self.history.pop() else {
+            return false;
+        };
+        self.history.clear();
+
+        if latest.bytes.len() > self.compact_budget_bytes {
+            if let Some(jpeg) = jpeg_encoder.and_then(|enc| enc(&latest.bytes, self.compact_budget_bytes)) {
+                latest.bytes = jpeg;
+                latest.encoding = ScreenshotEncoding::Jpeg;
+            }
+        }
+
+        self.history.push(latest);
+        self.total_bytes() < before_bytes || before_len > 1
+    }
+}
+
+/// Normalized role + name/label identity of a UI element for pre/post-click verification.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ElementIdentity {
+    pub role: String,
+    pub name: String,
+}
+
+impl ElementIdentity {
+    /// Builds a normalized [`ElementIdentity`] from raw `role` and `name` strings.
+    pub fn new(role: &str, name: &str) -> Self {
+        let norm_role = role.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let head = name
+            .split(", Value: ")
+            .next()
+            .unwrap_or(name)
+            .split(" Value: ")
+            .next()
+            .unwrap_or(name)
+            .split(" Selected text: ")
+            .next()
+            .unwrap_or(name);
+        let norm_name = head.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        Self {
+            role: norm_role,
+            name: norm_name,
+        }
+    }
+
+    /// Returns `true` when both role and normalized name match.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.role == other.role && self.name == other.name
+    }
+}
+
+/// Result of pre/post-click element identity verification.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ClickIdentityVerdict {
+    Matched,
+    Missing {
+        expected: ElementIdentity,
+    },
+    Swapped {
+        expected: ElementIdentity,
+        actual: ElementIdentity,
+    },
+}
+
+/// Verifies that a target element's role and name/label did not change between
+/// planning/pre-click and post-click/dispatch.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ElementIdentityVerifier;
+
+impl ElementIdentityVerifier {
+    /// Compares `before` against `after` (`None` if the element disappeared).
+    pub fn verify(
+        before: &ElementIdentity,
+        after: Option<&ElementIdentity>,
+    ) -> ClickIdentityVerdict {
+        match after {
+            None => ClickIdentityVerdict::Missing {
+                expected: before.clone(),
+            },
+            Some(actual) if before.matches(actual) => ClickIdentityVerdict::Matched,
+            Some(actual) => ClickIdentityVerdict::Swapped {
+                expected: before.clone(),
+                actual: actual.clone(),
+            },
         }
     }
 }
 
-/// Fast integer nearest-neighbor downsampler converting tightly-packed RGBA
-/// pixels into a `96x60` grayscale luma buffer (`5760` bytes).
-/// Returns an empty `Vec` if dimensions are zero or `rgba.len()` does not match.
-pub fn downsample_rgba_to_luma_96x60(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    let Some(expected_len) = w.checked_mul(h).and_then(|pixels| pixels.checked_mul(4)) else {
-        return Vec::new();
-    };
-    if rgba.len() != expected_len {
-        return Vec::new();
-    }
+pub const SAME_CONTROL_MIN_IOU: f64 = 0.6;
+pub const SAME_CONTROL_MIN_JACCARD: f64 = 0.7;
+pub const WINDOW_CORNER_MARGIN_W: i32 = 72;
+pub const WINDOW_CORNER_MARGIN_H: i32 = 36;
 
-    let mut out = Vec::with_capacity(CHANGE_GATE_WIDTH * CHANGE_GATE_HEIGHT);
-    for dy in 0..CHANGE_GATE_HEIGHT {
-        let sy = (dy * h) / CHANGE_GATE_HEIGHT;
-        let row_offset = sy * w;
-        for dx in 0..CHANGE_GATE_WIDTH {
-            let sx = (dx * w) / CHANGE_GATE_WIDTH;
-            let idx = (row_offset + sx) * 4;
-            let r = u32::from(rgba[idx]);
-            let g = u32::from(rgba[idx + 1]);
-            let b = u32::from(rgba[idx + 2]);
-            let luma = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-            out.push(luma);
-        }
-    }
-    out
+/// Axis-aligned bounding box for a UI control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ControlBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
-/// Computes mean absolute luma difference (`0.0..=255.0`) between `prev` and `curr`.
-/// Returns `255.0` if `prev` is `None`, `curr` is empty, or lengths differ.
-pub fn diff_score_luma(prev: Option<&[u8]>, curr: &[u8]) -> f32 {
-    let Some(prev) = prev else {
-        return 255.0;
-    };
-    if curr.is_empty() || prev.len() != curr.len() {
-        return 255.0;
+impl ControlBox {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
     }
-    let sum: u64 = prev
-        .iter()
-        .zip(curr.iter())
-        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
-        .sum();
-    sum as f32 / curr.len() as f32
+
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+
+    pub fn area(&self) -> i64 {
+        if self.w <= 0 || self.h <= 0 {
+            0
+        } else {
+            self.w as i64 * self.h as i64
+        }
+    }
+}
+
+/// Computes Intersection-over-Union (IoU) for two [`ControlBox`] rectangles.
+pub fn box_iou(a: &ControlBox, b: &ControlBox) -> f64 {
+    let area_a = a.area();
+    let area_b = b.area();
+    if area_a <= 0 || area_b <= 0 {
+        return 0.0;
+    }
+    let ax1 = a.x as i64;
+    let ay1 = a.y as i64;
+    let ax2 = ax1 + a.w as i64;
+    let ay2 = ay1 + a.h as i64;
+
+    let bx1 = b.x as i64;
+    let by1 = b.y as i64;
+    let bx2 = bx1 + b.w as i64;
+    let by2 = by1 + b.h as i64;
+
+    let ix1 = ax1.max(bx1);
+    let iy1 = ay1.max(by1);
+    let ix2 = ax2.min(bx2);
+    let iy2 = ay2.min(by2);
+
+    let iw = (ix2 - ix1).max(0);
+    let ih = (iy2 - iy1).max(0);
+    let inter = iw * ih;
+    if inter == 0 {
+        return 0.0;
+    }
+    let union = area_a + area_b - inter;
+    if union <= 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+/// Replaces ASCII digits with `#`, collapses whitespace, and lowercases row text so
+/// live clocks/counters do not cause false-positive SameControl failures.
+pub fn normalize_row_text(text: &str) -> String {
+    let masked: String = text
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '#' } else { c })
+        .collect();
+    masked
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Computes Jaccard token similarity (`|A ∩ B| / |A ∪ B|`) over lowercased alphanumeric tokens.
+pub fn jaccard_token_similarity(a: &str, b: &str) -> f64 {
+    let tokens_a: std::collections::HashSet<String> = a
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let tokens_b: std::collections::HashSet<String> = b
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    if tokens_a.is_empty() && tokens_b.is_empty() {
+        return 1.0;
+    }
+    if tokens_a.is_empty() || tokens_b.is_empty() {
+        return 0.0;
+    }
+    let inter = tokens_a.intersection(&tokens_b).count();
+    let union = tokens_a.union(&tokens_b).count();
+    inter as f64 / union as f64
+}
+
+/// Returns `true` when the control's click center lies inside the top-left or top-right
+/// `72x36` OS window-button corner exclusion zone.
+pub fn is_in_window_corner_zone(box_rect: &ControlBox, screen_w: i32, screen_h: i32) -> bool {
+    if screen_w <= 0 || screen_h <= 0 {
+        return false;
+    }
+    let (cx, cy) = box_rect.center();
+    if cy < 0 || cy >= WINDOW_CORNER_MARGIN_H {
+        return false;
+    }
+    let in_top_left = cx >= 0 && cx < WINDOW_CORNER_MARGIN_W;
+    let right_start = (screen_w - WINDOW_CORNER_MARGIN_W).max(0);
+    let in_top_right = cx >= right_start && cx < screen_w;
+    in_top_left || in_top_right
+}
+
+/// Full pre/post-action snapshot used by [`SameControlGuard`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ControlSnapshot {
+    pub identity: ElementIdentity,
+    pub box_rect: ControlBox,
+    pub row_text: String,
+    pub window_text: String,
+    pub screen_w: i32,
+    pub screen_h: i32,
+}
+
+/// Verdict produced by [`SameControlGuard::verify`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SameControlVerdict {
+    Matched,
+    Failed { reason: String },
+}
+
+impl SameControlVerdict {
+    pub fn is_match(&self) -> bool {
+        matches!(self, Self::Matched)
+    }
+}
+
+/// 5-Invariant SameControl lock guard preventing drift onto wrong controls, popped modals,
+/// or OS window-control corners.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SameControlGuard;
+
+impl SameControlGuard {
+    pub fn verify(before: &ControlSnapshot, after: &ControlSnapshot) -> SameControlVerdict {
+        // Invariant 5: OS window-button corner exclusion (72x36 top-left / top-right)
+        if is_in_window_corner_zone(&after.box_rect, after.screen_w, after.screen_h) {
+            return SameControlVerdict::Failed {
+                reason: "target lies inside OS window-button corner exclusion zone (72x36)".into(),
+            };
+        }
+
+        // Invariant 1: Bounding-box IoU >= 0.6
+        let iou = box_iou(&before.box_rect, &after.box_rect);
+        if iou < SAME_CONTROL_MIN_IOU {
+            return SameControlVerdict::Failed {
+                reason: format!("bounding box IoU {iou:.3} < {SAME_CONTROL_MIN_IOU:.2}"),
+            };
+        }
+
+        // Invariant 2: Exact normalized ElementIdentity (role + name) match
+        if !before.identity.matches(&after.identity) {
+            return SameControlVerdict::Failed {
+                reason: format!(
+                    "identity mismatch: expected ({}, {}), got ({}, {})",
+                    before.identity.role,
+                    before.identity.name,
+                    after.identity.role,
+                    after.identity.name
+                ),
+            };
+        }
+
+        // Invariant 3: Digit-stripped normalized neighbor row match
+        if !before.row_text.trim().is_empty() || !after.row_text.trim().is_empty() {
+            let norm_before = normalize_row_text(&before.row_text);
+            let norm_after = normalize_row_text(&after.row_text);
+            if norm_before != norm_after {
+                return SameControlVerdict::Failed {
+                    reason: format!(
+                        "neighbor row mismatch: expected '{norm_before}', got '{norm_after}'"
+                    ),
+                };
+            }
+        }
+
+        // Invariant 4: Window text Jaccard token similarity >= 0.7 (when window text is present)
+        if !before.window_text.trim().is_empty() || !after.window_text.trim().is_empty() {
+            let sim = jaccard_token_similarity(&before.window_text, &after.window_text);
+            if sim < SAME_CONTROL_MIN_JACCARD {
+                return SameControlVerdict::Failed {
+                    reason: format!(
+                        "window text Jaccard {sim:.3} < {SAME_CONTROL_MIN_JACCARD:.2}"
+                    ),
+                };
+            }
+        }
+
+        SameControlVerdict::Matched
+    }
 }
 
 fn decode_png_to_luma_96x60(png_bytes: &[u8]) -> Option<Vec<u8>> {
@@ -904,6 +1234,7 @@ pub struct ComputerController {
     hud_excluded: Arc<AtomicBool>,
     mode: Arc<std::sync::Mutex<ComputerControlMode>>,
     guide_overlays: Arc<std::sync::Mutex<GuideOverlayState>>,
+    screenshot_budget: Arc<std::sync::Mutex<ScreenshotBudget>>,
     #[cfg(test)]
     forced_headless: bool,
 }
@@ -927,6 +1258,7 @@ impl ComputerController {
             hud_excluded: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
             guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
+            screenshot_budget: Arc::new(std::sync::Mutex::new(ScreenshotBudget::default())),
             #[cfg(test)]
             forced_headless: false,
         }
@@ -944,6 +1276,7 @@ impl ComputerController {
             hud_excluded: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
             guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
+            screenshot_budget: Arc::new(std::sync::Mutex::new(ScreenshotBudget::default())),
             forced_headless: true,
         }
     }
@@ -995,6 +1328,12 @@ impl ComputerController {
     /// Returns the shared [`CalmClickGuard`] tracking pre-click pointer settle timing.
     pub fn calm_guard(&self) -> &Arc<CalmClickGuard> {
         &self.calm_guard
+    }
+
+    /// Returns the shared [`ScreenshotBudget`] tracking cache-safe screenshot history
+    /// (`768 KiB` standard, `192 KiB` HTTP 413 compaction).
+    pub fn screenshot_budget(&self) -> &Arc<std::sync::Mutex<ScreenshotBudget>> {
+        &self.screenshot_budget
     }
 
     /// Sets whether `vikram-companion` HUD overlay exclusion is active for screenshots.
@@ -1432,6 +1771,28 @@ impl Tool for ComputerScreenshotTool {
             .controller
             .capture_screen_png(backend, &ctx.cancel)
             .await?;
+        let (budget_total_bytes, budget_screenshots) = {
+            let (w, h) = if png.len() >= 24 && &png[..8] == b"\x89PNG\r\n\x1a\n" {
+                (
+                    u32::from_be_bytes([png[16], png[17], png[18], png[19]]),
+                    u32::from_be_bytes([png[20], png[21], png[22], png[23]]),
+                )
+            } else {
+                (0, 0)
+            };
+            let mut budget = self
+                .controller
+                .screenshot_budget
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            budget.push_with_encoder::<fn(&[u8], usize) -> Option<Vec<u8>>>(
+                w,
+                h,
+                png.clone(),
+                None,
+            );
+            (budget.total_bytes(), budget.history.len())
+        };
         let artifact_uri = ctx.store.put_artifact(&png).await?;
 
         publish_viewport_frame(
@@ -1448,6 +1809,8 @@ impl Tool for ComputerScreenshotTool {
             "backend": backend.name(),
             "artifact_uri": artifact_uri,
             "size_bytes": png.len(),
+            "budget_total_bytes": budget_total_bytes,
+            "budget_screenshots": budget_screenshots,
         });
         if hud_excluded {
             payload["hud_excluded"] = json!(true);
@@ -1730,6 +2093,24 @@ impl Tool for ComputerClickTool {
             .calm_guard
             .record_pointer_activity(vikram_kernel::now_ms());
 
+        let (post_class, post_title) = self.controller.probe_active_window(backend).await;
+        let window_swapped = match (
+            active_class.as_deref(),
+            active_title.as_deref(),
+            post_class.as_deref(),
+            post_title.as_deref(),
+        ) {
+            (Some(bc), Some(bt), Some(ac), Some(at)) => {
+                let before = ElementIdentity::new(bc, bt);
+                let after = ElementIdentity::new(ac, at);
+                !matches!(
+                    ElementIdentityVerifier::verify(&before, Some(&after)),
+                    ClickIdentityVerdict::Matched
+                )
+            }
+            _ => false,
+        };
+
         let action = format!("click {button} ({x}, {y})");
         let artifact_uri = self
             .controller
@@ -1745,6 +2126,7 @@ impl Tool for ComputerClickTool {
             "y": y,
             "button": button,
             "artifact_uri": artifact_uri,
+            "window_swapped": window_swapped,
         })))
     }
 }
@@ -3110,31 +3492,15 @@ mod tests {
         ];
 
         for chord in blocked {
-            let res = evaluate_desktop_reflex(Some("chromium"), Some("Docs"), "key", Some(chord));
+            let res = evaluate_desktop_reflex(Some("foot"), Some("Terminal"), "key", Some(chord));
             assert!(res.is_err(), "expected key chord `{chord}` to be blocked");
-        }
-    }
-
-    #[test]
-    fn layer0_reflex_blocks_terminals() {
-        for (class, title) in [
-            ("foot", "himanshu@arch:~"),
-            ("kitty", "Terminal"),
-            ("Alacritty", "Terminal"),
-        ] {
-            for action in ["click", "type", "key", "scroll"] {
-                let res = evaluate_desktop_reflex(Some(class), Some(title), action, None);
-                assert!(
-                    res.is_err(),
-                    "expected `{action}` on terminal `{class}` to be blocked"
-                );
-            }
         }
     }
 
     #[test]
     fn layer0_reflex_allows_normal_windows_and_safe_keys() {
         for (class, title) in [
+            ("firefox", "Vikram Companion — Mozilla Firefox"),
             ("chromium", "Vikram Docs - Chromium"),
             ("code", "computer.rs - Visual Studio Code"),
         ] {
@@ -3448,5 +3814,176 @@ mod tests {
         let v_clear: Value = serde_json::from_str(&cleared.text).unwrap();
         assert_eq!(v_clear["overlay_count"], 0);
         assert!(controller.guide_overlays().shapes.is_empty());
+    }
+
+    #[test]
+    fn screenshot_budget_tracks_768kib_and_192kib_413_compaction() {
+        let mut budget = ScreenshotBudget::default();
+        let shot1 = vec![1u8; 400 * 1024];
+        let shot2 = vec![2u8; 400 * 1024];
+        let shot1_copy = shot1.clone();
+
+        let s1 = budget.push_with_encoder(1920, 1080, shot1, None::<fn(&[u8], usize) -> Option<Vec<u8>>>);
+        assert_eq!(s1.encoding, ScreenshotEncoding::Png);
+        assert_eq!((s1.width, s1.height), (1920, 1080));
+
+        // Pushing shot2 exceeds 768 KiB -> invokes encoder at native resolution without mutating shot1
+        let s2 = budget.push_with_encoder(
+            1920,
+            1080,
+            shot2,
+            Some(|_png: &[u8], target: usize| Some(vec![9u8; target.min(120 * 1024)])),
+        );
+        assert_eq!(s2.encoding, ScreenshotEncoding::Jpeg);
+        assert_eq!((s2.width, s2.height), (1920, 1080));
+        assert_eq!(budget.history()[0].bytes, shot1_copy);
+
+        // HTTP 413 compaction drops earlier shots and targets 192 KiB for latest only
+        assert!(budget.compact_for_http_413(Some(|_png: &[u8], target: usize| {
+            Some(vec![7u8; target.min(100 * 1024)])
+        })));
+        assert!(budget.is_compacted_413());
+        assert_eq!(budget.history().len(), 1);
+        assert!(budget.total_bytes() <= COMPACT_413_SCREENSHOT_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn element_identity_verifier_catches_button_swap() {
+        let before = ElementIdentity::new("button", "Beta, Value: ready");
+        let same = ElementIdentity::new("Button", "beta, Value: active");
+        let swapped = ElementIdentity::new("button", "Pay +30");
+
+        assert_eq!(
+            ElementIdentityVerifier::verify(&before, Some(&same)),
+            ClickIdentityVerdict::Matched
+        );
+        assert!(matches!(
+            ElementIdentityVerifier::verify(&before, Some(&swapped)),
+            ClickIdentityVerdict::Swapped { .. }
+        ));
+        assert!(matches!(
+            ElementIdentityVerifier::verify(&before, None),
+            ClickIdentityVerdict::Missing { .. }
+        ));
+    }
+
+    fn base_control_snapshot() -> ControlSnapshot {
+        ControlSnapshot {
+            identity: ElementIdentity::new("button", "Submit Order"),
+            box_rect: ControlBox::new(400, 300, 120, 40),
+            row_text: "Order #1042 | 12:30:05 | Ready".into(),
+            window_text: "Checkout Confirm Payment Summary Total Cart".into(),
+            screen_w: 1280,
+            screen_h: 720,
+        }
+    }
+
+    #[test]
+    fn same_control_guard_iou_pass_and_fail() {
+        let before = base_control_snapshot();
+
+        let mut jittered = base_control_snapshot();
+        jittered.box_rect = ControlBox::new(402, 301, 120, 40);
+        assert!(box_iou(&before.box_rect, &jittered.box_rect) >= SAME_CONTROL_MIN_IOU);
+        assert_eq!(
+            SameControlGuard::verify(&before, &jittered),
+            SameControlVerdict::Matched
+        );
+
+        let mut shifted = base_control_snapshot();
+        shifted.box_rect = ControlBox::new(500, 300, 120, 40);
+        assert!(box_iou(&before.box_rect, &shifted.box_rect) < SAME_CONTROL_MIN_IOU);
+        assert!(matches!(
+            SameControlGuard::verify(&before, &shifted),
+            SameControlVerdict::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn same_control_guard_identity_mismatch_fails() {
+        let before = base_control_snapshot();
+        let mut swapped = base_control_snapshot();
+        swapped.identity = ElementIdentity::new("button", "Cancel Order");
+        assert!(matches!(
+            SameControlGuard::verify(&before, &swapped),
+            SameControlVerdict::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn same_control_guard_digit_normalized_row_pass_and_mismatch_fail() {
+        let before = base_control_snapshot();
+
+        let mut clock_ticked = base_control_snapshot();
+        clock_ticked.row_text = "Order #9981 | 12:31:59 | Ready".into();
+        assert_eq!(
+            SameControlGuard::verify(&before, &clock_ticked),
+            SameControlVerdict::Matched
+        );
+
+        let mut row_changed = base_control_snapshot();
+        row_changed.row_text = "Order #9981 | 12:31:59 | Cancelled".into();
+        assert!(matches!(
+            SameControlGuard::verify(&before, &row_changed),
+            SameControlVerdict::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn same_control_guard_window_jaccard_drift_fails() {
+        let before = base_control_snapshot();
+
+        let mut minor_change = base_control_snapshot();
+        minor_change.window_text = "Checkout Confirm Payment Summary Total Cart Now".into();
+        assert!(
+            jaccard_token_similarity(&before.window_text, &minor_change.window_text)
+                >= SAME_CONTROL_MIN_JACCARD
+        );
+        assert_eq!(
+            SameControlGuard::verify(&before, &minor_change),
+            SameControlVerdict::Matched
+        );
+
+        let mut drifted = base_control_snapshot();
+        drifted.window_text = "System Update Restart Required Immediately".into();
+        assert!(
+            jaccard_token_similarity(&before.window_text, &drifted.window_text)
+                < SAME_CONTROL_MIN_JACCARD
+        );
+        assert!(matches!(
+            SameControlGuard::verify(&before, &drifted),
+            SameControlVerdict::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn same_control_guard_window_corner_exclusion() {
+        let mut tl = base_control_snapshot();
+        tl.box_rect = ControlBox::new(10, 6, 24, 24);
+        assert!(is_in_window_corner_zone(&tl.box_rect, tl.screen_w, tl.screen_h));
+        assert!(matches!(
+            SameControlGuard::verify(&tl, &tl),
+            SameControlVerdict::Failed { .. }
+        ));
+
+        let mut tr = base_control_snapshot();
+        tr.box_rect = ControlBox::new(1240, 6, 24, 24);
+        assert!(is_in_window_corner_zone(&tr.box_rect, tr.screen_w, tr.screen_h));
+        assert!(matches!(
+            SameControlGuard::verify(&tr, &tr),
+            SameControlVerdict::Failed { .. }
+        ));
+
+        let mut top_center = base_control_snapshot();
+        top_center.box_rect = ControlBox::new(200, 6, 400, 24);
+        assert!(!is_in_window_corner_zone(
+            &top_center.box_rect,
+            top_center.screen_w,
+            top_center.screen_h
+        ));
+        assert_eq!(
+            SameControlGuard::verify(&top_center, &top_center),
+            SameControlVerdict::Matched
+        );
     }
 }

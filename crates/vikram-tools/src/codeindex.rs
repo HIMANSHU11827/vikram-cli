@@ -6,7 +6,9 @@ use crate::plugins::sha256_hex;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::Path;
-use vikram_codeindex::{CodeIndex, Symbol, SymbolKind};
+use vikram_codeindex::{
+    AMBIGUOUS_NAME_CEILING, CodeIndex, ParsedQuery, Symbol, SymbolKind, parse_query,
+};
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 
 const INDEX_EXCLUDES: &[&str] = &["target", "node_modules", ".git", ".vikram"];
@@ -110,14 +112,14 @@ impl Tool for CodeSymbolsTool {
     }
 
     fn description(&self) -> &str {
-        "Search indexed workspace symbols (functions, structs, traits, methods, classes) by name substring, up to limit (default 25, max 100); the index covers the workspace minus target, node_modules, .git, and .vikram. Use to locate definitions across the repo without a language server; skip for regex text matches (search.grep) or column-accurate call sites (lsp.references)."
+        "Search indexed workspace symbols (functions, structs, traits, methods, classes) by name substring or field-qualified query (`kind:`, `lang:`, `path:`, `name:`), up to limit (default 25, max 100); the index covers the workspace minus target, node_modules, .git, and .vikram. Use to locate definitions across the repo without a language server; skip for regex text matches (search.grep) or column-accurate call sites (lsp.references)."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Symbol name substring to search for" },
+                "query": { "type": "string", "description": "Symbol name substring or field-qualified query (supports kind:, lang:, path:, name:)" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
             },
             "required": ["query"]
@@ -143,12 +145,35 @@ impl Tool for CodeSymbolsTool {
             .map(|n| n.clamp(1, 100) as usize)
             .unwrap_or(25);
 
-        let symbols = with_code_index(&ctx.workspace_root, move |idx| {
-            idx.search_symbols(&query, limit)
+        let parsed: ParsedQuery = parse_query(&query);
+        let (is_indexed, symbols) = with_code_index(&ctx.workspace_root, move |idx| {
+            let indexed = idx.is_indexed()?;
+            let syms = if indexed {
+                idx.search_symbols_qualified(&query, limit)?
+            } else {
+                Vec::new()
+            };
+            Ok((indexed, syms))
         })
         .await?;
 
+        if !is_indexed {
+            return Ok(ToolOutput::ok(
+                "No source files are indexed in this workspace yet (the repository may be empty, or all files were excluded as fixtures/generated/ignored). Verify workspace files or check supported languages (.rs, .py, .ts, .js, .go, .java, .c, .cpp)."
+                    .to_owned(),
+            ));
+        }
         if symbols.is_empty() {
+            if parsed.has_filters() {
+                return Ok(ToolOutput::ok(format!(
+                    "(no matching symbols for qualified query; try broadening or removing filters — text: {:?}, kinds: {}, langs: {}, paths: {}, names: {})",
+                    parsed.text,
+                    parsed.kinds.len(),
+                    parsed.languages.len(),
+                    parsed.path_filters.len(),
+                    parsed.name_filters.len()
+                )));
+            }
             return Ok(ToolOutput::ok("(no matching symbols)".to_owned()));
         }
         let lines: Vec<String> = symbols.iter().map(format_symbol_line).collect();
@@ -210,11 +235,22 @@ impl Tool for CodeOutlineTool {
         };
 
         let rel_for_msg = rel_str.clone();
-        let symbols = with_code_index(&ctx.workspace_root, move |idx| {
-            idx.symbols_in_path(&rel_str, limit)
+        let (is_indexed, symbols) = with_code_index(&ctx.workspace_root, move |idx| {
+            let indexed = idx.is_indexed()?;
+            let syms = if indexed {
+                idx.symbols_in_path(&rel_str, limit)?
+            } else {
+                Vec::new()
+            };
+            Ok((indexed, syms))
         })
         .await?;
 
+        if !is_indexed {
+            return Ok(ToolOutput::ok(
+                "No source files are indexed in this workspace yet (the repository may be empty, or all files were excluded).".to_owned(),
+            ));
+        }
         if symbols.is_empty() {
             return Ok(ToolOutput::ok(format!(
                 "(no symbols indexed in `{rel_for_msg}`)"
@@ -263,12 +299,35 @@ impl Tool for CodeReferencesTool {
         }
         let symbol = require_non_empty_string(&input, "symbol")?;
 
-        let (defs, refs) = with_code_index(&ctx.workspace_root, move |idx| {
-            let defs = idx.definitions_of(&symbol)?;
-            let refs = idx.reference_counts(&symbol)?;
-            Ok((defs, refs))
-        })
-        .await?;
+        let symbol_for_msg = symbol.clone();
+        let (is_indexed, def_count, defs, refs, callers) =
+            with_code_index(&ctx.workspace_root, move |idx| {
+                let indexed = idx.is_indexed()?;
+                if !indexed {
+                    return Ok((false, 0, Vec::new(), Vec::new(), Vec::new()));
+                }
+                let count = idx.count_definitions(&symbol)?;
+                if count > AMBIGUOUS_NAME_CEILING {
+                    return Ok((true, count, Vec::new(), Vec::new(), Vec::new()));
+                }
+                let defs = idx.definitions_of(&symbol)?;
+                let refs = idx.reference_counts(&symbol)?;
+                let callers = idx.callers(&symbol, 1, 20)?.nodes;
+                Ok((true, count, defs, refs, callers))
+            })
+            .await?;
+
+        if !is_indexed {
+            return Ok(ToolOutput::ok(
+                "No source files are indexed in this workspace yet (the repository may be empty, or all files were excluded).".to_owned(),
+            ));
+        }
+
+        if def_count > AMBIGUOUS_NAME_CEILING {
+            return Ok(ToolOutput::ok(format!(
+                "Symbol `{symbol_for_msg}` is too ambiguous to expand ({def_count} definitions exceed ceiling of {AMBIGUOUS_NAME_CEILING}). Narrow your search with `code.symbols` using qualifiers such as `path:`, `kind:`, or `lang:`."
+            )));
+        }
 
         let mut out = String::new();
         out.push_str("Definitions:\n");
@@ -291,6 +350,15 @@ impl Tool for CodeReferencesTool {
                 .map(|(file, count)| format!("  {file} ({count} hits)"))
                 .collect();
             out.push_str(&ref_lines.join("\n"));
+        }
+
+        if !callers.is_empty() {
+            out.push_str("\nCallers:\n");
+            let caller_lines: Vec<String> = callers
+                .iter()
+                .map(|n| format!("  {}", format_symbol_line(&n.symbol)))
+                .collect();
+            out.push_str(&caller_lines.join("\n"));
         }
 
         Ok(ToolOutput::ok(out))
@@ -338,10 +406,22 @@ impl Tool for CodeRepoMapTool {
             .map(|n| n.clamp(1, 8000) as usize)
             .unwrap_or(1500);
 
-        let map = with_code_index(&ctx.workspace_root, move |idx| idx.repo_map(budget)).await?;
+        let (is_indexed, map) = with_code_index(&ctx.workspace_root, move |idx| {
+            let indexed = idx.is_indexed()?;
+            let map = if indexed {
+                idx.repo_map(budget)?
+            } else {
+                String::new()
+            };
+            Ok((indexed, map))
+        })
+        .await?;
 
-        if map.trim().is_empty() {
-            return Ok(ToolOutput::ok("(repository map is empty)".to_owned()));
+        if !is_indexed || map.trim().is_empty() {
+            return Ok(ToolOutput::ok(
+                "(repository map is empty: no source files are indexed in this workspace yet)"
+                    .to_owned(),
+            ));
         }
         Ok(ToolOutput::ok(map))
     }
@@ -454,5 +534,81 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(escape_err, ToolError::CapabilityDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn code_symbols_supports_field_qualified_queries() {
+        let (_ws_guard, project, store_dir) = sample_workspace();
+        std::fs::write(
+            project.join("src/extra.py"),
+            "def compute_py():\n    pass\n",
+        )
+        .unwrap();
+        let ctx = make_ctx(&project, store_dir.path()).await;
+
+        let out = CodeSymbolsTool
+            .execute(
+                json!({ "query": "kind:struct lang:rust path:src/lib.rs Config" }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert!(out.text.contains("Config"));
+        assert!(!out.text.contains("compute_score"));
+        assert!(!out.text.contains("compute_py"));
+
+        let empty_qualified = CodeSymbolsTool
+            .execute(json!({ "query": "kind:trait lang:python missing" }), ctx)
+            .await
+            .unwrap();
+        assert!(!empty_qualified.is_error);
+        assert!(empty_qualified.text.contains("no matching symbols"));
+    }
+
+    #[tokio::test]
+    async fn recoverable_states_return_non_error_guidance() {
+        let ws = tempfile::Builder::new()
+            .prefix("vikram-codeindex-empty-")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| TempDir::new().unwrap());
+        let project = ws.path().join("empty_project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store_dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&project, store_dir.path()).await;
+
+        let sym_out = CodeSymbolsTool
+            .execute(json!({ "query": "anything" }), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!sym_out.is_error);
+        assert!(sym_out.text.contains("No source files are indexed"));
+
+        let ref_out = CodeReferencesTool
+            .execute(json!({ "symbol": "anything" }), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!ref_out.is_error);
+        assert!(ref_out.text.contains("No source files are indexed"));
+
+        let map_out = CodeRepoMapTool
+            .execute(json!({ "budget": 1000 }), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!map_out.is_error);
+        assert!(map_out.text.contains("empty"));
+
+        // Ambiguous symbol over AMBIGUOUS_NAME_CEILING returns non-error guidance.
+        let mut many = String::new();
+        for _ in 0..=AMBIGUOUS_NAME_CEILING {
+            many.push_str("fn ambiguous_sym() {}\n");
+        }
+        std::fs::write(project.join("many.rs"), many).unwrap();
+        let amb_out = CodeReferencesTool
+            .execute(json!({ "symbol": "ambiguous_sym" }), ctx)
+            .await
+            .unwrap();
+        assert!(!amb_out.is_error);
+        assert!(amb_out.text.contains("too ambiguous"));
     }
 }

@@ -2,9 +2,9 @@ import type { BackupTransferTranslations } from './types_backup_transfer'
 
 // Settings ▸ Backup & Transfer, composed by en.ts as `settings.backup`.
 export const enBackupTransfer: BackupTransferTranslations = {
-  intro: 'Save this agent to a file, or copy your agents into your Hermes Cloud machine.',
+  intro: 'Save this agent to a file, or copy your agents into your Vikram Cloud machine.',
   backupCommand: 'Back up this agent',
-  transferCommand: 'Transfer to Hermes Cloud',
+  transferCommand: 'Transfer to Vikram Cloud',
   backupTitle: 'Back up this agent',
   backupHelp:
     'One file with everything: every profile, settings, memory, skills, schedules, chat history and keys. Keep it private.',
@@ -15,15 +15,15 @@ export const enBackupTransfer: BackupTransferTranslations = {
   backupSaved: 'Saved.',
   backupKept: path => `Kept on the agent at ${path}`,
   backupFailed: 'The backup did not finish',
-  transferTitle: 'Transfer to Hermes Cloud',
+  transferTitle: 'Transfer to Vikram Cloud',
   transferHelp:
-    'Copy your agents into your Hermes Cloud machine. They join the agents already there; nothing there is replaced, and nothing on this computer changes.',
-  signInTitle: 'Sign in to Hermes Cloud',
+    'Copy your agents into your Vikram Cloud machine. They join the agents already there; nothing there is replaced, and nothing on this computer changes.',
+  signInTitle: 'Sign in to Vikram Cloud',
   signInHelp: 'Use the Nous account your cloud agents belong to.',
   signIn: 'Sign in',
-  allowAccessTitle: 'Allow access to your Hermes Cloud machines',
-  allowAccessHelp: 'You are signed in to Nous Portal. Allow this Hermes to open your Hermes Cloud machines once, and they show here.',
-  allowAccess: 'Allow access to your Hermes Cloud machines',
+  allowAccessTitle: 'Allow access to your Vikram Cloud machines',
+  allowAccessHelp: 'You are signed in to Nous Portal. Allow this Vikram to open your Vikram Cloud machines once, and they show here.',
+  allowAccess: 'Allow access to your Vikram Cloud machines',
   signInWebappHelp: 'Sign in to Nous Portal under Settings ▸ Providers, then come back here.',
   openProviders: 'Open Providers',
   pickOrg: 'Choose a team',
@@ -36,7 +36,7 @@ export const enBackupTransfer: BackupTransferTranslations = {
   newAgentTitle: 'New cloud machine',
   machinesNotListed: 'Your cloud machines could not be listed yet.',
   newAgentHelp: 'Create one in the Nous Portal, then come back here.',
-  pitchTitle: 'Why move to Hermes Cloud?',
+  pitchTitle: 'Why move to Vikram Cloud?',
   pitchPoints: [
     'Always on: your agents keep working, answering and running scheduled jobs when this computer is asleep or off.',
     'Seamless on the mobile app: chat with the same agents, history included, from your phone.',

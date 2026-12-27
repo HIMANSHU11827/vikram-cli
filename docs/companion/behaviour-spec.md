@@ -1,5 +1,12 @@
 # Companion behaviour specification
 
+> **Superseded for the shipping overlay.** The user chose direct copy of Roamies' UI/code/assets
+> over the clean-room plan. The live desktop companion now runs the copied Roamies UI in
+> `crates/vikram-overlay/ui` (AGPL-3.0, see [`README.md`](README.md) and `NOTICE-ROAMIES.md`),
+> bridged to Vikram's gateway/tools via `ui/vikram-shim.js` + `ui/vikram-bridge.js`. This file
+> remains as the legacy reference for the pure-Rust `vikram-companion-v2` renderer, which is no
+> longer the default target (`VIKRAM_COMPANION_V2=1` only).
+
 This is the clean-room contract for the companion redesign. It states what the companion does in
 observable terms so it can be implemented and tested without copying another project's code or
 assets.

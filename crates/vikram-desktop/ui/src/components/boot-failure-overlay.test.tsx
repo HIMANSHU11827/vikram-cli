@@ -410,7 +410,7 @@ describe('BootFailureOverlay', () => {
     }
   })
 
-  it('asks a signed-out Webapp tab to sign in instead of offering recovery for a working service', async () => {
+  it('never shows the old Webapp sign-in gate, even when the launch-required error is present', async () => {
     const restore = stubDesktop({ mode: 'local' })
     $desktopBoot.set({
       error: WEBAPP_LAUNCH_REQUIRED,
@@ -425,13 +425,11 @@ describe('BootFailureOverlay', () => {
 
     try {
       render(<StartupOverlay />)
-      expect(await screen.findByText(en.boot.failure.webappTitle)).toBeTruthy()
-      expect(screen.getByText(en.boot.failure.webappDescription)).toBeTruthy()
-      expect(screen.queryByText(en.boot.failure.title)).toBeNull()
-      expect(screen.queryByRole('button', { name: /retry/i })).toBeNull()
-      expect(screen.queryByRole('button', { name: /repair/i })).toBeNull()
-      expect(screen.queryByRole('button', { name: /logs/i })).toBeNull()
-      expect(screen.queryByRole('button', { name: /close/i })).toBeNull()
+      expect(await screen.findByRole('heading', { name: en.boot.failure.title })).toBeTruthy()
+      expect(screen.queryByText(en.boot.failure.webappTitle)).toBeNull()
+      expect(screen.queryByText(en.boot.failure.webappDescription)).toBeNull()
+      expect(screen.getByRole('button', { name: /retry/i })).toBeTruthy()
+      expect(screen.getByRole('button', { name: /repair/i })).toBeTruthy()
     } finally {
       restore()
     }

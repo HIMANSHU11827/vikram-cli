@@ -25,9 +25,9 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, v2/agent-loop-redesign, "feat/v2-*"]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, v2/agent-loop-redesign, "feat/v2-*"]
 
 # Cancel superseded runs on the same ref so the PR queue stays short (§8 wants
 # the whole gate under 15 minutes).

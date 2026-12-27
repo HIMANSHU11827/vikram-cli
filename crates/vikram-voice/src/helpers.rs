@@ -98,6 +98,7 @@ pub fn probe(config: &VoiceConfig) -> VoiceStatus {
     };
     VoiceStatus {
         enabled: config.enabled,
+        mic_profile: config.mic_profile,
         degraded: capture.is_degraded()
             || asr.is_degraded()
             || tts.is_degraded()

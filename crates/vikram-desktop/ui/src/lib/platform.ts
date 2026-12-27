@@ -64,9 +64,19 @@ export function browserLaunchProfileOrDefault(): string {
  * gateway route it could use is the Webapp's.
  */
 export function hasBrowserHostBootstrap(): boolean {
-  const win = window as Window & BrowserHostGlobals
-
-  return win.__HERMES_AUTH_REQUIRED__ === true || win.__HERMES_UI_SURFACE__ === 'webapp'
+  if (typeof window === 'undefined') {
+    return false
+  }
+  const win = window as Window &
+    BrowserHostGlobals & { hermesDesktop?: unknown; __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown }
+  if (win.__HERMES_AUTH_REQUIRED__ === true || win.__HERMES_UI_SURFACE__ === 'webapp') {
+    return true
+  }
+  // In Vikram Desktop (Tauri) or `vikram web` (normal browser), there is no
+  // Electron preload; install the browser bridge there. Bare jsdom still reports native.
+  const isTauri = win.__TAURI_INTERNALS__ !== undefined || win.__TAURI__ !== undefined
+  const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '')
+  return (isTauri || !isJsdom) && !win.hermesDesktop
 }
 
 /** Renderer host, independent of the OS or the gateway's connection mode. */

@@ -1,3 +1,4 @@
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $connection } from '@/store/session'
 import {
@@ -62,7 +63,10 @@ export function captureSubmissionDestination(
   const profile = $activeGatewayProfile.get()
 
   const guardedRequest: GatewayRequest = (method, params, timeoutMs) => {
-    if (connectionAuthority !== connectionAuthorityKey() || profile !== $activeGatewayProfile.get()) {
+    if (
+      !isBrowserHostedDesktop() &&
+      (connectionAuthority !== connectionAuthorityKey() || profile !== $activeGatewayProfile.get())
+    ) {
       return Promise.reject(new Error('Submission destination changed; retry from the original session'))
     }
 

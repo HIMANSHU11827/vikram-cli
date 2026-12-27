@@ -142,4 +142,16 @@ describe('public catalog data', () => {
   it('rejects a non-catalog response instead of treating an error payload as an empty catalog', () => {
     expect(() => parseCatalog('skills', { error: 'Service unavailable' })).toThrow('Invalid catalog response')
   })
+
+  it.each(['skills', 'plugins'] as const)(
+    'returns an empty catalog without fetching Hermes catalog in browser-hosted/Vikram mode (%s)',
+    async kind => {
+      vi.stubGlobal('document', { documentElement: { dataset: { hermesDesktopHost: 'browser' } } })
+      const fetch = vi.fn()
+      vi.stubGlobal('fetch', fetch)
+
+      expect(await fetchCatalog(kind)).toEqual([])
+      expect(fetch).not.toHaveBeenCalled()
+    }
+  )
 })

@@ -1,5 +1,12 @@
 # The companion on the desktop
 
+> **Current state (Roamies UI port):** `vikram companion` launches `crates/vikram-overlay`, which
+> now hosts the copied Roamies UI (all 8 looks, animations, ink, cards, voice energy) in
+> WebKit2GTK, bridged to Vikram's gateway/tools by `crates/vikram-overlay/ui/vikram-bridge.js`
+> (see `docs/companion/README.md` and `NOTICE-ROAMIES.md`). The guide below documents the earlier
+> companion generation/crates and is kept for history; `vikram-companion-v2`
+> (`VIKRAM_COMPANION_V2=1`) is legacy.
+
 **Implemented** — the overlay renders, toggles, drags, pins and follows a live event feed today, and
 `vikram companion`'s ears, speaker and composer all resolve turns into the durable presence session
 (the same binding the TUI, gateway DMs and event-driven daemon jobs use). What it still must not

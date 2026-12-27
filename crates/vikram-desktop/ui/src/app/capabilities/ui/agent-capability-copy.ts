@@ -93,7 +93,7 @@ const COPY: Record<BundledLocale, AgentCapabilityCopy> = {
       addServer: 'Add MCP server'
     },
     plugins: {
-      bannerTitle: 'Extend Hermes with plugins',
+      bannerTitle: 'Extend Vikram with plugins',
       bannerBody: count => `${count} plugins from Nous and the community.`,
       browse: 'Browse the plugin catalog',
       onAgent: 'On this agent',

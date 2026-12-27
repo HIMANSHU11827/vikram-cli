@@ -41,11 +41,11 @@ use crate::extensions::{
 };
 use crate::mcp_client::{McpClientManager, McpServerStatus};
 use crate::memory_tools::{
-    MemoryAssertTool, MemoryForgetTool, MemorySearchTool, workspace_memory_scope,
+    MemoryAssertTool, MemoryForgetTool, MemoryNoteTool, MemorySearchTool, workspace_memory_scope,
 };
 use crate::runtime::{
     KernelBase, Result, companion_persona, extend_context_prefix, memory_files_block,
-    stable_prefix_for,
+    unified_identity_prefix,
 };
 use crate::skill_compile::SkillCompileTool;
 use crate::verify::{CargoCheckRunner, CommandGoalCheckRunner};
@@ -164,6 +164,7 @@ pub struct VikramOsApp {
     pub gum: GumStore,
     pub talker: TalkerEngine,
     pub pet: Arc<Mutex<PetStateMachine>>,
+    pub announcement_window: Arc<std::sync::Mutex<vikram_presence::AnnouncementWindow>>,
     pub root_lease: CapabilityLease,
     pub plugin_host: Arc<WasmPluginHost>,
     pub pending_questions: Arc<PendingQuestionRegistry>,
@@ -306,55 +307,70 @@ impl VikramOsApp {
                 bus.clone(),
             )));
             registry.register_core(Arc::new(MemorySearchTool::new(memory.graph.clone())));
-            registry.register_core(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
-            registry.register_core(Arc::new(MemoryForgetTool::new(memory.graph.clone())));
-            registry.register_core(Arc::new(BotListTool));
+            registry.register_core(Arc::new(MemoryNoteTool::new()));
+            registry.register_deferred(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
+            registry.register_deferred(Arc::new(MemoryForgetTool::new(memory.graph.clone())));
+            registry.register_deferred(Arc::new(BotListTool));
             registry.register_core(Arc::new(crate::companion_tools::DrawTool::new(bus.clone())));
-            registry.register_core(Arc::new(crate::companion_tools::PlanStepsTool::new(
+            registry.register_deferred(Arc::new(crate::companion_tools::PlanStepsTool::new(
                 bus.clone(),
             )));
             registry.register_core(Arc::new(crate::companion_tools::OpenTool));
-            registry.register_core(Arc::new(
+            registry.register_deferred(Arc::new(
                 crate::companion_tools::RememberCommitmentTool::new(bus.clone()),
             ));
-            registry.register_core(Arc::new(crate::companion_tools::UpdateCommitmentTool::new(
+            registry.register_deferred(Arc::new(
+                crate::companion_tools::UpdateCommitmentTool::new(bus.clone()),
+            ));
+            registry.register_deferred(Arc::new(crate::companion_tools::ShowListTool::new(
                 bus.clone(),
             )));
-            registry.register_core(Arc::new(crate::companion_tools::ShowListTool::new(
+            registry.register_deferred(Arc::new(crate::companion_tools::PinAvatarTool::new(
                 bus.clone(),
             )));
-            registry.register_core(Arc::new(crate::companion_tools::PinAvatarTool::new(
+            registry.register_deferred(Arc::new(crate::companion_tools::SeePhotoTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::SnoozeReminderTool::new(
                 bus.clone(),
             )));
-            registry.register_core(Arc::new(crate::companion_tools::SeePhotoTool));
-            registry.register_core(Arc::new(crate::companion_tools::SnoozeReminderTool::new(
+            registry.register_deferred(Arc::new(crate::companion_tools::ListCommitmentsTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::StartFocusTool::new(
                 bus.clone(),
             )));
-            registry.register_core(Arc::new(crate::companion_tools::ListCommitmentsTool));
-            registry.register_core(Arc::new(crate::companion_tools::StartFocusTool::new(
+            registry.register_deferred(Arc::new(crate::companion_tools::StopFocusTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::ScheduleJobTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::ListJobsTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::AboutCompanionTool));
+            if let Some(provider_arc) = provider.as_ref() {
+                registry.register_deferred(Arc::new(
+                    crate::companion_tools::SendAgentTool::new(bus.clone()).with_runner(
+                        Arc::clone(provider_arc),
+                        Arc::clone(&registry),
+                        belief.clone(),
+                        sandbox_profile,
+                    ),
+                ));
+            } else {
+                registry.register_deferred(Arc::new(crate::companion_tools::SendAgentTool::new(
+                    bus.clone(),
+                )));
+            }
+            registry.register_deferred(Arc::new(crate::companion_tools::StopAgentTool::new(
                 bus.clone(),
             )));
-            registry.register_core(Arc::new(crate::companion_tools::StopFocusTool));
-            registry.register_core(Arc::new(crate::companion_tools::ScheduleJobTool));
-            registry.register_core(Arc::new(crate::companion_tools::ListJobsTool));
-            registry.register_core(Arc::new(crate::companion_tools::AboutCompanionTool));
-            registry.register_core(Arc::new(crate::companion_tools::SendAgentTool::new(
-                bus.clone(),
-            )));
-            registry.register_core(Arc::new(crate::companion_tools::StopAgentTool));
-            registry.register_core(Arc::new(crate::companion_tools::AgentReportTool));
-            registry.register_core(Arc::new(crate::companion_tools::SyncMemoryTool));
-            registry.register_core(Arc::new(crate::companion_tools::ExportDiagnosticsTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::AgentReportTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::SyncMemoryTool));
+            registry.register_deferred(Arc::new(crate::companion_tools::ExportDiagnosticsTool));
+            registry.defer_core_tools(DEFERRED_SPECIALIZED_TOOLS);
         }
         if let Some(provider) = &provider {
-            registry.register_core(Arc::new(BotRunTool::new(
+            registry.register_deferred(Arc::new(BotRunTool::new(
                 Arc::clone(provider),
                 Arc::clone(&registry),
                 bus.clone(),
                 belief.clone(),
                 sandbox_profile,
             )));
-            registry.register_core(Arc::new(SubagentSpawnTool::new(
+            registry.register_deferred(Arc::new(SubagentSpawnTool::new(
                 Arc::clone(provider),
                 Arc::clone(&registry),
                 bus.clone(),
@@ -363,45 +379,45 @@ impl VikramOsApp {
             )));
         }
         if provider.is_some() {
-            registry.register_core(Arc::new(HiveMessageTool));
-            registry.register_core(Arc::new(HiveStatusTool));
-            registry.register_core(Arc::new(CronCreateTool {
+            registry.register_deferred(Arc::new(HiveMessageTool));
+            registry.register_deferred(Arc::new(HiveStatusTool));
+            registry.register_deferred(Arc::new(CronCreateTool {
                 registry: cron.clone(),
                 notify: Arc::clone(&cron_notify),
             }));
-            registry.register_core(Arc::new(CronUpdateTool {
+            registry.register_deferred(Arc::new(CronUpdateTool {
                 registry: cron.clone(),
                 notify: Arc::clone(&cron_notify),
             }));
-            registry.register_core(Arc::new(CronListTool {
+            registry.register_deferred(Arc::new(CronListTool {
                 registry: cron.clone(),
             }));
-            registry.register_core(Arc::new(CronDeleteTool {
-                registry: cron.clone(),
-                notify: Arc::clone(&cron_notify),
-            }));
-            registry.register_core(Arc::new(CronToggleTool {
+            registry.register_deferred(Arc::new(CronDeleteTool {
                 registry: cron.clone(),
                 notify: Arc::clone(&cron_notify),
             }));
-            registry.register_core(Arc::new(CronRunNowTool {
+            registry.register_deferred(Arc::new(CronToggleTool {
+                registry: cron.clone(),
+                notify: Arc::clone(&cron_notify),
+            }));
+            registry.register_deferred(Arc::new(CronRunNowTool {
                 registry: cron.clone(),
                 submit_tx: submit_tx.clone(),
                 notify: Arc::clone(&cron_notify),
             }));
-            registry.register_core(Arc::new(SkillsListTool {
+            registry.register_deferred(Arc::new(SkillsListTool {
                 skills: skills.clone(),
                 memory: Some(memory.clone()),
                 workspace_root: Some(workspace_root.clone()),
                 vikram_home: home_dir.clone(),
             }));
-            registry.register_core(Arc::new(SkillsReadTool {
+            registry.register_deferred(Arc::new(SkillsReadTool {
                 skills: skills.clone(),
                 memory: Some(memory.clone()),
                 workspace_root: Some(workspace_root.clone()),
                 vikram_home: home_dir.clone(),
             }));
-            registry.register_core(Arc::new(SkillCompileTool {
+            registry.register_deferred(Arc::new(SkillCompileTool {
                 memory: memory.clone(),
             }));
         }
@@ -423,22 +439,22 @@ impl VikramOsApp {
 
         let forwarder_cancel = CancellationToken::new();
         let (coordinator, forwarder_join, cron_join) = if let Some(provider) = provider.clone() {
-            let persona = companion_persona(home_dir.as_deref());
-            let mut stable_prefix = stable_prefix_for(&workspace_root, Some(&persona));
-            extend_context_prefix(
-                &mut stable_prefix,
-                load_instruction_ladder(&workspace_root),
+            let stable_prefix = build_unified_stable_prefix(
+                &workspace_root,
+                home_dir.as_deref(),
                 memory_prefix.as_ref(),
-                format_skills_prefix(&skills),
-                format_mcp_prefix(&mcp.statuses),
+                &skills,
+                &mcp.statuses,
             );
-            if let Some(mem_files) = home_dir.as_deref().and_then(memory_files_block) {
-                stable_prefix.push(mem_files);
-            }
 
             let policy = attach_opt_in_critic(policy, sandbox_profile);
             let policy = attach_goal_check_runner(policy, sandbox_profile);
             let mut hooks = policy.hooks.clone();
+            hooks.push(Arc::new(crate::companion_prompt::CompanionContextHook {
+                store: store.clone(),
+                cron: cron.clone(),
+                gum: gum.clone(),
+            }));
             hooks.push(Arc::clone(&plugin_host) as Arc<dyn LoopHook>);
             hooks.push(Arc::new(SessionResumeHook {
                 memory: memory.graph.clone(),
@@ -557,7 +573,8 @@ impl VikramOsApp {
             submit_tx.clone(),
         );
 
-        let gateway_state = GatewayState::new(
+        let permissions_arc = Arc::new(std::sync::Mutex::new(initial_permissions));
+        let mut gateway_state = GatewayState::new(
             bus.clone(),
             belief.clone(),
             store.clone(),
@@ -565,7 +582,14 @@ impl VikramOsApp {
             submit_tx.clone(),
             root_lease.clone(),
             workspace_root.clone(),
-        );
+        )
+        .with_permissions(Arc::clone(&permissions_arc));
+        if let Some(coord) = &coordinator {
+            let coord = Arc::clone(coord);
+            gateway_state = gateway_state.with_permissions_listener(Arc::new(move |posture| {
+                coord.set_permissions(posture);
+            }));
+        }
 
         let dream_scheduler = Arc::new(DreamScheduler::new());
         let dream_listener_join = spawn_dream_listener(
@@ -599,6 +623,9 @@ impl VikramOsApp {
             gum,
             talker,
             pet,
+            announcement_window: Arc::new(std::sync::Mutex::new(
+                vikram_presence::AnnouncementWindow::default(),
+            )),
             root_lease,
             plugin_host,
             pending_questions,
@@ -607,7 +634,7 @@ impl VikramOsApp {
             provider,
             sandbox_profile,
             allow_code_mode,
-            permissions: Arc::new(std::sync::Mutex::new(initial_permissions)),
+            permissions: permissions_arc,
             reasoning: Arc::new(std::sync::Mutex::new(initial_reasoning)),
             submit_tx,
             cron_notify,
@@ -674,31 +701,42 @@ impl VikramOsApp {
         system_override: Option<Vec<ChatMessage>>,
     ) -> Result<SessionCoordinator> {
         let provider = self.require_provider()?;
-        let mut stable_prefix = system_override.unwrap_or_else(|| {
-            let persona = companion_persona(vikram_home_dir().as_deref());
-            stable_prefix_for(&self.workspace_root, Some(&persona))
-        });
-        extend_context_prefix(
-            &mut stable_prefix,
-            load_instruction_ladder(&self.workspace_root),
-            self.memory_prefix.as_ref(),
-            format_skills_prefix(&self.skills),
-            format_mcp_prefix(&self.mcp.statuses),
-        );
-        if let Some(mem_files) = vikram_home_dir().as_deref().and_then(memory_files_block) {
-            stable_prefix.push(mem_files);
-        }
+        let home_dir = vikram_home_dir();
+        let stable_prefix = match system_override {
+            Some(mut override_prefix) => {
+                if let Some(mem_files) = home_dir.as_deref().and_then(memory_files_block) {
+                    override_prefix.push(bound_prefix_message(
+                        mem_files,
+                        2_000,
+                        "… [truncated; use `memory.search` for older facts]",
+                    ));
+                }
+                override_prefix
+            }
+            None => build_unified_stable_prefix(
+                &self.workspace_root,
+                home_dir.as_deref(),
+                self.memory_prefix.as_ref(),
+                &self.skills,
+                &self.mcp.statuses,
+            ),
+        };
 
         let mut policy = attach_opt_in_critic(policy, self.sandbox_profile);
         policy.permissions = self.permission_posture();
         let policy = attach_goal_check_runner(policy, self.sandbox_profile);
         let mut hooks = policy.hooks.clone();
+        hooks.push(Arc::new(crate::companion_prompt::CompanionContextHook {
+            store: self.store.clone(),
+            cron: self.cron.clone(),
+            gum: self.gum.clone(),
+        }));
         hooks.push(Arc::clone(&self.plugin_host) as Arc<dyn LoopHook>);
         hooks.push(Arc::new(SessionResumeHook {
             memory: self.memory.graph.clone(),
             skills: self.skills.clone(),
             workspace_root: Some(self.workspace_root.clone()),
-            vikram_home: vikram_home_dir(),
+            vikram_home: home_dir,
             memory_fabric: Some(self.memory.clone()),
         }) as Arc<dyn LoopHook>);
 
@@ -755,7 +793,40 @@ impl Drop for VikramOsApp {
     }
 }
 
-/// Spawns a background presence pump that folds live bus events into the pet state machine.
+/// Publish a [`vikram_presence::PetFrame`] onto `bus` as an ephemeral `pet_frame` event
+/// for the companion overlay (`vikram-overlay`).
+pub fn publish_pet_frame(bus: &EventBus, session_id: &str, frame: &vikram_presence::PetFrame) {
+    if let Ok(mut payload) = serde_json::to_value(frame) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "kind".to_owned(),
+                serde_json::Value::String("pet_frame".to_owned()),
+            );
+        }
+        bus.publish_ephemeral(session_id, payload);
+    }
+}
+
+/// Publish a live mic or TTS RMS amplitude (`0..=1`) onto `bus` as an ephemeral `voice_level`
+/// event for the companion overlay (`vikram-overlay`).
+pub fn publish_voice_level(bus: &EventBus, session_id: &str, level: f32) {
+    let clamped = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    bus.publish_ephemeral(
+        session_id,
+        serde_json::json!({
+            "kind": "voice_level",
+            "level": clamped,
+        }),
+    );
+}
+
+/// Spawns a background presence pump that folds live bus events into the pet state machine
+/// and keeps [`GumStore`] updated with bus activity, idle timeouts, and active desktop window
+/// observations.
 ///
 /// The pump loads the latest belief snapshot for each event and stops cleanly when `cancel` is
 /// cancelled or the event bus closes.
@@ -763,28 +834,126 @@ pub fn spawn_presence_pump(
     pet: Arc<Mutex<PetStateMachine>>,
     bus: EventBus,
     belief: SharedBeliefStore,
+    gum: GumStore,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     let mut rx = bus.subscribe();
     tokio::spawn(async move {
+        const WINDOW_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+        let mut probe_interval = tokio::time::interval(WINDOW_PROBE_INTERVAL);
+        probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so short-lived runs/tests don't spawn probes eagerly.
+        probe_interval.tick().await;
+
+        let mut last_activity = tokio::time::Instant::now();
+        let mut last_window: Option<String> = None;
+
         loop {
-            let event = tokio::select! {
+            tokio::select! {
                 _ = cancel.cancelled() => break,
-                recv = rx.recv() => recv,
-            };
-            let event = match event {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(skipped, "presence pump lagged; continuing");
-                    continue;
+                recv = rx.recv() => {
+                    let event = match recv {
+                        Ok(event) => event,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "presence pump lagged; continuing");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if matches!(
+                        event.msg,
+                        vikram_kernel::EventMsg::TurnStarted
+                            | vikram_kernel::EventMsg::TextDelta { .. }
+                            | vikram_kernel::EventMsg::ToolCallStarted { .. }
+                            | vikram_kernel::EventMsg::ToolCallCompleted { .. }
+                            | vikram_kernel::EventMsg::TurnFinished { .. }
+                    ) {
+                        last_activity = tokio::time::Instant::now();
+                        if gum.snapshot().await.flow_state == vikram_presence::FlowState::Idle {
+                            gum.observe_flow(vikram_presence::FlowState::Active).await;
+                        }
+                    }
+                    let snapshot = belief.load();
+                    let frame = {
+                        let mut guard = pet.lock().await;
+                        guard.on_event(&event.msg, snapshot.as_ref())
+                    };
+                    publish_pet_frame(&bus, &event.session_id, &frame);
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-            let snapshot = belief.load();
-            let mut guard = pet.lock().await;
-            guard.on_event(&event.msg, snapshot.as_ref());
+                _ = probe_interval.tick() => {
+                    if let Some(window) = probe_active_window().await {
+                        if last_window.as_deref() != Some(window.as_str()) {
+                            last_activity = tokio::time::Instant::now();
+                            last_window = Some(window.clone());
+                        }
+                        gum.observe_window(window, None).await;
+                    } else if last_activity.elapsed() >= IDLE_TIMEOUT
+                        && gum.snapshot().await.flow_state == vikram_presence::FlowState::Active
+                    {
+                        gum.observe_flow(vikram_presence::FlowState::Idle).await;
+                    }
+                }
+            }
         }
     })
+}
+
+/// Best-effort probe of the active desktop window via `hyprctl` or `xdotool`, returning `None`
+/// in headless environments or when neither tool is available.
+async fn probe_active_window() -> Option<String> {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        && let Ok(Ok(output)) = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            tokio::process::Command::new("hyprctl")
+                .args(["activewindow", "-j"])
+                .output(),
+        )
+        .await
+        && output.status.success()
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+    {
+        let class = json
+            .get("class")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let title = json
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let formatted = match (class.is_empty(), title.is_empty()) {
+            (false, false) => Some(format!("{class}: {title}")),
+            (false, true) => Some(class.to_owned()),
+            (true, false) => Some(title.to_owned()),
+            (true, true) => None,
+        };
+        if formatted.is_some() {
+            return formatted;
+        }
+    }
+
+    if std::env::var_os("DISPLAY").is_some()
+        && let Ok(Ok(output)) = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            tokio::process::Command::new("xdotool")
+                .args(["getactivewindow", "getwindowname"])
+                .output(),
+        )
+        .await
+        && output.status.success()
+    {
+        let title = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !title.is_empty() {
+            return Some(title);
+        }
+    }
+
+    None
 }
 
 fn is_real_session_id(session_id: &str) -> bool {
@@ -868,6 +1037,158 @@ fn spawn_dream_listener(
     })
 }
 
+const MAX_SKILLS_PREFIX_CHARS: usize = 2_400;
+const MAX_MCP_PREFIX_CHARS: usize = 1_200;
+const MAX_MEMORY_FILES_PREFIX_CHARS: usize = 4_000;
+
+const DEFERRED_SPECIALIZED_TOOLS: &[&str] = &[
+    "lcm.expand",
+    "lcm.describe",
+    "lcm.grep",
+    "goal.set",
+    "goal.update",
+    "fs.patch",
+    "fs.stat",
+    "fs.delete",
+    "fs.move",
+    "fs.copy",
+    "output.read",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "git.branch",
+    "git.commit",
+    "git.checkout",
+    "checkpoint.list",
+    "checkpoint.restore",
+    "session.search",
+    "code.symbols",
+    "code.outline",
+    "code.references",
+    "code.repomap",
+    "code.execute",
+    "system.info",
+    "verify.run",
+    "process.spawn",
+    "process.read",
+    "process.write",
+    "process.list",
+    "process.kill",
+    "browser.navigate",
+    "browser.click",
+    "browser.type",
+    "browser.screenshot",
+    "browser.eval",
+    "browser.scroll",
+    "browser.text",
+    "browser.links",
+    "browser.dom",
+    "browser.tabs",
+    "browser.console",
+    "browser.stream",
+    "browser.close",
+    "computer.screenshot",
+    "computer.windows",
+    "computer.focus",
+    "computer.click",
+    "computer.type",
+    "computer.key",
+    "computer.guide",
+    "computer.scroll",
+    "lsp.diagnostics",
+    "lsp.definition",
+    "lsp.hover",
+    "lsp.references",
+    "db.tables",
+    "db.query",
+    "ticket.create",
+    "ticket.list",
+    "ticket.update",
+    "ticket.comment",
+    "ticket.delete",
+    "doc.read",
+    "media.play",
+    "media.stop",
+    "media.status",
+    "media.probe",
+    "skill.create",
+    "skill.delete",
+];
+
+fn bound_prefix_message(mut msg: ChatMessage, max_chars: usize, notice: &str) -> ChatMessage {
+    if msg.content.chars().count() <= max_chars {
+        return msg;
+    }
+    let mut out = String::new();
+    let mut used_chars = 0usize;
+    for line in msg.content.lines() {
+        let line_chars = line.chars().count();
+        let next_chars = if out.is_empty() {
+            line_chars
+        } else {
+            used_chars + 1 + line_chars
+        };
+        if next_chars > max_chars {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+            used_chars += 1;
+        }
+        out.push_str(line);
+        used_chars += line_chars;
+    }
+    if out.is_empty() {
+        out = msg.content.chars().take(max_chars).collect();
+    }
+    if !notice.is_empty() {
+        out.push('\n');
+        out.push_str(notice);
+    }
+    msg.content = out;
+    msg
+}
+
+fn build_unified_stable_prefix(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    memory_prefix: Option<&ChatMessage>,
+    skills: &[SkillSummary],
+    mcp_statuses: &[McpServerStatus],
+) -> Vec<ChatMessage> {
+    let persona = companion_persona(home_dir);
+    let mut stable_prefix = unified_identity_prefix(workspace_root, Some(&persona));
+    let bounded_skills = format_skills_prefix(skills).map(|msg| {
+        bound_prefix_message(
+            msg,
+            MAX_SKILLS_PREFIX_CHARS,
+            "… [truncated; call `skills.list` or `tools.search` for more]",
+        )
+    });
+    let bounded_mcp = format_mcp_prefix(mcp_statuses).map(|msg| {
+        bound_prefix_message(
+            msg,
+            MAX_MCP_PREFIX_CHARS,
+            "… [truncated; call `tools.search` with `mcp.<server>`]",
+        )
+    });
+    extend_context_prefix(
+        &mut stable_prefix,
+        load_instruction_ladder(workspace_root),
+        memory_prefix,
+        bounded_skills,
+        bounded_mcp,
+    );
+    if let Some(mem_files) = home_dir.and_then(memory_files_block) {
+        stable_prefix.push(bound_prefix_message(
+            mem_files,
+            MAX_MEMORY_FILES_PREFIX_CHARS,
+            "… [truncated; use `memory.search` for older facts]",
+        ));
+    }
+    stable_prefix
+}
+
 fn format_mcp_prefix(statuses: &[McpServerStatus]) -> Option<ChatMessage> {
     let active: Vec<String> = statuses
         .iter()
@@ -903,7 +1224,8 @@ async fn format_memory_prefix(memory: &MemoryFabric) -> Option<ChatMessage> {
         let Ok(raw) = memory.memfs.read(&path).await else {
             continue;
         };
-        let scrubbed = vikram_memory::scrub_secrets(&raw);
+        let filtered = vikram_memory::strip_greeting_memory_lines(&raw);
+        let scrubbed = vikram_memory::scrub_secrets(&filtered);
         let trimmed = scrubbed.trim();
         if trimmed.is_empty() {
             continue;
@@ -1067,6 +1389,7 @@ impl LoopHook for SessionResumeHook {
                         let line = format!("{} {} {}", fact.subject, fact.predicate, fact.object);
                         format!("- {}", vikram_memory::scrub_secrets(&line))
                     })
+                    .filter(|line| !vikram_memory::is_greeting_memory_line(line))
                     .collect();
                 if !lines.is_empty() {
                     let mut section = format!("Relevant memory:\n{}", lines.join("\n"));
@@ -1443,12 +1766,14 @@ mod tests {
             .expect("in-memory store");
         let bus = EventBus::new(store.clone());
         let belief = SharedBeliefStore::default();
+        let gum = GumStore::with_flow(vikram_presence::FlowState::Idle);
         let pet = Arc::new(Mutex::new(PetStateMachine::new()));
         let cancel = CancellationToken::new();
         let handle = spawn_presence_pump(
             Arc::clone(&pet),
             bus.clone(),
             belief.clone(),
+            gum.clone(),
             cancel.clone(),
         );
 
@@ -1464,6 +1789,10 @@ mod tests {
 
         // Give the background pump time to fold the published event, then probe once.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            gum.snapshot().await.flow_state,
+            vikram_presence::FlowState::Active
+        );
         let frame = {
             let mut guard = pet.lock().await;
             guard.on_event(
@@ -1477,5 +1806,187 @@ mod tests {
 
         cancel.cancel();
         handle.await.expect("presence pump join");
+    }
+
+    #[test]
+    fn bound_prefix_message_caps_oversized_blocks_on_line_boundaries() {
+        let lines = (0..100)
+            .map(|i| format!("- skill-{i}: description for skill number {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msg = ChatMessage::system(lines);
+        let bounded = bound_prefix_message(msg, 300, "… [truncated]");
+        assert!(bounded.content.len() <= 320);
+        assert!(bounded.content.ends_with("… [truncated]"));
+    }
+
+    #[test]
+    fn unified_identity_prefix_combines_companion_and_agent_guidance() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prefix = unified_identity_prefix(tmp.path(), None);
+        let joined = prefix
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("draw"));
+        assert!(joined.contains("open"));
+        assert!(joined.contains("tools.search"));
+        assert!(joined.contains("Workspace root:"));
+        assert!(
+            joined.contains("memory.note"),
+            "must name the durable note tool"
+        );
+        assert!(joined.contains("memory.search"));
+        assert!(joined.contains("USER.md") || joined.contains("\"user\""));
+        let est_tokens = joined.chars().count() / 4;
+        assert!(
+            (250..=450).contains(&est_tokens),
+            "expected ~300-400 tokens, got {est_tokens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn measure_tool_registry_token_budget() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.expect("store");
+        let bus = EventBus::new(store.clone());
+        let memory = MemoryFabric::open(tmp.path().join("memory"))
+            .await
+            .expect("memory");
+        let cron = CronRegistry::new(store.clone());
+        let cron_notify = Arc::new(Notify::new());
+        let (submit_tx, _submit_rx) = mpsc::channel::<Submission>(4);
+        let skills = discover_skills(tmp.path(), None);
+
+        let registry = Arc::new(ToolRegistry::with_builtins());
+        let _proc_mgr = register_core_tools_with_handles(
+            &registry,
+            true,
+            SandboxProfile::Off,
+            Some(bus.clone()),
+        );
+        let pending_questions = Arc::new(PendingQuestionRegistry::new());
+        registry.register_core(Arc::new(AskUserTool::new(pending_questions, bus.clone())));
+        registry.register_core(Arc::new(MemorySearchTool::new(memory.graph.clone())));
+        registry.register_core(Arc::new(MemoryNoteTool::new()));
+        registry.register_deferred(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
+        registry.register_deferred(Arc::new(MemoryForgetTool::new(memory.graph.clone())));
+        registry.register_deferred(Arc::new(BotListTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::DrawTool::new(bus.clone())));
+        registry.register_deferred(Arc::new(crate::companion_tools::PlanStepsTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::OpenTool));
+        registry.register_deferred(Arc::new(
+            crate::companion_tools::RememberCommitmentTool::new(bus.clone()),
+        ));
+        registry.register_deferred(Arc::new(crate::companion_tools::UpdateCommitmentTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::ShowListTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::PinAvatarTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::SeePhotoTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::SnoozeReminderTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::ListCommitmentsTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::StartFocusTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::StopFocusTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::ScheduleJobTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::ListJobsTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::AboutCompanionTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::SendAgentTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::StopAgentTool::new(
+            bus.clone(),
+        )));
+        registry.register_deferred(Arc::new(crate::companion_tools::AgentReportTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::SyncMemoryTool));
+        registry.register_deferred(Arc::new(crate::companion_tools::ExportDiagnosticsTool));
+        registry.defer_core_tools(DEFERRED_SPECIALIZED_TOOLS);
+        registry.register_deferred(Arc::new(HiveMessageTool));
+        registry.register_deferred(Arc::new(HiveStatusTool));
+        registry.register_deferred(Arc::new(CronCreateTool {
+            registry: cron.clone(),
+            notify: Arc::clone(&cron_notify),
+        }));
+        registry.register_deferred(Arc::new(CronUpdateTool {
+            registry: cron.clone(),
+            notify: Arc::clone(&cron_notify),
+        }));
+        registry.register_deferred(Arc::new(CronListTool {
+            registry: cron.clone(),
+        }));
+        registry.register_deferred(Arc::new(CronDeleteTool {
+            registry: cron.clone(),
+            notify: Arc::clone(&cron_notify),
+        }));
+        registry.register_deferred(Arc::new(CronToggleTool {
+            registry: cron.clone(),
+            notify: Arc::clone(&cron_notify),
+        }));
+        registry.register_deferred(Arc::new(CronRunNowTool {
+            registry: cron,
+            submit_tx,
+            notify: cron_notify,
+        }));
+        registry.register_deferred(Arc::new(SkillsListTool {
+            skills: skills.clone(),
+            memory: Some(memory.clone()),
+            workspace_root: Some(tmp.path().to_path_buf()),
+            vikram_home: None,
+        }));
+        registry.register_deferred(Arc::new(SkillsReadTool {
+            skills,
+            memory: Some(memory.clone()),
+            workspace_root: Some(tmp.path().to_path_buf()),
+            vikram_home: None,
+        }));
+        registry.register_deferred(Arc::new(SkillCompileTool { memory }));
+
+        let core_specs = registry.core_tool_specs();
+        let core_json = serde_json::to_string(&core_specs).expect("serialize core");
+        let all_specs: Vec<vikram_loop::ToolSpec> = registry
+            .named_tools()
+            .into_iter()
+            .map(|(_, t)| vikram_loop::ToolSpec {
+                name: t.name().to_owned(),
+                description: t.description().to_owned(),
+                input_schema: t.input_schema(),
+            })
+            .collect();
+        let all_json = serde_json::to_string(&all_specs).expect("serialize all");
+
+        let unified_chars: usize = unified_identity_prefix(tmp.path(), None)
+            .iter()
+            .map(|m| m.content.chars().count())
+            .sum();
+
+        println!(
+            "MEASUREMENT: core_count={} core_chars={} core_tokens_est={} | all_count={} all_chars={} all_tokens_est={} | unified_prefix_chars={} unified_prefix_tokens_est={}",
+            core_specs.len(),
+            core_json.chars().count(),
+            core_json.chars().count() / 4,
+            all_specs.len(),
+            all_json.chars().count(),
+            all_json.chars().count() / 4,
+            unified_chars,
+            unified_chars / 4,
+        );
+        println!(
+            "CORE_TOOLS: {:?}",
+            core_specs
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }

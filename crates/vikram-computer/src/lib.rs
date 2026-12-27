@@ -1,9 +1,19 @@
 use thiserror::Error;
 
 pub use vikram_events;
-pub use capture::{CapturedFrame, ChangeGate, ScreenCapture, Capturer, InMemoryCapturer, CapturerRegistry, FrameRing};
-pub use accessibility::{Element, ElementResolver, ElementTable};
-pub use input::{InputExecutor, KeyNormalization};
+pub use capture::{
+    CACHE_SAFE_SCREENSHOT_BUDGET_BYTES, COMPACT_413_SCREENSHOT_BUDGET_BYTES, CachedScreenshot,
+    CapturedFrame, Capturer, CapturerRegistry, ChangeGate, FrameRing, InMemoryCapturer,
+    ScreenCapture, ScreenshotBudget, ScreenshotEncoding, compress_png_to_jpeg_native,
+};
+pub use accessibility::{
+    ClickIdentityVerdict, Element, ElementIdentity, ElementIdentitySnapshot,
+    ElementIdentityVerifier, ElementResolver, ElementTable,
+};
+pub use input::{
+    HUMAN_MOTION_MIN_DISPLACEMENT_PX, HUMAN_MOTION_MIN_SAMPLES, InputExecutor, KeyNormalization,
+    MotionClassification, PointerMotionDetector, PointerSample,
+};
 pub use safety::{SafetyGate, Verdict};
 pub use browser::{BrowserCommand, InstantCommands, BrowserController, InstantCommand, UrlValidator, is_safe_url, execute_instant};
 pub use orchestrator::{ComputerUseSession, Frame, DryRunCapturer};

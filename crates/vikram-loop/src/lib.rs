@@ -60,24 +60,28 @@ pub use decider::{
     DecisionAnswer, DecisionContext, DecisionQuestion, DecisionQuestionKind, FastDecider,
     LocalHeuristicDecider, ProviderBackedDecider,
 };
-pub use intent::{IntentAssessment, TaskClass, classify_intent, classify_task};
+pub use intent::{
+    IntentAssessment, TaskClass, classify_intent, classify_intent_for, classify_task,
+};
 pub use locks::{FileStamp, FileStampTracker, PathLockTable};
 pub use lookahead::{
     AnomalyKind, LookaheadStep, LookaheadVerdict, OutputAnomaly, classify_output_anomalies,
     evaluate_two_step_branch,
 };
 pub use policy::{
-    CompletionCritic, CriticRequest, CriticVerdict, GoalCheckRunner, HookDecision, LoopHook,
-    StopChain, StopDecision, StopGate, StuckDetector, StuckShape, StuckSignal, TurnPolicyConfig,
-    TurnPolicyState, VerifyResult, VerifyRunner,
+    ClaimGuardOutcome, CompletionCritic, CriticRequest, CriticVerdict, GoalCheckRunner,
+    HookDecision, LoopHook, StopChain, StopDecision, StopGate, StuckDetector, StuckShape,
+    StuckSignal, TurnPolicyConfig, TurnPolicyState, VerifyResult, VerifyRunner, admits_failure,
+    check_claim_vs_execution, claims_action, is_question_prompt,
 };
 pub use provider::{
     ChatMessage, CompletionRequest, ImageAttachment, Provider, ProviderError, ProviderEvent,
-    ProviderStream, ReasoningMode, Role, ScriptedItem, ScriptedProvider, ScriptedResponse,
-    StopReason, ToolCall, ToolSpec, fork_cache_aligned_prefix,
+    ProviderStream, ReasoningMode, RequestOptions, Role, ScriptedItem, ScriptedProvider,
+    ScriptedResponse, StopReason, ToolCall, ToolChoice, ToolSpec, fork_cache_aligned_prefix,
+    sanitize_companion_transcript, transcript_without_images,
 };
 pub use stall::{StallMonitor, StallReason, TurnTelemetry};
-pub use step::{StepOutcome, StepParams, run_step};
+pub use step::{StepOutcome, StepParams, run_step, run_step_with_options};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
 pub use tool::{
     LcmDescribeTool, LcmExpandTool, LcmGrepTool, SessionApprovals, Tool, ToolContext,

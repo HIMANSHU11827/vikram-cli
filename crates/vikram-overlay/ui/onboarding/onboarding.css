@@ -1,0 +1,454 @@
+/* Setup guide. Same LED-panel world as the Sidekick and the installer: Doto (dot matrix) for headings
+   and the Sidekick's voice, Martian Mono for everything else, and every tile, button, key and field
+   drawn as a pixel frame with stepped corners. Fonts are SIL OFL 1.1; licences sit in fonts/. */
+@font-face {
+  font-family: "Doto";
+  src: url("fonts/doto.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+@font-face {
+  font-family: "Roamies Arabic";
+  src: url("fonts/readex-pro-arabic.woff2") format("woff2");
+  font-weight: 160 700;
+  font-display: swap;
+  /* Arabic letters only: the Latin side of every stack stays Martian Mono, spaces and all. */
+  unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200F, U+2010-2011, U+204F;
+}
+@font-face {
+  font-family: "Roamies Arabic RTL";
+  src: url("fonts/readex-pro-arabic.woff2") format("woff2");
+  font-weight: 160 700;
+  font-display: swap;
+  /* The same file, also taking the space and common punctuation: first in the stack of right-to-left text only, so
+     Arabic words and their ! . , ? sit a normal distance apart instead of a full monospace cell. */
+  unicode-range: U+0020-0021, U+0028-0029, U+002C-002E, U+003A-003B, U+003F, U+00A0, U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200F, U+2010-2011, U+204F;
+}
+@font-face {
+  font-family: "Martian Mono";
+  src: url("fonts/martian-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-stretch: 75% 112.5%;
+  font-display: block;
+}
+
+:root {
+  --bg: #051214;
+  --panel: #071a1c;
+  --ink: #e8fffa;
+  --ink-2: #b4d8d1;
+  --ink-3: #8ab8b0;
+  --accent: #78ffe2;
+  --accent-hi: #a8ffed;
+  --accent-lo: #5ce6c9;
+  --accent-ink: #032722;
+  --line: #1d4a48;
+  --line-hi: #2f7c74;
+  --line-hot: #4fbfa9;
+  --danger: #ffb4a8;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --display: "Doto", ui-monospace, monospace;
+  --mono: "Martian Mono", "Roamies Arabic", ui-monospace, "SF Mono", Menlo, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background:
+    radial-gradient(520px 420px at 150px 330px, rgba(40, 170, 150, 0.16), transparent 70%),
+    radial-gradient(circle at 50% 50%, rgba(80, 210, 190, 0.09) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
+    var(--bg);
+  color: var(--ink);
+  font: 400 12px/1.55 var(--mono);
+  font-stretch: 87.5%;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ---------- pixel frame ----------
+   The element paints its frame colour and is clipped to stepped corners; ::before paints the fill
+   inside it. Set --bc (frame), --fill (inside) and --bw (frame width) per component. */
+.px {
+  --s: 2px;
+  --bc: var(--line);
+  --fill: var(--panel);
+  --bw: 2px;
+  --notch: polygon(
+    calc(var(--s) * 2) 0, calc(100% - var(--s) * 2) 0, calc(100% - var(--s) * 2) var(--s), calc(100% - var(--s)) var(--s),
+    calc(100% - var(--s)) calc(var(--s) * 2), 100% calc(var(--s) * 2), 100% calc(100% - var(--s) * 2),
+    calc(100% - var(--s)) calc(100% - var(--s) * 2), calc(100% - var(--s)) calc(100% - var(--s)),
+    calc(100% - var(--s) * 2) calc(100% - var(--s)), calc(100% - var(--s) * 2) 100%, calc(var(--s) * 2) 100%,
+    calc(var(--s) * 2) calc(100% - var(--s)), var(--s) calc(100% - var(--s)), var(--s) calc(100% - var(--s) * 2),
+    0 calc(100% - var(--s) * 2), 0 calc(var(--s) * 2), var(--s) calc(var(--s) * 2), var(--s) var(--s), calc(var(--s) * 2) var(--s));
+  position: relative; isolation: isolate;
+  background: var(--bc);
+  clip-path: var(--notch);
+  transition: background-color .15s var(--ease);
+}
+.px::before {
+  content: ""; position: absolute; inset: var(--bw); z-index: -1;
+  background: var(--fill);
+  clip-path: var(--notch);
+  transition: background-color .15s var(--ease);
+}
+/* clip-path hides outlines, so keyboard focus shows as a thick white frame with a dark inner ring. */
+.px:focus-visible, .px:has(:focus-visible) { --bc: var(--ink); --bw: 3px; }
+.px:focus-visible::before, .px:has(:focus-visible)::before { box-shadow: inset 0 0 0 2px var(--bg); }
+
+/* An LED status light: a lit square with a soft glow. */
+.led { display: inline-block; flex: none; width: 8px; height: 8px; background: #1e3f3d; }
+.led.on { background: var(--accent); box-shadow: 0 0 6px rgba(120, 255, 226, 0.9), 0 0 14px rgba(120, 255, 226, 0.35); }
+.led.busy { background: var(--accent); animation: led-blink 0.9s steps(2) infinite; }
+@keyframes led-blink { 50% { background: #1e3f3d; box-shadow: none; } }
+
+/* Invisible strip along the top (where a title bar would be) that moves the window. */
+.drag { position: fixed; inset: 0 0 auto 0; height: 34px; z-index: 20; cursor: default; }
+/* The row is the window's height, so a long step scrolls inside itself instead of being cut off. */
+.shell { display: grid; grid-template-columns: 300px 1fr; grid-template-rows: minmax(0, 1fr); height: 100vh; }
+.stage { position: relative; }
+/* The pad the Sidekick stands on, like the installer's. */
+.pad {
+  position: absolute; left: 70px; top: 368px; width: 160px; height: 34px;
+  border: 2px dashed rgba(120, 255, 226, 0.26); border-radius: 50%;
+}
+.panel { display: flex; flex-direction: column; padding: 46px 30px 22px 10px; min-width: 0; }
+
+/* ---------- progress: the LED bar is the only step indicator ---------- */
+.top { display: flex; align-items: center; margin-bottom: 22px; }
+.progress { display: flex; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.progress li { width: 22px; height: 6px; background: #14302f; transition: background-color .3s var(--ease), box-shadow .3s var(--ease); }
+.progress li.done { background: #2fae9b; }
+.progress li[aria-current="step"] { background: var(--accent); box-shadow: 0 0 8px rgba(120, 255, 226, 0.75); }
+
+/* ---------- steps ---------- */
+/* The right padding keeps the scrollbar, when there is one, clear of the text. */
+.step { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding-inline-end: 10px; animation: step-in .32s var(--ease); }
+
+/* ---------- scrollbars: a thin LED bar, square, in its own lane, never over the text ---------- */
+:root { --sb: 8px; }
+::-webkit-scrollbar { width: var(--sb); height: var(--sb); background: transparent; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+/* The lit part is 4px, inset 2px from the frame on one side and the content on the other. */
+::-webkit-scrollbar-thumb { background: var(--line-hi); background-clip: content-box; border: 2px solid transparent; border-radius: 0; min-height: 28px; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--line-hot); }
+::-webkit-scrollbar-thumb:active { background-color: var(--accent); }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--line-hi) transparent; }
+}
+/* Fades in where it'll stay: no slide, so nothing on the step moves as it opens. */
+@keyframes step-in { from { opacity: 0; } to { opacity: 1; } }
+/* Something opening in place (a key field, a provider's settings) fades in and out while the space around it
+   opens and closes (panel.js and onboarding.js animate the height), rather than popping. */
+.appear { animation: reveal-in .2s var(--ease) both; }
+.vanish { animation: reveal-out .16s var(--ease) both; pointer-events: none; }
+@keyframes reveal-in { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes reveal-out { to { opacity: 0; transform: translateY(-4px); } }
+@media (prefers-reduced-motion: reduce) { .appear, .vanish { animation: none; } }
+h1 {
+  margin: 0 0 10px; font: 900 32px/1.05 var(--display); letter-spacing: 0.01em; color: var(--ink);
+  text-shadow: 0 0 14px rgba(120, 255, 226, 0.35);
+}
+/* Headings get focus programmatically so screen readers announce each step; never draw a ring there. */
+h1:focus, h1:focus-visible { outline: none; }
+h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var(--ink); }
+.lead { margin: 0 0 18px; max-width: 36em; color: var(--ink-2); }
+/* The line, then Copy details on the same row when there is one (it drops below only if the row is too narrow). */
+.error { margin: 10px 0 0; font-size: 12px; line-height: 1.4; color: var(--danger); display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; }
+.error > span { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.error > .link { flex: none; }
+.error[hidden] { display: none; }
+.glyph { color: var(--accent); filter: drop-shadow(0 0 4px rgba(120, 255, 226, 0.7)); }
+.trayicon { display: inline-block; width: 15px; height: 15px; vertical-align: -2px; }
+.cap .trayicon { width: 14px; height: 14px; vertical-align: 0; }
+
+/* ---------- buttons ---------- */
+.btn {
+  appearance: none; border: 0; padding: 10px 16px; cursor: pointer; color: var(--ink);
+  font: 700 12px/1.25 var(--mono); font-stretch: 87.5%; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.btn.primary { --bc: var(--accent); --fill: var(--accent); color: var(--accent-ink); }
+.btn.primary:hover { --bc: var(--accent-hi); --fill: var(--accent-hi); }
+.btn.primary:active { --fill: var(--accent-lo); }
+.btn.primary:disabled { --bc: #1c3634; --fill: #1c3634; color: #7f9f9a; cursor: default; }
+.btn.ghost { --bc: var(--line-hi); }
+.btn.ghost:hover { --bc: var(--line-hot); }
+.btn.ghost:active { --fill: #0d2e2e; }
+.btn.ghost:disabled { --bc: var(--line); color: var(--ink-3); cursor: default; }
+.btn.text { background: transparent; color: var(--ink-2); padding-inline: 4px; }
+.btn.text:hover { color: var(--ink); }
+.btn.text:disabled { visibility: hidden; }
+.link {
+  appearance: none; background: none; border: 0; padding: 4px 0; cursor: pointer;
+  font: 600 12px/1.25 var(--mono); font-stretch: 87.5%; color: var(--accent);
+  text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px;
+  transition: text-decoration-color .15s var(--ease);
+}
+.link:hover { text-decoration-color: currentColor; }
+:focus { outline: none; }
+.btn.text:focus-visible, .link:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+/* ---------- permission rows ---------- */
+.rows { margin: 0; padding: 0; list-style: none; display: grid; gap: 5px; }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 6px 10px 6px 14px; min-height: 46px; }
+.row.focus { --bc: var(--line-hi); }
+.row.granted { --bc: #24675f; }
+.row p { margin: 1px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status {
+  display: inline-flex; align-items: center; gap: 8px; white-space: nowrap;
+  font: 700 11px/1.2 var(--mono); font-stretch: 87.5%; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent);
+}
+.waiting { font: 600 11px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
+.row .btn { padding: 7px 12px; white-space: nowrap; }
+.pair { display: inline-flex; gap: 6px; }
+/* Errors stay on one line like every other row, so a row never grows; the full text is in the tooltip. */
+.row p.bad { color: var(--danger); }
+/* What I can do: the button sits on the lead's line, so all six rows fit without scrolling. */
+.demo-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+.demo-head .lead { margin: 0; }
+.demo-head .btn { flex: none; }
+/* Download progress: the step bar's LED segments, smaller. */
+.dl-wrap { display: inline-flex; align-items: center; gap: 10px; }
+.dl { display: inline-flex; gap: 2px; }
+.dl i { width: 8px; height: 6px; background: #14302f; transition: background-color .3s var(--ease), box-shadow .3s var(--ease); }
+.dl i.on { background: var(--accent); box-shadow: 0 0 6px rgba(120, 255, 226, 0.6); }
+.dl-pct { min-width: 4ch; text-align: right; }
+
+/* Pixel switch: a stepped track and a square knob. */
+.switch { appearance: none; width: 44px; height: 24px; padding: 0; border: 0; cursor: pointer; --bc: var(--line-hi); --fill: #0b2224; }
+.switch::after {
+  content: ""; position: absolute; top: 6px; left: 6px; width: 12px; height: 12px;
+  background: var(--ink-3); transition: transform .18s steps(4), background-color .18s var(--ease);
+}
+.switch[aria-checked="true"] { --bc: var(--accent); --fill: #0e3a36; }
+.switch[aria-checked="true"]::after { transform: translateX(20px); background: var(--accent); box-shadow: 0 0 8px rgba(120, 255, 226, 0.8); }
+
+/* ---------- providers ---------- */
+.providers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+/* The two sign-ins and the two reply choices: two wide cards a row, room for "Downloading Claude Code… 40%". */
+.providers.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#providers .prov small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#login-error[hidden] { display: flex; visibility: hidden; }
+#login-error { min-height: 24px; }
+#login-error .link { min-width: 12ch; text-align: right; }
+/* Fourteen kinds of API key: smaller cards, three a row. */
+.providers.keys { gap: 6px; margin-bottom: 10px; }
+.providers.keys .prov { align-items: center; padding: 8px 10px; font-size: 13px; white-space: nowrap; }
+.providers.keys .prov .led { margin-top: 0; }
+.providers.keys .prov[aria-pressed="true"] { color: var(--accent); }
+.providers[hidden] { display: none; }
+.prov {
+  appearance: none; display: grid; grid-template-columns: 1fr auto; align-items: start; gap: 2px 8px;
+  text-align: left; cursor: pointer; padding: 10px 12px; border: 0; color: var(--ink);
+  font: 700 14px/1.25 var(--mono); font-stretch: 87.5%;
+}
+.prov { --bc: var(--line-hi); }
+.prov small { grid-column: 1 / -1; font: 500 11px/1.3 var(--mono); font-stretch: 87.5%; color: var(--ink-3); }
+.prov .led { margin-top: 4px; }
+.prov:hover { --bc: var(--line-hot); }
+.prov:active { --fill: #0b2526; }
+.prov:disabled { cursor: default; opacity: 0.5; }
+.prov.busy { --bc: var(--accent); opacity: 1; }
+.prov.on { --bc: var(--accent); --fill: #0a2a28; }
+.prov.on small { color: var(--accent); }
+/* Picked (an API-key provider whose field is open, or a reply choice): a lit frame on the plain fill. */
+.prov[aria-pressed="true"], .prov[aria-checked="true"] { --bc: var(--accent); }
+.prov[aria-checked="true"] small { color: var(--accent); }
+
+.inline { margin: 4px 0 8px; }
+.inline label { display: block; margin-bottom: 6px; font-size: 12px; color: var(--ink-2); }
+/* A field's label with its "Get a key" link at the far end, on one baseline. */
+.label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.label-row label { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.label-row .link { flex: none; padding: 0; }
+.link[hidden] { display: none; }
+#fish-change { margin: -6px 0 10px; }
+/* Which service speaks (Fish Audio or Gemini), and Gemini's voice: a label with its choice at the far end. */
+.tts-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; font-size: 12px; color: var(--ink-2); }
+.tts-row[hidden] { display: none; }
+.tts-row .field { flex: 0 1 230px; }
+.tts-row .bad { color: var(--danger); }
+.tts-row .link { flex: none; padding: 0; }
+select {
+  appearance: none; min-width: 0; flex: 1; padding: 9px 30px 9px 12px; border: 0; color: var(--ink); cursor: pointer;
+  font: 500 13px/1.25 var(--mono); font-stretch: 87.5%;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2zM4 4h2v2H4zM6 2h2v2H6zM8 0h2v2H8z' fill='%23b4d8d1'/%3E%3C/svg%3E") no-repeat right 12px center;
+}
+select option { background: #061719; color: var(--ink); }
+select:focus-visible { outline: none; }
+.note { margin: 8px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); }
+/* A list after a note keeps the gap a list has after the lead line. */
+.note + .rows { margin-top: 18px; }
+.field-row { display: flex; gap: 8px; }
+.field { display: flex; flex: 1; min-width: 0; --bc: var(--line-hi); --fill: #061719; }
+/* A field takes focus from a click as well as the keyboard, so it lights up in the accent instead of the thick white
+   ring buttons get. */
+.field:has(:focus-visible) { --bc: var(--accent); --bw: 2px; }
+.field:has(:focus-visible)::before { box-shadow: none; }
+input {
+  min-width: 0; flex: 1; padding: 9px 12px; border: 0; background: transparent; color: var(--ink);
+  font: 500 13px/1.25 var(--mono); font-stretch: 87.5%; user-select: text;
+}
+input::placeholder { color: var(--ink-3); }
+input:focus-visible { outline: none; }
+
+/* ---------- shortcuts ---------- */
+.keyrow { padding: 13px 16px; margin-bottom: 9px; }
+.keyrow-head { margin-bottom: 10px; }
+.keyrow-head p { margin: 2px 0 0; font-size: 12px; line-height: 1.4; color: var(--ink-3); }
+.caps { display: inline-flex; gap: 4px; }
+/* Keycaps: thicker bottom edge, like a key you could press. */
+.cap {
+  --bc: #2f6d66; --fill: #0c2a2c; --bw: 2px 2px 4px 2px;
+  display: inline-grid; place-items: center; min-width: 28px; height: 28px; padding: 0 7px 2px;
+  color: var(--ink); font: 700 13px/1 var(--mono); font-stretch: 87.5%;
+}
+.chords { display: flex; flex-wrap: wrap; gap: 6px; }
+.chord { appearance: none; display: inline-flex; padding: 5px; border: 0; cursor: pointer; --bc: var(--line-hi); --fill: var(--panel); }
+.chord:hover { --bc: var(--line-hot); }
+.chord[aria-checked="true"] { --bc: var(--accent); --fill: #0a2a28; }
+.chord[aria-checked="true"] .cap { --bc: var(--accent); color: var(--accent); }
+.try { display: flex; align-items: center; gap: 10px; min-height: 28px; margin-top: 10px; font-size: 12px; color: var(--ink-2); }
+.try-label { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.try-label .cap { min-width: 22px; height: 22px; padding: 0 5px 2px; font-size: 11px; }
+.meter { display: inline-flex; gap: 2px; align-items: flex-end; height: 14px; }
+.meter i { width: 3px; background: var(--accent); }
+.heard { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.kline { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+/* Five looks don't fit beside the label: they go under it. */
+.kline.stack { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.kline + .kline { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.kline p { margin: 1px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); }
+.summon { display: flex; align-items: center; gap: 12px; }
+.summon.recording .caps { color: var(--accent); font: 700 12px/1.25 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: 0.35; } }
+
+/* Type to me: five pairs beside the label, so its keys are the small ones (as in the "Try it" line), set close. */
+#write-chords { gap: 4px; }
+#write-chords .chord { padding: 2px; }
+#write-chords .caps { gap: 2px; }
+#write-chords .cap { min-width: 22px; height: 22px; padding: 0 5px 2px; font-size: 11px; }
+/* The window is a fixed 540 px tall and this step holds the most (the talk card and three shortcut lines), so it
+   runs a notch tighter than the others to fit without scrolling. */
+#step-keys .lead { margin-bottom: 12px; }
+#step-keys .keyrow { padding-block: 9px; margin-bottom: 0; }
+#step-keys .keyrow + .keyrow, #step-keys .keyrow + .error { margin-top: 6px; }
+#step-keys .keyrow-head { margin-bottom: 8px; }
+#step-keys .try { min-height: 24px; margin-top: 6px; }
+#step-keys .kline { gap: 8px; }
+#step-keys .kline + .kline { margin-top: 6px; padding-top: 6px; }
+
+/* ---------- where to find ---------- */
+.menubar {
+  display: flex; align-items: center; justify-content: flex-end; gap: 14px; height: 34px; padding: 0 14px; margin-bottom: 20px;
+  --bc: var(--line); --fill: #0b1f21;
+}
+.mb-item { width: 18px; height: 6px; background: #2b4a48; }
+.mb-item.short { width: 10px; }
+.mb-me {
+  display: grid; place-items: center; width: 26px; height: 22px;
+  color: var(--accent); background: rgba(120, 255, 226, 0.14);
+  filter: drop-shadow(0 0 3px rgba(120, 255, 226, 0.8)); animation: ping 1.6s steps(2) infinite;
+}
+@keyframes ping { 50% { background: rgba(120, 255, 226, 0.34); } }
+.mb-clock { font: 700 12px/1 var(--mono); font-stretch: 87.5%; color: var(--ink-2); }
+.mb-more { display: none; font: 700 12px/1 var(--mono); color: var(--ink-2); }
+/* Windows: the taskbar, with the tray's ^ overflow arrow before the icons. */
+.menubar.taskbar .mb-more { display: block; }
+.tip { margin: -10px 0 18px; font-size: 11px; line-height: 1.45; color: var(--ink-3); }
+.tip b { color: var(--ink-2); }
+#find-show { margin: -12px 0 16px; padding: 0; }
+/* Rows that set display: grid otherwise ignore the hidden attribute. */
+.kline[hidden], .tip[hidden], .keyrow[hidden], .chords[hidden], .rows[hidden], .row[hidden] { display: none; }
+/* Wayland: one line per command to bind in the desktop's keyboard settings: what it does and Copy (the command shows
+   under it only when copying fails). */
+.bind-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; font-size: 11px; line-height: 1.4; }
+.bind-line + .bind-line { margin-top: 6px; }
+.bind-line span { color: var(--ink-2); }
+.bind-cmd { grid-column: 1 / -1; font: 11px/1.4 var(--mono); color: var(--ink); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.bind-cmd[hidden] { display: none; }
+.recap { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; align-items: center; margin: 0; }
+.recap dt { white-space: nowrap; }
+.recap dd { margin: 0; color: var(--ink-2); }
+
+/* ---------- get to know you ---------- */
+.count { margin: 0 0 8px; min-height: 14px; font: 700 11px/1.25 var(--mono); font-stretch: 87.5%; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+#step-chat h1 { font-size: 24px; line-height: 1.15; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.chat-lead { min-height: 1.55em; margin-bottom: 14px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.chat-lead[hidden] { display: none; }
+/* "Thinking" stands in for the reaction until its first words arrive: the same height, so nothing moves. */
+.chat-busy { display: flex; align-items: center; gap: 8px; min-height: 1.55em; margin: 0 0 14px; }
+/* The answer box sits at the bottom of the step, so a reaction that grows line by line above it never moves it. */
+#step-chat:not([hidden]) { display: flex; flex-direction: column; }
+.chat-form { margin-top: auto; padding-top: 4px; }
+/* A turn's words: each comes in white and settles to the text colour, like the speech bubble's letters. */
+.chat-w.in { animation: word-in 240ms steps(4, end) both; }
+@keyframes word-in { 0% { opacity: 0; } 25% { opacity: 0.55; color: #ffffff; } 60% { opacity: 1; color: #ffffff; } 100% { opacity: 1; } }
+/* Last turn's question, waiting for the new one: it stays (no flash of an empty heading), dimmed. */
+#chat-q.stale { opacity: 0.35; transition: opacity 160ms steps(3, end); }
+@media (prefers-reduced-motion: reduce) { .chat-w.in { animation: none; } #chat-q.stale { transition: none; } }
+.chat-hint { margin: 8px 0 0; font-size: 11px; line-height: 1.45; color: var(--ink-3); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.chat-hint { min-height: calc(2 * 1.45em); }
+.chat-hint.empty { visibility: hidden; }
+.chat-hint[hidden], .chat-talk[hidden], .chat-facts[hidden], .waiting[hidden] { display: none; }
+.chat-talk { display: flex; align-items: center; gap: 6px; min-height: 26px; margin: 10px 0 0; font-size: 12px; line-height: 1.3; color: var(--ink-2); white-space: nowrap; }
+.chat-talk .cap { min-width: 22px; height: 22px; padding: 0 5px 2px; font-size: 11px; }
+.chat-talk.on { color: var(--accent); }
+.chat-talk .meter { margin-left: 4px; }
+.chat-facts h2 { margin: 2px 0 8px; }
+#chat-facts-list { grid-template-columns: minmax(0, 1fr); }
+.fact-row { min-height: 0; min-width: 0; }
+.fact-row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+.fact { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); font-size: 12px; line-height: 1.35; }
+.fact-row .link { flex: none; }
+
+/* ---------- footer ---------- */
+.nav { display: flex; align-items: center; gap: 14px; padding-top: 16px; }
+.spacer { flex: 1; }
+
+/* ---------- Sidekick layer ---------- */
+.roamie { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; z-index: 5; }
+/* The Sidekick's speech: a dot-matrix bubble like the ones it uses on the desktop. */
+.quip {
+  position: fixed; left: 0; top: 0; z-index: 6; margin: 0; width: max-content; max-width: 236px; padding: 8px 12px 9px;
+  text-align: center; overflow-wrap: break-word;
+  --bc: var(--accent); --fill: #04191b;
+  color: #d6fff6; font: 900 15px/1.2 var(--display); letter-spacing: 0.03em; text-transform: uppercase;
+  text-shadow: 0 0 6px rgba(120, 255, 226, 0.6);
+  pointer-events: none; opacity: 0; transform: translate(-50%, -100%) scale(.85);
+  transition: opacity .18s var(--ease), transform .22s var(--ease);
+}
+.quip.on { opacity: 1; transform: translate(-50%, -100%) scale(1); }
+.quip-tail {
+  position: fixed; z-index: 6; width: 10px; height: 6px; margin-left: -5px; pointer-events: none;
+  background: var(--accent); clip-path: polygon(0 0, 100% 0, 100% 2px, 80% 2px, 80% 4px, 60% 4px, 60% 6px, 40% 6px, 40% 4px, 20% 4px, 20% 2px, 0 2px);
+  opacity: 0; transition: opacity .18s var(--ease);
+}
+.quip.on + .quip-tail { opacity: 1; }
+.quip:empty, .quip:empty + .quip-tail { display: none; }
+
+/* ---------- drawing demo (shortcuts step, Mac) ----------
+   The real pen (voice/ink.swift): teal, a dark rim, a soft glow, dimmer until the loop snaps shut. */
+.pen-demo { position: fixed; left: 0; top: 0; z-index: 5; pointer-events: none; }
+.pen-demo[hidden] { display: none; }
+.pen-demo svg { position: absolute; left: 0; top: 0; overflow: visible; }
+.pen-demo .rim, .pen-demo .ink { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.pen-demo .rim { stroke: rgba(3, 39, 34, 0.6); stroke-width: 8.5; }
+.pen-demo .ink { stroke: var(--accent); stroke-width: 5.5; filter: drop-shadow(0 0 4px rgba(120, 255, 226, 0.75)); }
+.pen-demo .stroke { opacity: 0.55; }
+.pen-demo .stroke.snapped { opacity: 1; }
+.pen-demo .stroke.snapped .ink { animation: pen-snap .32s var(--ease); }
+@keyframes pen-snap { 50% { filter: drop-shadow(0 0 12px rgb(120, 255, 226)); } }
+.pen-demo .arrow { fill: #ffffff; stroke: #000000; stroke-width: 1.1; stroke-linejoin: round; }
+/* The talk keys, held down while the cursor moves: they ride along beside it. */
+.pen-keys { position: absolute; left: 0; top: 0; display: inline-flex; gap: 3px; }
+.pen-keys .cap { --bc: var(--line-hot); --fill: #0c2a2c; min-width: 24px; height: 24px; padding: 0 5px 2px; font-size: 12px; transition: transform .08s steps(2); }
+/* Held down: the thick bottom edge goes (the key sinks) and it lights up, like the real keys while drawing. */
+.pen-keys.down .cap { --bc: var(--accent); --fill: #0e3a36; --bw: 2px; transform: translateY(2px); color: var(--accent); filter: drop-shadow(0 0 5px rgba(120, 255, 226, 0.55)); }
+
+@media (prefers-reduced-motion: reduce) {
+  .pen-demo .stroke.snapped .ink { animation: none; }
+  .step, .mb-me, .summon.recording .caps, .led.busy { animation: none; }
+  .px, .px::before, .link, .switch::after, .quip, .quip-tail, .progress li, .dl i, .pen-keys .cap { transition: none; }
+}

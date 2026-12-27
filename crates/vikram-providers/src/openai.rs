@@ -1,8 +1,9 @@
 //! OpenAI-compatible `/chat/completions` streaming provider.
 
+use crate::param_breaker::UnsupportedParamCache;
 use crate::retry::{
-    RetryPolicy, build_http_client, is_context_overflow_message, is_output_limit_overflow,
-    is_policy_refusal_message, send_with_retry, shrink_output_tokens,
+    RetryPolicy, build_http_client, is_context_overflow_message, is_policy_refusal_message,
+    send_with_retry,
 };
 use crate::sse::{SseEventMapper, SseFrame, spawn_sse_provider_stream};
 use crate::tool_names::ToolNameCodec;
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use vikram_kernel::TokenUsage;
 use vikram_loop::{
     ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream,
-    ReasoningMode, Role, StopReason, ToolCall,
+    ReasoningMode, RequestOptions, Role, StopReason, ToolCall, ToolChoice,
 };
 
 /// Configuration for [`OpenAiProvider`].
@@ -74,6 +75,7 @@ pub struct OpenAiProvider {
     client: reqwest::Client,
     omit_cache_key: Arc<AtomicBool>,
     omit_stream_options: Arc<AtomicBool>,
+    param_cache: UnsupportedParamCache,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -91,7 +93,18 @@ impl OpenAiProvider {
             client: build_http_client(),
             omit_cache_key: Arc::new(AtomicBool::new(false)),
             omit_stream_options: Arc::new(AtomicBool::new(false)),
+            param_cache: UnsupportedParamCache::new(),
         }
+    }
+
+    /// Attaches a shared [`UnsupportedParamCache`] to this provider.
+    pub fn with_param_cache(mut self, cache: UnsupportedParamCache) -> Self {
+        self.param_cache = cache;
+        self
+    }
+
+    pub fn param_cache(&self) -> &UnsupportedParamCache {
+        &self.param_cache
     }
 
     pub fn config(&self) -> &OpenAiConfig {
@@ -108,10 +121,15 @@ impl OpenAiProvider {
     /// Builds the OpenAI `/chat/completions` JSON payload while preserving
     /// `[prefix, transcript, volatile_suffix]` ordering.
     pub fn build_payload(&self, req: &CompletionRequest) -> Value {
-        self.build_payload_with_codec(req).0
+        self.build_payload_with_options(req, &RequestOptions::default())
+            .0
     }
 
-    fn build_payload_with_codec(&self, req: &CompletionRequest) -> (Value, ToolNameCodec) {
+    fn build_payload_with_options(
+        &self,
+        req: &CompletionRequest,
+        options: &RequestOptions,
+    ) -> (Value, ToolNameCodec) {
         let codec = ToolNameCodec::from_request(req);
         let messages: Vec<Value> = req
             .prefix
@@ -151,6 +169,10 @@ impl OpenAiProvider {
             reasoning,
         );
 
+        if let Some(response_format) = &options.response_format {
+            payload["response_format"] = response_format.clone();
+        }
+
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
                 .tools
@@ -168,7 +190,21 @@ impl OpenAiProvider {
                 .collect();
             payload["tools"] = Value::Array(tools);
             payload["parallel_tool_calls"] = Value::Bool(true);
+            if let Some(tc) = &options.tool_choice {
+                payload["tool_choice"] = match tc {
+                    ToolChoice::Auto => json!("auto"),
+                    ToolChoice::Required => json!("required"),
+                    ToolChoice::None => json!("none"),
+                    ToolChoice::Named(name) => json!({
+                        "type": "function",
+                        "function": { "name": codec.encode(name) }
+                    }),
+                };
+            }
         }
+
+        self.param_cache
+            .strip_payload("openai", &self.config.model, &mut payload);
 
         (payload, codec)
     }
@@ -635,54 +671,38 @@ fn map_openai_stop_reason(reason: &str) -> StopReason {
     }
 }
 
-fn detect_rejected_optional_field(err_msg: &str) -> Option<&'static str> {
-    if !err_msg.contains("400") {
-        return None;
-    }
-    let lower = err_msg.to_ascii_lowercase();
-    if lower.contains("prompt_cache_key") || lower.contains("cache_key") {
-        return Some("prompt_cache_key");
-    }
-    if lower.contains("stream_options") || lower.contains("include_usage") {
-        return Some("stream_options");
-    }
-    None
-}
-
 #[async_trait]
 impl Provider for OpenAiProvider {
     async fn stream(
         &self,
-        mut req: CompletionRequest,
+        req: CompletionRequest,
+        cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_with_options(req, RequestOptions::default(), cancel)
+            .await
+    }
+
+    async fn stream_with_options(
+        &self,
+        req: CompletionRequest,
+        options: RequestOptions,
         cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let repair = crate::request_shape::repair_request_parts(
-            &mut req.prefix,
-            &mut req.transcript,
-            &mut req.volatile_suffix,
-        );
-        if !repair.is_empty() {
-            tracing::warn!(%repair, "repaired provider request shape before sending");
-        }
-        crate::request_shape::validate_request_shape([
-            &req.prefix[..],
-            &req.transcript[..],
-            &req.volatile_suffix[..],
-        ])
-        .map_err(|issue| ProviderError::Stream(format!("invalid request shape: {issue}")))?;
 
         let url = self.endpoint();
         let api_key = &self.config.api_key;
         let org_id = self.config.org_id.as_deref();
 
-        // Up to 3 attempts so a strict OpenAI-compatible proxy (e.g. NVIDIA NIM) that rejects
-        // `prompt_cache_key` and/or `stream_options` with HTTP 400 is transparently downgraded.
-        let mut images_stripped = false;
-        for attempt in 0..4 {
-            let (payload, codec) = self.build_payload_with_codec(&req);
+        // Up to 6 attempts so strict/older OpenAI-compatible proxies that reject optional
+        // parameters (`prompt_cache_key`, `stream_options`, `reasoning_effort`,
+        // `response_format`, `tool_choice`, `max_tokens`, etc.) with HTTP 400/422 are
+        // transparently downgraded and cached per (provider, model).
+        const MAX_PARAM_ATTEMPTS: usize = 6;
+        for attempt in 0..MAX_PARAM_ATTEMPTS {
+            let (payload, codec) = self.build_payload_with_options(&req, &options);
             match send_with_retry(&self.config.retry_policy, &cancel, || {
                 let mut builder = self.client.post(&url).json(&payload);
                 if !api_key.trim().is_empty() {
@@ -707,52 +727,24 @@ impl Provider for OpenAiProvider {
                         cancel,
                     ));
                 }
-                Err(ProviderError::Stream(msg))
-                    if !images_stripped && crate::retry::is_image_rejection_message(&msg) =>
-                {
-                    let removed = crate::request_shape::strip_images_from_parts(
-                        &mut req.prefix,
-                        &mut req.transcript,
-                        &mut req.volatile_suffix,
+                Err(ProviderError::Stream(msg)) if attempt + 1 < MAX_PARAM_ATTEMPTS => {
+                    let newly_rejected = self.param_cache.record_from_error(
+                        "openai",
+                        &self.config.model,
+                        &msg,
+                        Some(&payload),
                     );
-                    if removed == 0 {
-                        return Err(ProviderError::Stream(msg));
-                    }
-                    images_stripped = true;
-                    tracing::warn!(
-                        removed,
-                        "provider rejected image input; retrying without images"
-                    );
-                    continue;
-                }
-                Err(ProviderError::ContextOverflow(msg)) if is_output_limit_overflow(&msg) => {
-                    match shrink_output_tokens(req.max_output_tokens) {
-                        Some(shrunken) => {
-                            tracing::warn!(
-                                from = req.max_output_tokens,
-                                to = shrunken,
-                                "output token limit overflow; retrying with a smaller max_output_tokens"
-                            );
-                            req.max_output_tokens = shrunken;
-                            continue;
+                    if !newly_rejected.is_empty() {
+                        for param in &newly_rejected {
+                            if param == "prompt_cache_key" {
+                                self.omit_cache_key.store(true, Ordering::Relaxed);
+                            } else if param == "stream_options" {
+                                self.omit_stream_options.store(true, Ordering::Relaxed);
+                            }
                         }
-                        None => return Err(ProviderError::ContextOverflow(msg)),
+                        continue;
                     }
-                }
-                Err(ProviderError::Stream(msg)) if attempt < 2 => {
-                    match detect_rejected_optional_field(&msg) {
-                        Some("prompt_cache_key")
-                            if !self.omit_cache_key.swap(true, Ordering::Relaxed) =>
-                        {
-                            continue;
-                        }
-                        Some("stream_options")
-                            if !self.omit_stream_options.swap(true, Ordering::Relaxed) =>
-                        {
-                            continue;
-                        }
-                        _ => return Err(ProviderError::Stream(msg)),
-                    }
+                    return Err(ProviderError::Stream(msg));
                 }
                 Err(err) => return Err(err),
             }

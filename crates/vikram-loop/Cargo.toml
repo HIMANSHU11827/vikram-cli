@@ -7,7 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+vikram-contracts.workspace = true
 vikram-kernel.workspace = true
+vikram-policy.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

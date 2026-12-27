@@ -6,6 +6,12 @@ const PATH = '/api/ui-preferences'
 const POLL_MS = 10_000
 
 let bootSnapshot: null | UiPreferencesSnapshot = null
+let unavailable = false
+
+/** The serving host has no machine preferences store (Vikram gateway-v2): stop asking. */
+export function markBrowserUiPreferencesUnavailable(): void {
+  unavailable = true
+}
 
 export function setBrowserUiPreferencesBootSnapshot(snapshot: null | UiPreferencesSnapshot): void {
   bootSnapshot = snapshot
@@ -28,15 +34,25 @@ export function createBrowserUiPreferences(
   api: <T>(request: HermesApiRequest) => Promise<T>,
   initialSnapshot: null | UiPreferencesSnapshot = takeBootSnapshot()
 ): UiPreferencesBridge {
-  const read = () => api<UiPreferencesSnapshot>({ path: PATH, timeoutMs: 10_000 })
+  const onMissing = (error: unknown): never => {
+    if ((error as { status?: number })?.status === 404) unavailable = true
+    throw error
+  }
+  const read = () =>
+    unavailable
+      ? Promise.reject(new Error('ui-preferences unavailable'))
+      : api<UiPreferencesSnapshot>({ path: PATH, timeoutMs: 10_000 }).catch(onMissing)
 
   return {
     ...(initialSnapshot ? { snapshot: initialSnapshot } : {}),
     read,
-    write: payload => api<UiPreferencesSnapshot>({ body: payload, method: 'PATCH', path: PATH, timeoutMs: 10_000 }),
+    write: payload =>
+      unavailable
+        ? Promise.reject(new Error('ui-preferences unavailable'))
+        : api<UiPreferencesSnapshot>({ body: payload, method: 'PATCH', path: PATH, timeoutMs: 10_000 }).catch(onMissing),
     onChanged: callback => {
       const poll = () => {
-        if (document.visibilityState === 'visible') {
+        if (!unavailable && document.visibilityState === 'visible') {
           read().then(callback, () => undefined)
         }
       }

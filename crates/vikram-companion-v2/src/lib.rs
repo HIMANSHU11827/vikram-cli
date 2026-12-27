@@ -62,6 +62,10 @@ pub struct CompanionScene {
     pub connection_ok: bool,
     pub menu_open: bool,
     pub menu_pos: [f32; 2],
+    /// Human-readable permission posture label shown in the context menu.
+    pub permission_label: String,
+    /// Top-left position of the Notch capsule when dragged; `None` keeps it top-center.
+    pub notch_pos: Option<[f32; 2]>,
     pub agents: Vec<AgentRow>,
     pub ink_shapes: Vec<InkShape>,
     pub guide_shapes: Vec<InkShape>,
@@ -186,23 +190,31 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
         .as_ref()
         .map(|(id, q)| (id.as_str(), q.as_str()));
 
+    let capsule_rect = if matches!(scene.mode, PlacementMode::Notch | PlacementMode::Both) {
+        Some(draw_notch_capsule(
+            &mut pixmap,
+            sw,
+            sh,
+            scene.notch_pos,
+            scene.look,
+            scene.mood,
+            scene.emote,
+            scene.t,
+            scene.voice_level,
+            &scene.speech_text,
+            scene.status_tag.as_deref(),
+            approval_ref,
+            &scene.interaction,
+            &mut hits,
+        ))
+    } else {
+        None
+    };
+
     match scene.mode {
         PlacementMode::Notch => {
-            let capsule_rect = draw_notch_capsule(
-                &mut pixmap,
-                sw,
-                scene.look,
-                scene.mood,
-                scene.emote,
-                scene.t,
-                scene.voice_level,
-                &scene.speech_text,
-                scene.status_tag.as_deref(),
-                approval_ref,
-                &scene.interaction,
-                &mut hits,
-            );
-            if let Some(title) = scene.research_title.as_deref()
+            if let Some(capsule_rect) = capsule_rect
+                && let Some(title) = scene.research_title.as_deref()
                 && !scene.research_items.is_empty()
             {
                 draw_research_card(
@@ -235,7 +247,7 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
                 &mut hits,
             );
         }
-        PlacementMode::Cursor | PlacementMode::Docked => {
+        PlacementMode::Cursor | PlacementMode::Docked | PlacementMode::Both => {
             let r = scene.orb_radius.clamp(22.0, 96.0);
             let cx = if scene.orb_x > 0.0 {
                 scene.orb_x.clamp(r + 8.0, sw - r - 8.0)
@@ -377,6 +389,7 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
             sw,
             sh,
             scene.mode,
+            &scene.permission_label,
             scene.form,
             scene.look,
             &scene.interaction,
@@ -384,7 +397,10 @@ pub fn render_scene(scene: &CompanionScene, width: u32, height: u32) -> Rendered
         );
     }
 
-    if matches!(scene.mode, PlacementMode::Cursor | PlacementMode::Docked) {
+    if matches!(
+        scene.mode,
+        PlacementMode::Cursor | PlacementMode::Docked | PlacementMode::Both
+    ) {
         let r = scene.orb_radius.clamp(22.0, 96.0);
         let cx = if scene.orb_x > 0.0 {
             scene.orb_x.clamp(r + 8.0, sw - r - 8.0)
@@ -437,6 +453,7 @@ fn draw_connection_pill(pixmap: &mut Pixmap, screen_h: f32, text: &str, ok: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::MenuCmd;
     use orb::MiniPose;
 
     #[test]
@@ -574,5 +591,97 @@ mod tests {
         };
         let holo_frame = render_scene(&holo_scene, 640, 480);
         assert!(holo_frame.rgba.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn renders_both_mode_notch_orb_and_clamped_notch() {
+        let scene = CompanionScene {
+            mode: PlacementMode::Both,
+            mood: Mood::Speaking,
+            speech_text: "Both surfaces live".into(),
+            research_title: Some("SUMMARY".into()),
+            research_items: vec!["Point".into()],
+            // Off-screen position should be clamped inside the output.
+            notch_pos: Some([-200.0, -100.0]),
+            ..CompanionScene::default()
+        };
+        let frame = render_scene(&scene, 1280, 720);
+        assert!(frame.hits.iter().any(|h| h.action == HitAction::Orb));
+        assert!(frame.hits.iter().any(|h| h.action == HitAction::CloseCard));
+        let notch = frame
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::Notch)
+            .expect("notch hit in Both mode");
+        assert!(notch.rect.x >= 8.0, "notch x clamped: {}", notch.rect.x);
+        assert!(notch.rect.y >= 8.0, "notch y clamped: {}", notch.rect.y);
+        assert!(notch.rect.x + notch.rect.w <= 1280.0 - 8.0);
+        assert!(notch.rect.y + notch.rect.h <= 720.0 - 8.0);
+    }
+
+    #[test]
+    fn context_menu_shows_permission_row_with_cycle_command() {
+        let scene = CompanionScene {
+            mode: PlacementMode::Docked,
+            menu_open: true,
+            menu_pos: [100.0, 80.0],
+            permission_label: "Accept edit".into(),
+            ..CompanionScene::default()
+        };
+        let frame = render_scene(&scene, 1280, 720);
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::MenuItem(MenuCmd::CyclePermission))
+        );
+        // Other rows still present.
+        assert!(
+            frame
+                .hits
+                .iter()
+                .any(|h| h.action == HitAction::MenuItem(MenuCmd::CycleMode))
+        );
+    }
+
+    #[test]
+    fn notch_position_moves_capsule_and_research_card() {
+        let base = CompanionScene {
+            mode: PlacementMode::Notch,
+            status_tag: Some("Working".into()),
+            research_title: Some("SUMMARY".into()),
+            research_items: vec!["Point".into()],
+            ..CompanionScene::default()
+        };
+        let moved = CompanionScene {
+            notch_pos: Some([400.0, 300.0]),
+            ..base.clone()
+        };
+        let a = render_scene(&base, 1280, 720);
+        let b = render_scene(&moved, 1280, 720);
+        let notch_a = a
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::Notch)
+            .unwrap();
+        let notch_b = b
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::Notch)
+            .unwrap();
+        assert_eq!(notch_a.rect.y, 10.0);
+        assert!((notch_a.rect.x - (1280.0 - notch_a.rect.w) * 0.5).abs() < 0.01);
+        assert_eq!((notch_b.rect.x, notch_b.rect.y), (400.0, 300.0));
+        let card_a = a
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::CloseCard)
+            .unwrap();
+        let card_b = b
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::CloseCard)
+            .unwrap();
+        assert!(card_b.rect.y > card_a.rect.y);
     }
 }

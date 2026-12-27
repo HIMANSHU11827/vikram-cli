@@ -1,8 +1,9 @@
 //! Anthropic `/v1/messages` streaming provider with strict L0 prompt-cache discipline.
 
+use crate::param_breaker::UnsupportedParamCache;
 use crate::retry::{
-    RetryPolicy, build_http_client, is_context_overflow_message, is_output_limit_overflow,
-    is_policy_refusal_message, send_with_retry, shrink_output_tokens,
+    RetryPolicy, build_http_client, is_context_overflow_message, is_policy_refusal_message,
+    send_with_retry,
 };
 use crate::sse::{SseEventMapper, SseFrame, spawn_sse_provider_stream};
 use crate::tool_names::ToolNameCodec;
@@ -14,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use vikram_kernel::TokenUsage;
 use vikram_loop::{
     ChatMessage, CompletionRequest, Provider, ProviderError, ProviderEvent, ProviderStream,
-    ReasoningMode, Role, StopReason, ToolCall,
+    ReasoningMode, RequestOptions, Role, StopReason, ToolCall, ToolChoice,
 };
 
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -83,6 +84,7 @@ impl AnthropicConfig {
 pub struct AnthropicProvider {
     config: AnthropicConfig,
     client: reqwest::Client,
+    param_cache: UnsupportedParamCache,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -98,7 +100,17 @@ impl AnthropicProvider {
         Self {
             config,
             client: build_http_client(),
+            param_cache: UnsupportedParamCache::new(),
         }
+    }
+
+    pub fn with_param_cache(mut self, cache: UnsupportedParamCache) -> Self {
+        self.param_cache = cache;
+        self
+    }
+
+    pub fn param_cache(&self) -> &UnsupportedParamCache {
+        &self.param_cache
     }
 
     pub fn config(&self) -> &AnthropicConfig {
@@ -125,10 +137,15 @@ impl AnthropicProvider {
     ///   `transcript` message block before `req.volatile_suffix`.
     /// - `req.volatile_suffix` is never placed in `system` and remains uncached.
     pub fn build_payload(&self, req: &CompletionRequest) -> Value {
-        self.build_payload_with_codec(req).0
+        self.build_payload_with_options(req, &RequestOptions::default())
+            .0
     }
 
-    fn build_payload_with_codec(&self, req: &CompletionRequest) -> (Value, ToolNameCodec) {
+    fn build_payload_with_options(
+        &self,
+        req: &CompletionRequest,
+        options: &RequestOptions,
+    ) -> (Value, ToolNameCodec) {
         let codec = ToolNameCodec::from_request(req);
         let mut system_texts = Vec::new();
         let mut prefix_non_system = Vec::new();
@@ -229,7 +246,21 @@ impl AnthropicProvider {
                 })
                 .collect();
             payload["tools"] = Value::Array(tools);
+            if let Some(tc) = &options.tool_choice {
+                payload["tool_choice"] = match tc {
+                    ToolChoice::Auto => json!({ "type": "auto" }),
+                    ToolChoice::Required => json!({ "type": "any" }),
+                    ToolChoice::None => json!({ "type": "none" }),
+                    ToolChoice::Named(name) => json!({
+                        "type": "tool",
+                        "name": codec.encode(name),
+                    }),
+                };
+            }
         }
+
+        self.param_cache
+            .strip_payload("anthropic", &self.config.model, &mut payload);
 
         (payload, codec)
     }
@@ -442,8 +473,15 @@ impl AnthropicStreamState {
     ) -> bool {
         match frame {
             SseFrame::Done => {
-                if !self.finished_emitted && self.stop_reason.is_some() {
-                    self.emit_finished(out);
+                if !self.finished_emitted {
+                    if self.stop_reason.is_some() {
+                        self.flush_remaining_tools(out);
+                        self.emit_finished(out);
+                    } else {
+                        out.push(Err(ProviderError::Stream(
+                            "Anthropic SSE stream ended before message_stop".to_owned(),
+                        )));
+                    }
                 }
                 true
             }
@@ -640,35 +678,31 @@ fn map_anthropic_stop_reason(reason: &str) -> StopReason {
 impl Provider for AnthropicProvider {
     async fn stream(
         &self,
-        mut req: CompletionRequest,
+        req: CompletionRequest,
+        cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_with_options(req, RequestOptions::default(), cancel)
+            .await
+    }
+
+    async fn stream_with_options(
+        &self,
+        req: CompletionRequest,
+        options: RequestOptions,
         cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let repair = crate::request_shape::repair_request_parts(
-            &mut req.prefix,
-            &mut req.transcript,
-            &mut req.volatile_suffix,
-        );
-        if !repair.is_empty() {
-            tracing::warn!(%repair, "repaired provider request shape before sending");
-        }
-        crate::request_shape::validate_request_shape([
-            &req.prefix[..],
-            &req.transcript[..],
-            &req.volatile_suffix[..],
-        ])
-        .map_err(|issue| ProviderError::Stream(format!("invalid request shape: {issue}")))?;
 
         let url = self.endpoint();
         let api_key = &self.config.api_key;
         let version = &self.config.anthropic_version;
 
-        let mut images_stripped = false;
-        let (response, codec) = loop {
-            let (payload, codec) = self.build_payload_with_codec(&req);
-            let result = send_with_retry(&self.config.retry_policy, &cancel, || {
+        const MAX_PARAM_ATTEMPTS: usize = 6;
+        for attempt in 0..MAX_PARAM_ATTEMPTS {
+            let (payload, codec) = self.build_payload_with_options(&req, &options);
+            match send_with_retry(&self.config.retry_policy, &cancel, || {
                 let mut builder = self
                     .client
                     .post(&url)
@@ -682,48 +716,32 @@ impl Provider for AnthropicProvider {
                 }
                 builder
             })
-            .await;
-            match result {
-                Ok(response) => break (response, codec),
-                Err(ProviderError::Stream(msg))
-                    if !images_stripped && crate::retry::is_image_rejection_message(&msg) =>
-                {
-                    let removed = crate::request_shape::strip_images_from_parts(
-                        &mut req.prefix,
-                        &mut req.transcript,
-                        &mut req.volatile_suffix,
-                    );
-                    if removed == 0 {
-                        return Err(ProviderError::Stream(msg));
-                    }
-                    images_stripped = true;
-                    tracing::warn!(
-                        removed,
-                        "provider rejected image input; retrying without images"
-                    );
+            .await
+            {
+                Ok(response) => {
+                    return Ok(spawn_sse_provider_stream(
+                        response,
+                        AnthropicStreamState::with_tool_names(codec),
+                        cancel,
+                    ));
                 }
-                Err(ProviderError::ContextOverflow(msg)) if is_output_limit_overflow(&msg) => {
-                    match shrink_output_tokens(req.max_output_tokens) {
-                        Some(shrunken) => {
-                            tracing::warn!(
-                                from = req.max_output_tokens,
-                                to = shrunken,
-                                "output token limit overflow; retrying with a smaller max_output_tokens"
-                            );
-                            req.max_output_tokens = shrunken;
-                        }
-                        None => return Err(ProviderError::ContextOverflow(msg)),
+                Err(ProviderError::Stream(msg)) if attempt + 1 < MAX_PARAM_ATTEMPTS => {
+                    let newly_rejected = self.param_cache.record_from_error(
+                        "anthropic",
+                        &self.config.model,
+                        &msg,
+                        Some(&payload),
+                    );
+                    if !newly_rejected.is_empty() {
+                        continue;
                     }
+                    return Err(ProviderError::Stream(msg));
                 }
                 Err(err) => return Err(err),
             }
-        };
+        }
 
-        Ok(spawn_sse_provider_stream(
-            response,
-            AnthropicStreamState::with_tool_names(codec),
-            cancel,
-        ))
+        unreachable!("loop returns on Ok or non-downgradable Err")
     }
 }
 
@@ -894,5 +912,15 @@ mod tests {
         req.reasoning = ReasoningMode::Off;
         let off_payload = provider.build_payload(&req);
         assert_eq!(off_payload["thinking"]["type"], json!("disabled"));
+    }
+
+    #[test]
+    fn sse_done_without_message_stop_emits_stream_error() {
+        let mut state = AnthropicStreamState::default();
+        let mut out = Vec::new();
+        let stop = state.process_frame(SseFrame::Done, &mut out);
+        assert!(stop);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], Err(ProviderError::Stream(_))));
     }
 }

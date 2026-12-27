@@ -408,8 +408,8 @@ pub struct VolatileContext {
 }
 
 const INSTRUCTION_LADDER_FILES: &[&str] = &["SOUL.md", "AGENTS.md", "USER.md", "MEMORY.md"];
-const MAX_INSTRUCTION_FILE_CHARS: usize = 16_384;
-const MAX_INSTRUCTION_TOTAL_CHARS: usize = 49_152;
+const MAX_INSTRUCTION_FILE_CHARS: usize = 8_192;
+const MAX_INSTRUCTION_TOTAL_CHARS: usize = 16_384;
 
 /// Loads `SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md` from `workspace_root` in
 /// deterministic order with bounded per-file and total size for immutable `L0` prefix assembly.

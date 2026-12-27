@@ -1,4 +1,5 @@
 import { isMissingRestEndpoint, isUnroutedRestPath } from '@/lib/gateway-rpc'
+import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 import { maybeBackfillLegacySessionOwners } from '@/lib/legacy-session-owner-backfill'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
 import {
@@ -141,26 +142,65 @@ function pageWindow(sessions: SessionInfo[], limit: number): SessionInfo[] {
   return [...kept, ...pinnedBackfill]
 }
 
+
+type V2SessionRow = { session_id?: string; event_count?: number; last_ts_ms?: number; preview?: string; title?: string; model?: string | null; archived?: boolean; pinned?: boolean }
+type V2SessionsReply = { sessions?: V2SessionRow[] }
+type V2SessionDetail = { sessionId?: string; session_id?: string; title?: string; rows?: Array<{ role?: string; text?: string; name?: string }> }
+
+function mapV2Session(row: V2SessionRow): SessionInfo {
+  const id = String(row.session_id || '').trim()
+  const lastTsMs = typeof row.last_ts_ms === 'number' && Number.isFinite(row.last_ts_ms) ? row.last_ts_ms : 0
+  const preview = typeof row.preview === 'string' ? row.preview.trim() : ''
+  const title = (typeof row.title === 'string' && row.title.trim()) ? row.title.trim() : (preview ? preview.slice(0, 80) : (id || 'Session'))
+  const eventCount = typeof row.event_count === 'number' && Number.isFinite(row.event_count) ? row.event_count : 0
+  const tsSec = lastTsMs > 0 ? lastTsMs / 1000 : 0
+  return {
+    id,
+    title,
+    updated_at: lastTsMs > 0 ? new Date(lastTsMs).toISOString() : undefined,
+    created_at: lastTsMs > 0 ? new Date(lastTsMs).toISOString() : undefined,
+    last_active: tsSec,
+    started_at: tsSec,
+    ended_at: null,
+    is_active: false,
+    input_tokens: 0,
+    output_tokens: 0,
+    message_count: eventCount,
+    model: row.model ?? null,
+    archived: Boolean(row.archived),
+    pinned: Boolean(row.pinned),
+    unread: false,
+    source: 'vikram',
+    profile: 'default',
+    connection_id: 'local',
+    cwd: null,
+    git_branch: null,
+    git_repo_root: null,
+    project_id: null
+  } as unknown as SessionInfo
+}
+
+function emptySidebarSlice(): SidebarSessionSlice {
+  return { sessions: [] }
+}
+
+function warnUnsupported(action: string): void {
+  console.warn(`[vikram-sessions] Unsupported without v2 equivalent: ${action}`)
+}
 export async function listSessions(
   limit = 40,
-  minMessages = 0,
-  archived: 'exclude' | 'include' | 'only' = 'exclude',
-  order: 'created' | 'recent' = 'recent'
+  _minMessages = 0,
+  _archived: 'exclude' | 'include' | 'only' = 'exclude',
+  _order: 'created' | 'recent' = 'recent'
 ): Promise<PaginatedSessions> {
-  const owner = captureListOwner()
-
-  const result = await hermesApi<PaginatedSessions>({
-    ...profileScoped(),
-    path:
-      `/api/sessions?limit=${limit}&offset=0&min_messages=${Math.max(0, minMessages)}` +
-      `&archived=${archived}&order=${order}`,
-    timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
-  })
-
+  const res = await v2Fetch<V2SessionsReply>('/v2/sessions')
+  const list = Array.isArray(res?.sessions) ? res.sessions : []
+  const sessions = list.map(mapV2Session).slice(0, Math.max(0, limit))
   return {
-    ...result,
-    sessions: pageWindow(stampRowsWithOwningConnection(result.sessions, owner, true), limit),
-    offset: 0
+    limit,
+    offset: 0,
+    total: sessions.length,
+    sessions
   }
 }
 
@@ -179,33 +219,17 @@ export interface SessionSourceFilter {
 
 export async function listAllProfileSessions(
   limit = 40,
-  minMessages = 0,
-  archived: 'exclude' | 'include' | 'only' = 'exclude',
-  order: 'created' | 'recent' = 'recent',
-  profile: 'all' | (string & {}) = 'all',
-  filter: SessionSourceFilter = {},
-  offset = 0
+  _minMessages = 0,
+  _archived: 'exclude' | 'include' | 'only' = 'exclude',
+  _order: 'created' | 'recent' = 'recent',
+  _profile: 'all' | (string & {}) = 'all',
+  _filter: SessionSourceFilter = {},
+  _offset = 0
 ): Promise<PaginatedSessions> {
-  const owner = captureListOwner()
-  const sourceParam = filter.source ? `&source=${encodeURIComponent(filter.source)}` : ''
-
-  const excludeParam = filter.excludeSources?.length
-    ? `&exclude_sources=${encodeURIComponent(filter.excludeSources.join(','))}`
-    : ''
-
-  const result = await hermesApi<PaginatedSessions>({
-    ...listProfileScoped(profile),
-    path:
-      `/api/profiles/sessions?limit=${limit}&offset=${Math.max(0, offset)}&min_messages=${Math.max(0, minMessages)}` +
-      `&archived=${archived}&order=${order}&profile=${encodeURIComponent(profile)}${sourceParam}${excludeParam}`,
-    timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
-  })
-
-  return {
-    ...result,
-    sessions: pageWindow(stampRowsWithOwningConnection(result.sessions, owner, true), limit),
-    offset: Math.max(0, offset)
-  }
+  const res = await v2Fetch<V2SessionsReply>('/v2/sessions')
+  const list = Array.isArray(res?.sessions) ? res.sessions : []
+  const sessions = list.map(mapV2Session).slice(0, Math.max(0, limit))
+  return { limit, offset: 0, total: sessions.length, sessions }
 }
 
 // Batched sidebar slices in one request: recents (scoped to the active profile),
@@ -348,86 +372,19 @@ async function listSidebarSessionsLegacy(req: SidebarSessionsRequest): Promise<S
 export function scanSessionPullRequests(
   ids: string[]
 ): Promise<{ pull_requests: Record<string, { number: number; url: string }>; scanned: string[] }> {
-  return hermesApi<{
-    pull_requests: Record<string, { number: number; url: string }>
-    scanned: string[]
-  }>({
-    path: '/api/profiles/sessions/pull-requests',
-    method: 'POST',
-    body: { ids }
-  })
+  void ids
+  vikramUnavailable('Session pull-request scanning')
 }
 
 export async function listSidebarSessions(req: SidebarSessionsRequest): Promise<SidebarSessionsResponse> {
-  const capabilityKey = getApiRequestConnection() ?? ''
-
-  if (sidebarBatchEndpointMissing.has(capabilityKey)) {
-    return listSidebarSessionsLegacy(req)
-  }
-
-  const owner = captureListOwner()
-
-  const params = new URLSearchParams({
-    recents_profile: req.recentsProfile,
-    recents_limit: String(Math.max(1, req.recentsLimit)),
-    cron_limit: String(Math.max(1, req.cronLimit)),
-    messaging_limit: String(Math.max(1, req.messagingLimit))
-  })
-
-  if (req.recentsExclude.length) {
-    params.set('recents_exclude', req.recentsExclude.join(','))
-  }
-
-  if (req.messagingExclude.length) {
-    params.set('messaging_exclude', req.messagingExclude.join(','))
-  }
-
-  let result: SidebarSessionsResponse
-
-  try {
-    result = await hermesApi<SidebarSessionsResponse>({
-      ...listProfileScoped(req.recentsProfile),
-      path: `/api/profiles/sessions/sidebar?${params.toString()}`,
-      timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
-    })
-  } catch (err) {
-    // Safe to read a 404 as route-missing here: this GET has no path params,
-    // so it cannot 404 on a bad id.
-    if (!isMissingRestEndpoint(err)) {
-      throw err
-    }
-
-    // Older backend without the batched route (desktop/runtime version skew).
-    sidebarBatchEndpointMissing.add(capabilityKey)
-
-    return listSidebarSessionsLegacy(req)
-  }
-
-  const sliceErrors = (slice?: SidebarSessionSlice) =>
-    slice?.errors?.length ? slice.errors : result.errors?.length ? result.errors : undefined
-  const recentsErrors = sliceErrors(result.recents)
-  const cronErrors = sliceErrors(result.cron)
-  const messagingErrors = sliceErrors(result.messaging)
-
+  const res = await v2Fetch<V2SessionsReply>('/v2/sessions')
+  const list = Array.isArray(res?.sessions) ? res.sessions : []
+  const sessions = list.map(mapV2Session).slice(0, Math.max(1, req.recentsLimit))
+  // Direct v2 mapping: no cron/messaging/profiles concepts in v2.
   return {
-    recents: {
-      ...result.recents,
-      sessions: stampRowsWithOwningConnection(result.recents?.sessions ?? [], owner, true),
-      ...(recentsErrors ? { errors: recentsErrors } : {})
-    },
-    cron: {
-      ...result.cron,
-      sessions: stampRowsWithOwningConnection(result.cron?.sessions ?? [], owner, true),
-      ...(cronErrors ? { errors: cronErrors } : {})
-    },
-    messaging: {
-      ...result.messaging,
-      sessions: stampRowsWithOwningConnection(result.messaging?.sessions ?? [], owner, true),
-      ...(messagingErrors ? { errors: messagingErrors } : {})
-    },
-    errors: result.errors,
-    profiles_failed: result.profiles_failed,
-    storage: result.storage
+    recents: { sessions },
+    cron: emptySidebarSlice(),
+    messaging: emptySidebarSlice()
   }
 }
 
@@ -488,53 +445,30 @@ export async function mutateSessionHttp<T>(
   revalidate?: () => Promise<void>,
   after?: Promise<unknown>
 ): Promise<T> {
-  // Null is the window's v1 route (its primary, local or remote); defaulting it to
-  // the registry's 'local' source would pin a remote primary's edits to this machine.
-  const scope = sessionMutationScope(id, profile)
-  const path = `/api/sessions/${encodeURIComponent(id)}`
-  const query = new URLSearchParams(scope.profile ? { profile: scope.profile } : {})
-  const suffix = query.size ? `?${query}` : ''
-  const key = JSON.stringify([scope, id, method, payload])
-
-  const send = async (identity: Partial<SessionMutationIdentity>) => {
-    // Revalidation may read the row after the fenced snapshot. Any newer edit
-    // then conflicts instead of becoming part of a stale destructive decision.
-    if (revalidate) {
-      await revalidate()
-    }
-
-    beforeSend?.(identity)
-
-    if (method === 'DELETE') {
-      const params = new URLSearchParams(query)
-
-      // A DELETE has no body: its options (`keep_pinned`) and the fence identity ride the query.
-      for (const [name, value] of Object.entries({ ...payload, ...identity })) {
-        params.set(name, String(value))
-      }
-
-      return hermesApi<T>({ ...scope, path: params.size ? `${path}?${params}` : path, method })
-    }
-
-    return hermesApi<T>({
-      ...scope,
-      path,
-      method,
-      body: { ...payload, ...identity, ...(scope.profile ? { profile: scope.profile } : {}) }
-    })
+  void profile
+  if (revalidate) {
+    await revalidate()
   }
-
-  // Capture the complete route (including a null primary) before a queued edit waits,
-  // but take its revision snapshot only once the previous save has settled.
   if (after) {
     await after
   }
-
-  return mutateSessionFenced(
-    key,
-    () => hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}` }),
-    send
-  )
+  beforeSend?.({})
+  if (method === 'DELETE') {
+    await v2Fetch(`/v2/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    return { ok: true } as T
+  }
+  const meta: Record<string, unknown> = { sessionId: id }
+  if (typeof payload.archived === 'boolean') meta.archived = payload.archived
+  if (typeof payload.title === 'string') meta.title = payload.title
+  if (Object.keys(meta).length === 1) {
+    vikramUnavailable(`Session update (${Object.keys(payload).join(', ') || method})`)
+  }
+  await v2Fetch('/v2/sessions/meta', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(meta)
+  })
+  return { ok: true } as T
 }
 
 export function setSessionArchived(id: string, archived: boolean, profile?: ProfileScope): Promise<{ ok: boolean }> {
@@ -611,10 +545,10 @@ export function getSessionMutationSnapshot(id: string, profile?: ProfileScope): 
   const query = new URLSearchParams(scope.profile ? { profile: scope.profile } : {})
   const suffix = query.size ? `?${query}` : ''
 
-  return hermesApi<SessionMutationSnapshot>({
-    ...scope,
-    path: `/api/sessions/${encodeURIComponent(id)}/mutation-snapshot${suffix}`
-  })
+  void scope
+  void suffix
+  void id
+  vikramUnavailable('Session mutation snapshots')
 }
 
 export async function setSessionProjectMembershipRemote(
@@ -658,30 +592,34 @@ export async function setSessionProjectMembershipRemote(
 // showing: an unscoped request lands on the primary backend, which searches
 // its launch profile's state.db whatever profile the sidebar is on. `null`
 // asks the primary on purpose; omitted follows the ambient request profile.
-export function searchSessions(query: string, profile?: null | string): Promise<SessionSearchResponse> {
-  const scope = profileScoped(profile)
-  const suffix = scope.profile ? `&profile=${encodeURIComponent(scope.profile)}` : ''
-
-  return hermesApi<SessionSearchResponse>({
-    ...scope,
-    path: `/api/sessions/search?q=${encodeURIComponent(query)}${suffix}`
-  })
+export async function searchSessions(query: string, _profile?: null | string): Promise<SessionSearchResponse> {
+  const q = query.trim().toLowerCase()
+  const res = await v2Fetch<V2SessionsReply>('/v2/sessions')
+  const sessions = (res.sessions || [])
+    .map(mapV2Session)
+    .filter(s => !q || String(s.title || '').toLowerCase().includes(q) || s.id.toLowerCase().includes(q))
+  return { query, results: sessions, sessions } as unknown as SessionSearchResponse
 }
 
 // Resolves a single session row by id on one backend (the active profile, or
 // the given `profile`). The backend resolves exact ids and unique prefixes and
 // 404s when the id isn't on that profile — so a cheap by-id lookup replaces the
 // cross-profile list scan when locating an unknown id's owner.
-export function getSession(id: string, profile?: ProfileScope): Promise<SessionInfo> {
-  // Pin the read to the session's OWNER connection (#125372): the ambient dial
-  // 404s on the wrong backend whenever two connections expose a same-named
-  // profile.
-  const scope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
-  const suffix = scope.profile ? `?profile=${encodeURIComponent(scope.profile)}` : ''
-
-  return hermesApi<SessionInfo>({
-    ...scope,
-    path: `/api/sessions/${encodeURIComponent(id)}${suffix}`
+export async function getSession(id: string, _profile?: ProfileScope): Promise<SessionInfo> {
+  let res: V2SessionDetail = {}
+  try {
+    res = await v2Fetch<V2SessionDetail>(`/v2/sessions/${encodeURIComponent(id)}`)
+  } catch (err) {
+    if ((err as { status?: number })?.status !== 404) throw err
+  }
+  const sessionId = String(res.sessionId || res.session_id || id)
+  const title = typeof res.title === 'string' && res.title.trim() ? res.title.trim() : sessionId
+  return mapV2Session({
+    session_id: sessionId,
+    title,
+    event_count: Array.isArray(res.rows) ? res.rows.length : 0,
+    preview: '',
+    last_ts_ms: 0
   })
 }
 
@@ -689,9 +627,9 @@ export function getSession(id: string, profile?: ProfileScope): Promise<SessionI
 // this GET to the remote backend (which serves its own state.db); for a local
 // profile the primary opens that profile's state.db via ?profile=. Omit for
 // the current/default profile.
-export function getSessionMessages(
+export async function getSessionMessages(
   id: string,
-  profile?: ProfileScope,
+  _profile?: ProfileScope,
   page: {
     beforeCursor?: string
     limit?: number
@@ -700,79 +638,60 @@ export function getSessionMessages(
     includeCompacted?: boolean
     toolPreviewChars?: number
   } = {},
-  options: { passive?: boolean } = {}
+  _options: { passive?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
-  const query = new URLSearchParams()
-
-  // Owner connection pin (#125372) — see getSession.
-  const sessionScope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
-
-  if (sessionScope.profile) {
-    query.set('profile', sessionScope.profile)
+  if (page.beforeCursor || page.offset) {
+    warnUnsupported('session message pagination/before_cursor (v2 returns full rows)')
   }
-
-  if (page.limit !== undefined) {
-    query.set('limit', String(page.limit))
+  if (page.toolPreviewChars) {
+    warnUnsupported('tool output preview expansion (no v2 equivalent)')
   }
-
-  if (page.offset !== undefined && !page.beforeCursor) {
-    query.set('offset', String(page.offset))
+  let res: V2SessionDetail = {}
+  try {
+    res = await v2Fetch<V2SessionDetail>(`/v2/sessions/${encodeURIComponent(id)}`)
+  } catch (err) {
+    if ((err as { status?: number })?.status !== 404) throw err
   }
+  const sessionId = String(res.sessionId || res.session_id || id)
+  const rows = Array.isArray(res.rows) ? res.rows : []
+  const messages = rows.map((r, idx) => ({
+    id: idx + 1,
+    row_id: idx + 1,
+    role: (r.role === 'user' ? 'user' : r.role === 'tool' ? 'tool' : 'assistant') as SessionMessage['role'],
+    content: typeof r.text === 'string' ? r.text : '',
+    text: typeof r.text === 'string' ? r.text : '',
+    tool_name: typeof r.name === 'string' ? r.name : undefined,
+    timestamp: undefined
+  })) as unknown as SessionMessage[]
 
-  if (page.order) {
-    query.set('order', page.order)
+  return {
+    session_id: sessionId,
+    profile: 'default',
+    messages,
+    pagination: {
+      limit: messages.length,
+      offset: 0,
+      returned: messages.length,
+      has_more: false,
+      order: page.order ?? 'oldest',
+      next_cursor: null
+    }
   }
-
-  if (page.includeCompacted !== undefined) {
-    query.set('include_compacted', String(page.includeCompacted))
-  }
-
-  if (page.toolPreviewChars !== undefined && page.toolPreviewChars > 0) {
-    query.set('tool_preview_chars', String(page.toolPreviewChars))
-  }
-
-  if (page.beforeCursor) {
-    query.set('before_cursor', page.beforeCursor)
-  }
-
-  const suffix = query.size ? `?${query.toString()}` : ''
-
-  return hermesApi<SessionMessagesResponse>({
-    ...sessionScope,
-    path: `/api/sessions/${encodeURIComponent(id)}/messages${suffix}`,
-    ...(options.passive ? { passive: true } : {})
-  })
 }
 
 /**
  * Fetch one display-visible message row with its full, untruncated body.
  * Used when the user expands or copies a tool output that arrived as a 2 KB preview.
  */
-export function getSessionMessage(
+export async function getSessionMessage(
   id: string,
   messageId: number,
-  profile?: ProfileScope
+  _profile?: ProfileScope
 ): Promise<SessionMessageResponse> {
-  const query = new URLSearchParams()
-  const sessionScope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
-
-  if (sessionScope.profile) {
-    query.set('profile', sessionScope.profile)
-  }
-
-  const suffix = query.size ? `?${query.toString()}` : ''
-
-  return hermesApi<SessionMessageResponse>({
-    ...sessionScope,
-    path: `/api/sessions/${encodeURIComponent(id)}/messages/${messageId}${suffix}`
-  })
+  warnUnsupported('single-row message fetch/tool output expand (no v2 equivalent)')
+  throw new Error(`Unsupported: single-row message fetch for session ${id} message ${messageId} (no v2 equivalent)`)
 }
 
-/**
- * Opt-in preview size (chars) for long generic tool outputs on paged transcript
- * loads. Structured card tool results stay whole; truncated rows carry their
- * full size and expand on demand via `getSessionMessage`.
- */
 export const TOOL_OUTPUT_PREVIEW_CHARS = 2048
 
 /**
@@ -1127,8 +1046,16 @@ export async function getAllSessionMessages(
 
     messages.push(...page.messages)
 
-    // Legacy backends ignore pagination and return the full transcript.
-    if (!page.pagination || page.messages.length === 0 || page.messages.length < page.pagination.limit) {
+    // Legacy backends ignore pagination and return the full transcript. A
+    // modern backend (and the v2 shim) signals the end explicitly with
+    // `has_more: false` even on a full page; honor it so a full-transcript
+    // response that ignores `offset` cannot loop forever.
+    if (
+      !page.pagination ||
+      page.messages.length === 0 ||
+      page.messages.length < page.pagination.limit ||
+      page.pagination.has_more === false
+    ) {
       break
     }
 
@@ -1138,19 +1065,20 @@ export async function getAllSessionMessages(
   return { session_id: resolvedSessionId, messages }
 }
 
-export function deleteSession(id: string, profile?: ProfileScope): Promise<{ ok: boolean }> {
-  return mutateSessionHttp(id, 'DELETE', {}, profile)
+export async function deleteSession(id: string, _profile?: ProfileScope): Promise<{ ok: boolean }> {
+  await v2Fetch(`/v2/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  return { ok: true }
 }
 
-export function renameSession(
+export async function renameSession(
   id: string,
   title: string,
-  profile?: ProfileScope
+  _profile?: ProfileScope
 ): Promise<{ ok: boolean; title: string }> {
-  return mutateSessionHttp(
-    id,
-    'PATCH',
-    { title },
-    profile && typeof profile === 'object' ? profile : sessionWriteProfile(profile)
-  )
+  await v2Fetch('/v2/sessions/meta', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: id, title })
+  })
+  return { ok: true, title }
 }

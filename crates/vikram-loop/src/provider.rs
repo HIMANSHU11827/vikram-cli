@@ -109,6 +109,153 @@ impl ChatMessage {
             images: Vec::new(),
         }
     }
+
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+    }
+}
+
+/// Returns a copy of `transcript` with all image attachments removed.
+///
+/// Image payloads are only valid for the turn that received them; persisting them into
+/// durable session state causes providers that screen historical content (e.g. NVIDIA NIM)
+/// to reject every later turn in the session.
+/// Remove synthetic companion startup turns and the greeting-prefix echo they cause.
+///
+/// The startup trigger (`[Companion startup ...]`) and the model's greeting reply are useful
+/// for the single launch turn but must not persist in `companion` history: repeated launches
+/// otherwise fill the transcript with identical greeting pairs, making the model prefix every
+/// later answer with "Good morning, sir. ...". Also strips a collected greeting salutation
+/// prefix from older assistant replies so the pattern does not leak into future turns.
+fn strip_emote_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return rest[end + 1..].trim_start();
+    }
+    trimmed
+}
+
+fn strip_greeting_salutation(text: &str) -> String {
+    const SALUTATIONS: &[&str] = &[
+        "good morning, sir.",
+        "good morning, sir",
+        "good morning.",
+        "good evening, sir.",
+        "good evening, sir",
+        "good evening.",
+        "good afternoon, sir.",
+        "good afternoon.",
+        "good day, sir.",
+        "good day.",
+        "hello, sir.",
+        "hello, sir",
+        "hello!",
+        "hi, sir.",
+        "hi!",
+        "hey, sir.",
+        "hey!",
+        "welcome back!",
+        "welcome back.",
+        "greetings, sir.",
+    ];
+    let mut rest = strip_emote_prefix(text).trim_start();
+    loop {
+        let mut stripped = false;
+        for prefix in SALUTATIONS {
+            if rest.len() >= prefix.len()
+                && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                rest = rest[prefix.len()..].trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    rest.trim().to_owned()
+}
+
+fn is_pure_greeting_reply(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "i am online",
+        "i'm online",
+        "i am ready",
+        "i'm ready",
+        "at your service",
+        "standing by",
+        "shall we begin",
+        "how may i be of service",
+        "how may i assist",
+        "how can i help",
+        "how may i help",
+        "ready to help",
+        "here to help",
+        "welcome back",
+        "desktop companion. i'm here and ready",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Remove synthetic companion startup turns and greeting chatter they caused.
+///
+/// The startup trigger (`[Companion startup ...]`) and the model's greeting reply are useful
+/// for the single launch turn but must not persist in `companion` history: repeated launches
+/// otherwise fill the transcript with identical greeting pairs, making the model prefix every
+/// later answer with "Good morning, sir. ...". Also strips greeting salutations/emote tags from
+/// older assistant replies and drops pure greeting replies entirely.
+pub fn sanitize_companion_transcript(
+    session_id: &str,
+    transcript: &[ChatMessage],
+) -> Vec<ChatMessage> {
+    if session_id != "companion" {
+        return transcript.to_vec();
+    }
+    let mut without_startup: Vec<ChatMessage> = Vec::with_capacity(transcript.len());
+    let mut skip_next_assistant = false;
+    for message in transcript {
+        if message.role == Role::User
+            && message.content.trim_start().starts_with("[Companion startup")
+        {
+            skip_next_assistant = true;
+            continue;
+        }
+        if skip_next_assistant && message.role == Role::Assistant {
+            skip_next_assistant = false;
+            continue;
+        }
+        if message.role == Role::User {
+            skip_next_assistant = false;
+        }
+        without_startup.push(message.clone());
+    }
+    let mut cleaned = Vec::with_capacity(without_startup.len());
+    for mut message in without_startup {
+        if message.role == Role::Assistant {
+            let stripped = strip_greeting_salutation(&message.content);
+            if stripped.is_empty() || is_pure_greeting_reply(&stripped) {
+                continue;
+            }
+            message.content = stripped;
+        }
+        cleaned.push(message);
+    }
+    cleaned
+}
+
+pub fn transcript_without_images(transcript: &[ChatMessage]) -> Vec<ChatMessage> {
+    transcript
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.clear_images();
+            message
+        })
+        .collect()
 }
 
 /// Preserves `parent_messages` verbatim as an immutable leading prefix (for KV-cache alignment)
@@ -143,6 +290,9 @@ pub enum ProviderError {
 
     #[error("provider stream error: {0}")]
     Stream(String),
+
+    #[error("no internet access: {0}")]
+    Network(String),
 
     #[error("provider request cancelled")]
     Cancelled,
@@ -292,6 +442,30 @@ pub struct CompletionRequest {
     pub reasoning: ReasoningMode,
 }
 
+/// Tool selection constraint passed to providers that support `tool_choice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    Required,
+    None,
+    Named(String),
+}
+
+/// Optional per-request overrides passed alongside [`CompletionRequest`] without
+/// breaking existing `CompletionRequest` struct-literal constructions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
+    /// When true, a side-effecting tool has already executed in this turn/run,
+    /// so fallback providers must NOT switch to another provider mid-mutation.
+    #[serde(default)]
+    pub failover_locked: bool,
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn stream(
@@ -299,6 +473,18 @@ pub trait Provider: Send + Sync {
         req: CompletionRequest,
         cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError>;
+
+    /// Streaming entrypoint that accepts [`RequestOptions`] (such as `tool_choice`,
+    /// `response_format`, and `failover_locked`). Providers that do not override this
+    /// fall back to [`Provider::stream`].
+    async fn stream_with_options(
+        &self,
+        req: CompletionRequest,
+        _options: RequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream(req, cancel).await
+    }
 }
 
 /// One item in a scripted provider stream with an optional pre-emission delay.
@@ -362,6 +548,7 @@ pub struct ScriptedProvider {
 struct ScriptedState {
     responses: VecDeque<ScriptedResponse>,
     requests: Vec<CompletionRequest>,
+    request_options: Vec<RequestOptions>,
 }
 
 impl ScriptedProvider {
@@ -370,6 +557,7 @@ impl ScriptedProvider {
             inner: Arc::new(Mutex::new(ScriptedState {
                 responses: responses.into(),
                 requests: Vec::new(),
+                request_options: Vec::new(),
             })),
         }
     }
@@ -383,10 +571,28 @@ impl ScriptedProvider {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.requests.clone()
     }
+
+    pub fn recorded_options(&self) -> Vec<RequestOptions> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.request_options.clone()
+    }
 }
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    async fn stream_with_options(
+        &self,
+        req: CompletionRequest,
+        options: RequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.request_options.push(options);
+        }
+        self.stream(req, cancel).await
+    }
+
     async fn stream(
         &self,
         req: CompletionRequest,
@@ -505,6 +711,42 @@ mod tests {
         assert_eq!(
             forked.last(),
             Some(&super::ChatMessage::user("inspect module X"))
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod startup_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_turns_and_greeting_prefixes_are_removed_from_companion_history() {
+        let transcript = vec![
+            ChatMessage::user("[Companion startup — app trigger, not user input. Greet the user now]"),
+            ChatMessage::assistant("Good morning, sir. I am ready. Shall we begin?"),
+            ChatMessage::user("Yes, Jarvis started the process."),
+            ChatMessage::assistant("Good morning, sir. I am ready. Shall we begin?"),
+            ChatMessage::user("Today's time."),
+            ChatMessage::assistant("Good morning, sir. It is eleven o'clock."),
+            ChatMessage::user("What is contemporary?"),
+            ChatMessage::assistant("Contemporary means belonging to the present."),
+        ];
+        let cleaned = sanitize_companion_transcript("companion", &transcript);
+        let contents: Vec<&str> = cleaned.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "Yes, Jarvis started the process.",
+                "Today's time.",
+                "It is eleven o'clock.",
+                "What is contemporary?",
+                "Contemporary means belonging to the present.",
+            ]
+        );
+        assert_eq!(
+            sanitize_companion_transcript("other-session", &transcript),
+            transcript
         );
     }
 }

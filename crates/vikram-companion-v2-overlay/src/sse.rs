@@ -13,12 +13,28 @@ use std::time::Duration;
 pub enum GatewayMsg {
     Ready,
     Disconnected(String),
+    Permissions(Result<PermissionState, String>),
     Event {
         session_id: String,
         ts_ms: u64,
         kind: String,
         payload: Value,
     },
+}
+
+/// One selectable permission posture from `GET /v2/permissions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Current permission posture plus the ordered list of choices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionState {
+    pub permission: String,
+    pub label: String,
+    pub options: Vec<PermissionOption>,
 }
 
 pub struct SseClient {
@@ -97,7 +113,9 @@ fn connect_and_stream(
         req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -174,7 +192,13 @@ pub fn decode_sse_json(raw: &str) -> Option<GatewayMsg> {
     })
 }
 
-fn post_json(base_url: &str, path: &str, token: Option<&str>, body: Value) -> Result<(), String> {
+fn http_request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> Result<String, String> {
     let (host, port, _) = parse_http_target(base_url)?;
     let addr = (host.as_str(), port)
         .to_socket_addrs()
@@ -185,17 +209,29 @@ fn post_json(base_url: &str, path: &str, token: Option<&str>, body: Value) -> Re
         TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        bytes.len()
-    );
+    let bytes = match body {
+        Some(body) => Some(serde_json::to_vec(body).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\n");
+    if let Some(bytes) = &bytes {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            bytes.len()
+        ));
+    }
+    req.push_str("Connection: close\r\n");
     if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
         req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    stream.write_all(&bytes).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    if let Some(bytes) = &bytes {
+        stream.write_all(bytes).map_err(|e| e.to_string())?;
+    }
 
     let mut response = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -236,16 +272,92 @@ fn post_json(base_url: &str, path: &str, token: Option<&str>, body: Value) -> Re
                 format!("malformed HTTP response: {}", status_line.trim())
             }
         })?;
+    let response_body = rest
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(rest)
+        .trim();
     if !(200..300).contains(&status) {
-        let body = rest
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
-            .unwrap_or(rest)
-            .trim();
-        let snippet: String = body.chars().take(240).collect();
+        let snippet: String = response_body.chars().take(240).collect();
         return Err(format!("HTTP {status}: {snippet}"));
     }
-    Ok(())
+    Ok(response_body.to_owned())
+}
+
+fn post_json(base_url: &str, path: &str, token: Option<&str>, body: Value) -> Result<(), String> {
+    http_request(base_url, "POST", path, token, Some(&body)).map(|_| ())
+}
+
+pub fn permission_set_body(permission: &str) -> Value {
+    json!({ "permission": permission })
+}
+
+/// Parses the `GET/POST /v2/permissions` payload into the overlay's permission state.
+pub fn parse_permissions_payload(v: &Value) -> Result<PermissionState, String> {
+    let permission = v
+        .get("permission")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "permissions payload missing `permission`".to_owned())?
+        .to_owned();
+    let label = v
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| permission.clone());
+    let options = v
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "permissions payload missing `options`".to_owned())?
+        .iter()
+        .filter_map(|o| {
+            let value = o
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let label = o
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(value);
+            Some(PermissionOption {
+                value: value.to_owned(),
+                label: label.to_owned(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if options.is_empty() {
+        return Err("permissions payload has no options".to_owned());
+    }
+    Ok(PermissionState {
+        permission,
+        label,
+        options,
+    })
+}
+
+pub fn fetch_permissions(base_url: &str, token: Option<&str>) -> Result<PermissionState, String> {
+    let raw = http_request(base_url, "GET", "/v2/permissions", token, None)?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid permissions JSON: {e}"))?;
+    parse_permissions_payload(&value)
+}
+
+pub fn set_permission(
+    base_url: &str,
+    token: Option<&str>,
+    permission: &str,
+) -> Result<PermissionState, String> {
+    let body = permission_set_body(permission);
+    let raw = http_request(base_url, "POST", "/v2/permissions", token, Some(&body))?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid permissions JSON: {e}"))?;
+    parse_permissions_payload(&value)
 }
 
 static SUBMISSION_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -402,5 +514,45 @@ mod tests {
     fn interrupt_uses_submit_not_removed_route() {
         let body = submit_interrupt_body("ses-1");
         assert_eq!(body["op"]["op"], "interrupt");
+    }
+
+    #[test]
+    fn parses_gateway_permissions_payload() {
+        let payload = json!({
+            "ok": true,
+            "permission": "accept edit",
+            "label": "Accept edit",
+            "options": [
+                {"value": "ask", "label": "Ask"},
+                {"value": "accept edit", "label": "Accept edit"},
+                {"value": "plan", "label": "Plan"},
+            ],
+        });
+        let state = parse_permissions_payload(&payload).expect("valid payload");
+        assert_eq!(state.permission, "accept edit");
+        assert_eq!(state.label, "Accept edit");
+        assert_eq!(state.options.len(), 3);
+        assert_eq!(state.options[1].value, "accept edit");
+        assert_eq!(state.options[1].label, "Accept edit");
+    }
+
+    #[test]
+    fn permissions_payload_requires_permission_and_options() {
+        assert!(parse_permissions_payload(&json!({"permission": "ask"})).is_err());
+        assert!(parse_permissions_payload(&json!({"permission": "ask", "options": []})).is_err());
+        let fallback = parse_permissions_payload(&json!({
+            "permission": "ask",
+            "options": [{"value": "ask"}],
+        }))
+        .expect("label falls back to value");
+        assert_eq!(fallback.label, "ask");
+        assert_eq!(fallback.options[0].label, "ask");
+    }
+
+    #[test]
+    fn permission_set_body_targets_gateway_contract() {
+        let body = permission_set_body("accept edit");
+        assert_eq!(body["permission"], "accept edit");
+        assert!(body.get("mode").is_none());
     }
 }

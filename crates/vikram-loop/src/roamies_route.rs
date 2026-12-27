@@ -228,7 +228,7 @@ pub const LITE_TOOLS: &[&str] = &[
     "forget_fact",
     "open",
     "web_search",
-    "about_roamies",
+    "about_vikram",
 ];
 
 #[cfg(test)]
@@ -250,7 +250,9 @@ mod tests {
         let mut heavy = HashMap::new();
         heavy.insert(JobKind::Computer, "anthropic:claude-opus-4".into());
         heavy.insert(JobKind::Code, "openai:gpt-5".into());
-        let picked = pick_heavy(&[JobKind::Computer, JobKind::Code], &heavy, |p, _| p == "openai");
+        let picked = pick_heavy(&[JobKind::Computer, JobKind::Code], &heavy, |p, _| {
+            p == "openai"
+        });
         assert_eq!(picked.unwrap().0, JobKind::Code);
     }
 }

@@ -857,6 +857,7 @@ fn describe_frame(_weights: &Path, frame: &RgbFrame) -> Result<String, String> {
     let shrunk = gpu_preshrunk(frame);
     let frame = shrunk.as_ref().unwrap_or(frame);
     cactus_plugin::describe_rgb(&frame.rgb, frame.width, frame.height, LOOK_THREADS)
+        .map_err(|error| describe_failure(&error))
 }
 
 /// The integer factor [`gpu_preshrunk`] would downscale by, or `None` when the frame is already

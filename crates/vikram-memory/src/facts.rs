@@ -43,7 +43,7 @@ impl InMemoryFactStore {
 impl FactStore for InMemoryFactStore {
     fn add(&self, mut fact: Fact) {
         fact.text = redact_text(&fact.text);
-        let mut g = self.items.lock().unwrap();
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= MAX_FACTS {
             // evict least-accessed (then oldest last_accessed)
             if let Some(idx) = g
@@ -63,13 +63,13 @@ impl FactStore for InMemoryFactStore {
     }
 
     fn list(&self) -> Vec<Fact> {
-        let g = self.items.lock().unwrap();
+        let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.clone()
     }
 
     fn search(&self, query: &str) -> Vec<Fact> {
         let q = query.to_lowercase();
-        let g = self.items.lock().unwrap();
+        let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.iter()
             .filter(|f| {
                 f.text.to_lowercase().contains(&q)
@@ -80,7 +80,7 @@ impl FactStore for InMemoryFactStore {
     }
 
     fn touch(&self, id: &str) {
-        let mut g = self.items.lock().unwrap();
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = g.iter_mut().find(|x| x.id == id) {
             f.access_count += 1;
             // update last_accessed to current? We don't have now; keep increment concept.
@@ -90,17 +90,17 @@ impl FactStore for InMemoryFactStore {
     }
 
     fn forget(&self, id: &str) {
-        let mut g = self.items.lock().unwrap();
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|x| x.id != id);
     }
 
     fn clear(&self) {
-        let mut g = self.items.lock().unwrap();
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.clear();
     }
 
     fn count(&self) -> usize {
-        let g = self.items.lock().unwrap();
+        let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.len()
     }
 }

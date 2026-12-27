@@ -578,15 +578,40 @@ fn is_valid_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn derive_skill_description(candidate: &CandidateSkill) -> String {
+    let raw = candidate
+        .playbook_md
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if raw.is_empty() {
+        return format!("Compiled procedural skill {}", candidate.name);
+    }
+    const MAX_DESC_BYTES: usize = 180;
+    if raw.len() <= MAX_DESC_BYTES {
+        return raw.to_owned();
+    }
+    let mut end = MAX_DESC_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", raw[..end].trim_end())
+}
+
 fn render_skill_markdown(candidate: &CandidateSkill, pass_rate: f32, token_delta: i64) -> String {
     let mut hasher = Sha256::new();
     hasher.update(candidate.name.as_bytes());
     hasher.update(candidate.playbook_md.as_bytes());
     let digest = format_sha256_hex(hasher);
+    let description = derive_skill_description(candidate);
+    let description_yaml =
+        serde_json::to_string(&description).unwrap_or_else(|_| format!("\"{}\"", candidate.name));
 
     let mut out = String::new();
     let _ = writeln!(out, "---");
     let _ = writeln!(out, "name: {}", candidate.name);
+    let _ = writeln!(out, "description: {description_yaml}");
     if candidate.trigger_globs.iter().any(|g| g.contains(',')) {
         let _ = writeln!(out, "globs:");
         for glob in &candidate.trigger_globs {
@@ -875,5 +900,49 @@ mod tests {
             )
             .await;
         assert!(trait_res.passed);
+    }
+
+    #[tokio::test]
+    async fn compiled_skill_frontmatter_includes_non_empty_description() {
+        let dir = TempDir::new().unwrap();
+        let memfs = MemFs::init(dir.path()).await.unwrap();
+        let compiler = SkillCompiler::default();
+        let evaluator = ReplaySkillEvaluator::new();
+
+        let candidate = sample_passing_candidate();
+        let decision = compiler
+            .compile_and_gate(&candidate, &evaluator, &memfs)
+            .await
+            .unwrap();
+        assert!(matches!(decision, SkillDecision::Admitted { .. }));
+
+        let rendered = memfs.read("skills/rust-clippy-fix/SKILL.md").await.unwrap();
+        let fm = rendered
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split("\n---\n").next())
+            .expect("YAML frontmatter block");
+
+        let desc_line = fm
+            .lines()
+            .find(|l| l.starts_with("description:"))
+            .expect("frontmatter must include description:");
+        let desc_val: String = serde_json::from_str(
+            desc_line.trim_start_matches("description:").trim(),
+        )
+        .expect("description must be valid YAML/JSON string");
+        assert!(!desc_val.trim().is_empty());
+        assert_eq!(desc_val, "Rust Clippy Fix");
+
+        // Fallback when playbook only has '#' characters on the first line
+        let mut fallback_cand = sample_passing_candidate();
+        fallback_cand.name = "hash-only".to_owned();
+        fallback_cand.playbook_md = "###\n".to_owned();
+        fallback_cand.holdout_cases = vec![HoldoutCase {
+            id: "c1".to_owned(),
+            input: "run".to_owned(),
+            expected_contains: "###".to_owned(),
+        }];
+        let rendered_fb = render_skill_markdown(&fallback_cand, 1.0, 0);
+        assert!(rendered_fb.contains("description: \"Compiled procedural skill hash-only\""));
     }
 }

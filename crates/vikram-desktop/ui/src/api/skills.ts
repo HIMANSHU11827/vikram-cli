@@ -2,61 +2,70 @@ import type { OfficialSkillInfo, SkillInfo, StarmapGraph } from '@/types/hermes'
 import type { ActionResponse } from '@/types/hermes'
 import type { SkillHubPreview, SkillHubScanResult, SkillHubSearchResponse, SkillHubSourcesResponse } from '@/types/skill-hub'
 
-import { capabilityScoped, hermesApi, type ProfileScope, profileScoped } from './client'
+import type { ProfileScope } from './client'
+import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 
-export function getSkills(profile?: ProfileScope): Promise<SkillInfo[]> {
-  return window.hermesDesktop.api<SkillInfo[]>({
-    ...capabilityScoped(profile),
-    path: '/api/skills'
-  })
+export async function getSkills(_profile?: ProfileScope): Promise<SkillInfo[]> {
+  const [runtimeRes, storeRes] = await Promise.all([
+    v2Fetch<{ skills?: Array<Partial<SkillInfo> & Record<string, unknown>> }>('/v2/runtime/skills').catch(() => ({
+      skills: []
+    })),
+    v2Fetch<{ skills?: Array<Partial<SkillInfo> & Record<string, unknown>> }>('/v2/skills').catch(() => ({
+      skills: []
+    }))
+  ])
+  const merged = new Map<string, Partial<SkillInfo> & Record<string, unknown>>()
+  for (const s of Array.isArray(storeRes?.skills) ? storeRes.skills : []) {
+    const name = String(s?.name ?? '')
+    if (name) merged.set(name, s)
+  }
+  for (const s of Array.isArray(runtimeRes?.skills) ? runtimeRes.skills : []) {
+    const name = String(s?.name ?? '')
+    if (name) merged.set(name, s)
+  }
+  return [...merged.values()].map(s => ({
+    ...s,
+    category: typeof s.category === 'string' && s.category ? s.category : 'general',
+    description:
+      typeof s.description === 'string' ? s.description : typeof s.desc === 'string' ? s.desc : '',
+    enabled: s.enabled !== false,
+    name: String(s.name ?? ''),
+    provenance:
+      s.provenance ?? (s.source === 'builtin' ? 'bundled' : s.source === 'external' ? 'external' : 'agent')
+  }))
 }
 
-/** Raw SKILL.md text (frontmatter included) for ANY skill — bundled, hub, or
- *  learned — backing the Capabilities detail pane's full-skill view. */
+/** Raw SKILL.md text (frontmatter included) for a skill on disk. */
 export function getSkillContent(
   name: string,
-  profile?: ProfileScope
+  _profile?: ProfileScope
 ): Promise<{ content: string; name: string; path: string }> {
-  return window.hermesDesktop.api<{ content: string; name: string; path: string }>({
-    ...capabilityScoped(profile),
-    path: `/api/skills/content?name=${encodeURIComponent(name)}`
-  })
+  return v2Fetch<{ content: string; name: string; path: string }>(
+    `/v2/skills/detail?name=${encodeURIComponent(name)}`
+  )
 }
 
-export function setSkillEnabled(
+export async function setSkillEnabled(
   name: string,
   enabled: boolean,
-  profile?: ProfileScope
+  _profile?: ProfileScope
 ): Promise<{ ok: boolean; name: string; enabled: boolean }> {
-  return window.hermesDesktop.api<{ ok: boolean; name: string; enabled: boolean }>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/toggle',
-    method: 'PUT',
-    body: { name, enabled }
+  const res = await v2Fetch<{ ok: boolean }>('/v2/skills/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, enabled })
   })
+  return { ok: res.ok, name, enabled }
 }
 
-/** Lock/unlock a skill against AGENT edits (`hermes curator lock`); the user's own edits stay allowed. */
-export function setSkillLocked(
-  name: string,
-  locked: boolean,
-  profile?: ProfileScope
-): Promise<{ ok: boolean; name: string; locked: boolean }> {
-  return window.hermesDesktop.api<{ ok: boolean; name: string; locked: boolean }>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/lock',
-    method: 'PUT',
-    body: { name, locked }
-  })
+export function setSkillLocked(name: string, locked: boolean, _profile?: ProfileScope): Promise<{ ok: boolean; name: string; locked: boolean }> {
+  void name
+  void locked
+  vikramUnavailable('Skill locking')
 }
 
 export function getStarmapGraph(): Promise<StarmapGraph> {
-  return hermesApi<StarmapGraph>({
-    ...profileScoped(),
-    // Backend REST contract — stays /api/learning even though the UI feature is
-    // now "star map". Renaming this would break against an un-upgraded backend.
-    path: '/api/learning/graph'
-  })
+  vikramUnavailable('Learning graph')
 }
 
 export interface LearningNodeDetail {
@@ -66,51 +75,28 @@ export interface LearningNodeDetail {
   ok: boolean
 }
 
-export function getLearningNode(id: string, profile?: ProfileScope): Promise<LearningNodeDetail> {
-  return window.hermesDesktop.api<LearningNodeDetail>({
-    ...capabilityScoped(profile),
-    path: `/api/learning/node?id=${encodeURIComponent(id)}`
-  })
+export function getLearningNode(id: string, _profile?: ProfileScope): Promise<LearningNodeDetail> {
+  void id
+  vikramUnavailable('Learning graph')
 }
 
-export function deleteLearningNode(id: string, profile?: ProfileScope): Promise<{ message: string; ok: boolean }> {
-  return window.hermesDesktop.api<{ message: string; ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: '/api/learning/node',
-    method: 'DELETE',
-    body: { id }
-  })
+export function deleteLearningNode(id: string, _profile?: ProfileScope): Promise<{ message: string; ok: boolean }> {
+  void id
+  vikramUnavailable('Learning graph')
 }
 
 export function editLearningNode(
   id: string,
   content: string,
-  profile?: ProfileScope
+  _profile?: ProfileScope
 ): Promise<{ message: string; ok: boolean }> {
-  return window.hermesDesktop.api<{ message: string; ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: '/api/learning/node',
-    method: 'PUT',
-    body: { content, id }
-  })
+  void id
+  void content
+  vikramUnavailable('Learning graph')
 }
 
-// ---------------------------------------------------------------------------
-// Skills hub — search / preview / scan / install (parity with `hermes skills`
-// and the dashboard's Browse-hub tab). Installs spawn background actions whose
-// logs are tailed via getActionStatus().
-// ---------------------------------------------------------------------------
-
-const HUB_REQUEST_TIMEOUT_MS = 45_000
-
-/** The full built-in optional-skills catalog (local checkout scan — fast),
- *  with per-profile installed flags. Feeds the Capabilities Skills list's
- *  "available to install" rows. */
-export function getOfficialSkills(profile?: ProfileScope): Promise<{ skills: OfficialSkillInfo[] }> {
-  return window.hermesDesktop.api<{ skills: OfficialSkillInfo[] }>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/hub/official'
-  })
+export function getOfficialSkills(_profile?: ProfileScope): Promise<{ skills: OfficialSkillInfo[] }> {
+  return Promise.resolve({ skills: [] })
 }
 
 export interface SkillHubUpdate {
@@ -119,77 +105,46 @@ export interface SkillHubUpdate {
   source: string
 }
 
-/** Hub skills with a newer upstream version (`hermes skills check`). Slow: fetches every source. */
-export function getSkillHubUpdates(profile?: ProfileScope): Promise<{ updates: SkillHubUpdate[] }> {
-  return window.hermesDesktop.api<{ updates: SkillHubUpdate[] }>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/hub/updates',
-    timeoutMs: 120_000
-  })
+export function getSkillHubUpdates(_profile?: ProfileScope): Promise<{ updates: SkillHubUpdate[] }> {
+  return Promise.resolve({ updates: [] })
 }
 
-export function getSkillHubSources(profile?: null | string): Promise<SkillHubSourcesResponse> {
-  return hermesApi<SkillHubSourcesResponse>({
-    ...profileScoped(profile),
-    path: '/api/skills/hub/sources',
-    timeoutMs: HUB_REQUEST_TIMEOUT_MS
-  })
+export function getSkillHubSources(_profile?: null | string): Promise<SkillHubSourcesResponse> {
+  return Promise.resolve({ sources: [], index_available: false, featured: [], installed: {} })
 }
 
 export function searchSkillsHub(
   query: string,
   source = 'all',
   limit = 20,
-  profile?: null | string
+  _profile?: null | string
 ): Promise<SkillHubSearchResponse> {
-  const params = new URLSearchParams({ q: query, source, limit: String(limit) })
-
-  return hermesApi<SkillHubSearchResponse>({
-    ...profileScoped(profile),
-    path: `/api/skills/hub/search?${params.toString()}`,
-    timeoutMs: HUB_REQUEST_TIMEOUT_MS
-  })
+  void query
+  void source
+  void limit
+  return Promise.resolve({ results: [], source_counts: {}, timed_out: [], installed: {} })
 }
 
-export function previewSkillHub(identifier: string, profile?: ProfileScope): Promise<SkillHubPreview> {
-  return window.hermesDesktop.api<SkillHubPreview>({
-    ...capabilityScoped(profile),
-    path: `/api/skills/hub/preview?identifier=${encodeURIComponent(identifier)}`,
-    timeoutMs: HUB_REQUEST_TIMEOUT_MS
-  })
+export function previewSkillHub(identifier: string, _profile?: ProfileScope): Promise<SkillHubPreview> {
+  void identifier
+  vikramUnavailable('Skills hub')
 }
 
-export function scanSkillHub(identifier: string, profile?: null | string): Promise<SkillHubScanResult> {
-  return hermesApi<SkillHubScanResult>({
-    ...profileScoped(profile),
-    path: `/api/skills/hub/scan?identifier=${encodeURIComponent(identifier)}`,
-    timeoutMs: HUB_REQUEST_TIMEOUT_MS
-  })
+export function scanSkillHub(identifier: string, _profile?: null | string): Promise<SkillHubScanResult> {
+  void identifier
+  vikramUnavailable('Skills hub')
 }
 
-export function installSkillFromHub(identifier: string, profile?: ProfileScope): Promise<ActionResponse> {
-  return window.hermesDesktop.api<ActionResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/hub/install',
-    method: 'POST',
-    body: { identifier }
-  })
+export function installSkillFromHub(identifier: string, _profile?: ProfileScope): Promise<ActionResponse> {
+  void identifier
+  vikramUnavailable('Skills hub')
 }
 
-export function uninstallSkillFromHub(name: string, profile?: ProfileScope): Promise<ActionResponse> {
-  return window.hermesDesktop.api<ActionResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/hub/uninstall',
-    method: 'POST',
-    body: { name }
-  })
+export function uninstallSkillFromHub(name: string, _profile?: ProfileScope): Promise<ActionResponse> {
+  void name
+  vikramUnavailable('Skills hub')
 }
 
-export function updateSkillsFromHub(profile?: ProfileScope): Promise<ActionResponse> {
-  return window.hermesDesktop.api<ActionResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/skills/hub/update',
-    method: 'POST',
-    body: {}
-  })
+export function updateSkillsFromHub(_profile?: ProfileScope): Promise<ActionResponse> {
+  vikramUnavailable('Skills hub')
 }

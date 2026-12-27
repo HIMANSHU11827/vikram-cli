@@ -74,7 +74,10 @@ These rules persist. The user must never have to repeat them.
   Vikram CLI from scratch into one true AI agent, delete the old trash code in verified
   waves, and eventually replace `master` — only after the Phase 4 gates pass and the user
   decides the two user-visible breaks: binary rename `vikram` → `vikram-os`, and a fresh
-  `kernel.db` (no migration from the old store).
+  `kernel.db` (no migration from the old store). (Source note: the shipped binary is
+  already `vikram` from package `vikram-os` — `[[bin]]` in
+  `crates/vikram-os/Cargo.toml:9-11`; release/Docker/install already use it, so no
+  rename is pending in source.)
 
 ### How to work with this user
 
@@ -270,8 +273,9 @@ These rules persist. The user must never have to repeat them.
 2. **Unify wiring (done 2026-12-18):** every `vikram-os` command runs on `VikramOsApp`;
    `AppRuntime`/`RuntimeOptions`/`to_runtime()` are retired and kernel-only CRUD/doctor open
    `VikramOsApp::open_kernel_only` without provider credentials.
-3. **Delete old trash in waves** (one commit, green build per wave; update `Dockerfile`,
-   `install.sh`, release workflow in the wave that removes `vikram-cli`).
+3. **Delete old trash in waves** (one commit, green build per wave; `Dockerfile`,
+   `install.sh`, and the release workflow already build `-p vikram-os` — no
+   `crates/vikram-cli` exists in source).
 4. **Merge-readiness gate:** fmt check, clippy `-D warnings`, workspace tests
    (CI excludes `wavo`), doc build, `vikram-os doctor` smoke — then stop and report.
    Merging still needs the user's explicit go-ahead.
@@ -325,14 +329,16 @@ hard-coded secrets (all `sk-…` hits are redaction-test fixtures).
 
 ### Binaries and commands
 
-- **New binary `vikram-os`** (`crates/vikram-os/src/main.rs`): `tui`, `doctor` (must work
-  without provider credentials), `run`, `chat`, `subagent`, `bot`, `hive`, `presence`,
-  `dream`, `serve`, `web`, `acp`, `cron`, `init`, `completions`, plus subcommand groups
-  `provider` (add/use/remove/auth/models/list), `memory` (list/search/forget),
-  `approvals` (list/clear/revoke), `skills`, `plugins`, `mcp`, `usage`, `undo`.
-- **Legacy binary `vikram`** (`crates/vikram-cli`): still built by `Dockerfile`,
-  `install.sh`/`install.ps1`, and `.github/workflows/release.yml`. Update all three only in
-  the Phase 3 wave that removes `vikram-cli` (`-p vikram-cli` → `-p vikram-os`).
+- **Shipped binary `vikram`** (package `vikram-os`, `[[bin]] name = "vikram"` in
+  `crates/vikram-os/Cargo.toml:9-11`; entry `crates/vikram-os/src/main.rs`): `tui`,
+  `doctor` (must work without provider credentials), `run`, `chat`, `subagent`, `bot`,
+  `hive`, `presence`, `dream`, `serve`, `web`, `acp`, `cron`, `init`, `completions`, plus
+  subcommand groups `provider` (add/use/remove/auth/models/list), `memory`
+  (list/search/forget), `approvals` (list/clear/revoke), `skills`, `plugins`, `mcp`,
+  `usage`, `undo`. There is no `crates/vikram-cli` crate; `Dockerfile:13-15,29`,
+  `install.sh`, and `.github/workflows/release.yml` already build `-p vikram-os` (release:
+  8 targets, packaged renamed `vikram`); `install.ps1` installs the release `vikram.exe`
+  (it does not build from source). The Phase 3 packaging switch is already done in source.
 - **Repo/CI commands** (`.github/workflows/ci.yml` is the contract): `cargo fmt --all --
   --check`, `cargo clippy --workspace --all-targets --all-features`,
   `cargo test --workspace --all-targets --exclude wavo`, `cargo doc --workspace --no-deps`,
@@ -369,8 +375,9 @@ hard-coded secrets (all `sk-…` hits are redaction-test fixtures).
 3. **Docker (local, verified available):** `Dockerfile` is multi-stage (rust 1.89 → debian
    slim, non-root `vikram` user, `VIKRAM_HOME=/data/vikram` volume, healthcheck via
    `--version`); `docker compose` mounts `./:/workspace` with a tty — headless use:
-   `docker compose run --rm vikram chat "..."`. Note: the image still builds the **legacy**
-   `vikram` binary until the Phase 3 wave switches it to `vikram-os`.
+   `docker compose run --rm vikram chat "..."`. Note: the image already builds package
+   `vikram-os` (`Dockerfile:13-15`) and installs the binary as `vikram`
+   (`Dockerfile:29`).
 4. **Cloud = GitHub Actions only** (`ci.yml`, `release.yml` on branch pushes). There is **no**
    standing authorization to provision paid cloud servers, buy services, or spend money —
    never do that without the user's explicit instruction. Free CI on the v2 branch is the
@@ -439,7 +446,7 @@ every time, before redesigning — never invent from imagination:
   `sessions` CLI → run flags → chat slash/help + custom-command expansion. Do **NOT** copy
   OpenCode's always-on shared service/`pair --remote`, `!shell` blocks in custom commands,
   custom-overrides-builtin, allow-`*` defaults, raw `api` verb, or npm plugin installs —
-  each breaks our deny-first/lease/kernel-submission security model.
+  each breaks our 7-posture permission method (hardline/lease/kernel-submission floors) security model.
 - **Loop comparison (old `vikram-runtime` vs new `vikram-loop`):** old = single-owner
   sequential ReAct in a monolithic `run_turn` god-struct, tools after stream ends in conflict
   lanes, poll-based cancel (250 ms stream pass / 50 ms watcher), 5 stop gates with per-gate
@@ -462,7 +469,7 @@ every time, before redesigning — never invent from imagination:
   Missing/partial priorities: voice (missing), desktop/companion (missing), outbound gateway
   platforms (23 of 28 lost, inbound only), evolution/learning (partial — Dreamer only),
   sessions CLI + users/profiles/entities (missing), skills install/trust (partial), packaging
-  still ships legacy `vikram` not `vikram-os`. Top-10 implement list lives in the feature
+  ships the `vikram-os`-built `vikram` binary (release.yml, 8 targets). Top-10 implement list lives in the feature
   inventory report; security items #1–#3 there are the same Gates above — do those first.
 
 ## Confinement Modes — approved design (2026-12-15, user decision)

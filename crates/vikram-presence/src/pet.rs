@@ -294,7 +294,9 @@ impl PetStateMachine {
         frame.answer_card = self.answer_card.clone();
 
         match event {
-            EventMsg::TurnStarted | EventMsg::StepStarted { .. } => {
+            EventMsg::UserPrompt { .. }
+            | EventMsg::TurnStarted
+            | EventMsg::StepStarted { .. } => {
                 self.stream_buffer.clear();
                 self.last_talker_state = TalkerState::Idle;
                 if !matches!(frame.mood, PetMood::Alert) {
@@ -424,6 +426,12 @@ impl PetStateMachine {
                     frame.mood = PetMood::Thinking;
                 }
                 frame.speech_bubble = Some(truncate_text(&format!("{title} — {state}"), 120));
+            }
+            EventMsg::ReminderDue { text, .. } => {
+                frame.badge = Some("reminder".to_owned());
+                frame.mood = PetMood::Alert;
+                frame.animation = "reminder".to_owned();
+                frame.speech_bubble = Some(truncate_text(text, 120));
             }
         }
 

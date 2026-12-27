@@ -1513,6 +1513,7 @@ pub struct RunOptions<'a> {
     pub session_id: String,
     pub output_format: RunOutputFormat,
     pub verify_runner: Option<Arc<dyn VerifyRunner>>,
+    pub cancel: Option<CancellationToken>,
 }
 
 #[derive(Clone)]
@@ -1681,6 +1682,7 @@ pub async fn run_app_prompt_with_images(
             session_id: new_session_id("run"),
             output_format: RunOutputFormat::Text,
             verify_runner: verify,
+            cancel: None,
         },
     )
     .await
@@ -1706,13 +1708,10 @@ pub async fn run_app_companion_prompt(
     opts: RunOptions<'_>,
 ) -> Result<RunResult> {
     let mut stdout = std::io::stdout();
-    run_app_prompt_into(
-        app,
-        opts,
-        Some(crate::runtime::companion_prefix()),
-        &mut stdout,
-    )
-    .await
+    let home = vikram_home_dir();
+    let persona = crate::runtime::companion_persona(home.as_deref());
+    let prefix = crate::runtime::companion_prefix(&app.workspace_root, Some(&persona));
+    run_app_prompt_into(app, opts, Some(prefix), &mut stdout).await
 }
 
 fn should_capture_turn_snapshot(tool_calls: u32) -> bool {
@@ -1726,6 +1725,30 @@ fn format_run_snapshot_label(session_id: &str) -> String {
     } else {
         format!("run:{trimmed}")
     }
+}
+
+/// Whether a bus event belongs to this turn. Fixed session ids (`companion`) can have a
+/// queued turn ahead of ours (startup greeting, typed ask-bar), so events from a different
+/// turn on the same session are ignored until our own `UserPrompt` appears.
+fn event_belongs_to_own_turn(
+    event: &vikram_kernel::Event,
+    session_id: &str,
+    own_prompt: &str,
+    seen_own_prompt: &mut bool,
+) -> bool {
+    if event.session_id != session_id {
+        return false;
+    }
+    if !*seen_own_prompt {
+        if let EventMsg::UserPrompt { text } = &event.msg
+            && text.trim() == own_prompt.trim()
+        {
+            *seen_own_prompt = true;
+            return true;
+        }
+        return false;
+    }
+    true
 }
 
 async fn run_app_prompt_into(
@@ -1774,8 +1797,26 @@ async fn run_app_prompt_into(
     coord.submit(submission(&session_id, 0, op)).await?;
 
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
+    let cancel = opts.cancel.clone();
+    let own_prompt = opts.prompt.to_owned();
+    let mut seen_own_prompt = false;
+    let mut interrupted = false;
     loop {
-        let received = tokio::time::timeout_at(deadline, rx.recv()).await;
+        let received = tokio::select! {
+            _ = async {
+                match cancel.as_ref() {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if cancel.is_some() && !interrupted => {
+                interrupted = true;
+                coord
+                    .submit(submission(&session_id, 0, Op::Interrupt))
+                    .await?;
+                continue;
+            }
+            received = tokio::time::timeout_at(deadline, rx.recv()) => received,
+        };
         match received {
             Err(_) => {
                 eprintln!("error: run timed out after {}s", RUN_TIMEOUT.as_secs());
@@ -1790,7 +1831,12 @@ async fn run_app_prompt_into(
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
             Ok(Ok(event)) => {
-                if event.session_id != session_id {
+                if !event_belongs_to_own_turn(
+                    &event,
+                    &session_id,
+                    &own_prompt,
+                    &mut seen_own_prompt,
+                ) {
                     continue;
                 }
                 if let Some(emitter) = emitter.as_mut() {
@@ -1824,6 +1870,9 @@ async fn run_app_prompt_into(
         }
     }
 
+    if interrupted && report.outcome.is_none() && !timed_out {
+        report.outcome = Some(TurnOutcome::Cancelled);
+    }
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
     report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
@@ -1900,6 +1949,7 @@ pub async fn run_app_prompt_with_format(
             session_id: new_session_id("run"),
             output_format,
             verify_runner: verify,
+            cancel: None,
         },
         None,
         writer,
@@ -3655,11 +3705,36 @@ pub fn gateway_state_with_token(
         &app.mcp.statuses,
     )));
     let computer = Arc::new(vikram_tools::ComputerController::new(Some(app.bus.clone())));
-    let state = app
+    let voice_cfg = vikram_voice::VoiceConfig::load().unwrap_or_default();
+    let voice_probe = vikram_voice::probe(&voice_cfg);
+    let voice_status = serde_json::json!({
+        "enabled": voice_cfg.enabled,
+        "ready": voice_probe.is_ready(),
+        "stt_enabled": voice_cfg.stt_enabled,
+        "tts_enabled": voice_cfg.tts_enabled,
+        "wake_enabled": voice_cfg.wake_enabled,
+        "wake_word": voice_cfg.wake_word,
+        "barge_in": voice_cfg.barge_in,
+        "tts_provider": voice_cfg.tts_provider,
+        "tts_voice": voice_cfg
+            .tts_voice
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str()),
+    });
+    let mut state = app
         .gateway_state
         .clone()
         .with_mcp_pool(mcp_pool)
-        .with_computer(computer);
+        .with_computer(computer)
+        .with_permissions(Arc::clone(&app.permissions))
+        .with_voice_status(voice_status);
+    if let Some(coordinator) = &app.coordinator {
+        let coord = Arc::clone(coordinator);
+        state = state.with_permissions_listener(Arc::new(move |posture| {
+            coord.set_permissions(posture);
+        }));
+    }
     match provided {
         Some(bearer) => (
             state.with_auth(GatewayAuth {
@@ -3694,6 +3769,7 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
         app.pet.clone(),
         app.bus.clone(),
         app.belief.clone(),
+        app.gum.clone(),
         presence_cancel.clone(),
     );
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
@@ -3734,6 +3810,7 @@ pub async fn web(
         app.pet.clone(),
         app.bus.clone(),
         app.belief.clone(),
+        app.gum.clone(),
         presence_cancel.clone(),
     );
     let handle = GatewayServer::bind(bind, state).await?;
@@ -6165,7 +6242,133 @@ pub async fn voice_status() -> Result<()> {
     for line in status.lines() {
         println!("{line}");
     }
+    println!(
+        "mic_profile: {} (rms_threshold={:.4}, floor_ratio={:.1}, hangover_ms={}, min_speech_ms={})",
+        config.mic_profile,
+        config.rms_threshold,
+        config.floor_ratio,
+        config.hangover_ms,
+        config.min_speech_ms
+    );
     println!("ready:    {}", status.is_ready());
+    Ok(())
+}
+
+/// Print the full effective voice config and its path.
+pub fn voice_config_list() -> Result<()> {
+    let config = vikram_voice::VoiceConfig::load()
+        .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+    println!("file: {}", vikram_voice::VoiceConfig::config_path().display());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&config)
+            .map_err(|e| OsError::Config(format!("serialize voice config: {e}")))?
+    );
+    Ok(())
+}
+
+/// Print one voice.json setting.
+pub fn voice_config_get(key: &str) -> Result<()> {
+    let config = vikram_voice::VoiceConfig::load()
+        .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+    let value = serde_json::to_value(&config)
+        .map_err(|e| OsError::Config(format!("serialize voice config: {e}")))?;
+    let key = key.trim().replace('-', "_");
+    match value.get(&key) {
+        Some(value) => {
+            println!("{key}: {value}");
+            Ok(())
+        }
+        None => Err(OsError::Config(format!(
+            "unknown voice config key `{key}`; run `vikram voice config list` to see keys"
+        ))),
+    }
+}
+
+/// Set one voice.json setting, validate it, and persist it.
+pub fn voice_config_set(key: &str, value: &str) -> Result<()> {
+    let config = vikram_voice::VoiceConfig::load()
+        .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+    let mut json = serde_json::to_value(&config)
+        .map_err(|e| OsError::Config(format!("serialize voice config: {e}")))?;
+    let Some(map) = json.as_object_mut() else {
+        return Err(OsError::Config("voice config is not a JSON object".into()));
+    };
+    let key = key.trim().replace('-', "_");
+    if !map.contains_key(&key) {
+        return Err(OsError::Config(format!(
+            "unknown voice config key `{key}`; run `vikram voice config list` to see keys"
+        )));
+    }
+    let parsed = match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => serde_json::Value::Bool(true),
+        "off" | "false" | "no" => serde_json::Value::Bool(false),
+        "null" | "none" | "" => serde_json::Value::Null,
+        _ => serde_json::from_str::<serde_json::Value>(value)
+            .unwrap_or_else(|_| serde_json::Value::String(value.to_owned())),
+    };
+    map.insert(key.clone(), parsed);
+    let updated: vikram_voice::VoiceConfig = serde_json::from_value(json)
+        .map_err(|e| OsError::Config(format!("voice config `{key}` value invalid: {e}")))?;
+    updated
+        .validate()
+        .map_err(|e| OsError::Config(format!("voice config `{key}` rejected: {e}")))?;
+    let path = updated
+        .save()
+        .map_err(|e| OsError::Config(format!("save voice config: {e}")))?;
+    let saved = serde_json::to_value(&updated)
+        .map_err(|e| OsError::Config(format!("serialize voice config: {e}")))?;
+    println!(
+        "voice config `{key}` = {} (saved {})",
+        saved.get(&key).cloned().unwrap_or(serde_json::Value::Null),
+        path.display()
+    );
+    Ok(())
+}
+
+/// List models already downloaded in the wavo ASR cache.
+pub fn voice_model_list() -> Result<()> {
+    let config = vikram_voice::VoiceConfig::load()
+        .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+    let dir = config.models_dir.clone().unwrap_or_else(vikram_voice::models_dir);
+    let hub = vikram_voice::Hub::at(dir.clone());
+    let downloaded = hub.downloaded();
+    if downloaded.is_empty() {
+        println!("no wavo voice models downloaded under {}", dir.display());
+        return Ok(());
+    }
+    for (info, path) in downloaded {
+        println!(
+            "{}  {:.1} MB  {}  {}",
+            info.name,
+            info.size as f64 / 1_048_576.0,
+            info.languages,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Download a wavo hub ASR model (e.g. whisper-base for multilingual/Hindi).
+pub async fn voice_model_pull(name: &str) -> Result<()> {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err(OsError::Config(
+            "specify a wavo model name, e.g. `whisper-base` or `whisper-base.en`".into(),
+        ));
+    }
+    println!("pulling voice model `{name}` into the wavo cache (download may take a while)...");
+    let pulled = tokio::task::spawn_blocking({
+        let name = name.clone();
+        move || vikram_voice::pull_voice_model(&name)
+    })
+    .await
+    .map_err(|e| OsError::Config(format!("voice model pull task failed: {e}")))?
+    .map_err(|e| OsError::Config(format!("voice model pull failed: {e}")))?;
+    println!("voice model `{name}` ready at {}", pulled.display());
+    println!(
+        "select it with: vikram voice config set asr_engine wavo; vikram voice config set cactus_enabled off; vikram voice config set asr_model {name}; vikram voice config set asr_language hi"
+    );
     Ok(())
 }
 
@@ -6175,6 +6378,7 @@ pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<(
     let transcript = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
         let mut config = vikram_voice::VoiceConfig::load()
             .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+        install_default_piper_voice(&mut config, "voice");
         config.max_record_ms = max_ms.max(1);
         let mut session = vikram_voice::VoiceSession::start(config)
             .map_err(|e| OsError::Config(format!("voice session error: {e}")))?;
@@ -6200,41 +6404,588 @@ pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<(
     Ok(())
 }
 
-/// Locate the `vikram-companion-v2-overlay` binary next to the current executable,
-/// falling back to `vikram-companion-overlay` or `PATH` lookup.
+/// Locate the companion overlay binary (`vikram-companion-v2-overlay` when
+/// `VIKRAM_COMPANION_V2=1`, otherwise `vikram-overlay`), checking next to the
+/// current executable and `PATH` before falling back to `vikram-overlay`.
 fn companion_overlay_bin() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let v2 = dir.join("vikram-companion-v2-overlay");
-        if v2.is_file() {
-            return v2;
+    let prefer_v2 = std::env::var("VIKRAM_COMPANION_V2")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from));
+
+    if prefer_v2 {
+        if let Some(dir) = &exe_dir {
+            let v2_overlay = dir.join("vikram-companion-v2-overlay");
+            if v2_overlay.is_file() {
+                return v2_overlay;
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH")
+            && let Some(found) = std::env::split_paths(&path_var)
+                .map(|dir| dir.join("vikram-companion-v2-overlay"))
+                .find(|p| p.is_file())
+        {
+            return found;
+        }
+    }
+
+    if let Some(dir) = &exe_dir {
+        let overlay = dir.join("vikram-overlay");
+        if overlay.is_file() {
+            return overlay;
         }
         let candidate = dir.join("vikram-companion-overlay");
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("vikram-companion-v2-overlay")
+    PathBuf::from("vikram-overlay")
 }
 
 /// Speak one chunk via `VoiceSession::speak` on a blocking thread, returning ownership
 /// of the session so it can be reused for subsequent turns.
+///
+/// Wires `DuplexController::start_speaking()` cancellation into `VoiceSession`, updates
+/// `AnnouncementWindow::set_audio_playing`, and streams live TTS `voice_level` updates
+/// onto `app.bus` while audio is playing.
 async fn speak_companion_chunk(
+    app: &VikramOsApp,
     mut session: vikram_voice::VoiceSession,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    loop_cancel: &vikram_voice::CancelToken,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    session_id: &str,
     chunk: String,
 ) -> (
     vikram_voice::VoiceSession,
     std::result::Result<(), vikram_voice::VoiceError>,
+    Vec<i16>,
 ) {
-    tokio::task::spawn_blocking(move || {
+    if app
+        .gateway_state
+        .voice_muted
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (session, Err(vikram_voice::VoiceError::Cancelled), Vec::new());
+    }
+    let tts_cancel = {
+        let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.start_speaking()
+    };
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_audio_playing(true);
+    }
+    let chunk_cancel = tts_cancel.clone();
+    session.set_cancel_token(tts_cancel);
+    if loop_cancel.is_cancelled() {
+        session.cancel();
+    }
+
+    let speak_handle = tokio::task::spawn_blocking(move || {
         let res = session.speak(&chunk);
         (session, res)
+    });
+    tokio::pin!(speak_handle);
+
+    let mut level_tick = tokio::time::interval(Duration::from_millis(45));
+    level_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let (mut returned_session, res) = loop {
+        tokio::select! {
+            joined = &mut speak_handle => {
+                break joined.unwrap_or_else(|err| {
+                    panic!("companion voice speak task panicked: {err}");
+                });
+            }
+            _ = level_tick.tick() => {
+                let muted = app
+                    .gateway_state
+                    .voice_muted
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if loop_cancel.is_cancelled() || muted {
+                    chunk_cancel.cancel();
+                    returned_cancel_helper(&duplex);
+                }
+                let lvl = f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed));
+                crate::app::publish_voice_level(&app.bus, session_id, lvl);
+            }
+        }
+    };
+
+    crate::app::publish_voice_level(&app.bus, session_id, 0.0);
+    returned_session.set_cancel_token(loop_cancel.clone());
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_audio_playing(false);
+    }
+    (returned_session, res, Vec::new())
+}
+
+/// Sends speakable sentences to a live streaming speaker worker.
+///
+/// `finish` sends the `None` end-marker and drops the sender in one step so the worker's
+/// blocking `recv` unblocks even when it is cancelled or barged-in on.
+struct StreamingChunkSender {
+    sender: Option<std::sync::mpsc::Sender<Option<String>>>,
+}
+
+impl StreamingChunkSender {
+    fn new(sender: std::sync::mpsc::Sender<Option<String>>) -> Self {
+        Self {
+            sender: Some(sender),
+        }
+    }
+
+    fn send_chunk(&mut self, chunk: String) -> bool {
+        let Some(sender) = self.sender.as_ref() else {
+            return false;
+        };
+        if sender.send(Some(chunk)).is_ok() {
+            true
+        } else {
+            self.sender = None;
+            false
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(None);
+        }
+    }
+}
+
+type StreamingSpeakHandle = Pin<
+    Box<
+        tokio::task::JoinHandle<(
+            vikram_voice::VoiceSession,
+            std::result::Result<(), vikram_voice::VoiceError>,
+        )>,
+    >,
+>;
+
+/// One lookahead streaming TTS worker: sentence N+1 is synthesized while sentence N plays.
+struct StreamingSpeaker {
+    input: StreamingChunkSender,
+    tts_cancel: vikram_voice::CancelToken,
+    handle: Option<StreamingSpeakHandle>,
+}
+
+impl StreamingSpeaker {
+    fn has_handle(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    fn send_chunk(&mut self, chunk: String) -> bool {
+        self.input.send_chunk(chunk)
+    }
+
+    fn finish_input(&mut self) {
+        self.input.finish();
+    }
+
+    fn cancel(&mut self) {
+        self.tts_cancel.cancel();
+        self.input.finish();
+    }
+
+    async fn join(
+        &mut self,
+    ) -> std::result::Result<
+        (
+            vikram_voice::VoiceSession,
+            std::result::Result<(), vikram_voice::VoiceError>,
+        ),
+        tokio::task::JoinError,
+    > {
+        let handle = self.handle.as_mut().expect("streaming speaker handle");
+        handle.as_mut().await
+    }
+}
+
+fn restore_streaming_session(
+    app: &VikramOsApp,
+    loop_cancel: &vikram_voice::CancelToken,
+    session_id: &str,
+    mut session: vikram_voice::VoiceSession,
+) -> vikram_voice::VoiceSession {
+    crate::app::publish_voice_level(&app.bus, session_id, 0.0);
+    session.set_cancel_token(loop_cancel.clone());
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_audio_playing(false);
+    }
+    session
+}
+
+async fn finish_streaming_speaker(
+    app: &VikramOsApp,
+    loop_cancel: &vikram_voice::CancelToken,
+    session_id: &str,
+    mut speaker: StreamingSpeaker,
+) -> (
+    vikram_voice::VoiceSession,
+    std::result::Result<(), vikram_voice::VoiceError>,
+) {
+    speaker.finish_input();
+    let handle = speaker.handle.take().expect("streaming speaker handle");
+    let joined = handle.await;
+    let (session, res) = joined.unwrap_or_else(|err| {
+        panic!("companion voice streaming task panicked: {err}");
+    });
+    let session = restore_streaming_session(app, loop_cancel, session_id, session);
+    (session, res)
+}
+
+fn start_streaming_speaker(
+    app: &VikramOsApp,
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    loop_cancel: &vikram_voice::CancelToken,
+) -> Option<StreamingSpeaker> {
+    if app
+        .gateway_state
+        .voice_muted
+        .load(std::sync::atomic::Ordering::Relaxed)
+        || loop_cancel.is_cancelled()
+    {
+        return None;
+    }
+    let mut session = session_slot.take()?;
+    let tts_cancel = {
+        let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.start_speaking()
+    };
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_audio_playing(true);
+    }
+    session.set_cancel_token(tts_cancel.clone());
+    if loop_cancel.is_cancelled() {
+        tts_cancel.cancel();
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let handle = tokio::task::spawn_blocking(move || {
+        let res = session.speak_live_streaming(move || rx.recv().ok().flatten());
+        (session, res)
+    });
+    Some(StreamingSpeaker {
+        input: StreamingChunkSender::new(tx),
+        tts_cancel,
+        handle: Some(Box::pin(handle)),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_companion_sentence(
+    app: &VikramOsApp,
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    loop_cancel: &vikram_voice::CancelToken,
+    active_stream: &mut Option<StreamingSpeaker>,
+    spoken_reply: &mut String,
+    sentence: String,
+) {
+    if active_stream.is_none() {
+        *active_stream = start_streaming_speaker(app, session_slot, duplex, loop_cancel);
+    }
+    let Some(speaker) = active_stream.as_mut() else {
+        return;
+    };
+    if speaker.send_chunk(sentence.clone()) {
+        append_spoken_chunk(spoken_reply, &sentence);
+    }
+}
+
+fn push_companion_text(
+    reply_stream: &mut vikram_voice::ReplyStream,
+    splitter: &mut vikram_voice::SpeechSplitter,
+    text: &str,
+) -> Vec<String> {
+    let mut sentences = Vec::new();
+    for item in reply_stream.push(text) {
+        if let vikram_voice::ReplyChunk::Text(visible) = item {
+            sentences.extend(splitter.push(&visible));
+        }
+    }
+    sentences
+}
+
+fn flush_companion_text(
+    reply_stream: &mut vikram_voice::ReplyStream,
+    splitter: &mut vikram_voice::SpeechSplitter,
+) -> Vec<String> {
+    let mut sentences = Vec::new();
+    for item in reply_stream.flush() {
+        if let vikram_voice::ReplyChunk::Text(visible) = item {
+            sentences.extend(splitter.push(&visible));
+        }
+    }
+    sentences.extend(splitter.flush());
+    sentences
+}
+
+fn warn_companion_tts_error(err: &vikram_voice::VoiceError, tts_warned: &mut bool) {
+    if !matches!(err, vikram_voice::VoiceError::Cancelled)
+        && !is_benign_tts_skip(err)
+        && !*tts_warned
+    {
+        eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+        *tts_warned = true;
+    }
+}
+
+fn begin_companion_barge(
+    app: &VikramOsApp,
+    turn_session_id: &str,
+    turn_cancel: &CancellationToken,
+    reply_stream: &mut vikram_voice::ReplyStream,
+    splitter: &mut vikram_voice::SpeechSplitter,
+    active_stream: &mut Option<StreamingSpeaker>,
+) {
+    turn_cancel.cancel();
+    *reply_stream = vikram_voice::ReplyStream::new();
+    *splitter = vikram_voice::SpeechSplitter::new();
+    if let Some(speaker) = active_stream.as_mut() {
+        speaker.cancel();
+    }
+    app.bus.publish_ephemeral(
+        turn_session_id,
+        serde_json::json!({
+            "kind": "voice",
+            "type": "state",
+            "state": "interrupted",
+        }),
+    );
+}
+
+async fn spawn_turn_barge_monitor(
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    render_reference: &std::sync::Arc<std::sync::Mutex<vikram_voice::RenderReference>>,
+    turn_cancel: CancellationToken,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+    fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<(vikram_voice::BargeMonitor, vikram_voice::CancelToken)> {
+    let mut cfg = vikram_voice::VoiceConfig::load().unwrap_or_default();
+    cfg.apply_companion_defaults();
+    if !cfg.barge_in {
+        return None;
+    }
+    let monitor_cancel = vikram_voice::CancelToken::new();
+    let cfg_thread = cfg.clone();
+    let duplex_thread = std::sync::Arc::clone(duplex);
+    let output_thread = std::sync::Arc::clone(output_level);
+    let render_thread = std::sync::Arc::clone(render_reference);
+    let cancel_thread = monitor_cancel.clone();
+    match tokio::task::spawn_blocking(move || {
+        vikram_voice::BargeMonitor::start_with_aec(
+            &cfg_thread,
+            cancel_thread,
+            duplex_thread,
+            output_thread,
+            render_thread,
+            vikram_voice::AecConfig::default(),
+            move || {
+                fired.store(true, std::sync::atomic::Ordering::Relaxed);
+                turn_cancel.cancel();
+                notify.notify_one();
+            },
+        )
     })
     .await
-    .unwrap_or_else(|err| {
-        panic!("companion voice speak task panicked: {err}");
-    })
+    {
+        Ok(Ok(monitor)) => Some((monitor, monitor_cancel)),
+        Ok(Err(err)) => {
+            static BARGE_WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            BARGE_WARN_ONCE.call_once(|| {
+                eprintln!(
+                    "companion barge-in monitor unavailable ({err}); continuing without interruption detection"
+                );
+            });
+            None
+        }
+        Err(err) => {
+            eprintln!("companion barge-in monitor task failed ({err})");
+            None
+        }
+    }
+}
+
+fn returned_cancel_helper(
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+) {
+    let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+    guard.start_listening();
+}
+
+/// Listen for one audio take via `VoiceSession::listen_live_tapped`, feeding mic RMS
+/// frames into `NoiseEscapeVad` and `DuplexController::on_mic_rms`, updating
+/// `AnnouncementWindow::set_user_speaking`, and emitting throttled `voice_level`
+/// events onto `app.bus`.
+async fn listen_companion_segment(
+    app: &VikramOsApp,
+    mut session: vikram_voice::VoiceSession,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    vad: &std::sync::Arc<std::sync::Mutex<vikram_voice::NoiseEscapeVad>>,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    session_id: &str,
+    prefix: Vec<i16>,
+) -> std::result::Result<
+    (
+        vikram_voice::VoiceSession,
+        std::result::Result<Option<String>, vikram_voice::VoiceError>,
+    ),
+    tokio::task::JoinError,
+> {
+    let bus = app.bus.clone();
+    let sid = session_id.to_owned();
+    let duplex = std::sync::Arc::clone(duplex);
+    let vad = std::sync::Arc::clone(vad);
+    let output_level = std::sync::Arc::clone(output_level);
+    let announcement_window = std::sync::Arc::clone(&app.announcement_window);
+    let loop_cancel = session.cancel_token();
+    let listen_cancel = vikram_voice::CancelToken::new();
+    if loop_cancel.is_cancelled()
+        || app
+            .gateway_state
+            .voice_muted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        listen_cancel.cancel();
+    }
+    session.set_cancel_token(listen_cancel.clone());
+
+    let listen_handle = tokio::task::spawn_blocking(move || {
+        let mut last_frame_at: Option<std::time::Instant> = None;
+        let mut last_level_emit: Option<std::time::Instant> = None;
+        let mut last_partial = String::new();
+        let speech_open_rms = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res = session.listen_live_tapped_with_prefix(
+            &prefix,
+            |partial| {
+                let partial = partial.trim();
+                if partial.is_empty() || partial == last_partial {
+                    return;
+                }
+                last_partial.clear();
+                last_partial.push_str(partial);
+                bus.publish_ephemeral(
+                    &sid,
+                    serde_json::json!({
+                        "kind": "voice",
+                        "type": "partial",
+                        "text": partial,
+                    }),
+                );
+            },
+            |rms| {
+            let now = std::time::Instant::now();
+            let frame_ms = last_frame_at
+                .map(|prev| now.duration_since(prev).as_millis().clamp(1, 200) as u64)
+                .unwrap_or(20);
+            last_frame_at = Some(now);
+
+            let vad_event = {
+                let mut guard = vad.lock().unwrap_or_else(|e| e.into_inner());
+                guard.feed_rms(rms, frame_ms)
+            };
+            match vad_event {
+                vikram_voice::NoiseEscapeEvent::SpeechStart
+                | vikram_voice::NoiseEscapeEvent::Speaking => {
+                    let mut win = announcement_window
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    win.set_user_speaking(true);
+                    drop(win);
+                    if !speech_open_rms.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        bus.publish_ephemeral(
+                            &sid,
+                            serde_json::json!({
+                                "kind": "voice",
+                                "type": "state",
+                                "state": "listening",
+                            }),
+                        );
+                    }
+                }
+                vikram_voice::NoiseEscapeEvent::SpeechEnd { .. }
+                | vikram_voice::NoiseEscapeEvent::Silence => {
+                    let mut win = announcement_window
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    win.set_user_speaking(false);
+                    drop(win);
+                    speech_open_rms.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            {
+                let out_rms =
+                    f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed));
+                let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.on_mic_rms_with_output(rms, out_rms, now);
+            }
+
+            let should_emit = last_level_emit
+                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(45));
+            if should_emit {
+                last_level_emit = Some(now);
+                crate::app::publish_voice_level(&bus, &sid, rms);
+            }
+        },
+        );
+        (session, res)
+    });
+    tokio::pin!(listen_handle);
+
+    let mut mute_tick = tokio::time::interval(Duration::from_millis(50));
+    mute_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let result = loop {
+        tokio::select! {
+            joined = &mut listen_handle => {
+                break joined.map(|(mut returned_session, res)| {
+                    returned_session.set_cancel_token(loop_cancel.clone());
+                    (returned_session, res)
+                });
+            }
+            _ = mute_tick.tick() => {
+                if loop_cancel.is_cancelled()
+                    || app
+                        .gateway_state
+                        .voice_muted
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    listen_cancel.cancel();
+                }
+            }
+        }
+    };
+
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_user_speaking(false);
+    }
+    crate::app::publish_voice_level(&app.bus, session_id, 0.0);
+    result
 }
 
 /// Dispatch one completed user utterance through `VikramOsApp`, streaming `TextDelta`
@@ -6277,6 +7028,7 @@ async fn capture_companion_screen(app: &VikramOsApp) -> Option<vikram_kernel::Im
 struct CompanionTurnReply {
     spoken: String,
     failure: Option<String>,
+    interrupted_audio: Vec<i16>,
 }
 
 /// Layout-only/empty replies are normal when the model emits only a visual `draw`
@@ -6296,6 +7048,67 @@ fn is_network_failure(error: &str) -> bool {
         || lower.contains("http transport error")
         || lower.contains("connection timed out")
         || lower.contains("could not connect")
+        || lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("http 429")
+        || lower.contains("service unavailable")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("overloaded")
+        || lower.contains("rate limit")
+        || lower.contains("resource_exhausted")
+        || lower.contains("content safety screening")
+}
+
+enum WakeMatch {
+    None,
+    Bare,
+    Addressed(String),
+}
+
+fn split_wake_word(text: &str, wake: &str) -> WakeMatch {
+    let wake = wake.trim().to_ascii_lowercase();
+    if wake.is_empty() {
+        return WakeMatch::None;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            ranges.push((s, idx));
+        }
+    }
+    if let Some(s) = start {
+        ranges.push((s, text.len()));
+    }
+    let tokens: Vec<String> = ranges
+        .iter()
+        .map(|(s, e)| text[*s..*e].to_ascii_lowercase())
+        .collect();
+    let Some(pos) = tokens.iter().position(|t| *t == wake) else {
+        return WakeMatch::None;
+    };
+    if pos > 1 {
+        return WakeMatch::None;
+    }
+    if pos == 1
+        && !matches!(tokens[0].as_str(), "hey" | "hi" | "hello" | "ok" | "okay")
+    {
+        return WakeMatch::None;
+    }
+    let rest = text[ranges[pos].1..]
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-'))
+        .trim();
+    if rest.is_empty() {
+        WakeMatch::Bare
+    } else {
+        WakeMatch::Addressed(rest.to_owned())
+    }
 }
 
 fn append_spoken_chunk(spoken: &mut String, chunk: &str) {
@@ -6310,17 +7123,27 @@ fn append_spoken_chunk(spoken: &mut String, chunk: &str) {
 }
 
 async fn speak_companion_notice(
+    app: &VikramOsApp,
     session_slot: &mut Option<vikram_voice::VoiceSession>,
-    duplex: &mut vikram_voice::DuplexController,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    loop_cancel: &vikram_voice::CancelToken,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    session_id: &str,
     text: &str,
 ) -> String {
     let Some(session) = session_slot.take() else {
         return String::new();
     };
-    if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
-        let _ = duplex.start_speaking();
-    }
-    let (returned_session, res) = speak_companion_chunk(session, text.to_owned()).await;
+    let (returned_session, res, _preroll) = speak_companion_chunk(
+        app,
+        session,
+        duplex,
+        loop_cancel,
+        output_level,
+        session_id,
+        text.to_owned(),
+    )
+    .await;
     *session_slot = Some(returned_session);
     match res {
         Ok(()) => text.to_owned(),
@@ -6331,6 +7154,91 @@ async fn speak_companion_notice(
             String::new()
         }
     }
+}
+
+/// True when the tail of an AEC-cleaned pre-roll (last ~800 ms) contains sustained voiced
+/// energy — typically the user starting to speak as playback/handoff ends.
+fn preroll_tail_has_speech(audio: &[i16]) -> bool {
+    let sample_rate = vikram_voice::VoiceConfig::load()
+        .map(|config| config.sample_rate.max(1))
+        .unwrap_or(16_000) as usize;
+    let window = (sample_rate / 20).max(1); // 50 ms
+    let tail_len = (sample_rate * 800 / 1_000).min(audio.len());
+    let tail = &audio[audio.len().saturating_sub(tail_len)..];
+    let mut voiced = 0usize;
+    for chunk in tail.chunks(window) {
+        if vikram_voice::chunk_rms(chunk) >= 0.03 {
+            voiced += 1;
+        } else {
+            voiced = 0;
+        }
+        if voiced >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Speak a notice/announcement with the same AEC barge monitor + pre-roll as a turn,
+/// so startup greetings and reminders are interruptible while the mic stays monitored.
+async fn speak_companion_notice_watched(
+    app: &VikramOsApp,
+    session_slot: &mut Option<vikram_voice::VoiceSession>,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    loop_cancel: &vikram_voice::CancelToken,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    render_reference: &std::sync::Arc<std::sync::Mutex<vikram_voice::RenderReference>>,
+    session_id: &str,
+    text: &str,
+) -> (String, Vec<i16>, bool) {
+    let turn_cancel = CancellationToken::new();
+    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.start_thinking();
+    }
+    let mut monitor = spawn_turn_barge_monitor(
+        duplex,
+        output_level,
+        render_reference,
+        turn_cancel.clone(),
+        notify,
+        std::sync::Arc::clone(&fired),
+    )
+    .await;
+    let mut preroll = Vec::new();
+    if fired.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some((mut mon, cancel)) = monitor.take() {
+            cancel.cancel();
+            preroll = mon.take_pre_roll();
+            let _ = tokio::task::spawn_blocking(move || mon.stop()).await;
+        }
+        return (String::new(), preroll, true);
+    }
+    let spoken = speak_companion_notice(
+        app,
+        session_slot,
+        duplex,
+        loop_cancel,
+        output_level,
+        session_id,
+        text,
+    )
+    .await;
+    if let Some((mut mon, cancel)) = monitor.take() {
+        cancel.cancel();
+        let audio = mon.take_pre_roll();
+        if !audio.is_empty()
+            && (fired.load(std::sync::atomic::Ordering::Relaxed)
+                || preroll_tail_has_speech(&audio))
+        {
+            preroll = audio;
+        }
+        let _ = tokio::task::spawn_blocking(move || mon.stop()).await;
+    }
+    let interrupted = fired.load(std::sync::atomic::Ordering::Relaxed);
+    (if interrupted { String::new() } else { spoken }, preroll, interrupted)
 }
 
 fn companion_question_prompt(question: &str, choices: &[String]) -> String {
@@ -6361,7 +7269,10 @@ fn companion_question_prompt(question: &str, choices: &[String]) -> String {
 async fn listen_for_question_answer(
     app: &VikramOsApp,
     session_slot: &mut Option<vikram_voice::VoiceSession>,
-    duplex: &mut vikram_voice::DuplexController,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    vad: &std::sync::Arc<std::sync::Mutex<vikram_voice::NoiseEscapeVad>>,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    session_id: &str,
     request_id: &str,
     echo_context: &str,
     deadline: std::time::Instant,
@@ -6370,17 +7281,25 @@ async fn listen_for_question_answer(
     let mut pending_utterance = String::new();
     let mut speech_ms: u64 = 0;
     let mut silence_ms: u64 = 0;
-    duplex.start_listening();
+    {
+        let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.start_listening();
+    }
 
     while std::time::Instant::now() < deadline {
         if !app.pending_questions.is_pending(request_id) {
             return None;
         }
-        let mut active_session = session_slot.take()?;
-        let listen_out = tokio::task::spawn_blocking(move || {
-            let res = active_session.listen_once();
-            (active_session, res)
-        })
+        let active_session = session_slot.take()?;
+        let listen_out = listen_companion_segment(
+            app,
+            active_session,
+            duplex,
+            vad,
+            output_level,
+            session_id,
+            Vec::new(),
+        )
         .await;
         let (returned_session, listen_res) = match listen_out {
             Ok(pair) => pair,
@@ -6419,6 +7338,10 @@ async fn listen_for_question_answer(
                         (trimmed.split_whitespace().count() as u64 * 300)
                             .max(eot.config().min_speech_ms),
                     );
+                    // The capture ended after its silence window, so treat the take as a normal
+                    // endpoint candidate. A trailing "and", "um", comma or ellipsis makes
+                    // EotPredictor hold and keep listening so the next segment merges into the
+                    // same request; a complete thought endpoints immediately.
                     silence_ms = eot.config().normal_silence_ms;
                 } else if !pending_utterance.is_empty() {
                     silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
@@ -6457,60 +7380,76 @@ async fn listen_for_question_answer(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_companion_utterance(
     app: &VikramOsApp,
     session_slot: &mut Option<vikram_voice::VoiceSession>,
-    duplex: &mut vikram_voice::DuplexController,
+    duplex: &std::sync::Arc<std::sync::Mutex<vikram_voice::DuplexController>>,
+    vad: &std::sync::Arc<std::sync::Mutex<vikram_voice::NoiseEscapeVad>>,
+    loop_cancel: &vikram_voice::CancelToken,
+    output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    render_reference: &std::sync::Arc<std::sync::Mutex<vikram_voice::RenderReference>>,
     turn_session_id: &str,
     utterance: &str,
     live_on: bool,
     live_ending: bool,
 ) -> CompanionTurnReply {
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_turn_pending(true);
+    }
     let mut bus_rx = app.bus.subscribe();
     let turn_session_id = turn_session_id.to_owned();
     let mut reply_stream = vikram_voice::ReplyStream::new();
     let mut splitter = vikram_voice::SpeechSplitter::new();
-    let mut pending_chunks: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut tts_warned = false;
     let mut spoken_reply = String::new();
-    let mut active_chunk: Option<String> = None;
 
-    vikram_voice::play_chime(vikram_voice::SfxKind::Listen, 0.18);
-    let routed_kinds: Vec<&'static str> = vikram_loop::roamies_route::job_kinds(utterance)
-        .into_iter()
-        .map(|k| k.as_str())
-        .collect();
-    let live_state = crate::companion_prompt::build_live_state(&routed_kinds);
-
-    let now_secs = (crate::companion_habits::now_unix_ms() / 1000) as i64;
-    let marker = vikram_providers::vikram_home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("companion")
-        .join("briefing_day");
-    let brief = crate::companion_habits::take_morning_briefing(now_secs, &marker, &[]);
-    let mut effective_prompt = String::new();
+    if !app
+        .gateway_state
+        .voice_muted
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        vikram_voice::play_chime(vikram_voice::SfxKind::Listen, 0.18);
+    }
     let live_ctx = crate::companion_live::live_line(live_on, live_ending);
-    if !live_ctx.is_empty() {
-        effective_prompt.push_str(&live_ctx);
-        effective_prompt.push('\n');
-    }
-    if !live_state.is_empty() {
-        effective_prompt.push_str(&live_state);
-        effective_prompt.push('\n');
-    }
-    if let Some(b) = brief {
-        effective_prompt.push_str(&b);
-        effective_prompt.push('\n');
-    }
-    effective_prompt.push_str(utterance);
+    let mut effective_prompt = if live_ctx.is_empty() {
+        utterance.to_owned()
+    } else {
+        format!("{live_ctx}\n{utterance}")
+    };
 
     let mut attached_images = Vec::new();
     if utterance_wants_screen(utterance)
         && let Some(shot) = capture_companion_screen(app).await
     {
+        effective_prompt = format!(
+            "[Desktop Companion: the screenshot is attached directly below. Answer directly from the attached image without calling see_photo or fs.list on the workspace unless asked about files.]\n{effective_prompt}"
+        );
         attached_images.push(shot);
     }
 
+    let turn_cancel = CancellationToken::new();
+    let own_prompt = effective_prompt.clone();
+    let mut seen_own_prompt = false;
+    {
+        let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.start_thinking();
+    }
+    let barge_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let barge_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut turn_barge_monitor = spawn_turn_barge_monitor(
+        duplex,
+        output_level,
+        render_reference,
+        turn_cancel.clone(),
+        std::sync::Arc::clone(&barge_notify),
+        std::sync::Arc::clone(&barge_fired),
+    )
+    .await;
     let prompt_fut = run_app_companion_prompt(
         app,
         RunOptions {
@@ -6520,54 +7459,92 @@ async fn dispatch_companion_utterance(
             session_id: turn_session_id.clone(),
             output_format: RunOutputFormat::Text,
             verify_runner: None,
+            cancel: Some(turn_cancel.clone()),
         },
     );
     tokio::pin!(prompt_fut);
 
-    type SpeakFuture = Pin<
-        Box<
-            dyn Future<
-                    Output = (
-                        vikram_voice::VoiceSession,
-                        std::result::Result<(), vikram_voice::VoiceError>,
-                    ),
-                > + Send,
-        >,
-    >;
-    let mut active_speak: Option<SpeakFuture> = None;
+    let mut active_stream: Option<StreamingSpeaker> = None;
+    let mut level_tick = tokio::time::interval(Duration::from_millis(45));
+    level_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prompt_done = false;
     let mut prompt_result: Option<Result<RunResult>> = None;
+    let mut barged = false;
+    let mut barge_started_at: Option<std::time::Instant> = None;
+    let mut turn_preroll: Vec<i16> = Vec::new();
 
     while !prompt_done {
-        if active_speak.is_none()
-            && !pending_chunks.is_empty()
-            && let Some(session) = session_slot.take()
-            && let Some(chunk) = pending_chunks.pop_front()
-        {
-            if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
-                let _ = duplex.start_speaking();
-            }
-            active_chunk = Some(chunk.clone());
-            active_speak = Some(Box::pin(speak_companion_chunk(session, chunk)));
+        if !barged && barge_fired.load(std::sync::atomic::Ordering::Relaxed) {
+            barged = true;
+            barge_started_at = Some(std::time::Instant::now());
+            begin_companion_barge(
+                app,
+                &turn_session_id,
+                &turn_cancel,
+                &mut reply_stream,
+                &mut splitter,
+                &mut active_stream,
+            );
         }
+        if barged && barge_started_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
+            break;
+        }
+        let has_stream = active_stream
+            .as_ref()
+            .is_some_and(StreamingSpeaker::has_handle);
 
         tokio::select! {
+            _ = barge_notify.notified(), if !barged => {
+                if barge_fired.load(std::sync::atomic::Ordering::Relaxed) {
+                    barged = true;
+                    barge_started_at = Some(std::time::Instant::now());
+                    begin_companion_barge(
+                        app,
+                        &turn_session_id,
+                        &turn_cancel,
+                        &mut reply_stream,
+                        &mut splitter,
+                        &mut active_stream,
+                    );
+                }
+            }
+            _ = async {
+                let at = barge_started_at.unwrap_or_else(std::time::Instant::now);
+                tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    at + Duration::from_millis(400),
+                ))
+                .await;
+            }, if barged => {
+                break;
+            }
             res = &mut prompt_fut => {
                 prompt_result = Some(res);
                 prompt_done = true;
             }
             recv = bus_rx.recv() => {
                 if let Ok(event) = recv
-                    && event.session_id == turn_session_id
+                    && event_belongs_to_own_turn(
+                        &event,
+                        &turn_session_id,
+                        &own_prompt,
+                        &mut seen_own_prompt,
+                    )
                 {
                     match &event.msg {
-                        EventMsg::TextDelta { text } => {
-                            for item in reply_stream.push(text) {
-                                if let vikram_voice::ReplyChunk::Text(visible) = item {
-                                    for sentence in splitter.push(&visible) {
-                                        pending_chunks.push_back(sentence);
-                                    }
-                                }
+                        EventMsg::TextDelta { text }
+                            if !barged
+                                && !barge_fired.load(std::sync::atomic::Ordering::Relaxed) =>
+                        {
+                            for sentence in push_companion_text(&mut reply_stream, &mut splitter, text) {
+                                feed_companion_sentence(
+                                    app,
+                                    session_slot,
+                                    duplex,
+                                    loop_cancel,
+                                    &mut active_stream,
+                                    &mut spoken_reply,
+                                    sentence,
+                                );
                             }
                         }
                         EventMsg::AskUserRequested {
@@ -6577,41 +7554,42 @@ async fn dispatch_companion_utterance(
                         } if app.pending_questions.is_pending(request_id) => {
                             let deadline =
                                 std::time::Instant::now() + Duration::from_secs(280);
-                            if let Some(fut) = active_speak.take() {
-                                let (returned_session, res) = fut.await;
+                            if let Some(mut speaker) = active_stream.take() {
+                                speaker.cancel();
+                                let (returned_session, res) = finish_streaming_speaker(
+                                    app,
+                                    loop_cancel,
+                                    &turn_session_id,
+                                    speaker,
+                                )
+                                .await;
                                 *session_slot = Some(returned_session);
-                                match res {
-                                    Ok(()) => {
-                                        if let Some(chunk) = active_chunk.take() {
-                                            append_spoken_chunk(&mut spoken_reply, &chunk);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        active_chunk = None;
-                                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
-                                            && !is_benign_tts_skip(&err)
-                                            && !tts_warned
-                                        {
-                                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-                                            tts_warned = true;
-                                        }
-                                    }
+                                if let Err(err) = res {
+                                    warn_companion_tts_error(&err, &mut tts_warned);
                                 }
                             }
-                            pending_chunks.clear();
                             reply_stream = vikram_voice::ReplyStream::new();
                             splitter = vikram_voice::SpeechSplitter::new();
+                            if let Some((mut monitor, monitor_cancel)) = turn_barge_monitor.take() {
+                                monitor_cancel.cancel();
+                                let _ = tokio::task::spawn_blocking(move || monitor.stop()).await;
+                            }
 
                             let prompt = companion_question_prompt(question, choices);
                             let echo_context = spoken_reply.clone();
                             if !prompt.is_empty()
                                 && let Some(session) = session_slot.take()
                             {
-                                if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
-                                    let _ = duplex.start_speaking();
-                                }
-                                let (returned_session, res) =
-                                    speak_companion_chunk(session, prompt.clone()).await;
+                                let (returned_session, res, _preroll) = speak_companion_chunk(
+                                    app,
+                                    session,
+                                    duplex,
+                                    loop_cancel,
+                                    output_level,
+                                    &turn_session_id,
+                                    prompt.clone(),
+                                )
+                                .await;
                                 *session_slot = Some(returned_session);
                                 match res {
                                     Ok(()) => append_spoken_chunk(&mut spoken_reply, &prompt),
@@ -6631,6 +7609,9 @@ async fn dispatch_companion_utterance(
                                 app,
                                 session_slot,
                                 duplex,
+                                vad,
+                                output_level,
+                                &turn_session_id,
                                 request_id,
                                 &echo_context,
                                 deadline,
@@ -6640,129 +7621,388 @@ async fn dispatch_companion_utterance(
                                 println!("you: {answer}");
                                 app.pending_questions.answer(request_id, answer);
                             }
+                            if !barged {
+                                {
+                                    let mut guard =
+                                        duplex.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.start_thinking();
+                                }
+                                turn_barge_monitor = spawn_turn_barge_monitor(
+                                    duplex,
+                                    output_level,
+                                    render_reference,
+                                    turn_cancel.clone(),
+                                    std::sync::Arc::clone(&barge_notify),
+                                    std::sync::Arc::clone(&barge_fired),
+                                )
+                                .await;
+                            }
                         }
                         _ => {}
                     }
                 }
             }
-            speak_out = async {
-                match active_speak.as_mut() {
-                    Some(fut) => fut.await,
+            _ = level_tick.tick(), if active_stream.is_some() => {
+                let lvl =
+                    f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed));
+                crate::app::publish_voice_level(&app.bus, &turn_session_id, lvl);
+                let muted = app
+                    .gateway_state
+                    .voice_muted
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if loop_cancel.is_cancelled() || muted {
+                    if let Some(speaker) = active_stream.as_mut() {
+                        speaker.cancel();
+                    }
+                    returned_cancel_helper(duplex);
+                }
+            }
+            joined = async {
+                match active_stream.as_mut() {
+                    Some(speaker) => Some(speaker.join().await),
                     None => std::future::pending().await,
                 }
-            }, if active_speak.is_some() => {
-                active_speak = None;
-                let (returned_session, res) = speak_out;
+            }, if has_stream => {
+                let joined = joined.expect("active streaming speaker");
+                let mut speaker = active_stream.take().expect("active streaming speaker");
+                speaker.finish_input();
+                let (returned_session, res) = joined.unwrap_or_else(|err| {
+                    panic!("companion voice streaming task panicked: {err}");
+                });
+                let returned_session = restore_streaming_session(
+                    app,
+                    loop_cancel,
+                    &turn_session_id,
+                    returned_session,
+                );
                 *session_slot = Some(returned_session);
-                match res {
-                    Ok(()) => {
-                        if let Some(chunk) = active_chunk.take() {
-                            append_spoken_chunk(&mut spoken_reply, &chunk);
+                if let Err(err) = res {
+                    if matches!(err, vikram_voice::VoiceError::Cancelled) {
+                        let muted = app
+                            .gateway_state
+                            .voice_muted
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let phase = duplex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .phase();
+                        let speaker_barge = !barged
+                            && !loop_cancel.is_cancelled()
+                            && !muted
+                            && phase == vikram_voice::DuplexPhase::Listening;
+                        if speaker_barge {
+                            barged = true;
+                            barge_started_at = Some(std::time::Instant::now());
+                            begin_companion_barge(
+                                app,
+                                &turn_session_id,
+                                &turn_cancel,
+                                &mut reply_stream,
+                                &mut splitter,
+                                &mut active_stream,
+                            );
                         }
                     }
-                    Err(err) => {
-                        if !matches!(err, vikram_voice::VoiceError::Cancelled)
-                            && !is_benign_tts_skip(&err)
-                            && !tts_warned
-                        {
-                            eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-                            tts_warned = true;
-                        }
-                    }
+                    warn_companion_tts_error(&err, &mut tts_warned);
                 }
             }
         }
     }
 
-    while let Ok(event) = bus_rx.try_recv() {
-        if event.session_id == turn_session_id
-            && let EventMsg::TextDelta { text } = &event.msg
+    if !barged && barge_fired.load(std::sync::atomic::Ordering::Relaxed) {
+        barged = true;
+        barge_started_at = Some(std::time::Instant::now());
+        begin_companion_barge(
+            app,
+            &turn_session_id,
+            &turn_cancel,
+            &mut reply_stream,
+            &mut splitter,
+            &mut active_stream,
+        );
+    }
+
+    if barged {
+        while bus_rx.try_recv().is_ok() {}
+    } else {
+        while let Ok(event) = bus_rx.try_recv() {
+            if seen_own_prompt
+                && event_belongs_to_own_turn(
+                    &event,
+                    &turn_session_id,
+                    &own_prompt,
+                    &mut seen_own_prompt,
+                )
+                && let EventMsg::TextDelta { text } = &event.msg
+            {
+                for sentence in push_companion_text(&mut reply_stream, &mut splitter, text) {
+                    feed_companion_sentence(
+                        app,
+                        session_slot,
+                        duplex,
+                        loop_cancel,
+                        &mut active_stream,
+                        &mut spoken_reply,
+                        sentence,
+                    );
+                }
+            }
+        }
+        for sentence in flush_companion_text(&mut reply_stream, &mut splitter) {
+            feed_companion_sentence(
+                app,
+                session_slot,
+                duplex,
+                loop_cancel,
+                &mut active_stream,
+                &mut spoken_reply,
+                sentence,
+            );
+        }
+    }
+
+    if let Some(speaker) = active_stream.as_mut() {
+        speaker.finish_input();
+    }
+
+    while active_stream.is_some() {
+        if !barged && barge_fired.load(std::sync::atomic::Ordering::Relaxed) {
+            barged = true;
+            barge_started_at = Some(std::time::Instant::now());
+            begin_companion_barge(
+                app,
+                &turn_session_id,
+                &turn_cancel,
+                &mut reply_stream,
+                &mut splitter,
+                &mut active_stream,
+            );
+        }
+        if !active_stream
+            .as_ref()
+            .is_some_and(StreamingSpeaker::has_handle)
         {
-            for item in reply_stream.push(text) {
-                if let vikram_voice::ReplyChunk::Text(visible) = item {
-                    for sentence in splitter.push(&visible) {
-                        pending_chunks.push_back(sentence);
-                    }
-                }
-            }
-        }
-    }
-    for item in reply_stream.flush() {
-        if let vikram_voice::ReplyChunk::Text(visible) = item {
-            for sentence in splitter.push(&visible) {
-                pending_chunks.push_back(sentence);
-            }
-        }
-    }
-    for sentence in splitter.flush() {
-        pending_chunks.push_back(sentence);
-    }
-
-    if let Some(fut) = active_speak.take() {
-        let (returned_session, res) = fut.await;
-        *session_slot = Some(returned_session);
-        match res {
-            Ok(()) => {
-                if let Some(chunk) = active_chunk.take() {
-                    append_spoken_chunk(&mut spoken_reply, &chunk);
-                }
-            }
-            Err(err) => {
-                if !matches!(err, vikram_voice::VoiceError::Cancelled)
-                    && !is_benign_tts_skip(&err)
-                    && !tts_warned
-                {
-                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
-                    tts_warned = true;
-                }
-            }
-        }
-    }
-
-    while let Some(chunk) = pending_chunks.pop_front() {
-        let Some(session) = session_slot.take() else {
             break;
-        };
-        if duplex.phase() != vikram_voice::DuplexPhase::Speaking {
-            let _ = duplex.start_speaking();
         }
-        let (returned_session, res) = speak_companion_chunk(session, chunk.clone()).await;
-        *session_slot = Some(returned_session);
-        match res {
-            Ok(()) => append_spoken_chunk(&mut spoken_reply, &chunk),
-            Err(err) => {
-                if !matches!(err, vikram_voice::VoiceError::Cancelled)
-                    && !is_benign_tts_skip(&err)
-                    && !tts_warned
-                {
-                    eprintln!("voice tts warning: {err}; run `vikram voice status` for details");
+        let has_stream = true;
+        tokio::select! {
+            joined = async {
+                match active_stream.as_mut() {
+                    Some(speaker) => Some(speaker.join().await),
+                    None => std::future::pending().await,
                 }
-                break;
+            }, if has_stream => {
+                let joined = joined.expect("active streaming speaker");
+                let mut speaker = active_stream.take().expect("active streaming speaker");
+                speaker.finish_input();
+                let (returned_session, res) = joined.unwrap_or_else(|err| {
+                    panic!("companion voice streaming task panicked: {err}");
+                });
+                let returned_session = restore_streaming_session(
+                    app,
+                    loop_cancel,
+                    &turn_session_id,
+                    returned_session,
+                );
+                *session_slot = Some(returned_session);
+                if let Err(err) = res {
+                    if matches!(err, vikram_voice::VoiceError::Cancelled)
+                        && barge_fired.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let was_barged = barged;
+                        barged = true;
+                        if barge_started_at.is_none() {
+                            barge_started_at = Some(std::time::Instant::now());
+                        }
+                        if !was_barged {
+                            begin_companion_barge(
+                                app,
+                                &turn_session_id,
+                                &turn_cancel,
+                                &mut reply_stream,
+                                &mut splitter,
+                                &mut active_stream,
+                            );
+                        }
+                    }
+                    warn_companion_tts_error(&err, &mut tts_warned);
+                }
+            }
+            _ = barge_notify.notified(), if !barged => {
+                if barge_fired.load(std::sync::atomic::Ordering::Relaxed) {
+                    barged = true;
+                    barge_started_at = Some(std::time::Instant::now());
+                    begin_companion_barge(
+                        app,
+                        &turn_session_id,
+                        &turn_cancel,
+                        &mut reply_stream,
+                        &mut splitter,
+                        &mut active_stream,
+                    );
+                }
+            }
+            _ = level_tick.tick() => {
+                let lvl =
+                    f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed));
+                crate::app::publish_voice_level(&app.bus, &turn_session_id, lvl);
+                let muted = app
+                    .gateway_state
+                    .voice_muted
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if loop_cancel.is_cancelled() || muted {
+                    if let Some(speaker) = active_stream.as_mut() {
+                        speaker.cancel();
+                    }
+                    returned_cancel_helper(duplex);
+                }
             }
         }
     }
 
-    let failure = match &prompt_result {
-        Some(Ok(result)) => match &result.report.outcome {
-            Some(TurnOutcome::Failed { error }) => Some(error.clone()),
-            _ if result.timed_out => Some("companion prompt timed out".to_owned()),
-            _ => None,
-        },
-        Some(Err(err)) => Some(err.to_string()),
-        None => Some("companion prompt ended without a result".to_owned()),
+    if let Some((mut monitor, monitor_cancel)) = turn_barge_monitor.take() {
+        monitor_cancel.cancel();
+        let audio = monitor.take_pre_roll();
+        if !audio.is_empty()
+            && (barge_fired.load(std::sync::atomic::Ordering::Relaxed)
+                || preroll_tail_has_speech(&audio))
+        {
+            turn_preroll = audio;
+        }
+        let _ = tokio::task::spawn_blocking(move || monitor.stop()).await;
+    }
+
+    let failure = if barged {
+        None
+    } else {
+        match &prompt_result {
+            Some(Ok(result)) => match &result.report.outcome {
+                Some(TurnOutcome::Failed { error }) => Some(error.clone()),
+                _ if result.timed_out => Some("companion prompt timed out".to_owned()),
+                _ => None,
+            },
+            Some(Err(err)) => Some(err.to_string()),
+            None => Some("companion prompt ended without a result".to_owned()),
+        }
     };
 
+    if !barged
+        && !app
+            .gateway_state
+            .voice_muted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if failure.is_some() {
+            vikram_voice::play_chime(vikram_voice::SfxKind::Error, 0.18);
+        } else {
+            vikram_voice::play_chime(vikram_voice::SfxKind::Done, 0.16);
+        }
+    }
     if let Some(error) = &failure {
-        vikram_voice::play_chime(vikram_voice::SfxKind::Error, 0.18);
         eprintln!("companion prompt error: {error}");
-    } else {
-        vikram_voice::play_chime(vikram_voice::SfxKind::Done, 0.16);
+    }
+
+    {
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        win.set_turn_pending(false);
     }
 
     CompanionTurnReply {
         spoken: spoken_reply,
         failure,
+        interrupted_audio: turn_preroll,
     }
+}
+
+/// Drain kernel bus events into `app.announcement_window`, sync `FlowState` from `app.gum`,
+/// and return any queued announcements that are safe to speak right now.
+async fn drain_companion_announcements(
+    app: &VikramOsApp,
+    bus_rx: &mut tokio::sync::broadcast::Receiver<vikram_kernel::Event>,
+    overlay_reply_buf: &mut String,
+    overlay_replies_ready: &mut Vec<String>,
+    skip_companion_reply: bool,
+) -> Vec<vikram_presence::QueuedAnnouncement> {
+    while let Ok(event) = bus_rx.try_recv() {
+        if event.session_id == "companion" && !skip_companion_reply {
+            match &event.msg {
+                EventMsg::TextDelta { text } => {
+                    overlay_reply_buf.push_str(text);
+                }
+                EventMsg::TurnFinished { .. } => {
+                    let reply = std::mem::take(overlay_reply_buf);
+                    let trimmed = reply.trim();
+                    if !trimmed.is_empty() {
+                        overlay_replies_ready.push(trimmed.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut win = app
+            .announcement_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &event.msg {
+            EventMsg::TurnStarted => win.set_turn_pending(true),
+            EventMsg::TurnFinished { .. } => win.set_turn_pending(false),
+            EventMsg::ReminderDue {
+                commitment_id,
+                text,
+                ..
+            } => {
+                let item = vikram_presence::QueuedAnnouncement {
+                    id: commitment_id.clone(),
+                    message: text.clone(),
+                    urgency: vikram_presence::Urgency::Normal,
+                };
+                if let Some(immediate) = win.submit(item.clone()) {
+                    // Re-queue so `drain_ready` below delivers all ready items uniformly.
+                    drop(win);
+                    let mut win = app
+                        .announcement_window
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    win.set_turn_pending(true);
+                    let _ = win.submit(immediate);
+                    win.set_turn_pending(false);
+                }
+            }
+            EventMsg::AmbientSignalPromoted {
+                signal_id,
+                summary,
+                urgency,
+                ..
+            } => {
+                let item = vikram_presence::QueuedAnnouncement {
+                    id: signal_id.clone(),
+                    message: summary.clone(),
+                    urgency: vikram_presence::Urgency::from_score(*urgency),
+                };
+                if let Some(immediate) = win.submit(item) {
+                    let was_pending = win.state().turn_pending;
+                    win.set_turn_pending(true);
+                    let _ = win.submit(immediate);
+                    win.set_turn_pending(was_pending);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let flow = app.gum.snapshot().await.flow_state;
+    let mut win = app
+        .announcement_window
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    win.set_flow(flow);
+    if skip_companion_reply {
+        overlay_reply_buf.clear();
+    }
+    win.drain_ready()
 }
 
 fn remember_spoken(recent: &mut Vec<String>, spoken: &str) {
@@ -6778,7 +8018,10 @@ fn remember_spoken(recent: &mut Vec<String>, spoken: &str) {
 }
 
 /// Run the live voice capture/EOT/TTS loop while the companion overlay is open.
-async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::VoiceSession) {
+async fn run_companion_voice_loop(
+    app: &VikramOsApp,
+    mut session: vikram_voice::VoiceSession,
+) {
     const OFFLINE_NOTICE: &str =
         "I can't reach the internet right now. I'll retry when the connection comes back.";
     const NETWORK_RETRY_DELAYS: [Duration; 4] = [
@@ -6789,12 +8032,31 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
     ];
 
     let timing = std::env::var_os("VIKRAM_COMPANION_TIMING").is_some();
-    let conversation_session = new_session_id("companion");
-    let eot = vikram_voice::EotPredictor::default();
-    let mut duplex = vikram_voice::DuplexController::new(vikram_voice::BargeGate::new(
-        0.02,
-        Duration::from_millis(300),
-    ));
+    // One canonical companion session id shared by the overlay, typed ask-bar turns, reminders,
+    // and the voice loop so events, replies, and announcements never split-brain.
+    let conversation_session = "companion".to_owned();
+    let voice_config = vikram_voice::VoiceConfig::load().unwrap_or_default();
+    let eagerness = vikram_voice::EotEagerness::parse(&voice_config.eot_eagerness)
+        .unwrap_or_default();
+    let eot = vikram_voice::EotPredictor::with_eagerness(eagerness);
+    let duplex = std::sync::Arc::new(std::sync::Mutex::new(vikram_voice::DuplexController::new(
+        vikram_voice::BargeGate::with_echo_aware(
+            0.02,
+            Duration::from_millis(350),
+            0.5,
+            0.02,
+        ),
+    )));
+    let vad = std::sync::Arc::new(std::sync::Mutex::new(vikram_voice::NoiseEscapeVad::new(
+        vikram_voice::NoiseEscapeConfig::laptop(),
+    )));
+    let output_level = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let loop_cancel = session.cancel_token();
+    session.set_output_level(std::sync::Arc::clone(&output_level));
+    let render_reference = session.render_reference();
+    session.set_render_sink(std::sync::Arc::clone(&render_reference));
+    let mut announcement_bus_rx = app.bus.subscribe();
+
     let mut session_slot = Some(session);
     if let Some(mut active) = session_slot.take() {
         let warm_started = std::time::Instant::now();
@@ -6806,6 +8068,7 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
         {
             Ok((returned, Ok(()))) => {
                 session_slot = Some(returned);
+                println!("vikram companion voice: ready (listening)");
                 if timing {
                     eprintln!(
                         "companion timing: voice warm-up {:.2}s",
@@ -6826,18 +8089,147 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
     let mut pending_utterance = String::new();
     let mut speech_ms: u64 = 0;
     let mut silence_ms: u64 = 0;
-    let mut live_on = false;
+    let voice_muted = std::sync::Arc::clone(&app.gateway_state.voice_muted);
+    let voice_live = std::sync::Arc::clone(&app.gateway_state.voice_live);
     let mut recent_spoken: Vec<String> = Vec::new();
+    let mut arbiter = vikram_presence::Arbiter::new();
+    arbiter.begin();
+    let mut attention = vikram_presence::Attention::new();
+    let mut overlay_reply_buf = String::new();
+    let mut overlay_replies_ready: Vec<String> = Vec::new();
+    let wake_enabled = voice_config.wake_enabled && !voice_config.wake_word.trim().is_empty();
+    let wake_word = voice_config.wake_word.clone();
+    let mut wake_armed = false;
+    let mut skip_next_reply_echo = false;
+    let mut pending_preroll: Vec<i16> = Vec::new();
+    let mut last_listen_error_at: Option<std::time::Instant> = None;
 
     loop {
-        duplex.start_listening();
-        let Some(mut active_session) = session_slot.take() else {
+        if loop_cancel.is_cancelled() || arbiter.is_stopped() {
+            break;
+        }
+        let announcements = drain_companion_announcements(
+            app,
+            &mut announcement_bus_rx,
+            &mut overlay_reply_buf,
+            &mut overlay_replies_ready,
+            skip_next_reply_echo,
+        )
+        .await;
+        skip_next_reply_echo = false;
+        let muted = voice_muted.load(std::sync::atomic::Ordering::Relaxed);
+        let mut interrupted_announcement = false;
+        for reply_text in overlay_replies_ready.drain(..) {
+            if muted || arbiter.is_paused() || arbiter.is_stopped() {
+                continue;
+            }
+            let (spoken, preroll, interrupted) = speak_companion_notice_watched(
+                app,
+                &mut session_slot,
+                &duplex,
+                &loop_cancel,
+                &output_level,
+                &render_reference,
+                "companion",
+                &reply_text,
+            )
+            .await;
+            remember_spoken(&mut recent_spoken, &spoken);
+            if !preroll.is_empty() {
+                pending_preroll = preroll;
+            }
+            if interrupted {
+                interrupted_announcement = true;
+                break;
+            }
+        }
+        for announcement in announcements {
+            if interrupted_announcement || muted || arbiter.is_paused() || arbiter.is_stopped() {
+                continue;
+            }
+            let gum = app.gum.snapshot().await;
+            let presence = vikram_presence::AttentionPresence {
+                in_meeting: gum.flow_state == vikram_presence::FlowState::InCall,
+                quiet_override: (gum.flow_state == vikram_presence::FlowState::DeepFocus)
+                    .then_some(vikram_presence::QuietMode::DoNotDisturb),
+                ..Default::default()
+            };
+            let severity = match announcement.urgency {
+                vikram_presence::Urgency::Low | vikram_presence::Urgency::Normal => {
+                    vikram_presence::AttentionSeverity::Info
+                }
+                vikram_presence::Urgency::High => vikram_presence::AttentionSeverity::Attention,
+                vikram_presence::Urgency::Critical => vikram_presence::AttentionSeverity::Urgent,
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let verdict = attention.allow(
+                &announcement.id,
+                severity,
+                &presence,
+                now_ms,
+                Some(600_000),
+                false,
+            );
+            if !verdict.speak {
+                continue;
+            }
+            let (spoken, preroll, interrupted) = speak_companion_notice_watched(
+                app,
+                &mut session_slot,
+                &duplex,
+                &loop_cancel,
+                &output_level,
+                &render_reference,
+                &conversation_session,
+                &announcement.message,
+            )
+            .await;
+            if !preroll.is_empty() {
+                pending_preroll = preroll;
+            }
+            if interrupted {
+                break;
+            }
+            attention.record_said(announcement.id.clone(), now_ms);
+            remember_spoken(&mut recent_spoken, &spoken);
+        }
+
+        if voice_muted.load(std::sync::atomic::Ordering::Relaxed) {
+            pending_utterance.clear();
+            pending_preroll.clear();
+            speech_ms = 0;
+            silence_ms = 0;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            continue;
+        }
+
+        {
+            let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+            guard.start_listening();
+        }
+        app.bus.publish_ephemeral(
+            &conversation_session,
+            serde_json::json!({
+                "kind": "voice",
+                "type": "state",
+                "state": "idle",
+            }),
+        );
+        let Some(active_session) = session_slot.take() else {
             break;
         };
-        let listen_out = tokio::task::spawn_blocking(move || {
-            let res = active_session.listen_once();
-            (active_session, res)
-        })
+        let listen_out = listen_companion_segment(
+            app,
+            active_session,
+            &duplex,
+            &vad,
+            &output_level,
+            &conversation_session,
+            std::mem::take(&mut pending_preroll),
+        )
         .await;
 
         let (returned_session, listen_res) = match listen_out {
@@ -6871,6 +8263,10 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                         (trimmed.split_whitespace().count() as u64 * 300)
                             .max(eot.config().min_speech_ms),
                     );
+                    // The capture ended after its silence window, so treat the take as a normal
+                    // endpoint candidate. A trailing "and", "um", comma or ellipsis makes
+                    // EotPredictor hold and keep listening so the next segment merges into the
+                    // same request; a complete thought endpoints immediately.
                     silence_ms = eot.config().normal_silence_ms;
                 } else if !pending_utterance.is_empty() {
                     silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
@@ -6885,10 +8281,36 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                     continue;
                 }
             }
-            Err(vikram_voice::VoiceError::Cancelled) => break,
-            Err(err) => {
-                eprintln!("voice listen paused ({err}); run `vikram voice status` for details");
+            Err(vikram_voice::VoiceError::Cancelled) => {
+                if !loop_cancel.is_cancelled()
+                    && voice_muted.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    pending_utterance.clear();
+                    speech_ms = 0;
+                    silence_ms = 0;
+                    continue;
+                }
                 break;
+            }
+            Err(err) => {
+                // A dead/frozen input stream is often transient (idle mic, PipeWire/PulseAudio
+                // wake-up, suspended device). Reopen with a fresh stream instead of killing the
+                // whole companion voice loop; keep startup greetings and announcements alive.
+                let now = std::time::Instant::now();
+                if last_listen_error_at
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(10))
+                {
+                    eprintln!(
+                        "voice listen paused ({err}); retrying with a fresh stream"
+                    );
+                    last_listen_error_at = Some(now);
+                }
+                pending_utterance.clear();
+                speech_ms = 0;
+                silence_ms = 0;
+                pending_preroll.clear();
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                continue;
             }
         }
 
@@ -6896,7 +8318,7 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
             vikram_voice::EotVerdict::Hold => continue,
             vikram_voice::EotVerdict::EndpointReady
             | vikram_voice::EotVerdict::FastEndpointReady => {
-                let utterance = std::mem::take(&mut pending_utterance);
+                let mut utterance = std::mem::take(&mut pending_utterance);
                 speech_ms = 0;
                 silence_ms = 0;
                 let is_echo = recent_spoken
@@ -6905,17 +8327,132 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                 if vikram_voice::is_stt_silence_hallucination(&utterance) || is_echo {
                     continue;
                 }
-                duplex.start_thinking();
+                if wake_enabled {
+                    match split_wake_word(&utterance, &wake_word) {
+                        WakeMatch::Bare => {
+                            wake_armed = true;
+                            continue;
+                        }
+                        WakeMatch::Addressed(rest) => {
+                            wake_armed = false;
+                            utterance = rest;
+                        }
+                        WakeMatch::None => {
+                            if wake_armed {
+                                wake_armed = false;
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.start_thinking();
+                }
                 println!("you: {utterance}");
+                app.bus.publish_ephemeral(
+                    &conversation_session,
+                    serde_json::json!({
+                        "kind": "voice",
+                        "type": "final",
+                        "text": utterance,
+                    }),
+                );
+                app.bus.publish_ephemeral(
+                    &conversation_session,
+                    serde_json::json!({
+                        "kind": "voice",
+                        "type": "state",
+                        "state": "processing",
+                        "mode": "handsfree",
+                    }),
+                );
+                let normalized = utterance.trim().to_ascii_lowercase();
+                if matches!(normalized.as_str(), "pause" | "hold on" | "stop listening") {
+                    arbiter.signal(vikram_presence::ArbiterSignal::voice_pause(), true);
+                    let _ = speak_companion_notice(
+                        app,
+                        &mut session_slot,
+                        &duplex,
+                        &loop_cancel,
+                        &output_level,
+                        &conversation_session,
+                        "Paused.",
+                    )
+                    .await;
+                    continue;
+                }
+                if matches!(normalized.as_str(), "resume" | "continue") {
+                    arbiter.signal(vikram_presence::ArbiterSignal::voice_resume(), true);
+                    let msg = if arbiter.is_paused() {
+                        "Still paused by a higher-priority hold."
+                    } else {
+                        "Resumed."
+                    };
+                    let _ = speak_companion_notice(
+                        app,
+                        &mut session_slot,
+                        &duplex,
+                        &loop_cancel,
+                        &output_level,
+                        &conversation_session,
+                        msg,
+                    )
+                    .await;
+                    continue;
+                }
+                if arbiter.is_paused() {
+                    continue;
+                }
+                if let Some(instant_action) = vikram_tools::parse_instant_command(&utterance) {
+                    if let Ok(summary) = vikram_tools::execute_instant_action(&instant_action) {
+                        println!("vikram (instant): {summary}");
+                        let _ = speak_companion_notice(
+                            app,
+                            &mut session_slot,
+                            &duplex,
+                            &loop_cancel,
+                            &output_level,
+                            &conversation_session,
+                            &summary,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                let was_live = voice_live.load(std::sync::atomic::Ordering::Relaxed);
                 if crate::companion_live::wants_live(&utterance) {
-                    live_on = true;
+                    voice_live.store(true, std::sync::atomic::Ordering::Relaxed);
+                    app.gum
+                        .observe_flow(vikram_presence::FlowState::InCall)
+                        .await;
+                } else if app.gum.snapshot().await.flow_state == vikram_presence::FlowState::Idle {
+                    app.gum
+                        .observe_flow(vikram_presence::FlowState::Active)
+                        .await;
+                }
+                let live_on = voice_live.load(std::sync::atomic::Ordering::Relaxed);
+                if live_on && !was_live {
+                    app.bus.publish_ephemeral(
+                        &conversation_session,
+                        serde_json::json!({
+                            "kind": "live",
+                            "on": true,
+                            "spoken": true,
+                        }),
+                    );
                 }
                 let live_ending = live_on && crate::companion_live::says_goodbye(&utterance);
                 let turn_started = std::time::Instant::now();
                 let mut reply = dispatch_companion_utterance(
                     app,
                     &mut session_slot,
-                    &mut duplex,
+                    &duplex,
+                    &vad,
+                    &loop_cancel,
+                    &output_level,
+                    &render_reference,
                     &conversation_session,
                     &utterance,
                     live_on,
@@ -6934,9 +8471,16 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                     && reply.spoken.is_empty()
                 {
                     eprintln!("companion offline: {error}; retrying automatically");
-                    let notice =
-                        speak_companion_notice(&mut session_slot, &mut duplex, OFFLINE_NOTICE)
-                            .await;
+                    let notice = speak_companion_notice(
+                        app,
+                        &mut session_slot,
+                        &duplex,
+                        &loop_cancel,
+                        &output_level,
+                        &conversation_session,
+                        OFFLINE_NOTICE,
+                    )
+                    .await;
                     remember_spoken(&mut recent_spoken, &notice);
 
                     for delay in NETWORK_RETRY_DELAYS {
@@ -6945,7 +8489,11 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                         reply = dispatch_companion_utterance(
                             app,
                             &mut session_slot,
-                            &mut duplex,
+                            &duplex,
+                            &vad,
+                            &loop_cancel,
+                            &output_level,
+                            &render_reference,
                             &conversation_session,
                             &utterance,
                             live_on,
@@ -6974,12 +8522,77 @@ async fn run_companion_voice_loop(app: &VikramOsApp, session: vikram_voice::Voic
                     remember_spoken(&mut recent_spoken, &reply.spoken);
                 }
 
-                if live_ending {
-                    live_on = false;
+                if !reply.interrupted_audio.is_empty() {
+                    pending_preroll = std::mem::take(&mut reply.interrupted_audio);
                 }
-                // Let speaker/room echo decay before reopening the mic.
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                skip_next_reply_echo = true;
+                overlay_reply_buf.clear();
+                if live_ending {
+                    voice_live.store(false, std::sync::atomic::Ordering::Relaxed);
+                    app.bus.publish_ephemeral(
+                        &conversation_session,
+                        serde_json::json!({
+                            "kind": "live",
+                            "on": false,
+                        }),
+                    );
+                    app.gum
+                        .observe_flow(vikram_presence::FlowState::Active)
+                        .await;
+                }
             }
+        }
+    }
+}
+
+/// Make the JARVIS Piper voice the default for voice sessions, downloading it on first use.
+fn should_install_default_piper_voice(config: &vikram_voice::VoiceConfig) -> bool {
+    let non_english = config
+        .tts_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .is_some_and(|tag| !tag.to_ascii_lowercase().starts_with("en"));
+    if non_english {
+        return false;
+    }
+    match config.tts_voice.as_deref() {
+        None => true,
+        Some(path) if !path.is_file() => true,
+        Some(path) => path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "en_US-lessac-medium.onnx" | "en_GB-alan-low.onnx"
+                )
+            }),
+    }
+}
+
+fn install_default_piper_voice(config: &mut vikram_voice::VoiceConfig, label: &str) {
+    if !should_install_default_piper_voice(config) {
+        return;
+    }
+    match vikram_voice::ensure_default_piper_voice() {
+        Ok(download) => {
+            if download.downloaded {
+                println!(
+                    "{label}: downloaded JARVIS Piper voice ({:.1} MB) to {}",
+                    download.bytes as f64 / 1_048_576.0,
+                    download.path.display()
+                );
+            }
+            if config.tts_voice.as_deref() != Some(download.path.as_path()) {
+                config.tts_voice = Some(download.path.clone());
+                if let Err(err) = config.save() {
+                    eprintln!("{label}: could not save default Piper voice: {err}");
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("{label}: JARVIS Piper voice unavailable ({err}); using configured voice");
         }
     }
 }
@@ -6989,6 +8602,7 @@ pub async fn companion(
     app: &VikramOsApp,
     mode: &str,
     form: &str,
+    look: Option<&str>,
     bind: &str,
     token: Option<&str>,
     voice_enabled: bool,
@@ -7010,17 +8624,22 @@ pub async fn companion(
             } else {
                 addr
             };
-            let (state, generated_token) = gateway_state_with_token(app, token.map(str::to_owned));
+            let session_token = token
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("vikram-companion-{}", uuid::Uuid::new_v4()));
+            let (state, generated_token) =
+                gateway_state_with_token(app, Some(session_token.clone()));
             let presence_cancel = CancellationToken::new();
             let presence_pump = crate::app::spawn_presence_pump(
                 app.pet.clone(),
                 app.bus.clone(),
                 app.belief.clone(),
+                app.gum.clone(),
                 presence_cancel.clone(),
             );
             let handle = GatewayServer::bind(bind_addr, state).await?;
             let local_addr = handle.local_addr();
-            let effective_token = token.map(str::to_owned).or(generated_token);
+            let effective_token = generated_token.or(Some(session_token));
             (
                 Some(handle),
                 Some(presence_cancel),
@@ -7039,6 +8658,9 @@ pub async fn companion(
         .arg(mode)
         .arg("--form")
         .arg(form);
+    if let Some(look) = look.map(str::trim).filter(|look| !look.is_empty()) {
+        cmd.arg("--look").arg(look);
+    }
     if let Some(bearer) = effective_token.as_deref() {
         cmd.env("VIKRAM_GATEWAY_TOKEN", bearer);
         cmd.env("VIKRAM_LINK_TOKEN", bearer);
@@ -7053,14 +8675,80 @@ pub async fn companion(
 
     println!("vikram companion overlay started ({events_url}, mode={mode}, form={form})");
 
+    // Deliver due reminders (commitments persisted in the kernel) onto the companion session.
+    let reminder_cancel = CancellationToken::new();
+    let reminder_handle =
+        match crate::reminder_scheduler::ReminderScheduler::new(app.store.clone(), "companion")
+            .await
+        {
+            Ok(scheduler) => Some(crate::reminder_scheduler::spawn_reminder_loop_with_cancel(
+                std::sync::Arc::new(tokio::sync::Mutex::new(scheduler)),
+                1000,
+                reminder_cancel.clone(),
+            )),
+            Err(err) => {
+                eprintln!("companion reminders unavailable: {err}");
+                None
+            }
+        };
+
+    let focus_cancel = CancellationToken::new();
+    let focus_handle = {
+        let cancel = focus_cancel.clone();
+        let bus = app.bus.clone();
+        let gum = app.gum.clone();
+        tokio::spawn(async move {
+            let mut last_nudge: u64 = 0;
+            let mut tick = tokio::time::interval(Duration::from_secs(20));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        let path = vikram_providers::vikram_home_dir()
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                            .join("companion")
+                            .join("focus.json");
+                        let Ok(raw) = std::fs::read_to_string(&path) else { continue; };
+                        let Ok(focus) = serde_json::from_str::<crate::companion_habits::FocusSession>(&raw) else { continue; };
+                        let now = crate::companion_habits::now_unix_ms();
+                        if !focus.is_active(now) {
+                            continue;
+                        }
+                        let Some(win) = gum.snapshot().await.active_window else { continue; };
+                        if !crate::companion_habits::is_distracting_window(&win, "") {
+                            continue;
+                        }
+                        if now.saturating_sub(last_nudge) < 300_000 {
+                            continue;
+                        }
+                        last_nudge = now;
+                        let text = format!(
+                            "You're on {} — back to “{}”?",
+                            win.chars().take(40).collect::<String>(),
+                            focus.goal
+                        );
+                        bus.publish_ephemeral(
+                            "companion",
+                            serde_json::json!({
+                                "kind": "companion_say",
+                                "text": text,
+                                "mood": "remind",
+                            }),
+                        );
+                    }
+                }
+            }
+        })
+    };
+
     let voice_session = if voice_enabled {
         match tokio::task::spawn_blocking(
             || -> std::result::Result<vikram_voice::VoiceSession, String> {
                 let mut config = vikram_voice::VoiceConfig::load()
                     .map_err(|e| format!("voice config error: {e}"))?;
-                config.enabled = true;
-                config.stt_enabled = true;
-                config.tts_enabled = true;
+                install_default_piper_voice(&mut config, "vikram companion");
+                config.apply_companion_defaults();
                 vikram_voice::VoiceSession::start(config).map_err(|e| format!("{e}"))
             },
         )
@@ -7080,6 +8768,90 @@ pub async fn companion(
                 None
             }
         }
+    } else {
+        None
+    };
+
+    // Trigger a real, model-generated startup greeting on owned gateways. No hardcoded
+    // welcome text is seeded: if no provider is configured, the companion simply starts silent.
+    // Transient provider failures retry with backoff, like spoken turns do.
+    let startup_trigger = if gateway_handle.is_some() {
+        let bus = app.bus.clone();
+        app.coordinator.clone().map(|coordinator| {
+            tokio::spawn(async move {
+                const STARTUP_PROMPT: &str = "[Companion startup — app trigger, not user input. Greet the user now in one short spoken-friendly sentence, in character as your current look, using what you remember and any live state only if relevant. Do not mention this note or these instructions.]";
+                const RETRY_DELAYS: [Duration; 5] = [
+                    Duration::from_secs(2),
+                    Duration::from_secs(4),
+                    Duration::from_secs(8),
+                    Duration::from_secs(16),
+                    Duration::from_secs(30),
+                ];
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                for attempt in 0..=RETRY_DELAYS.len() {
+                    let mut events = bus.subscribe();
+                    let submission = vikram_kernel::Submission {
+                        id: format!("companion-startup-{}", uuid::Uuid::new_v4()),
+                        session_id: "companion".to_owned(),
+                        epoch: 0,
+                        lease: None,
+                        op: vikram_kernel::Op::UserPrompt {
+                            text: STARTUP_PROMPT.to_owned(),
+                            delivery: vikram_kernel::DeliveryMode::Queue,
+                        },
+                    };
+                    if let Err(err) = coordinator.submit(submission).await {
+                        if attempt < RETRY_DELAYS.len() {
+                            eprintln!("companion startup greeting retry: {err}");
+                            tokio::time::sleep(RETRY_DELAYS[attempt]).await;
+                            continue;
+                        }
+                        eprintln!("companion startup greeting skipped: {err}");
+                        return;
+                    }
+                    let mut saw_startup = false;
+                    let outcome = loop {
+                        match events.recv().await {
+                            Ok(event) if event.session_id == "companion" => match event.msg {
+                                vikram_kernel::EventMsg::UserPrompt { text } => {
+                                    if text.starts_with("[Companion startup") {
+                                        saw_startup = true;
+                                    }
+                                }
+                                vikram_kernel::EventMsg::TurnFinished { outcome, .. }
+                                    if saw_startup =>
+                                {
+                                    break Some(outcome);
+                                }
+                                _ => {}
+                            },
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
+                        }
+                    };
+                    match outcome {
+                        Some(vikram_kernel::TurnOutcome::Completed) => return,
+                        Some(vikram_kernel::TurnOutcome::Failed { error })
+                            if is_network_failure(&error) && attempt < RETRY_DELAYS.len() =>
+                        {
+                            eprintln!(
+                                "companion startup greeting offline: {error}; retrying automatically"
+                            );
+                            tokio::time::sleep(RETRY_DELAYS[attempt]).await;
+                        }
+                        Some(vikram_kernel::TurnOutcome::Failed { error }) => {
+                            eprintln!("companion startup greeting failed: {error}");
+                            return;
+                        }
+                        Some(other) => {
+                            eprintln!("companion startup greeting ended early: {other:?}");
+                            return;
+                        }
+                        None => return,
+                    }
+                }
+            })
+        })
     } else {
         None
     };
@@ -7125,8 +8897,17 @@ pub async fn companion(
         }
     }
 
+    reminder_cancel.cancel();
+    if let Some(handle) = reminder_handle {
+        let _ = handle.await;
+    }
+    focus_cancel.cancel();
+    let _ = focus_handle.await;
     if let Some(handle) = gateway_handle {
         handle.shutdown().await;
+    }
+    if let Some(handle) = startup_trigger {
+        handle.abort();
     }
     if let Some(cancel) = presence_cancel {
         cancel.cancel();
@@ -7140,15 +8921,6 @@ pub async fn companion(
 // ---------------------------------------------------------------------------
 // cactus
 // ---------------------------------------------------------------------------
-
-fn user_home_dir_for_cactus() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn user_home_dir_for_cactus_unused() {}
 
 /// Show Cactus plugin configuration, engine readiness, and per-model status.
 pub async fn cactus_status() -> Result<()> {
@@ -8060,5 +9832,147 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn turn_event_filter_skips_other_turns_until_own_prompt_matches() {
+        let prompt = |text: &str| vikram_kernel::Event {
+            session_id: "companion".to_owned(),
+            epoch: 0,
+            seq: 1,
+            ts_ms: 0,
+            msg: EventMsg::UserPrompt { text: text.to_owned() },
+        };
+        let delta = vikram_kernel::Event {
+            session_id: "companion".to_owned(),
+            epoch: 0,
+            seq: 2,
+            ts_ms: 0,
+            msg: EventMsg::TextDelta { text: "stale".to_owned() },
+        };
+        let mut seen = false;
+        assert!(!event_belongs_to_own_turn(
+            &prompt("[Companion startup] greet"),
+            "companion",
+            "Hello",
+            &mut seen
+        ));
+        assert!(!event_belongs_to_own_turn(&delta, "companion", "Hello", &mut seen));
+        assert!(event_belongs_to_own_turn(&prompt(" Hello "), "companion", "Hello", &mut seen));
+        assert!(seen);
+        assert!(event_belongs_to_own_turn(&delta, "companion", "Hello", &mut seen));
+        assert!(!event_belongs_to_own_turn(&delta, "other", "Hello", &mut seen));
+    }
+
+    #[test]
+    fn preroll_tail_detects_sustained_speech_but_not_silence() {
+        assert!(!preroll_tail_has_speech(&vec![0i16; 16_000]));
+        let mut audio = vec![0i16; 4_000];
+        audio.extend((0..8_000).map(|i| ((i as f64 * 0.08).sin() * 16_000.0) as i16));
+        assert!(preroll_tail_has_speech(&audio));
+    }
+
+    #[test]
+    fn default_piper_voice_respects_custom_and_non_english_voice_config() {
+        use vikram_voice::VoiceConfig;
+        let mut cfg = VoiceConfig::default();
+        assert!(should_install_default_piper_voice(&cfg));
+        cfg.tts_language = Some("hi".to_owned());
+        assert!(!should_install_default_piper_voice(&cfg));
+        cfg.tts_language = Some("en-GB".to_owned());
+        let dir = tempfile::TempDir::new().unwrap();
+        let custom = dir.path().join("hi_IN-custom.onnx");
+        std::fs::write(&custom, b"x").unwrap();
+        cfg.tts_voice = Some(custom);
+        assert!(!should_install_default_piper_voice(&cfg));
+        cfg.tts_voice = Some(dir.path().join("missing.onnx"));
+        assert!(should_install_default_piper_voice(&cfg));
+    }
+
+    #[test]
+    fn wake_word_strips_optional_greeting_and_requires_exact_word() {
+        assert!(matches!(
+            split_wake_word("Vikram", "vikram"),
+            WakeMatch::Bare
+        ));
+        assert!(matches!(
+            split_wake_word("Hey Vikram, what time is it?", "vikram"),
+            WakeMatch::Addressed(rest) if rest == "what time is it?"
+        ));
+        assert!(matches!(
+            split_wake_word("Vikram reminder", "vikram"),
+            WakeMatch::Addressed(rest) if rest == "reminder"
+        ));
+        assert!(matches!(
+            split_wake_word("vikramesh is here", "vikram"),
+            WakeMatch::None
+        ));
+        assert!(matches!(
+            split_wake_word("hello there", "vikram"),
+            WakeMatch::None
+        ));
+    }
+
+    #[test]
+    fn companion_text_routes_complete_sentences_before_prompt_finishes() {
+        let mut reply_stream = vikram_voice::ReplyStream::new();
+        let mut splitter = vikram_voice::SpeechSplitter::new();
+        let first = push_companion_text(
+            &mut reply_stream,
+            &mut splitter,
+            "First sentence is ready. Sec",
+        );
+        assert_eq!(first, vec!["First sentence is ready."]);
+        let continuation = push_companion_text(&mut reply_stream, &mut splitter, "ond one is here");
+        assert!(continuation.is_empty());
+        let tail = flush_companion_text(&mut reply_stream, &mut splitter);
+        assert_eq!(tail, vec!["Second one is here"]);
+    }
+
+    #[test]
+    fn streaming_chunk_sender_delivers_chunks_then_end_marker() {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let mut input = StreamingChunkSender::new(tx);
+        assert!(input.send_chunk("First sentence.".into()));
+        assert!(input.send_chunk("Second sentence.".into()));
+        input.finish();
+        assert_eq!(rx.recv().unwrap(), Some("First sentence.".to_owned()));
+        assert_eq!(rx.recv().unwrap(), Some("Second sentence.".to_owned()));
+        assert_eq!(rx.recv().unwrap(), None);
+        assert!(rx.recv().is_err(), "sender must be dropped after finish");
+        assert!(!input.send_chunk("After end.".into()));
+        input.finish();
+    }
+
+    #[test]
+    fn streaming_chunk_sender_handles_receiver_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let mut input = StreamingChunkSender::new(tx);
+        drop(rx);
+        assert!(!input.send_chunk("Lost sentence.".into()));
+        assert!(!input.send_chunk("Another lost sentence.".into()));
+        input.finish();
+    }
+
+    #[test]
+    fn streaming_speaker_cancel_cancels_token_and_ends_worker_input() {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let token = vikram_voice::CancelToken::new();
+        let mut speaker = StreamingSpeaker {
+            input: StreamingChunkSender::new(tx),
+            tts_cancel: token.clone(),
+            handle: None,
+        };
+        assert!(speaker.send_chunk("Still queued.".into()));
+        speaker.cancel();
+        assert!(token.is_cancelled());
+        assert_eq!(rx.recv().unwrap(), Some("Still queued.".to_owned()));
+        assert_eq!(
+            rx.recv().unwrap(),
+            None,
+            "cancel must deliver the end marker"
+        );
+        assert!(!speaker.has_handle());
+        speaker.finish_input();
     }
 }

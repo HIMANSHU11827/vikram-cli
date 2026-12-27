@@ -8,7 +8,7 @@ pub struct FoldedSummary {
 }
 
 fn est_tokens(s: &str) -> usize {
-    s.chars().count() / 4
+    s.chars().count().div_ceil(4)
 }
 
 pub fn fold_turns(turns: &[String], budget_tokens: usize) -> (Vec<String>, Option<FoldedSummary>) {
@@ -30,13 +30,12 @@ pub fn fold_turns(turns: &[String], budget_tokens: usize) -> (Vec<String>, Optio
         return (kept_rev, None);
     }
     let summary = turns[..folded_count].join("\n");
+    let token_count = est_tokens(&summary);
     let folded = FoldedSummary {
         summary,
-        token_count: est_tokens(&turns[..folded_count].join("\n")),
+        token_count,
         turns_folded: folded_count,
     };
-    // ensure token_count matches summary
-    let _ = folded.token_count;
     (kept_rev, Some(folded))
 }
 
@@ -56,5 +55,15 @@ mod tests {
         let (kept, folded) = fold_turns(&turns, 100);
         assert_eq!(kept.len(), 1);
         assert!(folded.is_none());
+    }
+
+    #[test]
+    fn zero_budget_folds_short_turns() {
+        let turns = vec!["hi".to_string()];
+        let (kept, folded) = fold_turns(&turns, 0);
+        assert!(kept.is_empty());
+        let summary = folded.expect("short turn should fold under zero budget");
+        assert_eq!(summary.turns_folded, 1);
+        assert_eq!(summary.token_count, 1);
     }
 }

@@ -251,7 +251,7 @@ impl Tool for FsReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a workspace text file with 1-based numbered lines and optional offset/limit (default 500 lines). Use before editing or overwriting an existing file, since fs.edit, fs.patch, and fs.write reject files not read this session; use search.grep to locate text and output.read for cas:// artifacts. Fails on non-UTF-8 content; use shell.run for binary files."
+        "Read a workspace text file with 1-based line numbers and optional offset/limit (required before editing or overwriting)."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -406,7 +406,7 @@ impl Tool for FsWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Atomically write a full file inside the workspace or lease writable roots, creating it if needed. Use for new files or whole-file rewrites; an existing file must have been read with fs.read first or the write is rejected as stale. Use fs.edit or fs.patch instead for targeted changes to existing files."
+        "Atomically write a full file inside the workspace (existing files must be read with fs.read first)."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -450,7 +450,7 @@ impl Tool for FsEditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace an exact, unique `target` string in a workspace file atomically. Use for a focused change to a file already read with fs.read this session (stale unread edits are rejected) and include enough context for `target` to match exactly once. Use fs.write for whole-file rewrites and fs.patch for several edits or several files at once."
+        "Replace an exact, unique target string in a previously read workspace file atomically."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -686,7 +686,7 @@ impl Tool for FsListTool {
     }
 
     fn description(&self) -> &str {
-        "List files and directories under a workspace path as sorted JSON entries (path, kind, size), bounded by max_depth (1-5, default 2) and limit (default 200); hidden entries are skipped unless include_hidden. Use to see directory layout or confirm a path exists; use search.glob to find files by pattern and search.grep to search contents."
+        "List files and directories under a workspace path as sorted JSON entries."
     }
 
     fn input_schema(&self) -> serde_json::Value {

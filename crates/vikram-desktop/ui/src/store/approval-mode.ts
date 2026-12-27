@@ -1,7 +1,48 @@
 import { atom } from 'nanostores'
 
-export type ApprovalMode = 'manual' | 'off' | 'smart'
+export const VIKRAM_APPROVAL_MODES = [
+  'ask',
+  'accept edit',
+  'plan',
+  'auto',
+  'unattended',
+  'bypass',
+  'allow list'
+] as const
+
+export type ApprovalMode = (typeof VIKRAM_APPROVAL_MODES)[number]
 export type ApprovalModeRequester = (method: string, params?: Record<string, unknown>) => Promise<unknown>
+
+export const VIKRAM_APPROVAL_MODE_META: Record<ApprovalMode, { label: string; description: string }> = {
+  ask: {
+    label: 'Ask',
+    description: 'Reads run; anything gated prompts.'
+  },
+  'accept edit': {
+    label: 'Accept Edits',
+    description: 'Workspace edits auto-approved; hazards and network writes ask.'
+  },
+  plan: {
+    label: 'Plan',
+    description: 'Read-only. Mutations are refused, not deferred.'
+  },
+  auto: {
+    label: 'Auto',
+    description: 'Every action is risk-tiered deterministically before it runs.'
+  },
+  unattended: {
+    label: 'Unattended',
+    description: 'Anything that would prompt is denied.'
+  },
+  bypass: {
+    label: 'Bypass',
+    description: 'Every prompt is auto-approved. Danger floor still applies.'
+  },
+  'allow list': {
+    label: 'Allow List',
+    description: 'Only saved allow-list rules run quietly.'
+  }
+}
 
 /** The agent an approval mode belongs to: a profile on ONE gateway. `default` on Box and `default`
  *  on This device are different agents with their own `approvals.mode`, so a bare profile name
@@ -14,7 +55,21 @@ export interface ApprovalOwner {
   targetProfile?: string
 }
 
-const APPROVAL_MODES = new Set<ApprovalMode>(['manual', 'smart', 'off'])
+const APPROVAL_MODES = new Set<ApprovalMode>(VIKRAM_APPROVAL_MODES)
+const LEGACY_MODE_ALIASES: Record<string, ApprovalMode> = {
+  manual: 'ask',
+  smart: 'accept edit',
+  off: 'bypass',
+  accept_edits: 'accept edit',
+  'accept-edits': 'accept edit',
+  acceptedits: 'accept edit',
+  allow_list: 'allow list',
+  'allow-list': 'allow list',
+  allowlist: 'allow list',
+  auto_safe: 'auto',
+  'auto safe': 'auto',
+  autosafe: 'auto'
+}
 const revisions = new Map<string, number>()
 const confirmedModes = new Map<string, ApprovalMode>()
 
@@ -39,9 +94,9 @@ export function approvalModeRead(modes: Readonly<Record<string, ApprovalMode>>, 
   return approvalModeKey(owner) in modes
 }
 
-/** The cached mode for `owner` in a `$approvalModes` snapshot; an unread agent reads Smart. */
+/** The cached mode for `owner` in a `$approvalModes` snapshot; an unread agent reads Accept Edits. */
 export function approvalModeIn(modes: Readonly<Record<string, ApprovalMode>>, owner: ApprovalOwner): ApprovalMode {
-  return modes[approvalModeKey(owner)] ?? 'smart'
+  return modes[approvalModeKey(owner)] ?? 'accept edit'
 }
 
 // The gateway's `config.get` / `config.set` are `@_profile_scoped`: a request with no `profile`
@@ -66,9 +121,15 @@ function nextRevision(key: string): number {
 function normalizeApprovalMode(value: unknown): ApprovalMode {
   const normalized = String(value ?? '')
     .trim()
-    .toLowerCase() as ApprovalMode
+    .toLowerCase()
 
-  return APPROVAL_MODES.has(normalized) ? normalized : 'manual'
+  if (APPROVAL_MODES.has(normalized as ApprovalMode)) {
+    return normalized as ApprovalMode
+  }
+  if (normalized in LEGACY_MODE_ALIASES) {
+    return LEGACY_MODE_ALIASES[normalized]
+  }
+  return 'accept edit'
 }
 
 export function approvalModeForOwner(owner: ApprovalOwner): ApprovalMode {

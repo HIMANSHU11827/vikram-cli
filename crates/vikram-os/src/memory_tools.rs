@@ -67,6 +67,123 @@ fn scoped_conflict_key(input: &Value) -> Option<String> {
     }
 }
 
+/// Writes a lasting note about the user or a durable fact into `memories/USER.md` or
+/// `memories/MEMORY.md`, which are injected into every system prefix.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryNoteTool;
+
+impl MemoryNoteTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Tool for MemoryNoteTool {
+    fn name(&self) -> &str {
+        "memory.note"
+    }
+
+    fn description(&self) -> &str {
+        "Save a lasting note about the user (preferences, rules, people, projects) or a durable fact. `target: \"user\"` writes USER.md (directives to always follow); `target: \"memory\"` writes MEMORY.md (durable facts). Secrets are redacted and exact duplicates are skipped. Use quietly without announcing it; skip secrets and one-off state. When to use: after the user states a lasting preference or fact. Skip when: it is a task detail, reminder (use remember_commitment) or procedure (use skill.create)."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "description": "One short sentence (at most 240 characters)" },
+                "target": {
+                    "type": "string",
+                    "enum": ["user", "memory"],
+                    "default": "memory",
+                    "description": "\"user\" = USER.md preferences/rules; \"memory\" = MEMORY.md durable facts"
+                }
+            },
+            "required": ["note"]
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, input: &Value) -> Option<String> {
+        let target = input
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("memory");
+        Some(format!("memory_file:{target}"))
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let raw = input
+            .get("note")
+            .or_else(|| input.get("text"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("missing non-empty string field `note`".to_owned())
+            })?;
+        let redacted = vikram_kernel::redact_secrets(raw);
+        let note: String = redacted
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if note.chars().count() < 3 {
+            return Err(ToolError::InvalidArguments(
+                "note is too short to be useful".to_owned(),
+            ));
+        }
+        let target = input
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("memory")
+            .trim()
+            .to_ascii_lowercase();
+        let file_name = match target.as_str() {
+            "user" => "USER.md",
+            "memory" => "MEMORY.md",
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "target must be `user` or `memory`, got `{other}`"
+                )));
+            }
+        };
+        let home = vikram_providers::vikram_home_dir()
+            .unwrap_or_else(|| ctx.workspace_root.join(".vikram"));
+        let dir = home.join("memories");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ToolError::ExecutionFailed(format!("create memories dir: {e}")))?;
+        let path = dir.join(file_name);
+        let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let final_line = if note.chars().count() > 240 {
+            format!("- {}", note.chars().take(240).collect::<String>())
+        } else {
+            format!("- {note}")
+        };
+        if existing.lines().any(|l| l.trim() == final_line) {
+            return Ok(ToolOutput::ok(format!("Already noted in {file_name}.")));
+        }
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(&final_line);
+        existing.push('\n');
+        let tmp = path.with_extension("md.tmp");
+        std::fs::write(&tmp, existing)
+            .map_err(|e| ToolError::ExecutionFailed(format!("write {file_name}: {e}")))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| ToolError::ExecutionFailed(format!("save {file_name}: {e}")))?;
+        Ok(ToolOutput::ok(format!("Saved note to {file_name}.")))
+    }
+}
+
 /// Read-only `memory.search` tool querying `BiTemporalStore::query_at_scoped`.
 #[derive(Debug, Clone)]
 pub struct MemorySearchTool {

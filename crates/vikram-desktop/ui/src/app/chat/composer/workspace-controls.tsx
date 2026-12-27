@@ -29,7 +29,9 @@ import {
   approvalModeIn,
   approvalModeRead,
   type ApprovalOwner,
-  setApprovalModeForOwner
+  setApprovalModeForOwner,
+  VIKRAM_APPROVAL_MODE_META,
+  VIKRAM_APPROVAL_MODES
 } from '@/store/approval-mode'
 import { copyFilePath } from '@/store/file-actions'
 import { revealFileInTree } from '@/store/layout'
@@ -315,20 +317,6 @@ export function ComposerApprovalPill({
     }
   }, [disabled])
 
-  const labels = useMemo<Record<ApprovalMode, string>>(
-    () => ({ manual: copy.manual, smart: copy.smart, off: copy.off }),
-    [copy.manual, copy.off, copy.smart]
-  )
-
-  const descriptions = useMemo<Record<ApprovalMode, string>>(
-    () => ({
-      manual: copy.manualDescription,
-      smart: copy.smartDescription,
-      off: copy.offDescription
-    }),
-    [copy.manualDescription, copy.offDescription, copy.smartDescription]
-  )
-
   const setMenuOpen = (next: boolean) => {
     setOpen(next)
 
@@ -337,7 +325,7 @@ export function ComposerApprovalPill({
     }
   }
 
-  const label = mode ? labels[mode] : copy.unread
+  const label = mode ? VIKRAM_APPROVAL_MODE_META[mode].label : copy.unread
   const title = `${copy.title}: ${label}`
   const shownLabel = triggerLabel ?? label
 
@@ -347,7 +335,7 @@ export function ComposerApprovalPill({
         <DropdownMenuTrigger asChild>
           <Button
             aria-label={warning ? shownLabel : title}
-            className={cn(PILL, 'shrink-0', mode === 'off' && 'text-foreground', warning && 'portal-approvals-off')}
+            className={cn(PILL, 'shrink-0', mode === 'bypass' && 'text-foreground', warning && 'portal-approvals-off')}
             data-testid="composer-approval-pill"
             data-warning={warning ? '' : undefined}
             disabled={disabled || gatewayState !== 'open'}
@@ -356,7 +344,7 @@ export function ComposerApprovalPill({
           >
             {warning ? (
               <AlertTriangle className="size-3 shrink-0" />
-            ) : mode === 'off' ? (
+            ) : mode === 'bypass' ? (
               <ShieldOff className="size-3 shrink-0" />
             ) : (
               <Shield className={cn('size-3 shrink-0', mode ? 'opacity-70' : 'opacity-40')} />
@@ -380,11 +368,13 @@ export function ComposerApprovalPill({
           }}
           value={mode ?? ''}
         >
-          {(['manual', 'smart', 'off'] as const).map(value => (
+          {VIKRAM_APPROVAL_MODES.map(value => (
             <DropdownMenuRadioItem className="items-start gap-2" key={value} value={value}>
               <div className="min-w-0">
-                <div className="font-medium text-foreground">{labels[value]}</div>
-                <div className="text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{descriptions[value]}</div>
+                <div className="font-medium text-foreground">{VIKRAM_APPROVAL_MODE_META[value].label}</div>
+                <div className="text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">
+                  {VIKRAM_APPROVAL_MODE_META[value].description}
+                </div>
               </div>
             </DropdownMenuRadioItem>
           ))}

@@ -9,31 +9,28 @@ import type {
   ModelInfoResponse
 } from '@/types/hermes'
 
-import { capabilityScoped, hermesApi, type ProfileScope, profileScoped, STARTUP_REQUEST_TIMEOUT_MS } from './client'
+import type { ProfileScope } from './client'
+import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 
-// /api/model/info resolves the live context window, which probes the configured
-// provider's /models endpoint. An unreachable provider must not hold the Model
-// Settings page hostage (the backend bounds the same probe; this is the client
-// side of that budget). Leave transport/dispatch headroom after the backend
-// completes its five-second probe; equal deadlines reject its valid fallback.
-const MODEL_INFO_REQUEST_TIMEOUT_MS = 10_000
-
-export function getGlobalModelInfo(profile?: ProfileScope): Promise<ModelInfoResponse> {
-  return hermesApi<ModelInfoResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/model/info',
-    timeoutMs: MODEL_INFO_REQUEST_TIMEOUT_MS
-  })
+export async function getGlobalModelInfo(profile?: ProfileScope): Promise<ModelInfoResponse> {
+  void profile
+  const cfg = await v2Fetch<Record<string, unknown>>('/v2/config').catch(() => ({} as Record<string, unknown>))
+  const provider = typeof cfg.provider === 'string' && cfg.provider ? cfg.provider : 'vikram'
+  const model = typeof cfg.model === 'string' && cfg.model ? cfg.model : 'default'
+  return {
+    model,
+    provider,
+    capabilities: {}
+  }
 }
 
 export function getUsageAnalytics(days = 30, profile?: ProfileScope): Promise<AnalyticsResponse> {
-  return window.hermesDesktop.api<AnalyticsResponse>({
-    ...capabilityScoped(profile),
-    path: `/api/analytics/usage?days=${Math.max(1, Math.floor(days))}`
-  })
+  void days
+  void profile
+  vikramUnavailable('Usage analytics')
 }
 
-export function getGlobalModelOptions(
+export async function getGlobalModelOptions(
   opts?: {
     refresh?: boolean
     pickerUsage?: boolean
@@ -42,29 +39,65 @@ export function getGlobalModelOptions(
   },
   profile?: ProfileScope
 ): Promise<ModelOptionsResult> {
-  const params = new URLSearchParams()
+  void opts
+  void profile
+  const [cfg, models] = await Promise.all([
+    v2Fetch<Record<string, unknown>>('/v2/config').catch(() => ({} as Record<string, unknown>)),
+    v2Fetch<{ models?: string[] }>('/v2/models').catch(() => ({ models: [] }))
+  ])
+  const defaultProvider = typeof cfg.provider === 'string' && cfg.provider ? cfg.provider : 'vikram'
+  const currentModel = typeof cfg.model === 'string' && cfg.model ? cfg.model : undefined
+  const modelList = Array.isArray(models?.models) ? models.models : []
+  const rawProviders = Array.isArray(cfg.providers) ? cfg.providers : []
+  const providers: Array<{
+    slug: string
+    name: string
+    models: string[]
+    is_current: boolean
+    total_models: number
+  }> = []
 
-  if (opts?.refresh) {
-    params.set('refresh', '1')
+  for (const item of rawProviders) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const label = (typeof rec.name === 'string' && rec.name.trim()) ||
+      (typeof rec.provider === 'string' && rec.provider.trim()) ||
+      defaultProvider
+    const slug = (typeof rec.provider === 'string' && rec.provider.trim()) ||
+      label.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    const list: string[] = []
+    if (typeof rec.model === 'string' && rec.model.trim()) list.push(rec.model.trim())
+    if (Array.isArray(rec.models)) {
+      for (const m of rec.models) {
+        if (typeof m === 'string' && m.trim() && !list.includes(m.trim())) list.push(m.trim())
+      }
+    }
+    if (list.length === 0 && currentModel) list.push(currentModel)
+    providers.push({
+      slug,
+      name: label,
+      models: list,
+      is_current: Boolean(currentModel && list.includes(currentModel)) || providers.length === 0,
+      total_models: list.length
+    })
   }
 
-  if (opts?.pickerUsage) {
-    params.set('picker_usage', '1')
+  if (providers.length === 0) {
+    providers.push({
+      slug: defaultProvider,
+      name: defaultProvider,
+      models: modelList,
+      is_current: true,
+      total_models: modelList.length
+    })
   }
 
-  if (opts?.includeUnconfigured) {
-    params.set('include_unconfigured', '1')
+  const activeProvider = providers.find(p => p.is_current)?.slug ?? defaultProvider
+  return {
+    providers,
+    ...(currentModel ? { model: currentModel } : {}),
+    provider: activeProvider
   }
-
-  if (opts?.explicitOnly !== false) {
-    params.set('explicit_only', '1')
-  }
-
-  return window.hermesDesktop.api<ModelOptionsResult>({
-    ...capabilityScoped(profile),
-    path: params.size > 0 ? `/api/model/options?${params.toString()}` : '/api/model/options',
-    timeoutMs: STARTUP_REQUEST_TIMEOUT_MS
-  })
 }
 
 export interface RecommendedDefaultModel {
@@ -74,66 +107,66 @@ export interface RecommendedDefaultModel {
   free_tier: boolean | null
 }
 
-// Recommended default model for a freshly-authenticated provider. Mirrors the
-// curation `hermes model` does — for Nous it honors the free/paid tier so a
-// free user gets a free model instead of a paid default.
 export function getRecommendedDefaultModel(provider: string, profile?: ProfileScope): Promise<RecommendedDefaultModel> {
-  return window.hermesDesktop.api<RecommendedDefaultModel>({
-    ...capabilityScoped(profile),
-    path: `/api/model/recommended-default?provider=${encodeURIComponent(provider)}`
-  })
+  void provider
+  void profile
+  vikramUnavailable('Recommended default model')
 }
 
-export function setGlobalModel(
+export async function setGlobalModel(
   provider: string,
   model: string
 ): Promise<{ ok: boolean; provider: string; model: string }> {
-  return hermesApi<{ ok: boolean; provider: string; model: string }>({
-    ...profileScoped(),
-    path: '/api/model/set',
+  await v2Fetch('/v2/config/provider', {
     method: 'POST',
-    body: {
-      scope: 'main',
-      provider,
-      model
-    }
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider, model })
   })
+  return { ok: true, provider, model }
 }
 
-export function getAuxiliaryModels(profile?: ProfileScope): Promise<AuxiliaryModelsResponse> {
-  return hermesApi<AuxiliaryModelsResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/model/auxiliary'
-  })
+export async function getAuxiliaryModels(profile?: ProfileScope): Promise<AuxiliaryModelsResponse> {
+  void profile
+  const cfg = await v2Fetch<Record<string, unknown>>('/v2/config').catch(() => ({} as Record<string, unknown>))
+  const provider = typeof cfg.provider === 'string' && cfg.provider ? cfg.provider : 'vikram'
+  const model = typeof cfg.model === 'string' && cfg.model ? cfg.model : 'default'
+  return { main: { model, provider }, tasks: [] }
 }
 
-export function getMoaModels(profile?: ProfileScope): Promise<MoaConfigResponse> {
-  return hermesApi<MoaConfigResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/model/moa'
-  })
+export async function getMoaModels(profile?: ProfileScope): Promise<MoaConfigResponse> {
+  void profile
+  return {
+    default_preset: 'default',
+    active_preset: 'default',
+    presets: {},
+    aggregator: { provider: 'vikram', model: 'default' },
+    aggregator_temperature: 0.7,
+    degraded_reference_policy: 'loud',
+    enabled: false,
+    reference_models: [],
+    reference_temperature: 0.7,
+    reference_timeout: null
+  } as unknown as MoaConfigResponse
 }
 
 export function saveMoaModels(
   body: MoaConfigResponse,
   profile?: ProfileScope
 ): Promise<MoaConfigResponse & { ok: boolean }> {
-  return hermesApi<MoaConfigResponse & { ok: boolean }>({
-    ...capabilityScoped(profile),
-    path: '/api/model/moa',
-    method: 'PUT',
-    body
-  })
+  void body
+  void profile
+  vikramUnavailable('Mixture-of-agents models')
 }
 
-export function setModelAssignment(
+export async function setModelAssignment(
   body: ModelAssignmentRequest,
   profile?: ProfileScope
 ): Promise<ModelAssignmentResponse> {
-  return window.hermesDesktop.api<ModelAssignmentResponse>({
-    ...capabilityScoped(profile),
-    path: '/api/model/set',
+  void profile
+  await v2Fetch('/v2/config/provider', {
     method: 'POST',
-    body
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
   })
+  return { ok: true } as ModelAssignmentResponse
 }

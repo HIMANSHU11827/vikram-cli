@@ -134,14 +134,16 @@ impl EventRenderer {
                 eprintln!("{}", outcome_line(outcome, usage));
                 true
             }
-            EventMsg::TurnStarted
+            EventMsg::UserPrompt { .. }
+            | EventMsg::TurnStarted
             | EventMsg::BeliefUpdated { .. }
             | EventMsg::EntityActivity(_)
             | EventMsg::RegistryChanged { .. }
             | EventMsg::LiveViewportUpdated { .. }
             | EventMsg::LiveViewportClosed
             | EventMsg::AmbientSignalPromoted { .. }
-            | EventMsg::TaskUpdated { .. } => false,
+            | EventMsg::TaskUpdated { .. }
+            | EventMsg::ReminderDue { .. } => false,
         }
     }
 }

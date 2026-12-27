@@ -38,7 +38,7 @@ impl Tool for SearchGlobTool {
     }
 
     fn description(&self) -> &str {
-        "Find workspace files matching a glob pattern against the workspace-relative path (or the bare filename when the pattern has no `/`), honoring .gitignore and skipping protected paths; results are sorted and capped at max_results (default 200). Use to locate files by name or extension; use fs.list to browse directories and search.grep to search file contents."
+        "Find workspace files matching a glob pattern, honoring .gitignore and skipping protected paths."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -171,7 +171,7 @@ impl Tool for SearchGrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search workspace files line by line with a regular expression and return `path:line:text` matches, honoring .gitignore and skipping binary or non-UTF-8 files; optional `glob`, `path`, and `case_insensitive` narrow the search and results cap at max_results (default 200). Use to find where something is defined or used; use search.glob for filenames, fs.read for surrounding context, and shell.run for counts, multiline, or other ripgrep flags this wrapper does not expose."
+        "Search workspace text files line by line with a regular expression, returning path:line:text matches."
     }
 
     fn input_schema(&self) -> serde_json::Value {

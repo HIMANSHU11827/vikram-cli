@@ -1,6 +1,18 @@
 //! Structural repository intelligence: tree-sitter parsing, symbol extraction,
 //! reference graph, PageRank-ish file ranking, persisted SQLite index, incremental updates.
 
+pub mod classify;
+pub mod graph;
+pub mod query;
+pub mod wal;
+
+pub use classify::{FileClassification, FileRole, classify_file, is_generated_file, sha256_hex};
+pub use graph::{
+    AMBIGUOUS_NAME_CEILING, GraphEdge, GraphNode, TraversalDirection, TraversalResult,
+};
+pub use query::{ParsedQuery, kind_label, parse_query};
+pub use wal::{DEFAULT_WAL_VALVE_BYTES, WalCheckpointValve};
+
 use ignore::WalkBuilder;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -65,6 +77,7 @@ pub struct FileEntry {
 pub struct CodeIndex {
     conn: Connection,
     root: PathBuf,
+    db_path: PathBuf,
 }
 
 impl CodeIndex {
@@ -74,11 +87,13 @@ impl CodeIndex {
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS files (
+            "PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS files (
                 path TEXT PRIMARY KEY,
                 language TEXT NOT NULL,
                 mtime_ms INTEGER NOT NULL,
-                size INTEGER NOT NULL
+                size INTEGER NOT NULL,
+                content_hash TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS symbols (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,7 +112,20 @@ impl CodeIndex {
                 to_symbol TEXT NOT NULL,
                 hits INTEGER NOT NULL DEFAULT 1
             );
-            CREATE INDEX IF NOT EXISTS idx_refs_sym ON refs(to_symbol);",
+            CREATE INDEX IF NOT EXISTS idx_refs_sym ON refs(to_symbol);
+            CREATE TABLE IF NOT EXISTS edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL,
+                target_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                line INTEGER NOT NULL DEFAULT 0,
+                col INTEGER NOT NULL DEFAULT 0,
+                provenance TEXT NOT NULL DEFAULT 'heuristic',
+                FOREIGN KEY(source_id) REFERENCES symbols(id) ON DELETE CASCADE,
+                FOREIGN KEY(target_id) REFERENCES symbols(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id, kind, target_id, line, col);
+            CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id, kind, source_id, line, col);",
         )?;
         // Older databases stored one edge per (file, symbol); add the occurrence
         // counter so reference counts survive an upgrade.
@@ -112,9 +140,23 @@ impl CodeIndex {
                 [],
             )?;
         }
+        // Migrate older `files` tables lacking `content_hash`.
+        let has_content_hash = {
+            let mut stmt = conn.prepare("PRAGMA table_info(files)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.filter_map(|r| r.ok())
+                .any(|name| name == "content_hash")
+        };
+        if !has_content_hash {
+            conn.execute(
+                "ALTER TABLE files ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(Self {
             conn,
             root: root.to_path_buf(),
+            db_path: db_path.to_path_buf(),
         })
     }
 
@@ -122,9 +164,14 @@ impl CodeIndex {
         &self.root
     }
 
-    /// Index (or re-index) the repository. Only re-parses files whose mtime changed.
+    /// Index (or re-index) the repository. Skips fixtures/generated files,
+    /// skips unchanged files via `(mtime_ms, size)` and `content_hash`, and
+    /// gates global edge re-binding on `changed_names`.
     pub fn index(&mut self, exclude: &[&str]) -> Result<IndexStats> {
         let mut stats = IndexStats::default();
+        let mut valve = WalCheckpointValve::with_default_threshold(&self.db_path);
+        valve.begin_bulk(&self.conn)?;
+
         let exclude_parts: Vec<Vec<String>> = exclude
             .iter()
             .map(|e| {
@@ -159,6 +206,19 @@ impl CodeIndex {
             if !is_source(path) {
                 continue;
             }
+            let rel = path
+                .strip_prefix(&self.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let classification = classify_file(&rel);
+            if matches!(
+                classification.role,
+                FileRole::Fixture | FileRole::Generated
+            ) {
+                stats.skipped_scoping += 1;
+                continue;
+            }
             current.insert(path.to_path_buf());
         }
 
@@ -166,18 +226,26 @@ impl CodeIndex {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let mut changed_names: BTreeSet<String> = BTreeSet::new();
+
         let existing: Vec<String> = {
             let mut stmt = tx.prepare("SELECT path FROM files")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.filter_map(|r| r.ok()).collect()
         };
         {
+            let mut sel_old_names = tx.prepare("SELECT DISTINCT name FROM symbols WHERE file = ?1")?;
             let mut del_file = tx.prepare("DELETE FROM files WHERE path = ?1")?;
             let mut del_syms = tx.prepare("DELETE FROM symbols WHERE file = ?1")?;
             let mut del_refs = tx.prepare("DELETE FROM refs WHERE from_file = ?1")?;
             for p in &existing {
                 let abs = self.root.join(p);
                 if !current.contains(&abs) {
+                    if let Ok(rows) = sel_old_names.query_map(params![p], |r| r.get::<_, String>(0)) {
+                        for name in rows.flatten() {
+                            changed_names.insert(name);
+                        }
+                    }
                     del_file.execute(params![p])?;
                     del_syms.execute(params![p])?;
                     del_refs.execute(params![p])?;
@@ -186,11 +254,20 @@ impl CodeIndex {
             }
         }
 
+        let mut indexed_files: Vec<(String, String)> = Vec::new();
         {
-            let mut sel_file = tx.prepare("SELECT mtime_ms, size FROM files WHERE path = ?1")?;
+            let mut sel_file =
+                tx.prepare("SELECT mtime_ms, size, content_hash FROM files WHERE path = ?1")?;
+            let mut upd_mtime = tx.prepare("UPDATE files SET mtime_ms = ?2 WHERE path = ?1")?;
             let mut upsert_file = tx.prepare(
-                "INSERT INTO files(path, language, mtime_ms, size) VALUES (?1,?2,?3,?4)
-                 ON CONFLICT(path) DO UPDATE SET language=excluded.language, mtime_ms=excluded.mtime_ms, size=excluded.size",
+                "INSERT INTO files(path, language, mtime_ms, size, content_hash) VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(path) DO UPDATE SET language=excluded.language, mtime_ms=excluded.mtime_ms, size=excluded.size, content_hash=excluded.content_hash",
+            )?;
+            let mut sel_old_syms = tx.prepare(
+                "SELECT id, name, kind FROM symbols WHERE file = ?1 ORDER BY id",
+            )?;
+            let mut upd_sym = tx.prepare(
+                "UPDATE symbols SET start_line = ?2, end_line = ?3, signature = ?4 WHERE id = ?1",
             )?;
             let mut del_syms = tx.prepare("DELETE FROM symbols WHERE file = ?1")?;
             let mut ins_sym = tx.prepare(
@@ -213,12 +290,16 @@ impl CodeIndex {
                     .strip_prefix(&self.root)
                     .unwrap_or(path)
                     .to_string_lossy()
-                    .to_string();
+                    .replace('\\', "/");
 
-                let stored: Option<(i64, i64)> = sel_file
-                    .query_row(params![rel], |r| Ok((r.get(0)?, r.get(1)?)))
+                let stored: Option<(i64, i64, String)> = sel_file
+                    .query_row(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .ok();
-                if stored == Some((mtime_ms, size as i64)) {
+                if let Some((stored_mtime, stored_size, ref stored_hash)) = stored
+                    && stored_mtime == mtime_ms
+                    && stored_size == size as i64
+                    && !stored_hash.is_empty()
+                {
                     stats.unchanged += 1;
                     continue;
                 }
@@ -228,69 +309,205 @@ impl CodeIndex {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
-                let symbols = extract_symbols(path, &language, &content);
-
-                upsert_file.execute(params![rel, language, mtime_ms, size as i64])?;
-                del_syms.execute(params![rel])?;
-                for s in &symbols {
-                    ins_sym.execute(params![
-                        rel,
-                        s.name,
-                        format!("{:?}", s.kind),
-                        s.start_line as i64,
-                        s.end_line as i64,
-                        s.signature
-                    ])?;
+                let content_hash = sha256_hex(content.as_bytes());
+                if let Some((_stored_mtime, stored_size, ref stored_hash)) = stored
+                    && stored_size == size as i64
+                    && !stored_hash.is_empty()
+                    && stored_hash == &content_hash
+                {
+                    upd_mtime.execute(params![rel, mtime_ms])?;
+                    stats.unchanged += 1;
+                    continue;
                 }
+
+                let symbols = extract_symbols(path, &language, &content);
+                let old_syms: Vec<(i64, String, String)> = sel_old_syms
+                    .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+
+                let old_names: BTreeSet<String> =
+                    old_syms.iter().map(|(_, n, _)| n.clone()).collect();
+                let new_names: BTreeSet<String> =
+                    symbols.iter().map(|s| s.name.clone()).collect();
+                for name in old_names.symmetric_difference(&new_names) {
+                    changed_names.insert(name.clone());
+                }
+
+                upsert_file.execute(params![rel, language, mtime_ms, size as i64, content_hash])?;
+
+                let same_shape = old_syms.len() == symbols.len()
+                    && old_syms
+                        .iter()
+                        .zip(symbols.iter())
+                        .all(|((_, oname, okind), sym)| {
+                            oname == &sym.name && okind == &format!("{:?}", sym.kind)
+                        });
+                if same_shape && !old_syms.is_empty() {
+                    for ((id, _, _), s) in old_syms.iter().zip(symbols.iter()) {
+                        upd_sym.execute(params![
+                            id,
+                            s.start_line as i64,
+                            s.end_line as i64,
+                            s.signature
+                        ])?;
+                    }
+                } else {
+                    del_syms.execute(params![rel])?;
+                    for s in &symbols {
+                        ins_sym.execute(params![
+                            rel,
+                            s.name,
+                            format!("{:?}", s.kind),
+                            s.start_line as i64,
+                            s.end_line as i64,
+                            s.signature
+                        ])?;
+                    }
+                }
+
+                indexed_files.push((rel, content));
                 stats.indexed += 1;
                 stats.symbols += symbols.len();
+                const WAL_CHECKPOINT_INTERVAL_FILES: usize = 64;
+                if stats.indexed % WAL_CHECKPOINT_INTERVAL_FILES == 0 {
+                    valve.maybe_checkpoint(&tx)?;
+                }
             }
         }
 
         if stats.indexed > 0 || stats.removed > 0 {
-            let symbol_names: BTreeSet<String> = {
-                let mut stmt = tx.prepare("SELECT DISTINCT name FROM symbols")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                rows.filter_map(|r| r.ok()).collect()
-            };
-            tx.execute("DELETE FROM refs", [])?;
-            let mut edges: BTreeMap<(String, String), usize> = BTreeMap::new();
-            let mut per_symbol: HashMap<String, usize> = HashMap::new();
-            for path in &current {
-                let Ok(content) = fs::read_to_string(path) else {
-                    continue;
-                };
-                let rel = path
-                    .strip_prefix(&self.root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .to_string();
-                let mut matched: HashMap<&str, usize> = HashMap::new();
-                for token in identifier_tokens(&content) {
-                    if symbol_names.contains(token) {
-                        *matched.entry(token).or_insert(0) += 1;
-                    }
-                }
-                for (name, hits) in matched {
-                    if per_symbol.get(name).copied().unwrap_or(0) >= MAX_REFS_PER_SYMBOL {
-                        continue;
-                    }
-                    let key = (rel.clone(), name.to_string());
-                    if edges.contains_key(&key) {
-                        continue;
-                    }
-                    *per_symbol.entry(name.to_string()).or_insert(0) += 1;
-                    edges.insert(key, hits);
+            let needs_global_rebind = !changed_names.is_empty() || stats.removed > 0;
+            stats.global_rebind_skipped = !needs_global_rebind;
+            stats.changed_names = changed_names.iter().cloned().collect();
+
+            // Build symbol name -> [(id, file)] lookup for edge binding.
+            let mut name_to_ids: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+            let mut file_to_syms: HashMap<String, Vec<SymbolWithId>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, file, name, start_line, end_line FROM symbols ORDER BY file, start_line, id",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(SymbolWithId {
+                        id: r.get(0)?,
+                        file: r.get(1)?,
+                        name: r.get(2)?,
+                        start_line: r.get::<_, i64>(3)?.max(1) as usize,
+                        end_line: r.get::<_, i64>(4)?.max(1) as usize,
+                    })
+                })?;
+                for sym in rows.flatten() {
+                    name_to_ids
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .push((sym.id, sym.file.clone()));
+                    file_to_syms.entry(sym.file.clone()).or_default().push(sym);
                 }
             }
-            let mut ins_ref =
-                tx.prepare("INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)")?;
-            for ((from_file, to_symbol), hits) in &edges {
-                ins_ref.execute(params![from_file, to_symbol, *hits as i64])?;
+
+            if needs_global_rebind {
+                let symbol_names: BTreeSet<String> = name_to_ids.keys().cloned().collect();
+                tx.execute("DELETE FROM refs", [])?;
+                tx.execute("DELETE FROM edges", [])?;
+
+                let mut ref_edges: BTreeMap<(String, String), usize> = BTreeMap::new();
+                let mut per_symbol: HashMap<String, usize> = HashMap::new();
+                let mut sym_edges: Vec<(i64, i64, &'static str, usize, usize)> = Vec::new();
+
+                for path in &current {
+                    let Ok(content) = fs::read_to_string(path) else {
+                        continue;
+                    };
+                    let rel = path
+                        .strip_prefix(&self.root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+
+                    collect_file_refs(
+                        &rel,
+                        &content,
+                        &symbol_names,
+                        &mut per_symbol,
+                        &mut ref_edges,
+                    );
+                    if let Some(syms) = file_to_syms.get(&rel) {
+                        extract_file_edges(&rel, &content, syms, &name_to_ids, &mut sym_edges);
+                    }
+                }
+
+                let mut ins_ref =
+                    tx.prepare("INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)")?;
+                for ((from_file, to_symbol), hits) in &ref_edges {
+                    ins_ref.execute(params![from_file, to_symbol, *hits as i64])?;
+                }
+
+                let mut ins_edge = tx.prepare(
+                    "INSERT INTO edges(source_id, target_id, kind, line, col, provenance) VALUES (?1,?2,?3,?4,?5,?6)",
+                )?;
+                for (src_id, tgt_id, kind, line, col) in &sym_edges {
+                    ins_edge.execute(params![
+                        src_id,
+                        tgt_id,
+                        kind,
+                        *line as i64,
+                        *col as i64,
+                        "tree-sitter"
+                    ])?;
+                }
+            } else {
+                // Comment/whitespace/body-only edit with no changed symbol names:
+                // skip global re-binding and update only the modified files' own outgoing refs/edges.
+                let symbol_names: BTreeSet<String> = name_to_ids.keys().cloned().collect();
+                let mut del_refs_file = tx.prepare("DELETE FROM refs WHERE from_file = ?1")?;
+                let mut del_edges_file = tx.prepare(
+                    "DELETE FROM edges WHERE source_id IN (SELECT id FROM symbols WHERE file = ?1)",
+                )?;
+                let mut ins_ref =
+                    tx.prepare("INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)")?;
+                let mut ins_edge = tx.prepare(
+                    "INSERT INTO edges(source_id, target_id, kind, line, col, provenance) VALUES (?1,?2,?3,?4,?5,?6)",
+                )?;
+
+                for (rel, content) in &indexed_files {
+                    del_refs_file.execute(params![rel])?;
+                    del_edges_file.execute(params![rel])?;
+
+                    let mut ref_edges: BTreeMap<(String, String), usize> = BTreeMap::new();
+                    let mut per_symbol: HashMap<String, usize> = HashMap::new();
+                    collect_file_refs(
+                        rel,
+                        content,
+                        &symbol_names,
+                        &mut per_symbol,
+                        &mut ref_edges,
+                    );
+                    for ((from_file, to_symbol), hits) in &ref_edges {
+                        ins_ref.execute(params![from_file, to_symbol, *hits as i64])?;
+                    }
+
+                    if let Some(syms) = file_to_syms.get(rel) {
+                        let mut sym_edges = Vec::new();
+                        extract_file_edges(rel, content, syms, &name_to_ids, &mut sym_edges);
+                        for (src_id, tgt_id, kind, line, col) in &sym_edges {
+                            ins_edge.execute(params![
+                                src_id,
+                                tgt_id,
+                                kind,
+                                *line as i64,
+                                *col as i64,
+                                "tree-sitter"
+                            ])?;
+                        }
+                    }
+                }
             }
         }
 
         tx.commit()?;
+        valve.maybe_checkpoint(&self.conn)?;
+        valve.finish_bulk(&self.conn)?;
         Ok(stats)
     }
 
@@ -373,11 +590,7 @@ impl CodeIndex {
         let mut stmt = self.conn.prepare(
             "SELECT file, name, kind, start_line, end_line, signature FROM symbols WHERE name LIKE ?1 ESCAPE '\\' LIMIT ?2",
         )?;
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        let pattern = format!("%{}%", escape_like(query));
         let rows = stmt.query_map(params![pattern, limit as i64], |r| {
             Ok(Symbol {
                 file: PathBuf::from(r.get::<_, String>(0)?),
@@ -389,6 +602,125 @@ impl CodeIndex {
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Search symbols using field-qualified syntax (`kind:`, `lang:`, `path:`, `name:`)
+    /// composed with free-text substring matching on `symbols.name`.
+    pub fn search_symbols_qualified(&self, query: &str, limit: usize) -> Result<Vec<Symbol>> {
+        let parsed = parse_query(query);
+        if !parsed.has_filters() {
+            return self.search_symbols(&parsed.text, limit);
+        }
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if !parsed.kinds.is_empty() {
+            let mut sub = Vec::with_capacity(parsed.kinds.len());
+            for k in &parsed.kinds {
+                bind_values.push(rusqlite::types::Value::Text(format!("{k:?}")));
+                sub.push(format!("s.kind = ?{}", bind_values.len()));
+            }
+            clauses.push(format!("({})", sub.join(" OR ")));
+        }
+
+        if !parsed.languages.is_empty() {
+            let mut sub = Vec::with_capacity(parsed.languages.len());
+            for lang in &parsed.languages {
+                bind_values.push(rusqlite::types::Value::Text(lang.clone()));
+                sub.push(format!("LOWER(f.language) = ?{}", bind_values.len()));
+            }
+            clauses.push(format!("({})", sub.join(" OR ")));
+        }
+
+        if !parsed.path_filters.is_empty() {
+            let mut sub = Vec::with_capacity(parsed.path_filters.len());
+            for pf in &parsed.path_filters {
+                let pat = format!("%{}%", escape_like(&pf.to_ascii_lowercase()));
+                bind_values.push(rusqlite::types::Value::Text(pat));
+                sub.push(format!(
+                    "LOWER(s.file) LIKE ?{} ESCAPE '\\'",
+                    bind_values.len()
+                ));
+            }
+            clauses.push(format!("({})", sub.join(" OR ")));
+        }
+
+        if !parsed.name_filters.is_empty() {
+            let mut sub = Vec::with_capacity(parsed.name_filters.len());
+            for nf in &parsed.name_filters {
+                let pat = format!("%{}%", escape_like(&nf.to_ascii_lowercase()));
+                bind_values.push(rusqlite::types::Value::Text(pat));
+                sub.push(format!(
+                    "LOWER(s.name) LIKE ?{} ESCAPE '\\'",
+                    bind_values.len()
+                ));
+            }
+            clauses.push(format!("({})", sub.join(" OR ")));
+        }
+
+        if !parsed.text.is_empty() {
+            let pat = format!("%{}%", escape_like(&parsed.text.to_ascii_lowercase()));
+            bind_values.push(rusqlite::types::Value::Text(pat));
+            clauses.push(format!(
+                "LOWER(s.name) LIKE ?{} ESCAPE '\\'",
+                bind_values.len()
+            ));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        bind_values.push(rusqlite::types::Value::Integer(limit as i64));
+        let sql = format!(
+            "SELECT s.file, s.name, s.kind, s.start_line, s.end_line, s.signature
+             FROM symbols s
+             JOIN files f ON f.path = s.file
+             {where_sql}
+             ORDER BY s.file, s.start_line
+             LIMIT ?{}",
+            bind_values.len()
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
+            Ok(Symbol {
+                file: PathBuf::from(r.get::<_, String>(0)?),
+                name: r.get(1)?,
+                kind: parse_kind(&r.get::<_, String>(2)?),
+                start_line: r.get::<_, i64>(3)? as usize,
+                end_line: r.get::<_, i64>(4)? as usize,
+                signature: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Count exact definitions matching `name`.
+    pub fn count_definitions(&self, name: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM symbols WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Level-batched BFS traversal of incoming callers up to `depth` hops.
+    pub fn callers(&self, name: &str, depth: usize, limit: usize) -> Result<TraversalResult> {
+        graph::traverse_bfs(&self.conn, name, TraversalDirection::Callers, depth, limit)
+    }
+
+    /// Level-batched BFS traversal of outgoing callees up to `depth` hops.
+    pub fn callees(&self, name: &str, depth: usize, limit: usize) -> Result<TraversalResult> {
+        graph::traverse_bfs(&self.conn, name, TraversalDirection::Callees, depth, limit)
+    }
+
+    /// Level-batched BFS traversal of transitive impact (callers) up to `depth` hops.
+    pub fn impact(&self, name: &str, depth: usize, limit: usize) -> Result<TraversalResult> {
+        graph::traverse_bfs(&self.conn, name, TraversalDirection::Impact, depth, limit)
     }
 
     pub fn symbols_in_path(&self, path: &str, limit: usize) -> Result<Vec<Symbol>> {
@@ -511,6 +843,214 @@ pub struct IndexStats {
     pub unchanged: usize,
     pub removed: usize,
     pub symbols: usize,
+    pub skipped_scoping: usize,
+    pub global_rebind_skipped: bool,
+    pub changed_names: Vec<String>,
+}
+
+struct SymbolWithId {
+    id: i64,
+    file: String,
+    name: String,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn collect_file_refs(
+    rel: &str,
+    content: &str,
+    symbol_names: &BTreeSet<String>,
+    per_symbol: &mut HashMap<String, usize>,
+    edges: &mut BTreeMap<(String, String), usize>,
+) {
+    let mut matched: HashMap<&str, usize> = HashMap::new();
+    for token in identifier_tokens(content) {
+        if symbol_names.contains(token) {
+            *matched.entry(token).or_insert(0) += 1;
+        }
+    }
+    for (name, hits) in matched {
+        if per_symbol.get(name).copied().unwrap_or(0) >= MAX_REFS_PER_SYMBOL {
+            continue;
+        }
+        let key = (rel.to_string(), name.to_string());
+        if edges.contains_key(&key) {
+            continue;
+        }
+        *per_symbol.entry(name.to_string()).or_insert(0) += 1;
+        edges.insert(key, hits);
+    }
+}
+
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn is_rust_char_literal(bytes: &[u8], start: usize) -> bool {
+    // `'x'` or `'\n'` / `'\x7f'` / `'\u{...}'`
+    if start + 2 >= bytes.len() {
+        return false;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut i = start + 2;
+        while i < bytes.len() && i <= start + 12 {
+            if bytes[i] == b'\'' {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        bytes[start + 2] == b'\''
+    }
+}
+
+fn extract_file_edges(
+    rel: &str,
+    content: &str,
+    file_syms: &[SymbolWithId],
+    name_to_ids: &HashMap<String, Vec<(i64, String)>>,
+    out: &mut Vec<(i64, i64, &'static str, usize, usize)>,
+) {
+    if file_syms.is_empty() {
+        return;
+    }
+    let is_rust = rel.ends_with(".rs");
+    let mut seen = std::collections::HashSet::new();
+    let mut in_block_comment = false;
+
+    for (idx, line_str) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let bytes = line_str.as_bytes();
+        let trimmed = line_str.trim_start();
+
+        // Check spanning symbols, but still track block-comment state across all lines.
+        let spanning: Vec<&SymbolWithId> = file_syms
+            .iter()
+            .filter(|s| s.start_line <= line_no && line_no <= s.end_line)
+            .collect();
+
+        // Skip standalone doc-comment continuation lines (`* ...` or `*`).
+        if !in_block_comment && (trimmed == "*" || trimmed.starts_with("* ")) {
+            continue;
+        }
+
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Line comments: `//`, `--`, `#` (excluding Rust attributes `#[` / `#![`).
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                break;
+            }
+            if bytes[i] == b'#' {
+                let is_rust_attr = is_rust
+                    && ((i + 1 < bytes.len() && bytes[i + 1] == b'[')
+                        || (i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'['));
+                if !is_rust_attr {
+                    break;
+                }
+            }
+
+            // Block comment start: `/*`.
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+
+            // String / template / char literals.
+            if bytes[i] == b'"' || bytes[i] == b'`' {
+                i = skip_quoted(bytes, i, bytes[i]);
+                continue;
+            }
+            if bytes[i] == b'\'' && (!is_rust || is_rust_char_literal(bytes, i)) {
+                i = skip_quoted(bytes, i, b'\'');
+                continue;
+            }
+
+            if spanning.is_empty() {
+                i += 1;
+                continue;
+            }
+
+            if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &line_str[start..i];
+            let Some(targets) = name_to_ids.get(tok) else {
+                continue;
+            };
+            if targets.len() > AMBIGUOUS_NAME_CEILING {
+                continue;
+            }
+
+            // Look ahead past spaces for `(` to distinguish `calls` vs `references`.
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let edge_kind = if j < bytes.len() && bytes[j] == b'(' {
+                "calls"
+            } else {
+                "references"
+            };
+            let col = start + 1;
+
+            let same_file_targets: Vec<i64> = targets
+                .iter()
+                .filter(|(_, f)| f == rel)
+                .map(|(id, _)| *id)
+                .collect();
+            let chosen_targets: Vec<i64> = if !same_file_targets.is_empty() {
+                same_file_targets
+            } else {
+                targets.iter().map(|(id, _)| *id).collect()
+            };
+
+            for src in &spanning {
+                // Skip the symbol's own definition identifier on its header line.
+                if line_no == src.start_line && tok == src.name && edge_kind != "calls" {
+                    continue;
+                }
+                for &tgt_id in &chosen_targets {
+                    if tgt_id == src.id && line_no == src.start_line {
+                        continue;
+                    }
+                    if seen.insert((src.id, tgt_id, edge_kind, line_no, col)) {
+                        out.push((src.id, tgt_id, edge_kind, line_no, col));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_excluded(path: &Path, root: &Path, exclude: &[Vec<String>]) -> bool {
@@ -535,6 +1075,12 @@ fn is_excluded(path: &Path, root: &Path, exclude: &[Vec<String>]) -> bool {
         }
     }
     false
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Splits source text into identifier-ish tokens: maximal runs of alphanumerics
@@ -1246,5 +1792,334 @@ mod tests {
 
         let no_prefix_collision = idx.symbols_in_path("zz", 100).unwrap();
         assert!(no_prefix_collision.is_empty(), "{no_prefix_collision:?}");
+    }
+
+    #[test]
+    fn corpus_scoping_excludes_fixtures_snapshots_and_generated_files() {
+        assert_eq!(
+            classify_file("src/__fixtures__/sample.ts").role,
+            FileRole::Fixture
+        );
+        assert_eq!(
+            classify_file("pkg/testData/broken.go").role,
+            FileRole::Fixture
+        );
+        assert_eq!(
+            classify_file("ui/__snapshots__/card.tsx").role,
+            FileRole::Fixture
+        );
+        assert_eq!(
+            classify_file("vendor/bundle.min.js").role,
+            FileRole::Generated
+        );
+        assert_eq!(
+            classify_file("proto/service.pb.go").role,
+            FileRole::Generated
+        );
+        assert_eq!(
+            classify_file("src/api.generated.ts").role,
+            FileRole::Generated
+        );
+        assert_eq!(classify_file("src/auth.test.ts").role, FileRole::Test);
+        assert_eq!(classify_file("src/auth.ts").role, FileRole::Code);
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/__fixtures__")).unwrap();
+        fs::create_dir_all(root.join("pkg/testData")).unwrap();
+        fs::create_dir_all(root.join("ui/__snapshots__")).unwrap();
+        fs::write(root.join("src/real.rs"), "fn real_symbol() {}\n").unwrap();
+        fs::write(root.join("src/real.test.ts"), "function test_symbol() {}\n").unwrap();
+        fs::write(
+            root.join("src/__fixtures__/fix.ts"),
+            "function fixture_symbol() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("pkg/testData/td.go"), "func testdata_symbol() {}\n").unwrap();
+        fs::write(
+            root.join("ui/__snapshots__/snap.ts"),
+            "function snap_symbol() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/app.min.js"), "function min_symbol() {}\n").unwrap();
+
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        let stats = idx.index(&[]).unwrap();
+        assert!(stats.skipped_scoping >= 4);
+        assert!(!idx.search_symbols("real_symbol", 10).unwrap().is_empty());
+        assert!(!idx.search_symbols("test_symbol", 10).unwrap().is_empty());
+        assert!(idx.search_symbols("fixture_symbol", 10).unwrap().is_empty());
+        assert!(idx.search_symbols("testdata_symbol", 10).unwrap().is_empty());
+        assert!(idx.search_symbols("snap_symbol", 10).unwrap().is_empty());
+        assert!(idx.search_symbols("min_symbol", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn content_hash_skips_reparse_when_only_mtime_changes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("a.rs");
+        fs::write(&file, "fn stable_fn() {}\n").unwrap();
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        idx.index(&[]).unwrap();
+
+        let stored_hash: String = idx
+            .conn
+            .query_row(
+                "SELECT content_hash FROM files WHERE path = 'a.rs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_hash, sha256_hex(b"fn stable_fn() {}\n"));
+
+        // Simulate mtime drift in SQLite without changing file content or size.
+        idx.conn
+            .execute("UPDATE files SET mtime_ms = 1 WHERE path = 'a.rs'", [])
+            .unwrap();
+        let stats = idx.index(&[]).unwrap();
+        assert_eq!(stats.indexed, 0);
+        assert_eq!(stats.unchanged, 1);
+    }
+
+    #[test]
+    fn changed_names_gate_skips_global_rebind_on_comment_edits() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn target_fn() {}\n").unwrap();
+        fs::write(root.join("b.rs"), "fn caller_fn() {\n    target_fn();\n}\n").unwrap();
+
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        let stats1 = idx.index(&[]).unwrap();
+        assert!(!stats1.global_rebind_skipped);
+        assert!(!stats1.changed_names.is_empty());
+
+        // Comment-only edit in a.rs: symbol name `target_fn` is unchanged.
+        fs::write(root.join("a.rs"), "// harmless comment\nfn target_fn() {}\n").unwrap();
+        idx.conn
+            .execute("UPDATE files SET mtime_ms = 1 WHERE path = 'a.rs'", [])
+            .unwrap();
+        let stats2 = idx.index(&[]).unwrap();
+        assert_eq!(stats2.indexed, 1);
+        assert!(stats2.changed_names.is_empty(), "{:?}", stats2.changed_names);
+        assert!(stats2.global_rebind_skipped);
+
+        // Incoming edge from b.rs::caller_fn -> a.rs::target_fn must survive.
+        let callers = idx.callers("target_fn", 1, 10).unwrap();
+        assert!(
+            callers.nodes.iter().any(|n| n.symbol.name == "caller_fn"),
+            "incoming edge preserved across comment edit"
+        );
+
+        // Now rename the symbol: changed_names is non-empty and global rebind runs.
+        fs::write(root.join("a.rs"), "fn renamed_fn() {}\n").unwrap();
+        idx.conn
+            .execute("UPDATE files SET mtime_ms = 2 WHERE path = 'a.rs'", [])
+            .unwrap();
+        let stats3 = idx.index(&[]).unwrap();
+        assert!(!stats3.global_rebind_skipped);
+        assert!(stats3.changed_names.contains(&"target_fn".to_string()));
+        assert!(stats3.changed_names.contains(&"renamed_fn".to_string()));
+    }
+
+    #[test]
+    fn edges_bfs_callers_callees_impact_and_ambiguous_ceiling() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("chain.rs"),
+            "fn leaf() {}\nfn mid() {\n    leaf();\n}\nfn top() {\n    mid();\n}\n",
+        )
+        .unwrap();
+
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        idx.index(&[]).unwrap();
+
+        // Depth 1 callers of leaf -> mid
+        let c1 = idx.callers("leaf", 1, 50).unwrap();
+        let c1_names: Vec<&str> = c1.nodes.iter().map(|n| n.symbol.name.as_str()).collect();
+        assert_eq!(c1_names, vec!["mid"]);
+
+        // Depth 2 impact of leaf -> mid (depth 1), top (depth 2)
+        let imp = idx.impact("leaf", 2, 50).unwrap();
+        assert_eq!(imp.nodes.len(), 2);
+        assert_eq!(imp.nodes[0].symbol.name, "mid");
+        assert_eq!(imp.nodes[0].depth, 1);
+        assert_eq!(imp.nodes[1].symbol.name, "top");
+        assert_eq!(imp.nodes[1].depth, 2);
+
+        // Depth 2 callees of top -> mid (depth 1), leaf (depth 2)
+        let cal = idx.callees("top", 2, 50).unwrap();
+        assert_eq!(cal.nodes.len(), 2);
+        assert_eq!(cal.nodes[0].symbol.name, "mid");
+        assert_eq!(cal.nodes[1].symbol.name, "leaf");
+
+        // Ambiguous symbol exceeding AMBIGUOUS_NAME_CEILING (500)
+        let mut many = String::new();
+        for _ in 0..=AMBIGUOUS_NAME_CEILING {
+            many.push_str("fn overloaded() {}\n");
+        }
+        fs::write(root.join("many.rs"), many).unwrap();
+        idx.index(&[]).unwrap();
+        let amb = idx.callers("overloaded", 1, 50).unwrap();
+        assert!(amb.ambiguous_count.is_some());
+        assert!(amb.ambiguous_count.unwrap() > AMBIGUOUS_NAME_CEILING);
+        assert!(amb.nodes.is_empty());
+    }
+
+    #[test]
+    fn wal_checkpoint_valve_defers_and_checkpoints_on_growth() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("valve.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);")
+            .unwrap();
+
+        let mut valve = WalCheckpointValve::new(&db_path, 1024);
+        valve.begin_bulk(&conn).unwrap();
+        let auto_during: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_during, 0);
+
+        let payload = "x".repeat(4096);
+        for i in 0..10 {
+            conn.execute("INSERT INTO t(id, body) VALUES (?1, ?2)", params![i, payload])
+                .unwrap();
+        }
+        assert!(valve.growth_bytes() >= 1024);
+        let triggered = valve.maybe_checkpoint(&conn).unwrap();
+        assert!(triggered);
+        assert_eq!(valve.checkpoints_triggered(), 1);
+
+        valve.finish_bulk(&conn).unwrap();
+        let auto_after: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(auto_after, 0);
+    }
+
+    #[test]
+    fn query_parser_and_qualified_search_work() {
+        let q = parse_query(r#"kind:function lang:rust path:"src/api" name:auth TODO:fix"#);
+        assert_eq!(q.kinds, vec![SymbolKind::Function]);
+        assert_eq!(q.languages, vec!["rust".to_string()]);
+        assert_eq!(q.path_filters, vec!["src/api".to_string()]);
+        assert_eq!(q.name_filters, vec!["auth".to_string()]);
+        assert_eq!(q.text, "TODO:fix");
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/api")).unwrap();
+        fs::write(
+            root.join("src/api/auth.rs"),
+            "struct AuthConfig {}\nfn auth_login() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/api/auth.py"), "def auth_py():\n    pass\n").unwrap();
+
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        idx.index(&[]).unwrap();
+
+        let res = idx
+            .search_symbols_qualified("kind:function lang:rust path:src/api auth", 10)
+            .unwrap();
+        let names: Vec<&str> = res.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["auth_login"]);
+    }
+
+    #[test]
+    fn migrates_legacy_schema_without_content_hash_or_edges() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("legacy.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT NOT NULL, mtime_ms INTEGER NOT NULL, size INTEGER NOT NULL);
+                 CREATE TABLE symbols (id INTEGER PRIMARY KEY AUTOINCREMENT, file TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT);
+                 CREATE TABLE refs (from_file TEXT NOT NULL, to_symbol TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        fs::write(root.join("a.rs"), "fn migrated() {}\n").unwrap();
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        let stats = idx.index(&[]).unwrap();
+        assert_eq!(stats.indexed, 1);
+        assert!(!idx.search_symbols("migrated", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn extract_file_edges_ignores_comments_and_strings() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("lib.rs"),
+            r#"
+fn decoy() {}
+fn real_target() {}
+fn caller_fn() {
+    // decoy();
+    /* decoy();
+     * decoy();
+     */
+    let _msg = "decoy() and \"decoy()\"";
+    real_target(); // decoy();
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("script.py"),
+            r#"
+def py_decoy():
+    pass
+
+def py_real():
+    pass
+
+def py_caller():
+    # py_decoy()
+    -- py_decoy()
+    s = 'py_decoy()'
+    py_real() # py_decoy()
+"#,
+        )
+        .unwrap();
+
+        let db = root.join("edges.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        idx.index(&[]).unwrap();
+
+        let decoy_callers = idx.callers("decoy", 1, 50).unwrap();
+        assert!(
+            decoy_callers.nodes.is_empty(),
+            "comment/string occurrences must not produce edges for decoy: {:?}",
+            decoy_callers.nodes
+        );
+
+        let real_callers = idx.callers("real_target", 1, 50).unwrap();
+        let real_names: Vec<&str> = real_callers
+            .nodes
+            .iter()
+            .map(|n| n.symbol.name.as_str())
+            .collect();
+        assert_eq!(real_names, vec!["caller_fn"]);
+
+        let py_decoy_callers = idx.callers("py_decoy", 1, 50).unwrap();
+        assert!(py_decoy_callers.nodes.is_empty());
+
+        let py_real_callers = idx.callers("py_real", 1, 50).unwrap();
+        let py_real_names: Vec<&str> = py_real_callers
+            .nodes
+            .iter()
+            .map(|n| n.symbol.name.as_str())
+            .collect();
+        assert_eq!(py_real_names, vec!["py_caller"]);
     }
 }

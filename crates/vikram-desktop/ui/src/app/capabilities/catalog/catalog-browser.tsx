@@ -21,6 +21,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Tip } from '@/components/ui/tooltip'
 import { type Translations, useI18n } from '@/i18n'
 import { memoArgs } from '@/lib/memo-args'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import { usePortalShell } from '@/store/shell-variant'
 
@@ -1226,7 +1227,7 @@ function CatalogClassicList({
           ))}
           {entries.length > limit && <CatalogMoreButton onMore={onMore} />}
         </ListColumn>
-        <DetailColumn footer={t.catalog.snapshotHint}>
+        <DetailColumn footer={isBrowserHostedDesktop() ? undefined : t.catalog.snapshotHint}>
           <div className="sm:hidden">
             <Button onClick={onCloseDetail} size="sm" variant="text">
               <Codicon name="arrow-left" />

@@ -186,6 +186,7 @@ async fn run_persists_redacted_session_report_artifact() {
                 session_id: "run-report-1".into(),
                 output_format: vikram_os::commands::RunOutputFormat::Json,
                 verify_runner: None,
+                cancel: None,
             },
         ),
     )

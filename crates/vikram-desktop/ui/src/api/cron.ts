@@ -1,4 +1,3 @@
-import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
 import type {
   AutomationBlueprint,
   CronCancelResult,
@@ -9,16 +8,7 @@ import type {
 } from '@/types/cron'
 import type { SessionInfo } from '@/types/hermes'
 
-import {
-  capabilityScoped,
-  connectionScoped,
-  getApiRequestConnection,
-  hermesApi,
-  hermesApiAs,
-  profileScoped,
-  resolveOwnerNow,
-  STARTUP_REQUEST_TIMEOUT_MS
-} from './client'
+import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 
 /** A routine's owner: its agent (profile) and, when pinned, the machine (connection) serving it. The
  *  per-job calls below take one so a surface listing several agents' routines acts on each in its own
@@ -28,45 +18,19 @@ export interface CronOwnerScope {
   profile?: null | string
 }
 
-function cronScoped(owner?: CronOwnerScope) {
-  return owner ? capabilityScoped(owner) : { ...profileScoped(), ...connectionScoped() }
+function asJob(value: unknown): CronJob {
+  return value as CronJob
 }
 
-/** `?profile=` names the owning profile for the backend (a hint it verifies for per-job calls). */
-function ownerQuery(owner: CronOwnerScope | undefined, joiner: '?' | '&' = '?'): string {
-  const profile = owner?.profile?.trim()
-
-  return profile ? `${joiner}profile=${encodeURIComponent(profile)}` : ''
+export async function getCronJobs(profile?: string): Promise<CronJob[]> {
+  void profile
+  const res = await v2Fetch<{ jobs?: CronJob[]; cron?: CronJob[] }>('/v2/cron')
+  const list = Array.isArray(res?.jobs) ? res.jobs : Array.isArray(res?.cron) ? res.cron : []
+  return list
 }
 
-// The cron trigger endpoint intentionally waits for the whole job so its
-// response reflects the persisted execution result. Agent jobs can run far
-// longer than the Electron fetch default; keep this override local to the one
-// synchronous long-operation endpoint rather than weakening all API timeouts.
-const CRON_TRIGGER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000
-
-// Cron jobs are stored per-profile (<HERMES_HOME>/cron/jobs.json), and the
-// backend's list endpoint defaults to 'all'. Pass a concrete profile key to
-// list just that profile's jobs, or 'all' for the unified cross-profile view.
-// Omitting the arg keeps the legacy 'all' default for non-profile callers.
-// profileScoped() still rides along for backend-process routing.
-export function getCronJobs(profile?: string): Promise<CronJob[]> {
-  const suffix = profile ? `?profile=${encodeURIComponent(profile)}` : ''
-
-  return hermesApi<CronJob[]>({
-    ...profileScoped(),
-    ...connectionScoped(),
-    path: `/api/cron/jobs${suffix}`,
-    timeoutMs: STARTUP_REQUEST_TIMEOUT_MS
-  })
-}
-
-export function getCronJob(jobId: string): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...profileScoped(),
-    ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}`
-  })
+export async function getCronJob(jobId: string): Promise<CronJob> {
+  return asJob(await v2Fetch(`/v2/cron/get?needle=${encodeURIComponent(jobId)}`))
 }
 
 /** A Run-history row: a run session, plus the verdict of its own matched scheduler execution. */
@@ -75,58 +39,34 @@ export interface CronRunRow extends SessionInfo {
 }
 
 export async function getCronJobRuns(jobId: string, limit = 20, scope?: CronOwnerScope): Promise<CronRunRow[]> {
-  // Captured before awaiting: runs belong to the source the request is pinned
-  // to, `local` included. An unpinned request rides the profile door, which can
-  // resolve to a legacy per-profile remote override, so its runs stay untagged.
-  const owner = scope?.connectionId?.trim() || getApiRequestConnection()
-
-  const { runs } = await hermesApi<{ runs: CronRunRow[] }>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/runs?limit=${limit}${ownerQuery(scope, '&')}`
-  })
-
-  // Run rows are backend-returned sessions like any other page, so they carry
-  // the same ownership contract: tag each with the registry connection that
-  // served it so a later resume can name the backend that actually holds the
-  // run. Without the tag the row's bare (or backend-only) profile is not an
-  // exact owner, and clicking a run — especially over SSH/remote, where the
-  // run lives on a host the local pool has never seen — fell to the ambient
-  // id-only resume and the transcript never loaded (#82527). The backend
-  // stamps `profile` (the job's owning profile); this adds the connection
-  // half, exactly as /api/sessions and the sidebar slices do.
-  return stampRowsWithOwningConnection(runs ?? [], owner, true)
+  void scope
+  void limit
+  const res = await v2Fetch<{ history?: CronRunRow[] }>(`/v2/cron/history?needle=${encodeURIComponent(jobId)}`)
+  return res.history ?? []
 }
 
 // The single source of truth for cron delivery targets (local + configured
 // gateways). Both the manual cron editor and the blueprint dialog use this so
 // they never offer a platform that isn't connected. Mirrors the dashboard.
 export async function getCronDeliveryTargets(): Promise<CronDeliveryTarget[]> {
-  const { targets } = await hermesApi<{ targets: CronDeliveryTarget[] }>({
-    ...profileScoped(),
-    ...connectionScoped(),
-    path: '/api/cron/delivery-targets'
-  })
-
-  return targets ?? []
+  return []
 }
 
 /** The same targets for one routine owner: its own profile's gateways, on its machine. */
 export async function getOwnerCronDeliveryTargets(scope: CronOwnerScope): Promise<CronDeliveryTarget[]> {
-  const { targets } = await hermesApi<{ targets: CronDeliveryTarget[] }>({
-    ...cronScoped(scope),
-    path: `/api/cron/delivery-targets${ownerQuery(scope)}`
-  })
-
-  return targets ?? []
+  void scope
+  return []
 }
 
-export function createCronJob(body: CronJobCreatePayload, scope?: CronOwnerScope): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs${ownerQuery(scope)}`,
-    method: 'POST',
-    body
-  })
+export async function createCronJob(body: CronJobCreatePayload, scope?: CronOwnerScope): Promise<CronJob> {
+  void scope
+  return asJob(
+    await v2Fetch('/v2/cron/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+  )
 }
 
 export interface PausedCronTarget {
@@ -134,13 +74,10 @@ export interface PausedCronTarget {
   profile: string
 }
 
-function pausedPath(draftId: string, scope: CronOwnerScope): string {
-  return `/api/cron/jobs/paused/${encodeURIComponent(draftId)}${ownerQuery(scope)}`
-}
-
-/** Read through the same route as creation: Electron translates a Desktop alias into its backend profile. */
 export function getPausedCronTarget(draftId: string, scope: CronOwnerScope): Promise<PausedCronTarget> {
-  return hermesApiAs<PausedCronTarget>(resolveOwnerNow(scope), { path: pausedPath(draftId, scope) })
+  void draftId
+  void scope
+  vikramUnavailable('Paused cron jobs')
 }
 
 /** Never fall back to ordinary creation: servers predating paused creation ignore unknown fields. */
@@ -150,86 +87,79 @@ export function createPausedCronJob(
   scope: CronOwnerScope,
   expected: PausedCronTarget
 ): Promise<CronJob> {
-  const guard = new URLSearchParams({ expected_install: expected.install_id, expected_profile: expected.profile })
-
-  return hermesApiAs<CronJob>(resolveOwnerNow(scope), {
-    path: `${pausedPath(draftId, scope)}&${guard}`,
-    method: 'POST',
-    body: { ...body, paused: true }
-  })
+  void draftId
+  void body
+  void scope
+  void expected
+  vikramUnavailable('Paused cron jobs')
 }
 
-export function updateCronJob(jobId: string, updates: CronJobUpdates, scope?: CronOwnerScope): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}${ownerQuery(scope)}`,
-    method: 'PUT',
-    body: { updates }
-  })
+export async function updateCronJob(jobId: string, updates: CronJobUpdates, scope?: CronOwnerScope): Promise<CronJob> {
+  void scope
+  return asJob(
+    await v2Fetch('/v2/cron/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...updates, id: jobId })
+    })
+  )
 }
 
-export function pauseCronJob(jobId: string, scope?: CronOwnerScope): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/pause${ownerQuery(scope)}`,
-    method: 'POST'
-  })
+export async function pauseCronJob(jobId: string, scope?: CronOwnerScope): Promise<CronJob> {
+  void scope
+  return toggleCron(jobId, false)
 }
 
-export function resumeCronJob(jobId: string, scope?: CronOwnerScope): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/resume${ownerQuery(scope)}`,
-    method: 'POST'
-  })
+export async function resumeCronJob(jobId: string, scope?: CronOwnerScope): Promise<CronJob> {
+  void scope
+  return toggleCron(jobId, true)
 }
 
-export function triggerCronJob(jobId: string, scope?: CronOwnerScope): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/trigger${ownerQuery(scope)}`,
-    method: 'POST',
-    timeoutMs: CRON_TRIGGER_REQUEST_TIMEOUT_MS
-  })
+async function toggleCron(jobId: string, enabled: boolean): Promise<CronJob> {
+  return asJob(
+    await v2Fetch('/v2/cron/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: jobId, enabled })
+    })
+  )
+}
+
+export async function triggerCronJob(jobId: string, scope?: CronOwnerScope): Promise<CronJob> {
+  void scope
+  return asJob(
+    await v2Fetch('/v2/cron/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: jobId })
+    })
+  )
 }
 
 // Asks the job's live run to stop; the run books a 'cancelled' attempt at its next cancel
 // check (a second or two), so callers poll the job list for the ledger to settle.
 export function cancelCronJobRun(jobId: string, scope?: CronOwnerScope): Promise<CronCancelResult> {
-  return hermesApi<CronCancelResult>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/cancel${ownerQuery(scope)}`,
-    method: 'POST'
+  void jobId
+  void scope
+  vikramUnavailable('Cancelling cron runs')
+}
+
+export async function deleteCronJob(jobId: string, scope?: CronOwnerScope): Promise<{ ok: boolean }> {
+  void scope
+  return v2Fetch<{ ok: boolean }>('/v2/cron/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: jobId })
   })
 }
 
-export function deleteCronJob(jobId: string, scope?: CronOwnerScope): Promise<{ ok: boolean }> {
-  return hermesApi<{ ok: boolean }>({
-    ...cronScoped(scope),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}${ownerQuery(scope)}`,
-    method: 'DELETE'
-  })
-}
-
-// Automation Blueprints — parameterized cron templates the backend serves from
-// cron/blueprint_catalog.py. getAutomationBlueprints returns the gallery
-// (deliver options already rewritten to this machine's configured gateways);
-// instantiateAutomationBlueprint fills the slots and creates a real cron job via
-// the same create_job path as createCronJob.
-//
-// Both calls name the target profile via ?profile=: the catalog is per profile
-// (built-ins plus that profile's plugin-registered blueprints, deliver options
-// from its gateways), and instantiate creates the job in that profile. Fetch the
-// catalog for the same profile you instantiate into. Mirrors the dashboard's api.ts.
 export function getAutomationBlueprints(
   profile: string,
   connectionId?: null | string
 ): Promise<{ blueprints: AutomationBlueprint[] }> {
-  return hermesApi<{ blueprints: AutomationBlueprint[] }>({
-    ...(connectionId ? capabilityScoped({ connectionId, profile }) : { ...profileScoped(), ...connectionScoped() }),
-    path: `/api/cron/blueprints?profile=${encodeURIComponent(profile)}`,
-    timeoutMs: STARTUP_REQUEST_TIMEOUT_MS
-  })
+  void profile
+  void connectionId
+  return Promise.resolve({ blueprints: [] })
 }
 
 export function instantiateAutomationBlueprint(
@@ -237,10 +167,8 @@ export function instantiateAutomationBlueprint(
   profile: string,
   connectionId?: null | string
 ): Promise<CronJob> {
-  return hermesApi<CronJob>({
-    ...(connectionId ? capabilityScoped({ connectionId, profile }) : { ...profileScoped(), ...connectionScoped() }),
-    path: `/api/cron/blueprints/instantiate?profile=${encodeURIComponent(profile)}`,
-    method: 'POST',
-    body
-  })
+  void body
+  void profile
+  void connectionId
+  vikramUnavailable('Automation blueprints')
 }

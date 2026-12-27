@@ -189,6 +189,8 @@ fn draw_row_highlight(pixmap: &mut Pixmap, rect: Rect, state: ControlState, look
 pub fn draw_notch_capsule(
     pixmap: &mut Pixmap,
     screen_w: f32,
+    screen_h: f32,
+    notch_pos: Option<[f32; 2]>,
     look: Look,
     mood: Mood,
     emote: Emote,
@@ -230,7 +232,14 @@ pub fn draw_notch_capsule(
     } else {
         (th + 24.0 + extra_h).max(48.0)
     };
-    let rect = Rect::new((screen_w - pill_w) * 0.5, 10.0, pill_w, pill_h);
+    let (notch_x, notch_y) = match notch_pos {
+        Some([px, py]) => (
+            px.clamp(8.0, (screen_w - pill_w - 8.0).max(8.0)),
+            py.clamp(8.0, (screen_h - pill_h - 8.0).max(8.0)),
+        ),
+        None => ((screen_w - pill_w) * 0.5, 10.0),
+    };
+    let rect = Rect::new(notch_x, notch_y, pill_w, pill_h);
     let accent = accent_rgba(look);
     let notch_state = interaction.state(&HitAction::Notch);
     let (notch_bg, notch_border) = match notch_state {
@@ -635,20 +644,30 @@ pub fn draw_context_menu(
     screen_w: f32,
     screen_h: f32,
     mode: PlacementMode,
+    permission_label: &str,
     form: BodyForm,
     look: Look,
     interaction: &Interaction,
     hits: &mut Vec<HitRect>,
 ) -> Rect {
+    let permission = if permission_label.trim().is_empty() {
+        "Accept edit"
+    } else {
+        permission_label.trim()
+    };
     let items = [
         ("Ask Vikram...".to_owned(), MenuCmd::Ask),
         (format!("Mode: {}", mode.as_str()), MenuCmd::CycleMode),
+        (
+            format!("Permission: {permission}"),
+            MenuCmd::CyclePermission,
+        ),
         (format!("Form: {}", form.as_str()), MenuCmd::CycleForm),
         (format!("Look: {}", look.as_str()), MenuCmd::CycleLook),
         ("Clear Ink / Card".to_owned(), MenuCmd::Clear),
         ("Quit Companion".to_owned(), MenuCmd::Quit),
     ];
-    let w = 186.0;
+    let w = 196.0;
     let row_h = 28.0;
     let h = items.len() as f32 * row_h + 12.0;
     let mx = x.clamp(12.0, (screen_w - w - 12.0).max(12.0));

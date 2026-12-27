@@ -12,12 +12,18 @@ const BUS_CAPACITY: usize = 4096;
 pub struct EventBus {
     store: KernelStore,
     tx: broadcast::Sender<Event>,
+    ephemeral_tx: broadcast::Sender<serde_json::Value>,
 }
 
 impl EventBus {
     pub fn new(store: KernelStore) -> Self {
         let (tx, _) = broadcast::channel(BUS_CAPACITY);
-        Self { store, tx }
+        let (ephemeral_tx, _) = broadcast::channel(BUS_CAPACITY);
+        Self {
+            store,
+            tx,
+            ephemeral_tx,
+        }
     }
 
     pub fn store(&self) -> &KernelStore {
@@ -26,6 +32,23 @@ impl EventBus {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
+    }
+
+    /// Subscribe to non-persisted ephemeral JSON events (e.g. `voice_level`, `pet_frame`).
+    pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<serde_json::Value> {
+        self.ephemeral_tx.subscribe()
+    }
+
+    /// Broadcast a non-persisted ephemeral event onto the live bus without writing to SQLite.
+    ///
+    /// Formatted as `{ "session_id": ..., "msg": payload }` so SSE consumers receive `payload`
+    /// with its `"kind"` tag directly.
+    pub fn publish_ephemeral(&self, session_id: impl Into<String>, payload: serde_json::Value) {
+        let envelope = serde_json::json!({
+            "session_id": session_id.into(),
+            "msg": payload,
+        });
+        let _ = self.ephemeral_tx.send(envelope);
     }
 
     pub fn subscriber_count(&self) -> usize {

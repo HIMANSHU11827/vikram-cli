@@ -641,7 +641,7 @@ impl Tool for WebFetchTool {
     }
 
     fn description(&self) -> &str {
-        "Fetch a public http(s) URL (SSRF-guarded, network lease required) and return status, content type, and readable text, flattening RSS/Atom items and stripping HTML unless `raw` is set. Use for the contents of a known page, feed, or API response. Skip when you first need to discover URLs or current coverage; use web.search instead."
+        "Fetch a public http(s) URL and return its status, content type, and readable text."
     }
 
     fn input_schema(&self) -> Value {
@@ -1034,7 +1034,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the public web and return ranked `{ title, url, snippet }` hits plus the backend used, preferring configured Brave/Tavily/SearXNG keys and falling back to keyless Bing/Google News RSS, DuckDuckGo Lite, and Wikipedia. Use for current docs, news (`topic: news`), events, and facts when you have no URL yet; follow up with web.fetch to read a hit. Skip for reading a URL you already have, and expect empty results with an `errors` list when every backend fails."
+        "Search the public web and return ranked { title, url, snippet } results."
     }
 
     fn input_schema(&self) -> Value {

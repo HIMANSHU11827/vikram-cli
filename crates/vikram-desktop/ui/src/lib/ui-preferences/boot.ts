@@ -9,7 +9,10 @@
 // asks the server that serves it, bounded so an unreachable host never holds
 // the first paint for long (then it boots on its local cache).
 import { browserApi, browserBootstrap } from '@/lib/browser-transport'
-import { setBrowserUiPreferencesBootSnapshot } from '@/lib/browser-ui-preferences'
+import {
+  markBrowserUiPreferencesUnavailable,
+  setBrowserUiPreferencesBootSnapshot
+} from '@/lib/browser-ui-preferences'
 
 import { captureOwnPreferences, hydrateFromSnapshot, type UiPreferencesSnapshot } from './sync'
 
@@ -44,7 +47,10 @@ async function browserSnapshot(): Promise<null | UiPreferencesSnapshot> {
     timeoutMs: BROWSER_FIRST_READ_MS
   })
     .then(value => (isUiPreferencesSnapshot(value) ? value : null))
-    .catch(() => null)
+    .catch(error => {
+      if ((error as { status?: number })?.status === 404) markBrowserUiPreferencesUnavailable()
+      return null
+    })
 
   let timer: ReturnType<typeof setTimeout> | null = null
 

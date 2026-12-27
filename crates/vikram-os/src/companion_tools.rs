@@ -2,12 +2,330 @@
 //! onto the live `/v2/events` stream for `vikram-companion-overlay`.
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone, Timelike, Weekday};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use vikram_kernel::{EventBus, EventMsg};
-use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use vikram_kernel::{
+    ActivityState, EntityActivityEvent, EntityType, EventBus, EventMsg, SharedBeliefStore,
+};
+use vikram_loop::{
+    Provider, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry,
+};
+use vikram_memory::CommitmentStore;
+use vikram_memory::commitments::{
+    Commitment, CommitmentKind, CommitmentState, RepeatRule, parse_due, parse_repeat,
+};
 use vikram_providers::vikram_home_dir;
+use vikram_sandbox::SandboxProfile;
+
+struct CompanionAgentEntry {
+    id: String,
+    name: String,
+    task: String,
+    status: String,
+    cancel: CancellationToken,
+}
+
+static COMPANION_AGENTS: LazyLock<Mutex<Vec<CompanionAgentEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[derive(Clone)]
+struct CompanionAgentRunner {
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    belief_store: SharedBeliefStore,
+    sandbox_profile: SandboxProfile,
+}
+
+async fn publish_agent_activity(
+    bus: &EventBus,
+    session_id: &str,
+    entity_id: &str,
+    name: &str,
+    activity: ActivityState,
+    task: Option<String>,
+) {
+    let _ = bus
+        .publish(
+            session_id,
+            0,
+            EventMsg::EntityActivity(EntityActivityEvent {
+                entity_id: entity_id.to_owned(),
+                display_name: name.to_owned(),
+                entity_type: EntityType::Agent,
+                activity,
+                task,
+                timestamp_ms: vikram_kernel::now_ms(),
+            }),
+        )
+        .await;
+}
+
+const FAR_FUTURE_MS: i64 = 10 * 365 * 86_400_000;
+
+fn parse_time_of_day(lower: &str) -> Option<(u32, u32)> {
+    if lower.contains("noon") {
+        return Some((12, 0));
+    }
+    if lower.contains("midnight") {
+        return Some((0, 0));
+    }
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_digit() {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let hour: u32 = lower[i..j].parse().ok()?;
+        let mut minute = 0u32;
+        let mut cursor = j;
+        if cursor + 2 < bytes.len()
+            && bytes[cursor] == b':'
+            && bytes[cursor + 1].is_ascii_digit()
+            && bytes[cursor + 2].is_ascii_digit()
+        {
+            minute = lower[cursor + 1..cursor + 3].parse().ok()?;
+            cursor += 3;
+        }
+        let tail = lower[cursor..].trim_start();
+        let mut h = hour;
+        if tail.starts_with("pm") {
+            if h < 12 {
+                h += 12;
+            }
+        } else if tail.starts_with("am") {
+            if h == 12 {
+                h = 0;
+            }
+        }
+        if h <= 23 && minute <= 59 {
+            return Some((h, minute));
+        }
+    }
+    None
+}
+
+fn parse_weekday(lower: &str) -> Option<Weekday> {
+    for (name, day) in [
+        ("monday", Weekday::Mon),
+        ("tuesday", Weekday::Tue),
+        ("wednesday", Weekday::Wed),
+        ("thursday", Weekday::Thu),
+        ("friday", Weekday::Fri),
+        ("saturday", Weekday::Sat),
+        ("sunday", Weekday::Sun),
+    ] {
+        if lower.contains(name) {
+            return Some(day);
+        }
+    }
+    for (name, day) in [
+        ("mon", Weekday::Mon),
+        ("tue", Weekday::Tue),
+        ("wed", Weekday::Wed),
+        ("thu", Weekday::Thu),
+        ("fri", Weekday::Fri),
+        ("sat", Weekday::Sat),
+        ("sun", Weekday::Sun),
+    ] {
+        if lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|t| t == name)
+        {
+            return Some(day);
+        }
+    }
+    None
+}
+
+/// Parses a reminder `when` string into (due_at epoch ms, repeat rule).
+/// Relative (`in 10 minutes`), absolute time (`3 PM`, `tomorrow 9 AM`), and weekday
+/// (`every Friday at 9`) forms are accepted in local time.
+pub fn parse_reminder_when(when: &str, now_ms: i64) -> (i64, RepeatRule) {
+    let text = when.trim();
+    if text.is_empty() {
+        return (now_ms.saturating_add(FAR_FUTURE_MS), RepeatRule::None);
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("every ") {
+        let mut num = String::new();
+        for ch in rest.chars() {
+            if ch.is_ascii_digit() {
+                num.push(ch);
+            } else if !num.is_empty() {
+                break;
+            }
+        }
+        if let Ok(n) = num.parse::<i64>() {
+            let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+            if tail.starts_with("hour") && n > 0 {
+                return (
+                    now_ms.saturating_add(n * 3_600_000),
+                    RepeatRule::EveryHours(n as u32),
+                );
+            }
+            if tail.starts_with("minute") && n > 0 {
+                return (now_ms.saturating_add(n * 60_000), RepeatRule::None);
+            }
+        }
+    }
+    let repeat = if lower.contains("every") || lower.contains("daily") || lower.contains("weekday")
+    {
+        let from_words = parse_repeat(&lower);
+        if from_words != RepeatRule::None {
+            from_words
+        } else if let Some(day) = parse_weekday(&lower) {
+            RepeatRule::Days(vec![day.num_days_from_sunday() as u8])
+        } else {
+            RepeatRule::None
+        }
+    } else {
+        RepeatRule::None
+    };
+    if let Some(due) = parse_due(text, now_ms) {
+        return (due, repeat);
+    }
+    let now_local = match now_ms > 0 {
+        true => Local.timestamp_millis_opt(now_ms).single(),
+        false => None,
+    };
+    let now_local = now_local.unwrap_or_else(|| {
+        Local.timestamp_millis_opt(0).single().unwrap_or_else(|| {
+            Local
+                .with_ymd_and_hms(1970, 1, 1, 0, 0, 0)
+                .single()
+                .unwrap()
+        })
+    });
+    let (hour, minute) = parse_time_of_day(&lower).unwrap_or((9, 0));
+    let today = now_local.date_naive();
+    let mut date = if lower.contains("tomorrow") {
+        today + ChronoDuration::days(1)
+    } else if let Some(day) = parse_weekday(&lower) {
+        let delta = (day.num_days_from_monday() as i64
+            - today.weekday().num_days_from_monday() as i64)
+            .rem_euclid(7);
+        let candidate = today + ChronoDuration::days(delta);
+        if delta == 0 {
+            let t = candidate.and_hms_opt(hour, minute, 0).unwrap();
+            let dt = Local.from_local_datetime(&t).single();
+            if dt.is_some_and(|d| d.timestamp_millis() > now_ms) {
+                candidate
+            } else {
+                today + ChronoDuration::days(7)
+            }
+        } else {
+            candidate
+        }
+    } else {
+        today
+    };
+    let mut dt = Local
+        .from_local_datetime(
+            &date
+                .and_hms_opt(hour, minute, 0)
+                .unwrap_or_else(|| date.and_hms_opt(0, 0, 0).unwrap()),
+        )
+        .single();
+    if !lower.contains("tomorrow")
+        && parse_weekday(&lower).is_none()
+        && dt.is_some_and(|d| d.timestamp_millis() <= now_ms)
+    {
+        date += ChronoDuration::days(1);
+        dt = Local
+            .from_local_datetime(
+                &date
+                    .and_hms_opt(hour, minute, 0)
+                    .unwrap_or_else(|| date.and_hms_opt(0, 0, 0).unwrap()),
+            )
+            .single();
+    }
+    (
+        dt.map(|d| d.timestamp_millis())
+            .unwrap_or(now_ms.saturating_add(3_600_000)),
+        repeat,
+    )
+}
+
+fn due_text(c: &Commitment) -> String {
+    let now = vikram_kernel::now_ms() as i64;
+    if c.due_at > now.saturating_add(FAR_FUTURE_MS / 2) {
+        return String::new();
+    }
+    Local
+        .timestamp_millis_opt(c.due_at)
+        .single()
+        .map(|dt| {
+            format!(
+                "{} {:02}:{:02}",
+                dt.format("%a %d %b"),
+                dt.hour(),
+                dt.minute()
+            )
+        })
+        .unwrap_or_default()
+}
+
+async fn open_commitments(
+    ctx: &ToolContext,
+) -> Result<vikram_memory::KernelCommitmentStore, ToolError> {
+    vikram_memory::KernelCommitmentStore::open(ctx.store.clone(), &ctx.session_id)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("open commitments: {e}")))
+}
+
+fn parse_reminder_for_cron(cadence: &str, now_ms: u64) -> Result<String, String> {
+    let raw = cadence.trim();
+    let lower = raw.to_ascii_lowercase();
+    if raw.split_whitespace().count() == 5 || lower.starts_with('@') || lower.starts_with("in ") {
+        crate::cron::CronSchedule::parse_at(raw, now_ms).map(|_| raw.to_owned())?;
+        return Ok(raw.to_owned());
+    }
+    let every_hours = lower
+        .strip_prefix("every ")
+        .and_then(|s| s.strip_suffix(" hours").or_else(|| s.strip_suffix(" hour")));
+    if let Some(n) = every_hours.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Ok(format!("@every {n}h"));
+    }
+    let every_mins = lower.strip_prefix("every ").and_then(|s| {
+        s.strip_suffix(" minutes")
+            .or_else(|| s.strip_suffix(" minute"))
+    });
+    if let Some(n) = every_mins.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Ok(format!("@every {n}m"));
+    }
+    let (hour, minute) = parse_time_of_day(&lower).unwrap_or((9, 0));
+    if lower.contains("weekday") || lower.contains("weekdays") {
+        return Ok(format!("{minute} {hour} * * 1-5"));
+    }
+    if let Some(day) = parse_weekday(&lower) {
+        let dow = match day {
+            Weekday::Sun => 0,
+            Weekday::Mon => 1,
+            Weekday::Tue => 2,
+            Weekday::Wed => 3,
+            Weekday::Thu => 4,
+            Weekday::Fri => 5,
+            Weekday::Sat => 6,
+        };
+        return Ok(format!("{minute} {hour} * * {dow}"));
+    }
+    if lower.contains("daily") || lower.contains("every day") || lower.contains("everyday") {
+        return Ok(format!("{minute} {hour} * * *"));
+    }
+    Err(format!(
+        "unsupported cadence `{cadence}`: use a 5-field cron expression, @daily/@hourly/@weekly, @every <n>s|m|h, or `daily HH:MM`, `weekdays at HH:MM`, `every Friday at HH:MM`"
+    ))
+}
 
 /// Draws points/marks and an optional short label on the desktop companion overlay.
 pub struct DrawTool {
@@ -384,59 +702,39 @@ fn expand_tilde(target: &str) -> String {
     target.to_owned()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReminderItem {
-    pub id: String,
-    pub title: String,
-    pub when: String,
-    pub done: bool,
-}
-
-fn reminders_path(workspace_root: &Path) -> PathBuf {
-    if let Some(home) = vikram_home_dir() {
-        return home.join("reminders.json");
-    }
-    workspace_root.join(".vikram").join("reminders.json")
-}
-
-fn load_reminders(path: &Path) -> Vec<ReminderItem> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<ReminderItem>>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_reminders(path: &Path, items: &[ReminderItem]) -> Result<(), ToolError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| ToolError::ExecutionFailed(err.to_string()))?;
-    }
-    let json = serde_json::to_string_pretty(items)
-        .map_err(|err| ToolError::ExecutionFailed(err.to_string()))?;
-    std::fs::write(path, json).map_err(|err| ToolError::ExecutionFailed(err.to_string()))
-}
-
 async fn publish_reminders_card(
     bus: &EventBus,
     session_id: &str,
     step_seq: u64,
-    items: &[ReminderItem],
+    items: &[Commitment],
 ) {
     let steps: Vec<Value> = items
         .iter()
         .map(|item| {
-            let label = if item.when.is_empty() {
-                item.title.clone()
+            let when = due_text(item);
+            let label = if when.is_empty() {
+                item.text.clone()
             } else {
-                format!("{} ({})", item.title, item.when)
+                format!("{} ({})", item.text, when)
             };
             json!({
                 "title": label,
-                "status": if item.done { "done" } else { "pending" }
+                "status": if item.state == CommitmentState::Done { "done" } else { "pending" }
             })
         })
         .collect();
-    let payload = json!({ "steps": steps }).to_string();
+    let reminders: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "text": item.text,
+                "done": item.state == CommitmentState::Done,
+                "when": due_text(item),
+            })
+        })
+        .collect();
+    let payload = json!({ "steps": steps, "reminders": reminders }).to_string();
     let _ = bus
         .publish(
             session_id,
@@ -470,15 +768,15 @@ impl Tool for RememberCommitmentTool {
     }
 
     fn description(&self) -> &str {
-        "Save a reminder or commitment (e.g. 'Send draft' at '3 PM') and display the reminders list on the companion overlay."
+        "Save a reminder or commitment and show the updated list on the desktop companion overlay. `when` accepts `in 10 minutes`, `tomorrow 9 AM`, `3 PM`, `every weekday at 8`, `every Friday at 9`, or a weekday/time. Omit `when` for a commitment with no alert. Use when the user asks to be reminded or promises to do something later; skip for scheduled agent work (use schedule_job)."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "title": { "type": "string" },
-                "when": { "type": "string", "description": "Optional time/day (e.g. '3 PM', 'Friday')" }
+                "title": { "type": "string", "description": "What to remember or be reminded about" },
+                "when": { "type": "string", "description": "Optional local time: 'in 10 minutes', 'tomorrow 9 AM', '3 PM', 'every weekday at 8'" }
             },
             "required": ["title"]
         })
@@ -506,18 +804,36 @@ impl Tool for RememberCommitmentTool {
             .map(str::trim)
             .unwrap_or_default()
             .to_owned();
-        let path = reminders_path(&ctx.workspace_root);
-        let mut items = load_reminders(&path);
-        let id = format!("rem_{}", items.len() + 1);
-        items.push(ReminderItem {
+        let now = vikram_kernel::now_ms() as i64;
+        let (due_at, repeat) = parse_reminder_when(&when, now);
+        let store = open_commitments(&ctx).await?;
+        let id = format!("rem-{}", &Uuid::new_v4().to_string()[..8]);
+        let commitment = Commitment {
             id: id.clone(),
-            title: title.clone(),
-            when,
-            done: false,
-        });
-        save_reminders(&path, &items)?;
+            kind: if when.is_empty() {
+                CommitmentKind::Commitment
+            } else {
+                CommitmentKind::Reminder
+            },
+            text: title.clone(),
+            due_at,
+            repeat,
+            state: CommitmentState::Open,
+        };
+        store
+            .add_commitment(&commitment)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("save reminder: {e}")))?;
+        let items = store.list_open().await;
         publish_reminders_card(&self.bus, &ctx.session_id, ctx.step_seq, &items).await;
-        Ok(ToolOutput::ok(format!("Saved reminder `{title}` ({id}).")))
+        let when_note = if when.is_empty() {
+            String::new()
+        } else {
+            format!(" (when: {when})")
+        };
+        Ok(ToolOutput::ok(format!(
+            "Saved reminder `{title}` ({id}){when_note}."
+        )))
     }
 }
 
@@ -577,23 +893,25 @@ impl Tool for UpdateCommitmentTool {
             .unwrap_or(false);
         let done = input.get("done").and_then(|v| v.as_bool()).unwrap_or(true);
 
-        let path = reminders_path(&ctx.workspace_root);
-        let mut items = load_reminders(&path);
-        let Some(pos) = items.iter().position(|item| {
+        let store = open_commitments(&ctx).await?;
+        let items = store.list_open().await;
+        let Some(mut found) = items.into_iter().find(|item| {
             item.id.to_ascii_lowercase() == needle
-                || item.title.to_ascii_lowercase().contains(&needle)
+                || item.text.to_ascii_lowercase().contains(&needle)
         }) else {
             return Ok(ToolOutput::ok(format!("No reminder matching `{needle}`.")));
         };
-
-        let matched = if delete {
-            items.remove(pos).title
+        let matched = found.text.clone();
+        if delete {
+            found.state = CommitmentState::Dropped;
+        } else if done {
+            found.state = CommitmentState::Done;
         } else {
-            items[pos].done = done;
-            items[pos].title.clone()
-        };
-        save_reminders(&path, &items)?;
-        publish_reminders_card(&self.bus, &ctx.session_id, ctx.step_seq, &items).await;
+            found.state = CommitmentState::Open;
+        }
+        store.update(found.clone()).await;
+        let open = store.list_open().await;
+        publish_reminders_card(&self.bus, &ctx.session_id, ctx.step_seq, &open).await;
         Ok(ToolOutput::ok(if delete {
             format!("Deleted reminder `{matched}`.")
         } else {
@@ -636,8 +954,8 @@ impl Tool for ShowListTool {
     }
 
     async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let path = reminders_path(&ctx.workspace_root);
-        let items = load_reminders(&path);
+        let store = open_commitments(&ctx).await?;
+        let items = store.list_open().await;
         publish_reminders_card(&self.bus, &ctx.session_id, ctx.step_seq, &items).await;
         if items.is_empty() {
             return Ok(ToolOutput::ok("No reminders saved yet."));
@@ -645,11 +963,11 @@ impl Tool for ShowListTool {
         let summary: Vec<String> = items
             .iter()
             .map(|i| {
-                let mark = if i.done { "[x]" } else { "[ ]" };
-                if i.when.is_empty() {
-                    format!("{mark} {}", i.title)
+                let when = due_text(i);
+                if when.is_empty() {
+                    format!("[ ] {}", i.text)
                 } else {
-                    format!("{mark} {} ({})", i.title, i.when)
+                    format!("[ ] {} ({when})", i.text)
                 }
             })
             .collect();
@@ -844,19 +1162,23 @@ impl Tool for SnoozeReminderTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("missing string field `until`".to_owned()))?
             .to_owned();
-        let path = reminders_path(&ctx.workspace_root);
-        let mut items = load_reminders(&path);
-        let Some(pos) = items.iter().position(|item| {
+        let store = open_commitments(&ctx).await?;
+        let items = store.list_open().await;
+        let Some(mut found) = items.into_iter().find(|item| {
             item.id.to_ascii_lowercase() == needle
-                || item.title.to_ascii_lowercase().contains(&needle)
+                || item.text.to_ascii_lowercase().contains(&needle)
         }) else {
             return Ok(ToolOutput::ok(format!("No reminder matching `{needle}`.")));
         };
-        items[pos].when = until.clone();
-        items[pos].done = false;
-        let title = items[pos].title.clone();
-        save_reminders(&path, &items)?;
-        publish_reminders_card(&self.bus, &ctx.session_id, ctx.step_seq, &items).await;
+        let title = found.text.clone();
+        let now = vikram_kernel::now_ms() as i64;
+        let (due_at, repeat) = parse_reminder_when(&until, now);
+        found.due_at = due_at;
+        found.repeat = repeat;
+        found.state = CommitmentState::Open;
+        store.update(found).await;
+        let open = store.list_open().await;
+        publish_reminders_card(&self.bus, &ctx.session_id, ctx.step_seq, &open).await;
         Ok(ToolOutput::ok(format!(
             "Snoozed reminder `{title}` to `{until}`."
         )))
@@ -889,18 +1211,19 @@ impl Tool for ListCommitmentsTool {
     }
 
     async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let items = load_reminders(&reminders_path(&ctx.workspace_root));
+        let store = open_commitments(&ctx).await?;
+        let items = store.list_open().await;
         if items.is_empty() {
             return Ok(ToolOutput::ok("No commitments or reminders saved."));
         }
         let lines: Vec<String> = items
             .iter()
             .map(|i| {
-                let mark = if i.done { "[x]" } else { "[ ]" };
-                if i.when.is_empty() {
-                    format!("{} {mark} {}", i.id, i.title)
+                let when = due_text(i);
+                if when.is_empty() {
+                    format!("{} {}", i.id, i.text)
                 } else {
-                    format!("{} {mark} {} ({})", i.id, i.title, i.when)
+                    format!("{} {} ({when})", i.id, i.text)
                 }
             })
             .collect();
@@ -941,11 +1264,11 @@ impl Tool for StartFocusTool {
     }
 
     fn effect_class(&self, _input: &Value) -> ToolEffectClass {
-        ToolEffectClass::PureRead
+        ToolEffectClass::Mutating
     }
 
     fn conflict_key(&self, _input: &Value) -> Option<String> {
-        None
+        Some("companion_focus".to_owned())
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
@@ -998,11 +1321,11 @@ impl Tool for StopFocusTool {
     }
 
     fn effect_class(&self, _input: &Value) -> ToolEffectClass {
-        ToolEffectClass::PureRead
+        ToolEffectClass::Mutating
     }
 
     fn conflict_key(&self, _input: &Value) -> Option<String> {
-        None
+        Some("companion_focus".to_owned())
     }
 
     async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
@@ -1029,15 +1352,16 @@ impl Tool for ScheduleJobTool {
     }
 
     fn description(&self) -> &str {
-        "Schedule a recurring background companion job (e.g. 'every weekday at 8am, summarize tech news')."
+        "Schedule recurring background agent work (e.g. 'every weekday at 8, summarize tech news'). This creates a real Cron job that runs an agent and reports back. `cadence` accepts a 5-field cron expression (UTC), @daily/@hourly/@weekly, @every <n>s|m|h, `daily HH:MM`, `weekdays at HH:MM`, or `every Friday at HH:MM`. Use for work the agent performs, not simple reminders (use remember_commitment)."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "prompt": { "type": "string" },
-                "cadence": { "type": "string", "description": "Human-readable schedule such as 'daily 08:00'" }
+                "name": { "type": "string", "description": "Short job name (default: first words of prompt)" },
+                "prompt": { "type": "string", "description": "Self-contained instructions for each run" },
+                "cadence": { "type": "string", "description": "Schedule: cron expression, @daily/@hourly/@weekly, @every 2h, daily 08:00, weekdays at 8" }
             },
             "required": ["prompt", "cadence"]
         })
@@ -1051,7 +1375,7 @@ impl Tool for ScheduleJobTool {
         Some("companion_jobs".to_owned())
     }
 
-    async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
         let prompt = input
             .get("prompt")
             .and_then(|v| v.as_str())
@@ -1064,20 +1388,36 @@ impl Tool for ScheduleJobTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("`cadence` is required".to_owned()))?;
-        let path = crate::companion_habits::jobs_file_path();
-        let mut jobs = crate::companion_habits::load_jobs(&path);
-        let now = crate::companion_habits::now_unix_ms();
-        let id = format!("job_{}", jobs.len() + 1);
-        jobs.push(crate::companion_habits::ScheduledJob {
-            id: id.clone(),
-            prompt: prompt.to_owned(),
-            cadence: cadence.to_owned(),
-            enabled: true,
-            next_run_ms: now + 3_600_000,
-            last_run_ms: None,
-        });
-        crate::companion_habits::save_jobs(&path, &jobs).map_err(ToolError::ExecutionFailed)?;
-        Ok(ToolOutput::ok(format!("Scheduled {id}: {prompt} ({cadence})")))
+        let now = vikram_kernel::now_ms();
+        let cron_expr =
+            parse_reminder_for_cron(cadence, now).map_err(ToolError::InvalidArguments)?;
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                prompt
+                    .split_whitespace()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+        let registry = crate::cron::CronRegistry::new(ctx.store.clone());
+        let job = registry
+            .create(name, cron_expr, prompt, None)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("schedule job: {e}")))?;
+        Ok(ToolOutput::ok(format!(
+            "Scheduled {}: {} (every `{}`, next run at {})",
+            job.id,
+            job.prompt,
+            job.schedule,
+            job.next_run_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "unknown".to_owned())
+        )))
     }
 }
 
@@ -1106,8 +1446,12 @@ impl Tool for ListJobsTool {
         None
     }
 
-    async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let jobs = crate::companion_habits::load_jobs(&crate::companion_habits::jobs_file_path());
+    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let registry = crate::cron::CronRegistry::new(ctx.store.clone());
+        let jobs = registry
+            .list()
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("list jobs: {e}")))?;
         if jobs.is_empty() {
             return Ok(ToolOutput::ok("No scheduled jobs."));
         }
@@ -1115,24 +1459,32 @@ impl Tool for ListJobsTool {
             .into_iter()
             .map(|j| {
                 let state = if j.enabled { "on" } else { "paused" };
-                format!("{} [{state}] {} ({})", j.id, j.prompt, j.cadence)
+                format!(
+                    "{} [{state}] {} (schedule: `{}`, next: {})",
+                    j.id,
+                    j.prompt,
+                    j.schedule,
+                    j.next_run_ms
+                        .map(|ms| ms.to_string())
+                        .unwrap_or_else(|| "none".to_owned())
+                )
             })
             .collect();
         Ok(ToolOutput::ok(lines.join("\n")))
     }
 }
 
-/// Explains Vikram Companion v2 capabilities on demand (`about_roamies`).
+/// Explains Vikram Companion capabilities on demand (`about_vikram`).
 pub struct AboutCompanionTool;
 
 #[async_trait]
 impl Tool for AboutCompanionTool {
     fn name(&self) -> &str {
-        "about_roamies"
+        "about_vikram"
     }
 
     fn description(&self) -> &str {
-        "Explain Vikram Companion v2's modes (cursor, docked, notch), voice, screen drawing, focus mode, and background agents."
+        "Explain what the Vikram desktop companion can do (looks, voice, screen drawing, reminders, focus, scheduled jobs, background agents) and how to change its settings. Use first whenever the user asks about capabilities or settings; never invent features."
     }
 
     fn input_schema(&self) -> Value {
@@ -1149,19 +1501,36 @@ impl Tool for AboutCompanionTool {
 
     async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
         Ok(ToolOutput::ok(
-            "Vikram Companion v2 (pure Rust): supports `--mode cursor|docked|notch`, click orb/notch to open Ask Bar, Shift+drag to draw teal pen marks, voice EOT/duplex + prose-only TTS, `draw` screen ink, `plan_steps` & Research Cards, `start_focus`/`schedule_job` habits, `HANDS_OFF` computer-use guard, and background agents in the top-right Agent Home corner.",
+            "Vikram Companion runs the Roamies desktop UI over Vikram's gateway and agent runtime. Looks: classic (Roamie), jarvis, glayos, ultren, an anime/sarah/adrian/rita. Switch with `vikram companion --look <name>` or right-click the companion to cycle looks; Shift+right-click cycles size. Modes: --mode docked, cursor, notch, or both. Input: double-click the companion or Ctrl+Alt/Cmd+Alt+Space opens the ask bar; voice listens continuously with live conversation mode ('let's talk' … 'bye'). Screen: `computer.*` and `browser.*` tools capture/read/click/type, and `computer.guide` overlays rings/rects/callouts. Drawing: `draw` renders ink, charts, tables, flow diagrams, maps, 3D models and cards; `plan_steps` shows a live checklist. Memory: `memory.search` / `memory.note` (USER.md/MEMORY.md) / `memory.assert` / `memory.forget`. Reminders: `remember_commitment` (kernel-scheduled, with repeats and snooze), `update_commitment`, `list_commitments`, `show_list`. Jobs: `schedule_job` creates real cron jobs; `list_jobs` shows them. Focus: `start_focus` / `stop_focus`. Background work: `send_agent`, `agent_report`, `stop_agent`, or `subagent.spawn`. Settings live in `~/.vikram/config.json`; permissions use the 7 postures (`ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list`).",
         ))
     }
 }
 
-/// Spawns/tracks a background companion agent entry (`send_agent`).
+/// Spawns a real background subagent (`send_agent`) tracked in the Agent Home panel.
 pub struct SendAgentTool {
     bus: EventBus,
+    runner: Option<CompanionAgentRunner>,
 }
 
 impl SendAgentTool {
     pub fn new(bus: EventBus) -> Self {
-        Self { bus }
+        Self { bus, runner: None }
+    }
+
+    pub fn with_runner(
+        mut self,
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
+    ) -> Self {
+        self.runner = Some(CompanionAgentRunner {
+            provider,
+            registry,
+            belief_store,
+            sandbox_profile,
+        });
+        self
     }
 }
 
@@ -1172,7 +1541,7 @@ impl Tool for SendAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Queue a background agent task and show it in the Agent Home corner."
+        "Start a real background subagent (own context, narrowed lease) for a self-contained task and show it in the Agent Home panel. Use for work that can run without blocking the chat or produces files/answers to report later; skip quick lookups or tasks that need this conversation's context (use subagent.spawn for a short inline subtask). Track with agent_report, stop with stop_agent."
     }
 
     fn input_schema(&self) -> Value {
@@ -1180,7 +1549,7 @@ impl Tool for SendAgentTool {
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "Short agent label" },
-                "task": { "type": "string", "description": "Instructions for the background agent" }
+                "task": { "type": "string", "description": "Self-contained instructions for the background agent" }
             },
             "required": ["task"]
         })
@@ -1200,34 +1569,110 @@ impl Tool for SendAgentTool {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ToolError::InvalidArguments("`task` is required".to_owned()))?;
+            .ok_or_else(|| ToolError::InvalidArguments("`task` is required".to_owned()))?
+            .to_owned();
         let name = input
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Agent");
-        let id = format!("agent_{}", crate::companion_habits::now_unix_ms() % 100_000);
-        let path = vikram_home_dir()
-            .unwrap_or_else(|| ctx.workspace_root.clone())
-            .join("companion")
-            .join("agents.json");
-        let mut list: Vec<Value> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        list.push(json!({ "id": id, "name": name, "task": task, "status": "running" }));
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, serde_json::to_string_pretty(&list).unwrap_or_default());
-        let _ = &self.bus;
-        Ok(ToolOutput::ok(format!("Started background agent {id} ({name}): {task}")))
+            .unwrap_or("Agent")
+            .to_owned();
+        let Some(runner) = self.runner.clone() else {
+            return Err(ToolError::ExecutionFailed(
+                "background agent runner is not configured in this process; use subagent.spawn instead"
+                    .to_owned(),
+            ));
+        };
+        let id = format!("agent-{}", &Uuid::new_v4().to_string()[..8]);
+        let cancel = CancellationToken::new();
+        let cancel_watch = cancel.clone();
+        COMPANION_AGENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CompanionAgentEntry {
+                id: id.clone(),
+                name: name.clone(),
+                task: task.clone(),
+                status: "running".to_owned(),
+                cancel: cancel.clone(),
+            });
+        publish_agent_activity(
+            &self.bus,
+            &ctx.session_id,
+            &id,
+            &name,
+            ActivityState::Working,
+            Some(task.clone()),
+        )
+        .await;
+        let spawn = vikram_hive::SubagentSpawnTool::new(
+            runner.provider,
+            runner.registry,
+            self.bus.clone(),
+            runner.belief_store,
+            runner.sandbox_profile,
+        );
+        let mut sub_ctx = ctx.clone();
+        sub_ctx.session_id = format!("subagent-{id}");
+        sub_ctx.step_seq = 0;
+        sub_ctx.cancel = cancel;
+        let bus = self.bus.clone();
+        let session_id = ctx.session_id.clone();
+        let id_task = id.clone();
+        let name_task = name.clone();
+        let task_text = task.clone();
+        tokio::spawn(async move {
+            let result = spawn
+                .execute(
+                    json!({
+                        "name": name_task,
+                        "objective": task_text,
+                        "max_steps": 12
+                    }),
+                    sub_ctx,
+                )
+                .await;
+            let (status, activity, note) = if cancel_watch.is_cancelled() {
+                ("stopped", ActivityState::Cancelled, "Stopped".to_owned())
+            } else {
+                match result {
+                    Ok(out) => ("done", ActivityState::Completed, out.text),
+                    Err(err) => ("failed", ActivityState::Failed, err.to_string()),
+                }
+            };
+            {
+                let mut list = COMPANION_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = list.iter_mut().find(|a| a.id == id_task) {
+                    entry.status = status.to_owned();
+                }
+            }
+            publish_agent_activity(
+                &bus,
+                &session_id,
+                &id_task,
+                &name_task,
+                activity,
+                Some(note.chars().take(240).collect()),
+            )
+            .await;
+        });
+        Ok(ToolOutput::ok(format!(
+            "Started background agent {id} ({name}): {task}"
+        )))
     }
 }
 
-/// Stops a background companion agent (`stop_agent`).
-pub struct StopAgentTool;
+/// Stops a running background companion agent (`stop_agent`).
+pub struct StopAgentTool {
+    bus: EventBus,
+}
+
+impl StopAgentTool {
+    pub fn new(bus: EventBus) -> Self {
+        Self { bus }
+    }
+}
 
 #[async_trait]
 impl Tool for StopAgentTool {
@@ -1236,7 +1681,7 @@ impl Tool for StopAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Stop a running background companion agent by id."
+        "Stop a running background companion agent by id (cancels its turn and marks it stopped)."
     }
 
     fn input_schema(&self) -> Value {
@@ -1262,20 +1707,27 @@ impl Tool for StopAgentTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("`id` is required".to_owned()))?;
-        let path = vikram_home_dir()
-            .unwrap_or_else(|| ctx.workspace_root.clone())
-            .join("companion")
-            .join("agents.json");
-        let mut list: Vec<Value> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        for item in &mut list {
-            if item.get("id").and_then(Value::as_str) == Some(id) {
-                item["status"] = json!("stopped");
+        let mut name: Option<String> = None;
+        {
+            let mut list = COMPANION_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = list.iter_mut().find(|a| a.id == id) {
+                entry.cancel.cancel();
+                entry.status = "stopped".to_owned();
+                name = Some(entry.name.clone());
             }
         }
-        let _ = std::fs::write(&path, serde_json::to_string_pretty(&list).unwrap_or_default());
+        let Some(name) = name else {
+            return Ok(ToolOutput::ok(format!("No background agent `{id}`.")));
+        };
+        publish_agent_activity(
+            &self.bus,
+            &ctx.session_id,
+            id,
+            &name,
+            ActivityState::Cancelled,
+            Some("Stopped".to_owned()),
+        )
+        .await;
         Ok(ToolOutput::ok(format!("Stopped agent {id}.")))
     }
 }
@@ -1290,7 +1742,7 @@ impl Tool for AgentReportTool {
     }
 
     fn description(&self) -> &str {
-        "List background companion agents and their status."
+        "List background companion agents and their status (running, done, failed, stopped)."
     }
 
     fn input_schema(&self) -> Value {
@@ -1305,31 +1757,17 @@ impl Tool for AgentReportTool {
         None
     }
 
-    async fn execute(&self, _input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let path = vikram_home_dir()
-            .unwrap_or_else(|| ctx.workspace_root.clone())
-            .join("companion")
-            .join("agents.json");
-        let list: Vec<Value> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+    async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        let list = COMPANION_AGENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|a| format!("{} [{}] {}: {}", a.id, a.status, a.name, a.task))
+            .collect::<Vec<_>>();
         if list.is_empty() {
             return Ok(ToolOutput::ok("No background companion agents recorded."));
         }
-        let lines: Vec<String> = list
-            .iter()
-            .map(|a| {
-                format!(
-                    "{} [{}] {}: {}",
-                    a.get("id").and_then(Value::as_str).unwrap_or("?"),
-                    a.get("status").and_then(Value::as_str).unwrap_or("?"),
-                    a.get("name").and_then(Value::as_str).unwrap_or("Agent"),
-                    a.get("task").and_then(Value::as_str).unwrap_or("")
-                )
-            })
-            .collect();
-        Ok(ToolOutput::ok(lines.join("\n")))
+        Ok(ToolOutput::ok(list.join("\n")))
     }
 }
 
@@ -1558,7 +1996,22 @@ mod tests {
             .await
             .expect("remember");
         assert!(r1.text.contains("Send draft"));
-        let _ = rx.recv().await.expect("remember event");
+        let ev = rx.recv().await.expect("remember event");
+        match ev.msg {
+            EventMsg::ToolCallStarted { input_preview, .. } => {
+                let raw = input_preview.expect("payload");
+                assert!(raw.contains("reminders"));
+                assert!(raw.contains("Send draft"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let s0 = show
+            .execute(json!({}), ctx.clone())
+            .await
+            .expect("show_list");
+        assert!(s0.text.contains("Send draft"));
+        let _ = rx.recv().await.expect("show event");
 
         let u1 = update
             .execute(json!({ "title": "Send draft", "done": true }), ctx.clone())
@@ -1567,7 +2020,51 @@ mod tests {
         assert!(u1.text.contains("done=true"));
         let _ = rx.recv().await.expect("update event");
 
-        let s1 = show.execute(json!({}), ctx).await.expect("show_list");
-        assert!(s1.text.contains("[x] Send draft (3 PM)"));
+        let list = ListCommitmentsTool
+            .execute(json!({}), ctx)
+            .await
+            .expect("list");
+        assert!(list.text.contains("No commitments or reminders saved."));
+    }
+
+    #[test]
+    fn parses_relative_and_absolute_reminder_times() {
+        let now = 1_700_000_000_000_i64;
+        let (due, repeat) = parse_reminder_when("in 10 minutes", now);
+        assert_eq!(due - now, 600_000);
+        assert_eq!(repeat, RepeatRule::None);
+        let (due2, repeat2) = parse_reminder_when("every weekday at 8", now);
+        assert!(due2 > now);
+        assert_eq!(repeat2, RepeatRule::Weekdays);
+        let (due3, repeat3) = parse_reminder_when("tomorrow 9 AM", now);
+        assert!(due3 > now);
+        assert_eq!(repeat3, RepeatRule::None);
+        let (due4, _) = parse_reminder_when("", now);
+        assert!(due4 > now);
+        let (due5, repeat5) = parse_reminder_when("every 2 hours", now);
+        assert_eq!(due5 - now, 2 * 3_600_000);
+        assert_eq!(repeat5, RepeatRule::EveryHours(2));
+    }
+
+    #[test]
+    fn translates_human_cadence_to_cron() {
+        let now = 1_700_000_000_000_u64;
+        assert_eq!(
+            parse_reminder_for_cron("daily 08:30", now).unwrap(),
+            "30 8 * * *"
+        );
+        assert_eq!(
+            parse_reminder_for_cron("weekdays at 8", now).unwrap(),
+            "0 8 * * 1-5"
+        );
+        assert_eq!(
+            parse_reminder_for_cron("every Friday at 9", now).unwrap(),
+            "0 9 * * 5"
+        );
+        assert_eq!(
+            parse_reminder_for_cron("every 2 hours", now).unwrap(),
+            "@every 2h"
+        );
+        assert!(parse_reminder_for_cron("whenever", now).is_err());
     }
 }

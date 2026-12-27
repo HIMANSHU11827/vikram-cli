@@ -69,7 +69,61 @@ impl ReminderScheduler {
     }
 }
 
-pub fn deliver_due(bus: &EventBus, commitments: &[commitments::Commitment]) {
+/// Deliver due commitments on the kernel (P1-C): each due item becomes a completed
+/// `reminder` task record, a queued inbox announcement, and a `ReminderDue` event on the
+/// kernel bus — one journal, no side bus.
+pub async fn deliver_due(
+    bus: &vikram_kernel::EventBus,
+    kernel: &vikram_kernel::KernelStore,
+    session_id: &str,
+    commitments: &[commitments::Commitment],
+) -> Result<(), vikram_kernel::KernelError> {
+    for c in commitments {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let task_id = format!("reminder:{}-{}", c.id, c.due_at);
+        kernel
+            .put_task(vikram_kernel::TaskRecord {
+                id: task_id.clone(),
+                session_id: Some(session_id.to_owned()),
+                title: c.text.clone(),
+                kind: "reminder".into(),
+                state: "completed".into(),
+                progress: None,
+                result: Some(json!({"commitment_id": c.id, "due_at": c.due_at})),
+                error: None,
+                created_ms: now_ms,
+                updated_ms: now_ms,
+            })
+            .await?;
+        kernel
+            .enqueue_inbox(
+                &task_id,
+                session_id,
+                vikram_kernel::DeliveryMode::Queue,
+                &format!("Reminder: {}", c.text),
+                now_ms,
+            )
+            .await?;
+        bus.publish(
+            session_id,
+            0,
+            vikram_kernel::EventMsg::ReminderDue {
+                commitment_id: c.id.clone(),
+                text: c.text.clone(),
+                due_at: c.due_at,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Legacy in-memory path: publishes on the side `vikram_events` bus. Superseded by
+/// [`deliver_due`] (kernel); kept only for the in-memory scheduler demos — never in prod.
+pub fn deliver_due_events(bus: &EventBus, commitments: &[commitments::Commitment]) {
     for c in commitments {
         let ev = VikramEvent::new(
             EventKind::Companion,
@@ -84,7 +138,6 @@ pub fn deliver_due(bus: &EventBus, commitments: &[commitments::Commitment]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vikram_events::EventBus;
     use vikram_memory::commitments::{Commitment, CommitmentKind, CommitmentState};
 
     #[test]
@@ -136,9 +189,10 @@ mod tests {
         assert!(s.is_empty());
     }
 
-    #[test]
-    fn deliver_publishes() {
-        let bus = EventBus::new(16);
+    #[tokio::test]
+    async fn deliver_publishes() {
+        let store = vikram_kernel::KernelStore::open_in_memory().await.unwrap();
+        let bus = vikram_kernel::EventBus::new(store.clone());
         let mut rx = bus.subscribe();
         let c = Commitment {
             id: "1".into(),
@@ -148,9 +202,16 @@ mod tests {
             repeat: commitments::RepeatRule::None,
             state: CommitmentState::Open,
         };
-        deliver_due(&bus, &[c]);
+        deliver_due(&bus, &store, "ses-1", &[c]).await.unwrap();
         let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.kind, EventKind::Companion);
-        assert_eq!(ev.name, "reminder_due");
+        assert_eq!(ev.session_id, "ses-1");
+        assert!(matches!(
+            ev.msg,
+            vikram_kernel::EventMsg::ReminderDue {
+                commitment_id,
+                text,
+                due_at: 100
+            } if commitment_id == "1" && text == "t"
+        ));
     }
 }

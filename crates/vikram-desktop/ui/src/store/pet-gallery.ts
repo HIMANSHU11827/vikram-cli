@@ -151,7 +151,7 @@ export function loadPetGallery(request: GatewayRequest, options: { force?: boole
         return
       }
 
-      if (local) {
+      if (local && Array.isArray(local.pets)) {
         $petGallery.set(local)
         $petGalleryStatus.set('ready')
         $petGalleryError.set(null)
@@ -285,7 +285,7 @@ export function rankedGalleryPets(gallery: PetGallery | null, query = ''): Galle
     (p.installed ? 2 : 0) +
     (p.curated ? 1 : 0)
 
-  return gallery.pets
+  return (gallery.pets ?? [])
     .filter(
       p =>
         !/^clawd(-|$)/i.test(p.slug) &&

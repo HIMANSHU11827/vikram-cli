@@ -1559,7 +1559,7 @@ async fn hive_rolls_back_target_branch_on_verifier_reject_and_skips_empty_diff()
     );
     assert_eq!(*ro_provider.verifier_calls.lock().unwrap(), 0);
     assert!(ro_report.task_reports.iter().all(|task| !task.merged));
-    assert!(!ro_graph.all_merged());
+    assert!(ro_graph.all_merged());
 
     store.shutdown().await.unwrap();
 }

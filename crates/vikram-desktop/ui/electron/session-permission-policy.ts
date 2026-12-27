@@ -30,11 +30,15 @@ export function installSessionPermissionPolicy<S extends PermissionHookSession>(
   session: S,
   isAllowed: SessionPermissionPredicate
 ): S {
-  session.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-    callback(isAllowed(permission as string, details))
-  })
+  session.setPermissionRequestHandler(
+    (_webContents: unknown, permission: string, callback: (allowed: boolean) => void, details: unknown) => {
+      callback(isAllowed(permission, details))
+    }
+  )
 
-  session.setPermissionCheckHandler((_webContents, permission) => isAllowed(permission as string, undefined))
+  session.setPermissionCheckHandler((_webContents: unknown, permission: string) =>
+    isAllowed(permission, undefined)
+  )
 
   return session
 }

@@ -6,7 +6,8 @@ use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::PermissionPosture;
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::{
-    ChatMessage, Provider, ProviderEvent, ProviderStreamHandle, ReasoningMode, StopReason, ToolCall,
+    ChatMessage, Provider, ProviderEvent, ProviderStreamHandle, ReasoningMode, RequestOptions,
+    StopReason, ToolCall,
 };
 use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
 use crate::tool::{SessionApprovals, ToolOutput, ToolRegistry};
@@ -62,6 +63,15 @@ pub struct StepParams<'a> {
 
 /// Runs a single provider completion stream and executes emitted tools mid-stream.
 pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> {
+    run_step_with_options(params, RequestOptions::default()).await
+}
+
+/// Runs a single provider completion stream with explicit [`RequestOptions`]
+/// (`tool_choice`, `response_format`, `failover_locked`).
+pub async fn run_step_with_options(
+    params: StepParams<'_>,
+    options: RequestOptions,
+) -> Result<StepOutcome, LoopError> {
     let active_tools = params.registry.active_tool_specs();
     let core_tools = params.registry.core_tool_specs();
     let mut req = params.assembler.assemble(
@@ -110,7 +120,10 @@ pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> 
 
     let stream_cancel = params.cancel.child_token();
     let mut stream = ProviderStreamHandle::new(
-        params.provider.stream(req, stream_cancel.clone()).await?,
+        params
+            .provider
+            .stream_with_options(req, options, stream_cancel.clone())
+            .await?,
         stream_cancel,
     );
 

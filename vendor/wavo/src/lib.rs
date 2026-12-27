@@ -430,6 +430,11 @@ pub struct Transcript {
   /// Transcribe untold). From [`Model::transcribe_long`], the language of most
   /// of the audio among the pieces with text; each [`Piece`] has its own.
   pub language: Option<String>,
+  /// The mean log-probability per generated token when the model scores its output, as Whisper
+  /// does: higher is more confident, values are typically negative, and about -1.0 or below
+  /// means the decoder was mostly guessing. `None` for models that do not expose token
+  /// probabilities, and for transcripts with no scored tokens.
+  pub avg_logprob: Option<f32>,
 }
 
 /// A spoken language [`Model::detect_language`] hears, with its probability.

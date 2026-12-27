@@ -1,6 +1,6 @@
 [package]
 name = "vikram-policy"
-description = "Deny-first permission evaluation with a non-widenable mandatory floor."
+description = "Allow-first permission evaluation under the 7-type permission method, with a narrow non-widenable hard-BLOCK floor."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

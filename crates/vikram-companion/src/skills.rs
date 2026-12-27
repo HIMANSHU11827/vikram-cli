@@ -41,7 +41,7 @@ impl InMemorySkillStore {
 
 impl SkillStore for InMemorySkillStore {
     fn save(&self, skill: Skill) {
-        let mut g = self.items.lock().unwrap();
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(x) = g.iter_mut().find(|x| x.slug == skill.slug) {
             *x = skill;
         } else {
@@ -49,15 +49,15 @@ impl SkillStore for InMemorySkillStore {
         }
     }
     fn list(&self) -> Vec<Skill> {
-        let g = self.items.lock().unwrap();
+        let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.clone()
     }
     fn read(&self, slug: &str) -> Option<Skill> {
-        let g = self.items.lock().unwrap();
+        let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         g.iter().find(|x| x.slug == slug).cloned()
     }
     fn remove(&self, slug: &str) -> bool {
-        let mut g = self.items.lock().unwrap();
+        let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let before = g.len();
         g.retain(|x| x.slug != slug);
         g.len() < before

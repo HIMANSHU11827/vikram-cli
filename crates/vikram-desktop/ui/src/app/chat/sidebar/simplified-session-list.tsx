@@ -467,7 +467,8 @@ function BranchArrow({ branchParent }: { branchParent?: SessionInfo | null }) {
 }
 
 function formatRowAge(row: SessionInfo, now: number, t: Translations): { absolute: string; age: string; iso: string } {
-  const timestamp = new Date((row.last_active || row.started_at) * 1000)
+  const raw = new Date((row.last_active || row.started_at || now) * 1000)
+  const timestamp = Number.isNaN(raw.getTime()) ? new Date(now * 1000) : raw
   const { unit, value } = coarseElapsed(now - timestamp.getTime())
   const units = { day: t.sidebar.row.ageDay, hour: t.sidebar.row.ageHour, minute: t.sidebar.row.ageMin }
   const age = unit === 'second' ? t.sidebar.row.ageNow : `${value}${units[unit]}`

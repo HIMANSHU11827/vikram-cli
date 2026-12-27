@@ -1320,6 +1320,12 @@ export interface ToolsetInfo {
   label: string
   name: string
   tools: string[]
+  category?: string
+  group?: string
+  toolset?: string
+  source?: string
+  parameters?: Record<string, unknown>
+  inputSchema?: Record<string, unknown>
 }
 
 export interface ToolEnvVar {

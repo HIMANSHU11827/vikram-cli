@@ -83,6 +83,34 @@ export const TOOLSET_ESSENTIALS: readonly string[] = ['browser', 'file', 'code_e
 export const toolsetTheme = (name: string): { id: ToolsetThemeId } =>
   TOOLSET_THEMES.find(theme => theme.names.includes(name)) ?? TOOLSET_MORE_THEME
 
+/** Resolve the display group/category for a tool or toolset: prefer an explicit
+ *  backend category/group/toolset field, falling back to the curated theme. */
+export function toolsetGroup(
+  toolset: ToolsetInfo,
+  themeLabels: Record<ToolsetThemeId, string>
+): { id: string; label: string } {
+  const explicit = (toolset.toolset || toolset.category || toolset.group || '').trim()
+
+  if (explicit) {
+    return { id: explicit.toLowerCase(), label: explicit }
+  }
+
+  const theme = toolsetTheme(toolset.name)
+
+  return { id: theme.id, label: themeLabels[theme.id] }
+}
+
+/** Return the tool's input schema / parameters object if the backend provided one. */
+export function toolsetInputSchema(toolset: ToolsetInfo): Record<string, unknown> | null {
+  const schema = toolset.inputSchema ?? toolset.parameters
+
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return null
+  }
+
+  return Object.keys(schema).length > 0 ? schema : null
+}
+
 export function filteredToolsets(
   toolsets: ToolsetInfo[],
   query: string,
@@ -106,6 +134,9 @@ export function filteredToolsets(
         includesQuery(toolset.name, q) ||
         includesQuery(toolsetDisplayLabel(toolset), q) ||
         includesQuery(toolset.description, q) ||
+        includesQuery(toolset.category ?? '', q) ||
+        includesQuery(toolset.group ?? '', q) ||
+        includesQuery(toolset.toolset ?? '', q) ||
         toolNames(toolset).some(name => includesQuery(name, q))
       )
     })

@@ -22,7 +22,7 @@ pub use graph::{
 pub use commitments::{CommitmentStore, KernelCommitmentStore};
 pub use facts::{Fact, FactStore, InMemoryFactStore};
 pub use folding::{FoldedSummary, fold_turns};
-pub use redaction::{is_secret, redact_text};
+pub use redaction::{is_greeting_memory_line, is_secret, redact_text, strip_greeting_memory_lines};
 pub use memfs::{GitCommit, MemFs};
 pub use skill_compiler::{
     CandidateSkill, DEFAULT_MIN_PASS_RATE, EvalCaseResult, HoldoutCase, MIN_RUNS_FOR_QUARANTINE,

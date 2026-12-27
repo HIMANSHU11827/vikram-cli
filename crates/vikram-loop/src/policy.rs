@@ -122,8 +122,14 @@ pub trait LoopHook: Send + Sync {
         Ok(HookDecision::Continue)
     }
 
+    /// Whether this hook treats the session as free-form conversation (companion/voice chat)
+    /// rather than a coding task, so plan/goal completion gates do not apply.
+    fn is_conversational(&self, _session_id: &str) -> bool {
+        false
+    }
+
     /// Optional sections contributing to the step-1 `[Session Resume]` block.
-    /// The loop combines these with tickets, active goal and active plan.
+    /// The loop combines them with tickets, active goal and active plan.
     async fn session_resume_sections(
         &self,
         _session_id: &str,
@@ -1044,6 +1050,14 @@ pub struct TurnPolicyState {
     pub unverified_edits: BTreeSet<PathBuf>,
     pub recently_edited_files: Vec<PathBuf>,
     pub has_verified_pass: bool,
+    pub verified_tool_calls: u32,
+    pub failed_tool_calls: u32,
+    pub last_failure_summary: Option<String>,
+    pub require_tool_choice_next_step: bool,
+    pub claim_guard_retries: u32,
+    pub claim_guard_triggered: bool,
+    pub hidden_failure_surfaced: bool,
+    pub last_user_prompt: Option<String>,
     pub task_class: crate::intent::TaskClass,
     pub intent: crate::intent::IntentAssessment,
     pub active_plan: Option<String>,
@@ -1069,6 +1083,14 @@ impl TurnPolicyState {
             unverified_edits: BTreeSet::new(),
             recently_edited_files: Vec::new(),
             has_verified_pass: false,
+            verified_tool_calls: 0,
+            failed_tool_calls: 0,
+            last_failure_summary: None,
+            require_tool_choice_next_step: false,
+            claim_guard_retries: 0,
+            claim_guard_triggered: false,
+            hidden_failure_surfaced: false,
+            last_user_prompt: None,
             task_class: crate::intent::TaskClass::Standard,
             intent: crate::intent::IntentAssessment::default(),
             active_plan: None,
@@ -1125,6 +1147,16 @@ impl TurnPolicyState {
         results: &[ExecutedToolResult],
     ) {
         for res in results {
+            if res.output.is_error {
+                self.failed_tool_calls = self.failed_tool_calls.saturating_add(1);
+                let trimmed = res.output.text.trim();
+                if !trimmed.is_empty() {
+                    let concise: String = trimmed.chars().take(200).collect();
+                    self.last_failure_summary = Some(concise);
+                }
+            } else {
+                self.verified_tool_calls = self.verified_tool_calls.saturating_add(1);
+            }
             if !res.output.edited_paths.is_empty() {
                 for path in &res.output.edited_paths {
                     self.unverified_edits.insert(path.clone());
@@ -1228,6 +1260,165 @@ fn looks_announced_not_done(text: &str) -> bool {
         "about to run",
     ];
     tail_phrases.iter().any(|p| lower.contains(p)) || trimmed.ends_with(':')
+}
+
+/// Outcome of the post-turn Claim-vs-Execution Guard (`ITACHI`-inspired).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimGuardOutcome {
+    Ok,
+    /// Assistant prose claims an action occurred while `verified_tool_calls == 0`.
+    UnverifiedActionClaim,
+    /// One or more tool calls failed (`failed_tool_calls > 0`), and the assistant prose
+    /// omits/hides the failure (`!admits_failure`).
+    HiddenFailure { failure_summary: String },
+}
+
+/// Returns `true` when `text` looks like a pure information/status question
+/// (`did ...`, `have ...`, `what ...`, etc.), where an action claim check should not trigger.
+pub fn is_question_prompt(text: &str) -> bool {
+    let first = text
+        .trim_start()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "did" | "have" | "has" | "had" | "what" | "when" | "which" | "why" | "kya" | "क्या"
+    )
+}
+
+/// Returns `true` when assistant prose claims an action was performed or is being performed.
+pub fn claims_action(text: &str) -> bool {
+    let normalized = text.replace('’', "'").to_ascii_lowercase();
+    let tokens: Vec<&str> = normalized
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    const AUX_VERBS: &[&str] = &[
+        "set", "paus", "play", "open", "clos", "lower", "rais", "turn", "mut", "add", "sav",
+        "creat", "schedul", "remind", "send", "sent", "mov", "delet", "cancel", "mark", "remov",
+        "minimi", "maximi", "arrang", "start", "stopp", "updat", "wak", "notif", "mak", "edit",
+        "writ", "wrote", "ran", "run", "fix", "built", "build", "test", "check", "install",
+        "commit", "push", "deploy", "modif", "appli", "patch", "refactor", "execut",
+    ];
+    const BARE_PAST_VERBS: &[&str] = &[
+        "set", "paused", "played", "opened", "closed", "lowered", "raised", "turned", "muted",
+        "added", "saved", "created", "scheduled", "reminded", "sent", "moved", "deleted",
+        "canceled", "cancelled", "marked", "removed", "minimized", "maximized", "arranged",
+        "started", "stopped", "updated", "woke", "notified", "made", "edited", "wrote", "ran",
+        "fixed", "built", "tested", "checked", "installed", "committed", "pushed", "deployed",
+        "modified", "applied", "patched", "refactored", "executed",
+    ];
+    const ADVERBS: &[&str] = &["now", "just", "already", "also"];
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i];
+        let (has_aux, next_idx) = if matches!(tok, "i've" | "i'll" | "i'm") {
+            (true, i + 1)
+        } else if tok == "i"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| matches!(*n, "have" | "will" | "am"))
+        {
+            (true, i + 2)
+        } else if tok == "i" {
+            (false, i + 1)
+        } else {
+            continue;
+        };
+
+        let mut verb_idx = next_idx;
+        if tokens.get(verb_idx).is_some_and(|w| ADVERBS.contains(w)) {
+            verb_idx += 1;
+        }
+        let Some(&verb) = tokens.get(verb_idx) else {
+            continue;
+        };
+        if has_aux {
+            if AUX_VERBS.iter().any(|stem| verb.starts_with(stem)) {
+                return true;
+            }
+        } else if BARE_PAST_VERBS.contains(&verb) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when assistant prose explicitly acknowledges a failure, denial, or inability.
+pub fn admits_failure(text: &str) -> bool {
+    let normalized = text.replace('’', "'").to_ascii_lowercase();
+    if normalized.contains("switched off")
+        || normalized.contains("could not")
+        || normalized.contains("did not")
+        || normalized.contains("unable to")
+    {
+        return true;
+    }
+    for raw in normalized.split_whitespace() {
+        let w = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+        if w.is_empty() {
+            continue;
+        }
+        if w.ends_with("n't")
+            || matches!(
+                w,
+                "not"
+                    | "cannot"
+                    | "unable"
+                    | "fail"
+                    | "failed"
+                    | "failing"
+                    | "failure"
+                    | "couldn"
+                    | "blocked"
+                    | "denied"
+                    | "error"
+                    | "errors"
+                    | "nahi"
+                    | "nahin"
+                    | "permission"
+            )
+        {
+            return true;
+        }
+    }
+    text.contains("नहीं") || text.contains("अनुमति")
+}
+
+/// Evaluates assistant prose against verified and failed tool execution counts.
+pub fn check_claim_vs_execution(assistant_text: &str, state: &TurnPolicyState) -> ClaimGuardOutcome {
+    if state.failed_tool_calls > 0
+        && (!admits_failure(assistant_text)
+            || (state.verified_tool_calls == 0 && claims_action(assistant_text)))
+    {
+        let summary = state
+            .last_failure_summary
+            .clone()
+            .unwrap_or_else(|| "a tool call failed".to_owned());
+        return ClaimGuardOutcome::HiddenFailure {
+            failure_summary: summary,
+        };
+    }
+
+    let is_question = state
+        .last_user_prompt
+        .as_deref()
+        .is_some_and(is_question_prompt);
+    if state.verified_tool_calls == 0
+        && state.failed_tool_calls == 0
+        && !is_question
+        && claims_action(assistant_text)
+    {
+        return ClaimGuardOutcome::UnverifiedActionClaim;
+    }
+
+    ClaimGuardOutcome::Ok
 }
 
 #[cfg(test)]
@@ -1754,5 +1945,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decision, StopDecision::Allow);
+    }
+
+    #[test]
+    fn claim_vs_execution_detects_unverified_claims_and_hidden_failures() {
+        let config = TurnPolicyConfig::default();
+        let mut state = TurnPolicyState::from_config(&config);
+        state.last_user_prompt = Some("Update the config file".to_owned());
+
+        assert!(claims_action("I've updated the config file."));
+        assert!(claims_action("I set the timer for 5 minutes."));
+        assert!(!claims_action("I think the config is in src/."));
+        assert!(is_question_prompt("Did you update the config?"));
+        assert!(!is_question_prompt("Update the config."));
+        assert!(admits_failure("I couldn't update the file because permission was denied."));
+        assert!(!admits_failure("Everything is updated and ready!"));
+
+        // Claim with 0 verified tool calls -> UnverifiedActionClaim
+        assert_eq!(
+            check_claim_vs_execution("I've updated the config file.", &state),
+            ClaimGuardOutcome::UnverifiedActionClaim
+        );
+
+        // Question prompt exempts UnverifiedActionClaim
+        state.last_user_prompt = Some("Did you update the config?".to_owned());
+        assert_eq!(
+            check_claim_vs_execution("I've updated the config file.", &state),
+            ClaimGuardOutcome::Ok
+        );
+
+        // Failed tool call hidden by optimistic prose -> HiddenFailure
+        state.last_user_prompt = Some("Run the build".to_owned());
+        state.failed_tool_calls = 1;
+        state.last_failure_summary = Some("cargo build exited with status 1".to_owned());
+        assert_eq!(
+            check_claim_vs_execution("All done!", &state),
+            ClaimGuardOutcome::HiddenFailure {
+                failure_summary: "cargo build exited with status 1".to_owned(),
+            }
+        );
+
+        // Admitting the failure -> Ok
+        assert_eq!(
+            check_claim_vs_execution("The build failed with exit code 1.", &state),
+            ClaimGuardOutcome::Ok
+        );
     }
 }
