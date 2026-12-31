@@ -8,6 +8,8 @@ impl Identity {
         Self { user_name }
     }
     pub fn fold_name(&self) -> String {
-        self.user_name.clone().unwrap_or_else(|| "friend".to_string())
+        self.user_name
+            .clone()
+            .unwrap_or_else(|| "friend".to_string())
     }
 }

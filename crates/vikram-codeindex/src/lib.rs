@@ -212,10 +212,7 @@ impl CodeIndex {
                 .to_string_lossy()
                 .replace('\\', "/");
             let classification = classify_file(&rel);
-            if matches!(
-                classification.role,
-                FileRole::Fixture | FileRole::Generated
-            ) {
+            if matches!(classification.role, FileRole::Fixture | FileRole::Generated) {
                 stats.skipped_scoping += 1;
                 continue;
             }
@@ -234,14 +231,16 @@ impl CodeIndex {
             rows.filter_map(|r| r.ok()).collect()
         };
         {
-            let mut sel_old_names = tx.prepare("SELECT DISTINCT name FROM symbols WHERE file = ?1")?;
+            let mut sel_old_names =
+                tx.prepare("SELECT DISTINCT name FROM symbols WHERE file = ?1")?;
             let mut del_file = tx.prepare("DELETE FROM files WHERE path = ?1")?;
             let mut del_syms = tx.prepare("DELETE FROM symbols WHERE file = ?1")?;
             let mut del_refs = tx.prepare("DELETE FROM refs WHERE from_file = ?1")?;
             for p in &existing {
                 let abs = self.root.join(p);
                 if !current.contains(&abs) {
-                    if let Ok(rows) = sel_old_names.query_map(params![p], |r| r.get::<_, String>(0)) {
+                    if let Ok(rows) = sel_old_names.query_map(params![p], |r| r.get::<_, String>(0))
+                    {
                         for name in rows.flatten() {
                             changed_names.insert(name);
                         }
@@ -263,9 +262,8 @@ impl CodeIndex {
                 "INSERT INTO files(path, language, mtime_ms, size, content_hash) VALUES (?1,?2,?3,?4,?5)
                  ON CONFLICT(path) DO UPDATE SET language=excluded.language, mtime_ms=excluded.mtime_ms, size=excluded.size, content_hash=excluded.content_hash",
             )?;
-            let mut sel_old_syms = tx.prepare(
-                "SELECT id, name, kind FROM symbols WHERE file = ?1 ORDER BY id",
-            )?;
+            let mut sel_old_syms =
+                tx.prepare("SELECT id, name, kind FROM symbols WHERE file = ?1 ORDER BY id")?;
             let mut upd_sym = tx.prepare(
                 "UPDATE symbols SET start_line = ?2, end_line = ?3, signature = ?4 WHERE id = ?1",
             )?;
@@ -328,8 +326,7 @@ impl CodeIndex {
 
                 let old_names: BTreeSet<String> =
                     old_syms.iter().map(|(_, n, _)| n.clone()).collect();
-                let new_names: BTreeSet<String> =
-                    symbols.iter().map(|s| s.name.clone()).collect();
+                let new_names: BTreeSet<String> = symbols.iter().map(|s| s.name.clone()).collect();
                 for name in old_names.symmetric_difference(&new_names) {
                     changed_names.insert(name.clone());
                 }
@@ -476,13 +473,7 @@ impl CodeIndex {
 
                     let mut ref_edges: BTreeMap<(String, String), usize> = BTreeMap::new();
                     let mut per_symbol: HashMap<String, usize> = HashMap::new();
-                    collect_file_refs(
-                        rel,
-                        content,
-                        &symbol_names,
-                        &mut per_symbol,
-                        &mut ref_edges,
-                    );
+                    collect_file_refs(rel, content, &symbol_names, &mut per_symbol, &mut ref_edges);
                     for ((from_file, to_symbol), hits) in &ref_edges {
                         ins_ref.execute(params![from_file, to_symbol, *hits as i64])?;
                     }
@@ -1835,7 +1826,11 @@ mod tests {
             "function fixture_symbol() {}\n",
         )
         .unwrap();
-        fs::write(root.join("pkg/testData/td.go"), "func testdata_symbol() {}\n").unwrap();
+        fs::write(
+            root.join("pkg/testData/td.go"),
+            "func testdata_symbol() {}\n",
+        )
+        .unwrap();
         fs::write(
             root.join("ui/__snapshots__/snap.ts"),
             "function snap_symbol() {}\n",
@@ -1850,7 +1845,11 @@ mod tests {
         assert!(!idx.search_symbols("real_symbol", 10).unwrap().is_empty());
         assert!(!idx.search_symbols("test_symbol", 10).unwrap().is_empty());
         assert!(idx.search_symbols("fixture_symbol", 10).unwrap().is_empty());
-        assert!(idx.search_symbols("testdata_symbol", 10).unwrap().is_empty());
+        assert!(
+            idx.search_symbols("testdata_symbol", 10)
+                .unwrap()
+                .is_empty()
+        );
         assert!(idx.search_symbols("snap_symbol", 10).unwrap().is_empty());
         assert!(idx.search_symbols("min_symbol", 10).unwrap().is_empty());
     }
@@ -1898,13 +1897,21 @@ mod tests {
         assert!(!stats1.changed_names.is_empty());
 
         // Comment-only edit in a.rs: symbol name `target_fn` is unchanged.
-        fs::write(root.join("a.rs"), "// harmless comment\nfn target_fn() {}\n").unwrap();
+        fs::write(
+            root.join("a.rs"),
+            "// harmless comment\nfn target_fn() {}\n",
+        )
+        .unwrap();
         idx.conn
             .execute("UPDATE files SET mtime_ms = 1 WHERE path = 'a.rs'", [])
             .unwrap();
         let stats2 = idx.index(&[]).unwrap();
         assert_eq!(stats2.indexed, 1);
-        assert!(stats2.changed_names.is_empty(), "{:?}", stats2.changed_names);
+        assert!(
+            stats2.changed_names.is_empty(),
+            "{:?}",
+            stats2.changed_names
+        );
         assert!(stats2.global_rebind_skipped);
 
         // Incoming edge from b.rs::caller_fn -> a.rs::target_fn must survive.
@@ -1988,8 +1995,11 @@ mod tests {
 
         let payload = "x".repeat(4096);
         for i in 0..10 {
-            conn.execute("INSERT INTO t(id, body) VALUES (?1, ?2)", params![i, payload])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO t(id, body) VALUES (?1, ?2)",
+                params![i, payload],
+            )
+            .unwrap();
         }
         assert!(valve.growth_bytes() >= 1024);
         let triggered = valve.maybe_checkpoint(&conn).unwrap();

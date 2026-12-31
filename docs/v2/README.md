@@ -52,6 +52,8 @@ Status legend:
 | [33](33_INTENT_LAYER_AND_CRITIC.md) | Task-intent layer & completion critic | **As-built** | New 2026-12-18. |
 | [34](34_SESSION_RESUME_RETRIEVAL.md) | Session-resume retrieval hook | **As-built** | New 2026-12-18. |
 | [35](35_AUTO_TRIGGER_LIFECYCLE_REDESIGN.md) | Auto-trigger capability lifecycle redesign | **Design proposal** | New 2026-12-18; not implemented yet. |
+| [36](36_OPENCODE_PARITY_A_TO_Z.md) | OpenCode parity pass: config, MCP, agents, commands, permissions, formatter, LSP, skills, plugins | **Increment record** | Updated 2026-12-30; implemented surfaces plus documented remaining gaps. |
+| [37](37_OPENCODE_PARITY_WORKLIST.md) | OpenCode → Vikram parity worklist | **Gap analysis / worklist** | 2026-12-30; prioritized P0–P3 build/redo/fix list from source comparison. |
 
 ## Related A-to-Z documents outside `docs/v2/`
 

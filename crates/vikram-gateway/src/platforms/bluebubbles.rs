@@ -22,15 +22,18 @@
 //!   attachment path keeps the reference's pass-through branch of `_resolve_chat_guid`
 //!   (`adapter.py:325-335`: a target containing `;` is already a chat GUID) and refuses anything
 //!   else before touching the wire rather than querying for it.
-//! - Outbound attachments are ported for [`MediaSource::Bytes`] only (see
-//!   [`BlueBubblesAdapter`]'s `send_media`): `multipart/form-data` to
+//! - Outbound attachments are ported for [`MediaSource::Bytes`] and remote [`MediaSource::Url`]
+//!   (see [`BlueBubblesAdapter`]'s `send_media`): `multipart/form-data` to
 //!   `/api/v1/message/attachment` with the reference's `chatGuid` / `name` / `tempGuid` /
-//!   `isAudioMessage` fields and one `attachment` file part. [`MediaSource::Url`] is refused: the
-//!   reference first downloads the URL into the local cache (`cache_image_from_url`), and this
-//!   adapter has no binary fetcher, so it makes zero requests instead of uploading nothing.
-//! - No inbound attachment download: inbound media is reported as the BlueBubbles `guid`s in
-//!   `MessageEvent::media_urls` for the host to fetch, since caching files is outside this
-//!   adapter's surface.
+//!   `isAudioMessage` fields and one `attachment` file part. URL media is downloaded through the
+//!   guarded raw-byte transport (the reference's `cache_image_from_url` step); a refused or
+//!   failed download falls back to sending the URL as text, matching hermes' `super().send_image`.
+//! - Inbound attachments are downloaded only on request: [`BlueBubblesAdapter::parse_webhook`]
+//!   still reports the BlueBubbles `guid`s (no network I/O), while
+//!   [`BlueBubblesAdapter::resolve_inbound_media`] or [`BlueBubblesAdapter::parse_webhook_with_media`]
+//!   fetches them from `/api/v1/attachment/{guid}/download?password=...` under a 128 MiB cap and
+//!   caches each as a unique `vikram-bluebubbles-` temp file, recording per-attachment failures in
+//!   event metadata without dropping the text event.
 //! - `send` never splits. BlueBubbles documents no text limit, so one request carries the whole
 //!   message and chunking is left to the server; `splits_long_messages()` therefore stays `false`
 //!   and `max_message_length()` keeps the trait default (the reference chunks at 4000 code points
@@ -42,13 +45,22 @@
 //!   strips markdown with `strip_markdown(keep_link_targets=True)`. Neither is ported: `format_message`
 //!   stays identity and tapbacks surface as ordinary messages.
 
+use std::borrow::Cow;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{body_excerpt, sanitize_part_token};
+use crate::event::{
+    MessageEvent, MessageType, Platform, SessionSource, clean_attachment_filename, platform_names,
+};
+use crate::helpers::{
+    body_excerpt, guess_mime_for_filename, sanitize_part_token, url_path_basename,
+};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -61,6 +73,12 @@ use crate::transport::{HttpRequest, HttpResponse, SharedTransport, TransportErro
 /// a single attachment over 100 MB. Refusing locally keeps a doomed upload off the wire and gives
 /// the caller a `too_long` instead of an opaque server error.
 const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+
+/// Largest inbound attachment this adapter downloads (Hermes' default inbound media cap).
+pub const MAX_INBOUND_MEDIA_BYTES: usize = 128 * 1024 * 1024;
+
+/// Source of the per-file suffix in cached inbound media filenames.
+static INBOUND_MEDIA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The BlueBubbles form field carrying the uploaded file (`files={"attachment": ...}`,
 /// `adapter.py:407`).
@@ -280,6 +298,171 @@ impl BlueBubblesAdapter {
         event.raw_message = Some(payload);
         Ok(vec![event])
     }
+
+    /// Parse a webhook delivery and download every inbound attachment to a local cache file.
+    ///
+    /// Equivalent to [`Self::parse_webhook`] followed by [`Self::resolve_inbound_media`]: a
+    /// failed attachment is recorded in event metadata and the event (with its text and any
+    /// remaining media) is still returned.
+    pub async fn parse_webhook_with_media(&self, body: &str) -> Result<Vec<MessageEvent>, String> {
+        let mut events = self.parse_webhook(body)?;
+        self.resolve_inbound_media(&mut events).await;
+        Ok(events)
+    }
+
+    /// Download one inbound BlueBubbles attachment into a unique `vikram-bluebubbles-` temp file.
+    ///
+    /// Port of `_download_attachment` (`adapter.py:560-580`): the GUID is percent-encoded as one
+    /// path segment under `/api/v1/attachment/{guid}/download` (`.` and `..` would otherwise be
+    /// resolved away by the HTTP client and are refused before any request), the server password
+    /// rides in the query string, and downloads are capped at [`MAX_INBOUND_MEDIA_BYTES`]. Image
+    /// and audio extensions use BlueBubbles' historical closed MIME maps; everything else keeps a
+    /// sanitized `transfer_name` basename (or `attachment.bin` when absent).
+    pub async fn download_inbound_media(
+        &self,
+        att_guid: &str,
+        mime_type: &str,
+        transfer_name: &str,
+    ) -> Result<PathBuf, String> {
+        if att_guid.trim().is_empty() || att_guid == "." || att_guid == ".." {
+            return Err(format!(
+                "bluebubbles attachment guid {att_guid:?} is empty or unsafe to request"
+            ));
+        }
+        let url = self.endpoint(&format!(
+            "/api/v1/attachment/{}/download",
+            encode_uri_component(att_guid)
+        ));
+        let bytes = self
+            .transport
+            .execute_bytes(HttpRequest::get(url), MAX_INBOUND_MEDIA_BYTES)
+            .await
+            .map_err(|err| match err {
+                TransportError::TooLarge(limit) => format!(
+                    "bluebubbles attachment {att_guid} exceeds the {limit} byte inbound media cap"
+                ),
+                other => format!("bluebubbles attachment {att_guid} download failed: {other}"),
+            })?;
+        if bytes.len() > MAX_INBOUND_MEDIA_BYTES {
+            return Err(format!(
+                "bluebubbles attachment {att_guid} is {} bytes; the inbound media cap is \
+                 {MAX_INBOUND_MEDIA_BYTES} bytes",
+                bytes.len()
+            ));
+        }
+        if bytes.is_empty() {
+            return Err(format!(
+                "bluebubbles attachment {att_guid} download returned no bytes"
+            ));
+        }
+        if let Some(error) = bluebubbles_attachment_error_body(&bytes) {
+            return Err(format!(
+                "bluebubbles attachment {att_guid} download failed: {error}"
+            ));
+        }
+        write_inbound_temp_file(mime_type, transfer_name, &bytes)
+            .map_err(|err| format!("bluebubbles attachment {att_guid} cache write failed: {err}"))
+    }
+
+    /// Replace every inbound BlueBubbles attachment GUID on `events` with a locally cached file
+    /// path.
+    ///
+    /// Mirrors `_collect_attachments` (`adapter.py:609-632`): only attachments that downloaded are
+    /// kept, and `media_urls` / `media_types` / `media_filenames` stay index-parallel. A failed
+    /// attachment is recorded in `metadata["bluebubbles_media_error"]` (the latest failure) and
+    /// `metadata["bluebubbles_media_errors"]` (all failures in payload order), while the event's
+    /// text and remaining attachments still proceed. Message type is recomputed from the surviving
+    /// media: any image (or >1 attachment with an image) wins as `Photo`, then `Voice` for a voice
+    /// memo (including a `.caf` UTI), then `Video`, else `Document`; with no cached media it is
+    /// `Text`.
+    pub async fn resolve_inbound_media(&self, events: &mut [MessageEvent]) {
+        for event in events {
+            if event.media_urls.is_empty() {
+                continue;
+            }
+            let guids = std::mem::take(&mut event.media_urls);
+            let types = std::mem::take(&mut event.media_types);
+            let names = std::mem::take(&mut event.media_filenames);
+            let mut message_type = MessageType::Text;
+            let mut cached_count = 0usize;
+            let mut has_image = false;
+            for (index, guid) in guids.into_iter().enumerate() {
+                let raw = raw_attachment_for_guid(event, &guid);
+                let mut declared_mime = types.get(index).cloned().unwrap_or_default();
+                if declared_mime.trim().is_empty() {
+                    declared_mime = raw
+                        .and_then(|att| att.get("mimeType"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                }
+                let mut transfer_name = names.get(index).cloned().unwrap_or_default();
+                if transfer_name.trim().is_empty() {
+                    transfer_name = raw
+                        .and_then(|att| att.get("transferName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                }
+                let uti = raw
+                    .and_then(|att| att.get("uti"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                match self
+                    .download_inbound_media(&guid, &declared_mime, &transfer_name)
+                    .await
+                {
+                    Ok(path) => {
+                        let normalized = normalize_mime_type(&declared_mime);
+                        let is_voice = inbound_is_voice(&normalized, &uti);
+                        let effective_mime = if is_voice && !normalized.starts_with("audio/") {
+                            "audio/x-caf".to_string()
+                        } else {
+                            normalized
+                        };
+                        let image = effective_mime.starts_with("image/");
+                        message_type = if image {
+                            MessageType::Photo
+                        } else if is_voice {
+                            MessageType::Voice
+                        } else if effective_mime.starts_with("video/") {
+                            MessageType::Video
+                        } else {
+                            MessageType::Document
+                        };
+                        has_image |= image;
+                        cached_count += 1;
+                        event.media_urls.push(path.to_string_lossy().into_owned());
+                        event.media_types.push(effective_mime);
+                        event.media_filenames.push(transfer_name);
+                    }
+                    Err(error) => {
+                        event
+                            .metadata
+                            .insert("bluebubbles_media_error".to_string(), json!(error.clone()));
+                        let entry = event
+                            .metadata
+                            .entry("bluebubbles_media_errors".to_string())
+                            .or_insert_with(|| json!([]));
+                        if !entry.is_array() {
+                            *entry = json!([]);
+                        }
+                        if let Some(errors) = entry.as_array_mut() {
+                            errors.push(json!(error));
+                        }
+                    }
+                }
+            }
+            event.message_type = if cached_count == 0 {
+                MessageType::Text
+            } else if cached_count > 1 && has_image {
+                MessageType::Photo
+            } else {
+                message_type
+            };
+        }
+    }
 }
 
 /// Media extracted from one webhook record.
@@ -341,6 +524,154 @@ fn message_type_for(mime: &str) -> MessageType {
         MessageType::Text
     } else {
         MessageType::Document
+    }
+}
+
+/// Lowercase MIME without parameters (`Image/PNG; charset=x` -> `image/png`).
+fn normalize_mime_type(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// BlueBubbles' historical closed image MIME-to-extension map (`adapter.py:38-41`).
+fn bluebubbles_image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => ".jpg",
+        "image/png" => ".png",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/heic" | "image/heif" | "image/tiff" => ".jpg",
+        _ => ".jpg",
+    }
+}
+
+/// BlueBubbles' historical closed audio MIME-to-extension map (`adapter.py:42-46`).
+fn bluebubbles_audio_extension(mime: &str) -> &'static str {
+    match mime {
+        "audio/mp3" | "audio/mpeg" => ".mp3",
+        "audio/ogg" => ".ogg",
+        "audio/wav" => ".wav",
+        "audio/x-caf" => ".mp3",
+        "audio/mp4" | "audio/aac" => ".m4a",
+        _ => ".mp3",
+    }
+}
+
+/// `_is_voice_attachment`: an audio MIME or an attachment whose UTI ends in `caf`.
+fn inbound_is_voice(mime: &str, uti: &str) -> bool {
+    mime.starts_with("audio/") || uti.to_ascii_lowercase().ends_with("caf")
+}
+
+/// Find the webhook attachment record for `guid` in `raw_message` so `uti` survives parsing.
+fn raw_attachment_for_guid<'a>(event: &'a MessageEvent, guid: &str) -> Option<&'a Value> {
+    event
+        .raw_message
+        .as_ref()?
+        .get("data")?
+        .get("attachments")?
+        .as_array()?
+        .iter()
+        .find(|attachment| attachment.get("guid").and_then(Value::as_str) == Some(guid))
+}
+
+/// The basename for a cached inbound attachment (never a path).
+fn inbound_file_basename(mime_type: &str, transfer_name: &str) -> String {
+    let mime = normalize_mime_type(mime_type);
+    if mime.starts_with("image/") {
+        return format!("attachment{}", bluebubbles_image_extension(&mime));
+    }
+    if mime.starts_with("audio/") {
+        return format!("attachment{}", bluebubbles_audio_extension(&mime));
+    }
+    let safe = clean_attachment_filename(transfer_name);
+    if safe.is_empty() {
+        return "attachment.bin".to_string();
+    }
+    if safe.chars().count() <= 64 {
+        return safe;
+    }
+    match safe.rfind('.') {
+        Some(dot) if dot > 0 => {
+            let extension = &safe[dot..];
+            let extension_len = extension.chars().count();
+            if extension_len <= 16 {
+                let keep = 64 - extension_len;
+                return format!(
+                    "{}{}",
+                    safe.chars().take(keep).collect::<String>(),
+                    extension
+                );
+            }
+            safe.chars().take(64).collect()
+        }
+        _ => safe.chars().take(64).collect(),
+    }
+}
+
+/// Write inbound attachment bytes to a unique `vikram-bluebubbles-` temp file.
+fn write_inbound_temp_file(
+    mime_type: &str,
+    transfer_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let basename = inbound_file_basename(mime_type, transfer_name);
+    let nanos = epoch_nanos();
+    for _ in 0..3 {
+        let sequence = INBOUND_MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "vikram-bluebubbles-{}-{nanos}-{sequence}-{basename}",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("media cache write failed: {err}"));
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("media cache write failed: {err}")),
+        }
+    }
+    Err("could not pick an unused bluebubbles media temp name".to_string())
+}
+
+/// Refuse a small BlueBubbles JSON error envelope returned as attachment bytes.
+fn bluebubbles_attachment_error_body(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 4096 {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(bytes).ok()?;
+    let object = body.as_object()?;
+    if let Some(status) = object.get("status").and_then(Value::as_i64)
+        && status != 200
+    {
+        let detail = object
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("attachment download rejected");
+        return Some(format!("bluebubbles api returned {status}: {detail}"));
+    }
+    match object.get("error") {
+        Some(error) if !error.is_null() && error.as_str() != Some("") => {
+            let detail = error
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    object
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| error.to_string());
+            Some(detail)
+        }
+        _ => None,
     }
 }
 
@@ -773,8 +1104,11 @@ impl PlatformAdapter for BlueBubblesAdapter {
     ///
     /// 1. Resolve the chat GUID ([`resolve_chat_guid`]: the reference's pass-through branch only —
     ///    a bare address is refused here rather than looked up, see the module notes).
-    /// 2. Refuse locally, with zero requests, for empty bytes (`bad_format`), bytes past
-    ///    [`MAX_ATTACHMENT_BYTES`] (`too_long`), and [`MediaSource::Url`] (`bad_format`).
+    /// 2. Refuse locally, with zero requests, for empty bytes (`bad_format`) and bytes past
+    ///    [`MAX_ATTACHMENT_BYTES`] (`too_long`). [`MediaSource::Url`] is downloaded first through
+    ///    [`fetch_media_bytes`] (same SSRF, scheme, redirect and byte-cap guard as inbound media);
+    ///    a refused or failed download falls back to sending the URL as text, as hermes'
+    ///    `send_image` does when `cache_image_from_url` raises.
     /// 3. `POST /api/v1/message/attachment` as `multipart/form-data`: `chatGuid`, `name`,
     ///    `tempGuid`, `isAudioMessage=true` for [`MediaKind::Audio`], then the `attachment` file
     ///    part. Success requires HTTP 200, envelope `status == 200` and a `data.guid`
@@ -805,20 +1139,53 @@ impl PlatformAdapter for BlueBubblesAdapter {
                 Some("not_found"),
             );
         };
-        let bytes = match &media.source {
-            MediaSource::Bytes(bytes) => bytes.as_slice(),
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
             MediaSource::Url(url) => {
-                // The reference downloads the URL into the media cache first; there is no binary
-                // fetcher here, so refuse instead of uploading nothing.
-                return SendResult::failed(
-                    format!(
-                        "bluebubbles uploads held bytes only; `{}` is a URL this adapter cannot \
-                         fetch",
-                        url.trim()
-                    ),
-                    Some("bad_format"),
-                );
+                let limits = MediaFetchLimits {
+                    max_bytes: MAX_ATTACHMENT_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes) => {
+                        resolved_media = media.clone();
+                        resolved_media.source = MediaSource::Bytes(bytes);
+                        if resolved_media.filename.is_none()
+                            && let Some(name) = url_path_basename(url)
+                        {
+                            resolved_media.filename = Some(name);
+                        }
+                        if resolved_media.mime.is_none() {
+                            let filename = resolved_media
+                                .filename
+                                .clone()
+                                .unwrap_or_else(|| default_media_file(media.kind).0.to_string());
+                            if let Some(mime) = guess_mime_for_filename(&filename) {
+                                resolved_media.mime = Some(mime.to_string());
+                            }
+                        }
+                        &resolved_media
+                    }
+                    Err(_) => {
+                        // hermes `send_image` catches a failed `cache_image_from_url` and falls
+                        // back to base `send_image`: the URL as a text bubble.
+                        let text = match media
+                            .caption
+                            .as_deref()
+                            .filter(|caption| !caption.is_empty())
+                        {
+                            Some(caption) => format!("{caption}\n{url}"),
+                            None => url.clone(),
+                        };
+                        return self.send(chat_guid, &text, None, None).await;
+                    }
+                }
             }
+        };
+        let bytes: &[u8] = match &media.source {
+            MediaSource::Bytes(bytes) => bytes,
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         if let Some(refusal) = attachment_size_refusal(bytes.len()) {
             return refusal;
@@ -920,6 +1287,8 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         responses: Mutex<VecDeque<Result<HttpResponse, TransportError>>>,
+        byte_responses: Mutex<VecDeque<Result<Vec<u8>, TransportError>>>,
+        byte_caps: Mutex<Vec<usize>>,
     }
 
     impl MockTransport {
@@ -933,6 +1302,14 @@ mod tests {
             let mock = MockTransport::default();
             lock(&mock.responses).push_back(Err(err));
             Arc::new(mock)
+        }
+
+        fn queue_bytes(&self, result: Result<Vec<u8>, TransportError>) {
+            lock(&self.byte_responses).push_back(result);
+        }
+
+        fn byte_caps(&self) -> Vec<usize> {
+            lock(&self.byte_caps).clone()
         }
 
         fn requests(&self) -> Vec<HttpRequest> {
@@ -953,6 +1330,21 @@ mod tests {
                 None => Ok(json_response(
                     200,
                     json!({"status": 200, "data": {"guid": "sent-guid"}}),
+                )),
+            }
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            lock(&self.requests).push(request);
+            lock(&self.byte_caps).push(max_bytes);
+            match lock(&self.byte_responses).pop_front() {
+                Some(result) => result,
+                None => Err(TransportError::Request(
+                    "mock transport ran out of scripted byte responses".to_string(),
                 )),
             }
         }
@@ -1439,6 +1831,252 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_inbound_media_downloads_attachments_to_unique_prefixed_temp_files() {
+        let body = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "msg-media",
+                "text": "look at this",
+                "chatGuid": "iMessage;-;+15551234567",
+                "attachments": [
+                    {"guid": "att-1", "mimeType": "image/png", "transferName": "photo.png"},
+                    {"guid": "att-2", "mimeType": "application/pdf", "transferName": "notes.pdf"}
+                ]
+            }
+        })
+        .to_string();
+        let mock = MockTransport::with(vec![]);
+        mock.queue_bytes(Ok(b"\x89PNG\r\n\x1a\nrest".to_vec()));
+        mock.queue_bytes(Ok(b"%PDF-1.4 notes".to_vec()));
+        let bluebubbles = adapter(&mock);
+        let mut events = bluebubbles.parse_webhook(&body).expect("parsed");
+        assert_eq!(
+            mock.request_count(),
+            0,
+            "parse_webhook must stay network-free"
+        );
+
+        bluebubbles.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.text, "look at this");
+        assert_eq!(event.message_type, MessageType::Photo);
+        assert_eq!(event.media_types, vec!["image/png", "application/pdf"]);
+        assert_eq!(event.media_filenames, vec!["photo.png", "notes.pdf"]);
+        assert_eq!(event.media_urls.len(), 2);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(
+            requests[0].url,
+            "http://bb.local:1234/api/v1/attachment/att-1/download?password=s3cr3t"
+        );
+        assert_eq!(
+            requests[1].url,
+            "http://bb.local:1234/api/v1/attachment/att-2/download?password=s3cr3t"
+        );
+        assert_eq!(
+            mock.byte_caps(),
+            vec![MAX_INBOUND_MEDIA_BYTES, MAX_INBOUND_MEDIA_BYTES]
+        );
+
+        let first = std::path::Path::new(&event.media_urls[0]);
+        let second = std::path::Path::new(&event.media_urls[1]);
+        for path in [first, second] {
+            assert!(path.starts_with(std::env::temp_dir()));
+            assert!(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("vikram-bluebubbles-"))
+            );
+        }
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(second.extension().and_then(|ext| ext.to_str()), Some("pdf"));
+        assert_eq!(
+            std::fs::read(first).expect("read first attachment"),
+            b"\x89PNG\r\n\x1a\nrest"
+        );
+        assert_eq!(
+            std::fs::read(second).expect("read second attachment"),
+            b"%PDF-1.4 notes"
+        );
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_records_per_attachment_failures_without_losing_text() {
+        let body = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "msg-failures",
+                "text": "caption survives",
+                "chatGuid": "iMessage;-;+15551234567",
+                "attachments": [
+                    {"guid": "att-bad", "mimeType": "image/png", "transferName": "bad.png"},
+                    {"guid": "att-good", "mimeType": "image/jpeg", "transferName": "good.jpg"},
+                    {"guid": "att-big", "mimeType": "image/png", "transferName": "big.png"}
+                ]
+            }
+        })
+        .to_string();
+        let mock = MockTransport::with(vec![]);
+        mock.queue_bytes(Err(TransportError::Request("timeout".to_string())));
+        mock.queue_bytes(Ok(b"jpegdata".to_vec()));
+        mock.queue_bytes(Err(TransportError::TooLarge(MAX_INBOUND_MEDIA_BYTES)));
+        let bluebubbles = adapter(&mock);
+        let mut events = bluebubbles.parse_webhook(&body).expect("parsed");
+
+        bluebubbles.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.text, "caption survives");
+        assert_eq!(event.message_type, MessageType::Photo);
+        assert_eq!(event.media_urls.len(), 1);
+        assert_eq!(event.media_types, vec!["image/jpeg"]);
+        assert_eq!(event.media_filenames, vec!["good.jpg"]);
+        let last_error = event.metadata["bluebubbles_media_error"]
+            .as_str()
+            .expect("latest error string");
+        assert!(last_error.contains("att-big"), "{last_error}");
+        assert!(
+            last_error.contains(&MAX_INBOUND_MEDIA_BYTES.to_string()),
+            "{last_error}"
+        );
+        let errors = event.metadata["bluebubbles_media_errors"]
+            .as_array()
+            .expect("error list");
+        assert_eq!(errors.len(), 2);
+        let first_error = errors[0].as_str().unwrap_or_default();
+        assert!(first_error.contains("att-bad"), "{first_error}");
+        assert!(first_error.contains("timeout"), "{first_error}");
+        assert!(errors[1].as_str().unwrap_or_default().contains("att-big"));
+
+        let path = std::path::Path::new(&event.media_urls[0]);
+        assert!(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("vikram-bluebubbles-"))
+        );
+        assert_eq!(
+            std::fs::read(path).expect("read good attachment"),
+            b"jpegdata"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn download_inbound_media_refuses_unsafe_guids_and_api_error_bodies() {
+        let mock = MockTransport::with(vec![]);
+        let bluebubbles = adapter(&mock);
+        for guid in [".", "..", "", "   "] {
+            let error = bluebubbles
+                .download_inbound_media(guid, "image/png", "x.png")
+                .await
+                .expect_err("unsafe guid must be refused");
+            assert!(
+                error.contains("unsafe") || error.contains("empty"),
+                "{guid:?}: {error}"
+            );
+        }
+        assert_eq!(mock.request_count(), 0);
+
+        mock.queue_bytes(Ok(
+            br#"{"status":404,"message":"Attachment not found"}"#.to_vec()
+        ));
+        let error = bluebubbles
+            .download_inbound_media("../x", "image/png", "x.png")
+            .await
+            .expect_err("api error body must not be cached");
+        assert!(error.contains("404"), "{error}");
+        assert!(error.contains("Attachment not found"), "{error}");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "http://bb.local:1234/api/v1/attachment/..%2Fx/download?password=s3cr3t"
+        );
+
+        mock.queue_bytes(Ok(Vec::new()));
+        let error = bluebubbles
+            .download_inbound_media("att-empty", "image/png", "x.png")
+            .await
+            .expect_err("empty attachment must be refused");
+        assert!(error.contains("no bytes"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_refuses_dot_guids_without_a_request() {
+        let body = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "msg-dots",
+                "text": "still here",
+                "chatGuid": "iMessage;-;+15551234567",
+                "attachments": [{"guid": "."}, {"guid": ".."}]
+            }
+        })
+        .to_string();
+        let mock = MockTransport::with(vec![]);
+        let bluebubbles = adapter(&mock);
+        let mut events = bluebubbles.parse_webhook(&body).expect("parsed");
+
+        bluebubbles.resolve_inbound_media(&mut events).await;
+
+        assert_eq!(mock.request_count(), 0);
+        let event = &events[0];
+        assert_eq!(event.text, "still here");
+        assert_eq!(event.message_type, MessageType::Text);
+        assert!(event.media_urls.is_empty());
+        assert!(event.media_types.is_empty());
+        assert!(event.media_filenames.is_empty());
+        assert_eq!(
+            event.metadata["bluebubbles_media_errors"]
+                .as_array()
+                .expect("error list")
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_webhook_with_media_keeps_caf_voice_memo_semantics() {
+        let body = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "msg-caf",
+                "text": "",
+                "chatGuid": "iMessage;-;+15551234567",
+                "attachments": [{
+                    "guid": "att-caf",
+                    "mimeType": "application/octet-stream",
+                    "uti": "com.apple.caf",
+                    "transferName": "memo.caf"
+                }]
+            }
+        })
+        .to_string();
+        let mock = MockTransport::with(vec![]);
+        mock.queue_bytes(Ok(b"caff audio".to_vec()));
+        let events = adapter(&mock)
+            .parse_webhook_with_media(&body)
+            .await
+            .expect("parsed");
+
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.text, "");
+        assert_eq!(event.media_types, vec!["audio/x-caf"]);
+        assert_eq!(event.media_filenames, vec!["memo.caf"]);
+        assert_eq!(event.message_type, MessageType::Voice);
+        let path = std::path::Path::new(&event.media_urls[0]);
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("caf"));
+        assert_eq!(std::fs::read(path).expect("read memo"), b"caff audio");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn capability_flags_stay_conservative() {
         let mock = MockTransport::with(Vec::new());
         let mut bluebubbles = adapter(&mock);
@@ -1542,25 +2180,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn supports_media_and_a_url_source_is_refused_without_a_request() {
-        let mock = MockTransport::with(Vec::new());
+    async fn supports_media_and_downloads_url_then_uploads_it() {
+        let mock = MockTransport::with(vec![attachment_ok("att-1")]);
+        let raw = b"\x89PNG\r\n\x1a\nPNGDATA";
+        lock(&mock.byte_responses).push_back(Ok(raw.to_vec()));
         let bluebubbles = adapter(&mock);
         assert!(bluebubbles.supports_media());
 
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
         let result = bluebubbles
+            .send_media("iMessage;-;alice", &OutboundMedia::image_url(url), None)
+            .await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("att-1"));
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "download then upload");
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert!(
+            !requests[0]
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("authorization")),
+            "the BlueBubbles password must not leak to the media host"
+        );
+        assert_eq!(lock(&mock.byte_caps).as_slice(), &[MAX_ATTACHMENT_BYTES]);
+        assert_eq!(
+            requests[1].url,
+            "http://bb.local:1234/api/v1/message/attachment?password=s3cr3t"
+        );
+        let parts = multipart_parts(&requests[1]);
+        assert_eq!(field(&parts, "name").as_deref(), Some("cat.png"));
+        let file = file_part(&parts).expect("a file part");
+        assert_eq!(file.filename.as_deref(), Some("cat.png"));
+        assert_eq!(file.content_type.as_deref(), Some("image/png"));
+        assert_eq!(file.body, String::from_utf8_lossy(raw));
+    }
+
+    #[tokio::test]
+    async fn url_download_failure_and_ssrf_fallback_to_text_without_leaking_url_secrets() {
+        let url = "https://cdn.example.test/missing.png?token=secret";
+        let mock = MockTransport::with(vec![json_response(
+            200,
+            json!({"status": 200, "data": {"guid": "msg-1"}}),
+        )]);
+        lock(&mock.byte_responses)
+            .push_back(Err(TransportError::Request("connection reset".to_string())));
+        let media = OutboundMedia::image_url(url).with_caption("look");
+        let result = adapter(&mock)
+            .send_media("iMessage;-;alice", &media, None)
+            .await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("msg-1"));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "download attempt then text fallback");
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert_eq!(
+            requests[1].url,
+            "http://bb.local:1234/api/v1/message/text?password=s3cr3t"
+        );
+        assert_eq!(body_json(&requests[1])["message"], format!("look\n{url}"));
+
+        let private = "http://127.0.0.1/secret.png";
+        let mock = MockTransport::with(vec![json_response(
+            200,
+            json!({"status": 200, "data": {"guid": "msg-2"}}),
+        )]);
+        let result = adapter(&mock)
+            .send_media("iMessage;-;alice", &OutboundMedia::image_url(private), None)
+            .await;
+        assert!(result.success, "{:?}", result.error);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "an SSRF target must not be fetched");
+        assert_eq!(requests[0].method, HttpMethod::Post);
+        assert_eq!(body_json(&requests[0])["message"], private);
+    }
+
+    #[tokio::test]
+    async fn url_upload_failure_stays_a_failure_without_text_fallback() {
+        let mock = MockTransport::with(vec![json_response(
+            500,
+            json!({"message": "upload failed"}),
+        )]);
+        lock(&mock.byte_responses).push_back(Ok(b"PNG".to_vec()));
+        let result = adapter(&mock)
             .send_media(
                 "iMessage;-;alice",
-                &OutboundMedia::image_url("https://example.test/a.png"),
+                &OutboundMedia::image_url("https://cdn.example.test/a.png"),
                 None,
             )
             .await;
         assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        assert!(!result.retryable);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.contains("https://example.test/a.png"), "{error}");
-        assert!(error.contains("fetch"), "{error}");
-        assert_eq!(mock.request_count(), 0, "a URL must not reach the wire");
+        assert_eq!(result.error_kind.as_deref(), Some("transient"));
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "GET then failed upload; no text fallback"
+        );
+        assert_eq!(requests[1].method, HttpMethod::Post);
+        assert_eq!(
+            requests[1].url,
+            "http://bb.local:1234/api/v1/message/attachment?password=s3cr3t"
+        );
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
-use crate::config::Config;
+use crate::config::{Config, SearchBackend, WebSearchSelection};
 
 use crate::tools::*;
 
@@ -105,7 +105,7 @@ impl Tool for WebSearch {
             .filter(|&n| n > 0)
             .unwrap_or(5);
 
-        let config = match Config::load() {
+        let mut config = match Config::load() {
             Ok(config) => config,
             Err(err) => {
                 return Ok(ToolOutput {
@@ -114,6 +114,30 @@ impl Tool for WebSearch {
                 });
             }
         };
+        match config.websearch.as_ref() {
+            Some(WebSearchSelection::Disabled(false)) => {
+                return Ok(ToolOutput {
+                    content: "web search is disabled by configuration (`websearch: false`).".into(),
+                    ok: false,
+                });
+            }
+            Some(WebSearchSelection::Provider(selection)) => {
+                match selection.provider.trim().to_ascii_lowercase().as_str() {
+                    "" | "random" | "auto" => {}
+                    "brave" => config.search.backend = SearchBackend::Brave,
+                    "bing" => config.search.backend = SearchBackend::Bing,
+                    other => {
+                        return Ok(ToolOutput {
+                            content: format!(
+                                "web search provider `{other}` is not supported by this runtime; supported providers: brave, bing, random"
+                            ),
+                            ok: false,
+                        });
+                    }
+                }
+            }
+            Some(WebSearchSelection::Disabled(true)) | None => {}
+        }
         let api_key = config.search_api_key_with_source().map(|(value, _)| value);
         let backend = format!("{:?}", config.search.backend).to_lowercase();
         let key = cache_key(&backend, &query, limit);

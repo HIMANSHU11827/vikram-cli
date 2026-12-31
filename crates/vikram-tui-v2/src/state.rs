@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 use vikram_kernel::{
-    ApprovalDecision, BeliefSnapshot, DeliveryMode, EntityActivityEvent, EntityType, Event,
-    EventMsg, Op, RegistryChangeKind, Submission, TokenUsage, TurnOutcome,
+    ApprovalDecision, BeliefSnapshot, CommandModelSelection, DeliveryMode, EntityActivityEvent,
+    EntityType, Event, EventMsg, Op, RegistryChangeKind, Submission, TokenPrice, TokenUsage,
+    TurnOutcome,
 };
 
 /// Braille spinner frames cycled at 80ms (every 2x 40ms tick).
@@ -253,6 +254,11 @@ pub enum TranscriptRow {
         gate: String,
         reason: String,
     },
+    QuestionNotice {
+        question: String,
+        choices: Vec<String>,
+        answer: Option<String>,
+    },
     SystemNotice {
         text: String,
         is_error: bool,
@@ -402,6 +408,11 @@ const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/commands",
         aliases: &["/custom"],
         detail: "List custom commands from .vikram/commands",
+    },
+    SlashCommandSpec {
+        name: "/custom-agents",
+        aliases: &["/custom_agents"],
+        detail: "List discovered custom agents (markdown + config)",
     },
     SlashCommandSpec {
         name: "/export",
@@ -599,6 +610,72 @@ fn resolve_slash_command(word: &str) -> Option<&'static SlashCommandSpec> {
     })
 }
 
+fn find_tui_custom_agent<'a>(
+    agents: &'a [crate::TuiCustomAgent],
+    name: &str,
+) -> Option<&'a crate::TuiCustomAgent> {
+    agents.iter().find(|agent| agent.name == name)
+}
+
+fn parse_tui_agent_model(agent: &crate::TuiCustomAgent) -> Option<CommandModelSelection> {
+    agent
+        .model
+        .as_deref()
+        .and_then(CommandModelSelection::parse_short)
+}
+
+/// Prepends a custom agent prompt to the expanded command text. The TUI has no
+/// per-turn system-message op, so the agent instructions are carried inline with an
+/// explicit delimiter matching the CLI chat composition.
+fn compose_tui_agent_prompt(expanded: &str, agent: Option<&crate::TuiCustomAgent>) -> String {
+    let Some(prompt) = agent
+        .and_then(|agent| agent.prompt.as_deref())
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+    else {
+        return expanded.to_owned();
+    };
+    let name = agent.map(|agent| agent.name.as_str()).unwrap_or("agent");
+    format!(
+        "[Custom agent `{name}` instructions — prepended because Vikram has no per-turn system-prompt switch]\n{prompt}\n[End custom agent instructions]\n\n{expanded}"
+    )
+}
+
+fn tui_agent_inline_limitations(agent: &crate::TuiCustomAgent) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !agent.tools.is_empty() {
+        warnings.push(format!(
+            "Custom agent `{}` defines tool toggles; inline TUI execution does not enforce per-agent tool allow/deny maps",
+            agent.name
+        ));
+    }
+    if agent.has_permission {
+        warnings.push(format!(
+            "Custom agent `{}` defines permissions; inline TUI execution does not enforce per-agent permission rules",
+            agent.name
+        ));
+    }
+    if agent.steps.is_some() {
+        warnings.push(format!(
+            "Custom agent `{}` defines steps; inline TUI turns do not apply a per-turn step budget (steps apply to subagent dispatch only)",
+            agent.name
+        ));
+    }
+    if agent.has_temperature {
+        warnings.push(format!(
+            "Custom agent `{}` defines sampling parameters; inline TUI execution does not apply per-agent temperature/top_p",
+            agent.name
+        ));
+    }
+    if agent.has_options {
+        warnings.push(format!(
+            "Custom agent `{}` defines options; inline TUI execution does not apply per-agent provider options",
+            agent.name
+        ));
+    }
+    warnings
+}
+
 /// Multiline prompt composer state with pasted-content chips and `@`/`/` autocomplete.
 #[derive(Debug, Clone)]
 pub struct PromptState {
@@ -697,6 +774,17 @@ impl PromptState {
     /// Returns true when composer contains a single line.
     pub fn is_single_line(&self) -> bool {
         self.lines.len() == 1
+    }
+
+    /// Reset the composer input buffer (prompt text, chips, cursor, shell mode).
+    pub fn clear(&mut self) {
+        self.lines = vec![String::new()];
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.pasted_chips.clear();
+        self.shell_mode = false;
+        self.autocomplete = None;
+        self.history_cursor = None;
     }
 
     /// Insert a string at the cursor position without leaving the autocomplete popup open.
@@ -1584,6 +1672,7 @@ pub struct EntitySessionCache {
     pub usage: TokenUsage,
     pub last_hydrated_seq: u64,
     pub active_step: u32,
+    pub steps: u32,
 }
 
 /// Isolated state for one session tab in the OpenCode v2 tab strip.
@@ -1598,6 +1687,8 @@ pub struct SessionTabState {
     pub usage: TokenUsage,
     pub is_running: bool,
     pub active_step: u32,
+    /// Total `StepStarted` events observed across this tab's session lifetime.
+    pub steps: u32,
     pub scroll_from_bottom: usize,
     pub current_epoch: u64,
     pub unread: Option<TabUnread>,
@@ -2019,6 +2110,12 @@ pub struct TuiState {
     pub is_running: bool,
     pub queued_messages: Vec<String>,
     pub active_step: u32,
+    /// Total `StepStarted` events observed across the active session lifetime.
+    pub steps: u32,
+    /// Per-model token prices loaded from `config.json` (`pricing` map).
+    pub pricing: HashMap<String, TokenPrice>,
+    /// Context window size in tokens from `config.json` (default 200,000).
+    pub context_window: u64,
     pub sidebar_override: Option<bool>,
     pub scroll_from_bottom: usize,
     pub tick_count: u64,
@@ -2056,6 +2153,9 @@ pub struct TuiState {
     pub media_stream_paused: bool,
     pub pending_resume_session: Option<String>,
     pub pending_provider_switch: Option<(String, Option<String>)>,
+    /// Reasoning variant parsed from a custom command/agent model (`provider/model#variant`).
+    /// Preserved for diagnostics; the runtime has no per-request variant wiring and does not apply it.
+    pub pending_model_variant: Option<String>,
     pub pending_provider_connect: Option<(String, String)>,
     /// Provider id whose `/model` list should be (re)fetched on the next loop tick.
     pub pending_model_fetch: Option<String>,
@@ -2119,6 +2219,7 @@ impl TuiState {
             usage: TokenUsage::default(),
             is_running: false,
             active_step: 0,
+            steps: 0,
             scroll_from_bottom: 0,
             current_epoch: 1,
             unread: None,
@@ -2148,6 +2249,9 @@ impl TuiState {
             is_running: false,
             queued_messages: Vec::new(),
             active_step: 0,
+            steps: 0,
+            pricing: config.pricing,
+            context_window: config.context_window.max(1),
             sidebar_override: None,
             scroll_from_bottom: 0,
             tick_count: 0,
@@ -2185,6 +2289,7 @@ impl TuiState {
             media_stream_paused: false,
             pending_resume_session: None,
             pending_provider_switch: None,
+            pending_model_variant: None,
             pending_provider_connect: None,
             pending_model_fetch: None,
             pending_permission_switch: None,
@@ -2237,6 +2342,7 @@ impl TuiState {
             tab.usage = self.usage;
             tab.is_running = self.is_running;
             tab.active_step = self.active_step;
+            tab.steps = self.steps;
             tab.scroll_from_bottom = self.scroll_from_bottom;
             tab.current_epoch = self.current_epoch;
             tab.unread = None;
@@ -2259,6 +2365,7 @@ impl TuiState {
             self.usage = tab.usage;
             self.is_running = tab.is_running;
             self.active_step = tab.active_step;
+            self.steps = tab.steps;
             self.scroll_from_bottom = tab.scroll_from_bottom;
             self.current_epoch = tab.current_epoch;
             self.active_entity_removed = tab.entity_removed;
@@ -2309,6 +2416,7 @@ impl TuiState {
                 usage: TokenUsage::default(),
                 is_running: false,
                 active_step: 0,
+                steps: 0,
                 scroll_from_bottom: 0,
                 current_epoch: 1,
                 unread: None,
@@ -2475,6 +2583,7 @@ impl TuiState {
             usage: TokenUsage::default(),
             is_running: false,
             active_step: 0,
+            steps: 0,
             scroll_from_bottom: 0,
             current_epoch: 1,
             unread: None,
@@ -2551,6 +2660,7 @@ impl TuiState {
             usage: TokenUsage::default(),
             is_running,
             active_step: 0,
+            steps: 0,
             scroll_from_bottom: 0,
             current_epoch: 1,
             unread: None,
@@ -2676,6 +2786,7 @@ impl TuiState {
                 usage: self.usage,
                 last_hydrated_seq: self.last_hydrated_seq,
                 active_step: self.active_step,
+                steps: self.steps,
             },
         );
         if let WorkspaceEntity::Hive { id } = &self.active_entity
@@ -2726,6 +2837,7 @@ impl TuiState {
         self.usage = TokenUsage::default();
         self.is_running = false;
         self.active_step = 0;
+        self.steps = 0;
         self.scroll_from_bottom = 0;
         self.last_hydrated_seq = 0;
         self.route = Route::Session;
@@ -2773,11 +2885,13 @@ impl TuiState {
             self.usage = cached.usage;
             self.last_hydrated_seq = cached.last_hydrated_seq;
             self.active_step = cached.active_step;
+            self.steps = cached.steps;
         } else {
             self.transcript.clear();
             self.usage = TokenUsage::default();
             self.last_hydrated_seq = 0;
             self.active_step = 0;
+            self.steps = 0;
         }
 
         if let WorkspaceEntity::Hive { id } = &self.active_entity {
@@ -2861,6 +2975,7 @@ impl TuiState {
                         &mut tab.usage,
                         &mut tab.is_running,
                         &mut tab.active_step,
+                        &mut tab.steps,
                         &mut belief_v,
                         None,
                         None,
@@ -3225,6 +3340,7 @@ impl TuiState {
                 &mut self.usage,
                 &mut self.is_running,
                 &mut self.active_step,
+                &mut self.steps,
                 &mut self.belief_version,
                 Some(&mut self.toasts),
                 Some(&mut self.esc_interrupt_armed_until),
@@ -3265,6 +3381,7 @@ impl TuiState {
                 &mut tab.usage,
                 &mut tab.is_running,
                 &mut tab.active_step,
+                &mut tab.steps,
                 &mut belief_v,
                 None,
                 None,
@@ -3820,6 +3937,7 @@ impl TuiState {
                             self.needs_terminal_clear = true;
                         }
                         DialogState::AskUser { request_id, .. } => {
+                            self.record_question_answer("cancelled");
                             ops.push(Op::AnswerAskUser {
                                 request_id,
                                 answer: "cancelled".to_owned(),
@@ -3838,7 +3956,7 @@ impl TuiState {
                     // Execute immediately if command matches cleanly without extra args.
                     let cmd = self.prompt.lines[0].trim().to_string();
                     if let Some(handled_ops) =
-                        self.try_execute_slash_with_arg(&cmd, "", viewport_width, now)
+                        self.try_execute_slash_with_arg(&cmd, "", "", viewport_width, now)
                     {
                         self.prompt.lines = vec![String::new()];
                         self.prompt.cursor_row = 0;
@@ -3850,32 +3968,46 @@ impl TuiState {
             KeyAction::SubmitPrompt => {
                 if self.dialog.is_some() {
                     ops.extend(self.confirm_dialog(viewport_width, now));
-                } else if let Some((text, chips)) = self.prompt.take_submission() {
-                    let trimmed = text.trim();
-                    let (cmd_word, arg) = trimmed
-                        .split_once(char::is_whitespace)
-                        .unwrap_or((trimmed, ""));
-                    if trimmed.starts_with('/') && !trimmed.contains('\n') {
-                        if let Some(handled_ops) = self.try_execute_slash_with_arg(
-                            cmd_word,
-                            arg.trim(),
-                            viewport_width,
-                            now,
-                        ) {
-                            ops.extend(handled_ops);
-                        } else {
-                            self.prompt.autocomplete = None;
-                            self.toasts.push(
-                                ToastLevel::Warning,
-                                format!("Unknown command `{cmd_word}` (try /help)"),
+                } else {
+                    let raw_submission = self.prompt.lines.join("\n");
+                    if let Some((text, chips)) = self.prompt.take_submission() {
+                        let trimmed = text.trim();
+                        let (cmd_word, arg) = trimmed
+                            .split_once(char::is_whitespace)
+                            .unwrap_or((trimmed, ""));
+                        let raw_arg = raw_submission
+                            .trim_start()
+                            .split_once(char::is_whitespace)
+                            .map(|(_, rest)| rest)
+                            .unwrap_or("");
+                        if trimmed.starts_with('/') && !trimmed.contains('\n') {
+                            if let Some(handled_ops) = self.try_execute_slash_with_arg(
+                                cmd_word,
+                                arg.trim(),
+                                raw_arg,
+                                viewport_width,
                                 now,
-                            );
+                            ) {
+                                ops.extend(handled_ops);
+                            } else {
+                                self.prompt.autocomplete = None;
+                                self.toasts.push(
+                                    ToastLevel::Warning,
+                                    format!("Unknown command `{cmd_word}` (try /help)"),
+                                    now,
+                                );
+                            }
+                        } else {
+                            ops.extend(self.submit_user_prompt(text, chips));
                         }
-                    } else {
-                        ops.extend(self.submit_user_prompt(text, chips));
+                    } else if !self.pending_images.is_empty() {
+                        ops.extend(self.submit_user_prompt(String::new(), Vec::new()));
                     }
-                } else if !self.pending_images.is_empty() {
-                    ops.extend(self.submit_user_prompt(String::new(), Vec::new()));
+                }
+            }
+            KeyAction::ClearPrompt => {
+                if self.dialog.is_none() && self.pending_approval.is_none() {
+                    self.prompt.clear();
                 }
             }
             KeyAction::InsertNewline => {
@@ -3935,6 +4067,7 @@ impl TuiState {
                         {
                             let req_id = request_id.clone();
                             self.dialog = None;
+                            self.record_question_answer(&choice);
                             ops.push(Op::AnswerAskUser {
                                 request_id: req_id,
                                 answer: choice,
@@ -4246,6 +4379,17 @@ impl TuiState {
                     reason.pop();
                 }
             }
+            KeyAction::PermissionRejectCancel => {
+                if let Some(perm) = self.pending_approval.as_mut()
+                    && let Some(reason) = perm.reject_reason.as_mut()
+                {
+                    if reason.is_empty() {
+                        perm.reject_reason = None;
+                    } else {
+                        reason.clear();
+                    }
+                }
+            }
         }
         ops
     }
@@ -4422,7 +4566,7 @@ impl TuiState {
             if let Some(AutocompleteKind::Command) = self.prompt.accept_autocomplete() {
                 let cmd = self.prompt.lines[0].trim().to_string();
                 if let Some(handled_ops) =
-                    self.try_execute_slash_with_arg(&cmd, "", viewport_width, now)
+                    self.try_execute_slash_with_arg(&cmd, "", "", viewport_width, now)
                 {
                     self.prompt.lines = vec![String::new()];
                     self.prompt.cursor_row = 0;
@@ -4817,6 +4961,7 @@ impl TuiState {
                 usage: TokenUsage::default(),
                 is_running: false,
                 active_step: 0,
+                steps: 0,
                 scroll_from_bottom: 0,
                 current_epoch: 1,
                 unread: None,
@@ -4832,6 +4977,7 @@ impl TuiState {
         self.transcript.clear();
         self.usage = TokenUsage::default();
         self.active_step = 0;
+        self.steps = 0;
         self.pending_approval = None;
         for ev in events {
             self.apply_event(ev);
@@ -4893,6 +5039,19 @@ impl TuiState {
         self.scroll_from_bottom = 0;
         self.transcript
             .push(TranscriptRow::SystemNotice { text, is_error });
+        self.save_active_tab();
+    }
+
+    /// Attach the operator's answer to the most recent unanswered question row.
+    fn record_question_answer(&mut self, answer: &str) {
+        for row in self.transcript.iter_mut().rev() {
+            if let TranscriptRow::QuestionNotice { answer: slot, .. } = row {
+                if slot.is_none() {
+                    *slot = Some(answer.to_owned());
+                }
+                break;
+            }
+        }
         self.save_active_tab();
     }
 
@@ -5003,6 +5162,24 @@ impl TuiState {
                 }
                 TranscriptRow::StopGateNotice { gate, reason } => {
                     md.push(format!("> Stop gate `{gate}`: {reason}"));
+                }
+                TranscriptRow::QuestionNotice {
+                    question,
+                    choices,
+                    answer,
+                } => {
+                    md.push(format!("### Question\n\n{question}\n"));
+                    for (idx, choice) in choices.iter().enumerate() {
+                        md.push(format!("{}. {choice}", idx + 1));
+                    }
+                    if let Some(answer) = answer {
+                        let shown = if answer == "cancelled" {
+                            "Skipped"
+                        } else {
+                            answer.as_str()
+                        };
+                        md.push(format!("\n**Answer:** {shown}\n"));
+                    }
                 }
                 TranscriptRow::SystemNotice { text, .. } => {
                     md.push(format!("> {text}"));
@@ -5128,6 +5305,20 @@ impl TuiState {
                     }
                     TranscriptRow::StopGateNotice { gate, reason } => {
                         parts.push(format!("[stop gate {gate}] {reason}"));
+                    }
+                    TranscriptRow::QuestionNotice {
+                        question,
+                        choices,
+                        answer,
+                    } => {
+                        let mut block = format!("Question: {question}");
+                        for (idx, choice) in choices.iter().enumerate() {
+                            block.push_str(&format!("\n{}. {choice}", idx + 1));
+                        }
+                        if let Some(answer) = answer {
+                            block.push_str(&format!("\nAnswer: {answer}"));
+                        }
+                        parts.push(block);
                     }
                     TranscriptRow::SystemNotice { text, .. } if !text.is_empty() => {
                         parts.push(text.clone());
@@ -5903,6 +6094,7 @@ impl TuiState {
         &mut self,
         cmd: &str,
         arg: &str,
+        raw_arg: &str,
         viewport_width: u16,
         now: Instant,
     ) -> Option<Vec<Op>> {
@@ -5975,6 +6167,49 @@ impl TuiState {
                     "Custom Commands",
                     "enter insert command · type to filter · esc close",
                     "No custom commands found in .vikram/commands or ~/.vikram/commands.",
+                    items,
+                    true,
+                );
+                Some(vec![])
+            }
+            "/custom-agents" => {
+                let items: Vec<ActionPaletteItem> = self
+                    .runtime_info
+                    .custom_agents
+                    .iter()
+                    .map(|agent| {
+                        let model = agent
+                            .model
+                            .as_deref()
+                            .map(|model| format!(" · {model}"))
+                            .unwrap_or_default();
+                        let hidden = if agent.hidden { " · hidden" } else { "" };
+                        let detail =
+                            format!("{} mode{}{} · {}", agent.mode, hidden, model, agent.source);
+                        let description = agent
+                            .description
+                            .as_deref()
+                            .map(|desc| format!("\n  description: {desc}"))
+                            .unwrap_or_default();
+                        let body = format!(
+                            "Custom agent `{}`\n  mode: {}\n  model: {}\n  source: {}{}",
+                            agent.name,
+                            agent.mode,
+                            agent.model.as_deref().unwrap_or("-"),
+                            agent.source,
+                            description
+                        );
+                        ActionPaletteItem {
+                            label: agent.name.clone(),
+                            detail,
+                            action: PaletteAction::ShowNotice(body),
+                        }
+                    })
+                    .collect();
+                self.open_action_palette(
+                    "Custom Agents",
+                    "enter inspect · type to filter · esc close",
+                    "No custom agents found in .opencode/.vikram agent dirs or config.json.",
                     items,
                     true,
                 );
@@ -6734,8 +6969,68 @@ impl TuiState {
                     })
                     .cloned()
                 {
-                    let expanded = custom.expand(arg);
-                    return Some(self.submit_user_prompt(expanded, vec![]));
+                    let requested_agent = custom
+                        .agent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty());
+                    let resolved_agent = requested_agent
+                        .and_then(|name| {
+                            find_tui_custom_agent(&self.runtime_info.custom_agents, name)
+                        })
+                        .cloned();
+                    // ToastQueue keeps at most 3 recent items, so custom-command warnings are
+                    // aggregated into one toast to avoid dropping critical notices.
+                    let mut warnings = Vec::new();
+                    if let Some(name) = requested_agent
+                        && resolved_agent.is_none()
+                    {
+                        warnings.push(format!(
+                            "Custom agent `{name}` not found in the custom agent registry; running command without agent settings"
+                        ));
+                    }
+                    let command_model = custom
+                        .model
+                        .as_deref()
+                        .and_then(CommandModelSelection::parse_short);
+                    if custom.model.is_some() && command_model.is_none() {
+                        warnings.push(format!(
+                            "Invalid custom command model `{}`",
+                            custom.model.as_deref().unwrap_or("")
+                        ));
+                    }
+                    let effective_model = command_model
+                        .or_else(|| resolved_agent.as_ref().and_then(parse_tui_agent_model));
+                    if let Some(selection) = effective_model {
+                        self.pending_provider_switch =
+                            Some((selection.provider_id, Some(selection.model)));
+                        self.pending_model_variant = selection.variant.clone();
+                        if let Some(variant) = selection.variant.as_deref() {
+                            warnings.push(format!(
+                                "Model variant `{variant}` is not applied by this runtime"
+                            ));
+                        }
+                    }
+                    let agent_mode_subagent = resolved_agent
+                        .as_ref()
+                        .is_some_and(|agent| agent.mode == "subagent");
+                    let dispatch_subagent = custom.subagent.unwrap_or(agent_mode_subagent);
+                    if dispatch_subagent {
+                        warnings.push(
+                            "Custom command subagent dispatch is not available in the TUI; running inline"
+                                .to_owned(),
+                        );
+                    }
+                    if let Some(agent) = resolved_agent.as_ref() {
+                        warnings.extend(tui_agent_inline_limitations(agent));
+                    }
+                    if !warnings.is_empty() {
+                        self.toasts
+                            .push(ToastLevel::Warning, warnings.join("\n"), now);
+                    }
+                    let expanded = custom.expand(raw_arg);
+                    let prompt = compose_tui_agent_prompt(&expanded, resolved_agent.as_ref());
+                    return Some(self.submit_user_prompt(prompt, vec![]));
                 }
                 None
             }
@@ -7586,7 +7881,7 @@ impl TuiState {
                             PaletteCommand::McpList => "/mcp",
                             _ => "/cron",
                         };
-                        self.try_execute_slash_with_arg(cmd, "", viewport_width, now)
+                        self.try_execute_slash_with_arg(cmd, "", "", viewport_width, now)
                             .unwrap_or_default()
                     }
                     PaletteCommand::Compact => {
@@ -7918,6 +8213,7 @@ impl TuiState {
                     String::new()
                 };
                 self.dialog = None;
+                self.record_question_answer(&answer);
                 vec![Op::AnswerAskUser { request_id, answer }]
             }
             DialogState::Queue {
@@ -7981,6 +8277,7 @@ fn apply_event_to_tab_fields(
     usage: &mut TokenUsage,
     is_running: &mut bool,
     active_step: &mut u32,
+    steps: &mut u32,
     belief_version: &mut u64,
     toasts: Option<&mut ToastQueue>,
     esc_interrupt_armed_until: Option<&mut Option<Instant>>,
@@ -7996,6 +8293,7 @@ fn apply_event_to_tab_fields(
         EventMsg::StepStarted { step } => {
             *route = Route::Session;
             *active_step = *step;
+            *steps = (*steps).saturating_add(1);
             None
         }
         EventMsg::TextDelta { text } => {
@@ -8242,26 +8540,43 @@ fn apply_event_to_tab_fields(
                     Some(TabUnread::Error)
                 }
                 TurnOutcome::BudgetExhausted { reason } => {
+                    let raw = format!("Budget exhausted: {reason}");
                     transcript.push(TranscriptRow::SystemNotice {
-                        text: format!("Budget exhausted: {reason}"),
+                        text: raw.clone(),
                         is_error: true,
                     });
                     if let Some(q) = toasts {
                         q.push(
                             ToastLevel::Warning,
-                            format!("Budget exhausted: {reason}"),
+                            crate::error_display::compact_error_summary(&raw),
                             now,
                         );
                     }
                     Some(TabUnread::Error)
                 }
                 TurnOutcome::Failed { error } => {
-                    transcript.push(TranscriptRow::SystemNotice {
-                        text: format!("Turn failed: {error}"),
-                        is_error: true,
-                    });
-                    if let Some(q) = toasts {
-                        q.push(ToastLevel::Error, format!("Turn failed: {error}"), now);
+                    let raw = format!("Turn failed: {error}");
+                    // A provider failure usually arrives twice: once as `Error` while the stream
+                    // is unwinding, and again as the failed turn summary. Show it once.
+                    let duplicate = matches!(
+                        transcript.last(),
+                        Some(TranscriptRow::SystemNotice {
+                            text,
+                            is_error: true
+                        }) if same_error_notice(text, &raw)
+                    );
+                    if !duplicate {
+                        transcript.push(TranscriptRow::SystemNotice {
+                            text: raw.clone(),
+                            is_error: true,
+                        });
+                        if let Some(q) = toasts {
+                            q.push(
+                                ToastLevel::Error,
+                                crate::error_display::compact_error_summary(&raw),
+                                now,
+                            );
+                        }
                     }
                     Some(TabUnread::Error)
                 }
@@ -8273,17 +8588,37 @@ fn apply_event_to_tab_fields(
         }
         EventMsg::Error { message } => {
             *route = Route::Session;
-            transcript.push(TranscriptRow::SystemNotice {
-                text: message.clone(),
-                is_error: true,
-            });
+            let duplicate = matches!(
+                transcript.last(),
+                Some(TranscriptRow::SystemNotice {
+                    text,
+                    is_error: true
+                }) if same_error_notice(text, message)
+            );
+            if !duplicate {
+                transcript.push(TranscriptRow::SystemNotice {
+                    text: message.clone(),
+                    is_error: true,
+                });
+            }
             if let Some(q) = toasts {
-                q.push(ToastLevel::Error, message.clone(), now);
+                q.push(
+                    ToastLevel::Error,
+                    crate::error_display::compact_error_summary(message),
+                    now,
+                );
             }
             Some(TabUnread::Error)
         }
-        EventMsg::AskUserRequested { question, .. } => {
+        EventMsg::AskUserRequested {
+            question, choices, ..
+        } => {
             *route = Route::Session;
+            transcript.push(TranscriptRow::QuestionNotice {
+                question: question.clone(),
+                choices: choices.clone(),
+                answer: None,
+            });
             if let Some(q) = toasts {
                 q.push(ToastLevel::Info, format!("Question: {question}"), now);
             }
@@ -8297,6 +8632,24 @@ fn apply_event_to_tab_fields(
         | EventMsg::TaskUpdated { .. }
         | EventMsg::ReminderDue { .. } => None,
     }
+}
+
+/// True when two raw error strings describe the same failure after formatting.
+fn same_error_notice(left: &str, right: &str) -> bool {
+    let left = crate::error_display::format_error(left);
+    let right = crate::error_display::format_error(right);
+    if left.title != right.title {
+        return false;
+    }
+    if left.message == right.message {
+        return true;
+    }
+    let (shorter, longer) = if left.message.chars().count() <= right.message.chars().count() {
+        (&left.message, &right.message)
+    } else {
+        (&right.message, &left.message)
+    };
+    !shorter.is_empty() && longer.starts_with(shorter)
 }
 
 fn find_tool_row_mut_in<'a>(

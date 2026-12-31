@@ -193,7 +193,9 @@ static CLIENT: OnceLock<Mutex<Option<ProcHandle>>> = OnceLock::new();
 
 pub fn call_plugin(method: &str, params: Value) -> Result<Value, String> {
     let lock = CLIENT.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().map_err(|_| "cactus plugin mutex poisoned".to_owned())?;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "cactus plugin mutex poisoned".to_owned())?;
     if guard.is_none() {
         let bin = resolve_plugin_bin().ok_or_else(|| {
             "Cactus plugin binary not found (~/.vikram/plugins/cactus/vikram-cactus-plugin)"

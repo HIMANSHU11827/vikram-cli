@@ -166,16 +166,20 @@ impl WebhookHandler for WebhookHub {
     }
 }
 
-/// Serve the hub until `stop` is set. The bind string is `host:port`.
-pub async fn serve(
-    bind: &str,
+/// Bind the ingress listener before serving so a host can report the real port (for example,
+/// Raft needs the bound wake endpoint before it spawns its bridge).
+pub async fn bind(bind: &str) -> Result<TcpListener, String> {
+    TcpListener::bind(bind)
+        .await
+        .map_err(|err| format!("cannot bind {bind}: {err}"))
+}
+
+/// Serve an already-bound listener until `stop` is set, with production connection limits.
+pub async fn serve_listener(
+    listener: TcpListener,
     hub: Arc<dyn WebhookHandler>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|err| format!("cannot bind {bind}: {err}"))?;
-    eprintln!("[gateway] webhook ingress listening on {bind}");
     serve_on(
         listener,
         hub,
@@ -185,6 +189,17 @@ pub async fn serve(
         BODY_TIMEOUT,
     )
     .await
+}
+
+/// Serve the hub until `stop` is set. The bind string is `host:port`.
+pub async fn serve(
+    addr: &str,
+    hub: Arc<dyn WebhookHandler>,
+    stop: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let listener = bind(addr).await?;
+    eprintln!("[gateway] webhook ingress listening on {addr}");
+    serve_listener(listener, hub, stop).await
 }
 
 /// The accept loop, with its limits passed in so tests can bind an ephemeral port and use short

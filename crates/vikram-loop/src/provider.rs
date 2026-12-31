@@ -164,9 +164,7 @@ fn strip_greeting_salutation(text: &str) -> String {
     loop {
         let mut stripped = false;
         for prefix in SALUTATIONS {
-            if rest.len() >= prefix.len()
-                && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
-            {
+            if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
                 rest = rest[prefix.len()..].trim_start();
                 stripped = true;
                 break;
@@ -219,7 +217,10 @@ pub fn sanitize_companion_transcript(
     let mut skip_next_assistant = false;
     for message in transcript {
         if message.role == Role::User
-            && message.content.trim_start().starts_with("[Companion startup")
+            && message
+                .content
+                .trim_start()
+                .starts_with("[Companion startup")
         {
             skip_next_assistant = true;
             continue;
@@ -247,9 +248,28 @@ pub fn sanitize_companion_transcript(
     cleaned
 }
 
+/// Prefix for synthetic user messages that exist only to hand tool-emitted images
+/// to the model on the following step.
+pub const TOOL_IMAGE_CARRIER_PREFIX: &str = "[tool image attachment]";
+
+/// True for the synthetic user message that carries images returned by a tool.
+pub fn is_tool_image_carrier(message: &ChatMessage) -> bool {
+    message.role == Role::User && message.content.starts_with(TOOL_IMAGE_CARRIER_PREFIX)
+}
+
+/// Drops all image payloads and the synthetic tool-image carrier messages once a
+/// turn finishes, so later turns never see dangling "image attached" notes.
+pub fn strip_images_for_rest(transcript: &mut Vec<ChatMessage>) {
+    transcript.retain(|message| !is_tool_image_carrier(message));
+    for message in transcript.iter_mut() {
+        message.clear_images();
+    }
+}
+
 pub fn transcript_without_images(transcript: &[ChatMessage]) -> Vec<ChatMessage> {
     transcript
         .iter()
+        .filter(|message| !is_tool_image_carrier(message))
         .cloned()
         .map(|mut message| {
             message.clear_images();
@@ -715,7 +735,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod startup_cleanup_tests {
     use super::*;
@@ -723,7 +742,9 @@ mod startup_cleanup_tests {
     #[test]
     fn startup_turns_and_greeting_prefixes_are_removed_from_companion_history() {
         let transcript = vec![
-            ChatMessage::user("[Companion startup — app trigger, not user input. Greet the user now]"),
+            ChatMessage::user(
+                "[Companion startup — app trigger, not user input. Greet the user now]",
+            ),
             ChatMessage::assistant("Good morning, sir. I am ready. Shall we begin?"),
             ChatMessage::user("Yes, Jarvis started the process."),
             ChatMessage::assistant("Good morning, sir. I am ready. Shall we begin?"),
@@ -748,5 +769,56 @@ mod startup_cleanup_tests {
             sanitize_companion_transcript("other-session", &transcript),
             transcript
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_image_carrier_tests {
+    use super::*;
+
+    fn sample_image() -> ImageAttachment {
+        ImageAttachment {
+            media_type: "image/png".to_owned(),
+            data_base64: "iVBORw0KGgo=".to_owned(),
+            label: Some("photo.png".to_owned()),
+        }
+    }
+
+    fn carrier() -> ChatMessage {
+        ChatMessage::user_with_images(
+            format!("{TOOL_IMAGE_CARRIER_PREFIX} image(s) returned by a tool: photo.png."),
+            vec![sample_image()],
+        )
+    }
+
+    #[test]
+    fn persisted_copy_drops_carrier_and_strips_images() {
+        let transcript = vec![
+            ChatMessage::tool_result("call-1", "attached"),
+            carrier(),
+            ChatMessage::user_with_images("real prompt", vec![sample_image()]),
+        ];
+        let stripped = transcript_without_images(&transcript);
+        assert_eq!(stripped.len(), 2);
+        assert!(stripped.iter().all(|m| m.images.is_empty()));
+        assert!(
+            stripped
+                .iter()
+                .all(|m| !m.content.contains(TOOL_IMAGE_CARRIER_PREFIX))
+        );
+        assert_eq!(stripped[1].content, "real prompt");
+    }
+
+    #[test]
+    fn strip_images_for_rest_removes_carriers_from_live_transcript() {
+        let mut transcript = vec![
+            ChatMessage::tool_result("call-1", "attached"),
+            carrier(),
+            ChatMessage::user_with_images("real prompt", vec![sample_image()]),
+        ];
+        strip_images_for_rest(&mut transcript);
+        assert_eq!(transcript.len(), 2);
+        assert!(transcript.iter().all(|m| m.images.is_empty()));
+        assert_eq!(transcript[1].content, "real prompt");
     }
 }

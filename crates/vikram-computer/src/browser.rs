@@ -18,12 +18,18 @@ pub struct InstantCommands {
 }
 
 impl InstantCommands {
-    pub fn new() -> Self { Self { history: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            history: Vec::new(),
+        }
+    }
     pub fn run(&mut self, cmd: BrowserCommand) -> Result<(), ComputerError> {
         self.history.push(cmd);
         Ok(())
     }
-    pub fn undo_last(&mut self) -> Option<BrowserCommand> { self.history.pop() }
+    pub fn undo_last(&mut self) -> Option<BrowserCommand> {
+        self.history.pop()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +62,11 @@ impl BrowserInstant {
 
 pub fn is_browser(app_name: &str) -> bool {
     let a = app_name.to_lowercase();
-    ["chrome","firefox","safari","edge","brave","opera","browser"].iter().any(|b| a.contains(b))
+    [
+        "chrome", "firefox", "safari", "edge", "brave", "opera", "browser",
+    ]
+    .iter()
+    .any(|b| a.contains(b))
 }
 
 pub fn open_links(links: &[&str]) -> Vec<String> {
@@ -73,12 +83,16 @@ pub struct BrowserController {
 }
 
 impl BrowserController {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn open_url(&mut self, url: &str) -> Result<(), ComputerError> {
         if !UrlValidator::is_safe_url(url) {
             return Err(ComputerError::Browser(format!("unsafe url: {}", url)));
         }
-        if let Some(cur) = self.current_url.take() { self.history.push(cur); }
+        if let Some(cur) = self.current_url.take() {
+            self.history.push(cur);
+        }
         self.forward.clear();
         self.current_url = Some(url.to_string());
         Ok(())
@@ -89,7 +103,9 @@ impl BrowserController {
     }
     pub fn navigate_back(&mut self) -> Result<(), ComputerError> {
         if let Some(prev) = self.history.pop() {
-            if let Some(cur) = self.current_url.take() { self.forward.push(cur); }
+            if let Some(cur) = self.current_url.take() {
+                self.forward.push(cur);
+            }
             self.current_url = Some(prev);
             Ok(())
         } else {
@@ -98,18 +114,30 @@ impl BrowserController {
     }
     pub fn navigate_forward(&mut self) -> Result<(), ComputerError> {
         if let Some(next) = self.forward.pop() {
-            if let Some(cur) = self.current_url.take() { self.history.push(cur); }
+            if let Some(cur) = self.current_url.take() {
+                self.history.push(cur);
+            }
             self.current_url = Some(next);
             Ok(())
         } else {
             Err(ComputerError::Browser("no forward".into()))
         }
     }
-    pub fn get_current_url(&self) -> Option<String> { self.current_url.clone() }
+    pub fn get_current_url(&self) -> Option<String> {
+        self.current_url.clone()
+    }
 }
 
 fn urlencoding(s: &str) -> String {
-    s.chars().map(|c| if c.is_alphanumeric() { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_string()
+            } else {
+                format!("%{:02X}", c as u32)
+            }
+        })
+        .collect()
 }
 
 // --- InstantCommand ---
@@ -126,12 +154,24 @@ pub enum InstantCommand {
 impl InstantCommand {
     pub fn match_text(text: &str) -> Option<Self> {
         let t = text.trim().to_lowercase();
-        if let Some(rest) = t.strip_prefix("open ") { return Some(Self::Open(rest.trim().to_string())); }
-        if let Some(rest) = t.strip_prefix("search ") { return Some(Self::Search(rest.trim().to_string())); }
-        if let Some(rest) = t.strip_prefix("navigate ") { return Some(Self::Navigate(rest.trim().to_string())); }
-        if t.starts_with("http://") || t.starts_with("https://") { return Some(Self::Navigate(t)); }
-        if t == "back" { return Some(Self::Back); }
-        if t == "forward" { return Some(Self::Forward); }
+        if let Some(rest) = t.strip_prefix("open ") {
+            return Some(Self::Open(rest.trim().to_string()));
+        }
+        if let Some(rest) = t.strip_prefix("search ") {
+            return Some(Self::Search(rest.trim().to_string()));
+        }
+        if let Some(rest) = t.strip_prefix("navigate ") {
+            return Some(Self::Navigate(rest.trim().to_string()));
+        }
+        if t.starts_with("http://") || t.starts_with("https://") {
+            return Some(Self::Navigate(t));
+        }
+        if t == "back" {
+            return Some(Self::Back);
+        }
+        if t == "forward" {
+            return Some(Self::Forward);
+        }
         None
     }
 }
@@ -155,11 +195,26 @@ impl InstantCommands {
 impl BrowserController {
     pub fn execute_instant(&mut self, cmd: &InstantCommand) -> Result<String, String> {
         match cmd {
-            InstantCommand::Open(x) => { let _ = self.open_url(x); Ok(format!("opened {}", x)) }
-            InstantCommand::Search(q) => { let _ = self.search(q); Ok(format!("searched {}", q)) }
-            InstantCommand::Navigate(u) => { let _ = self.open_url(u); Ok(format!("navigated {}", u)) }
-            InstantCommand::Back => { let _ = self.navigate_back(); Ok("back".into()) }
-            InstantCommand::Forward => { let _ = self.navigate_forward(); Ok("forward".into()) }
+            InstantCommand::Open(x) => {
+                let _ = self.open_url(x);
+                Ok(format!("opened {}", x))
+            }
+            InstantCommand::Search(q) => {
+                let _ = self.search(q);
+                Ok(format!("searched {}", q))
+            }
+            InstantCommand::Navigate(u) => {
+                let _ = self.open_url(u);
+                Ok(format!("navigated {}", u))
+            }
+            InstantCommand::Back => {
+                let _ = self.navigate_back();
+                Ok("back".into())
+            }
+            InstantCommand::Forward => {
+                let _ = self.navigate_forward();
+                Ok("forward".into())
+            }
         }
     }
 }
@@ -170,7 +225,9 @@ pub struct UrlValidator;
 impl UrlValidator {
     pub fn is_safe_url(url: &str) -> bool {
         let u = url.trim().to_lowercase();
-        if u.starts_with("file:") || u.starts_with("javascript:") { return false; }
+        if u.starts_with("file:") || u.starts_with("javascript:") {
+            return false;
+        }
         if u.starts_with("data:") {
             // allow images only
             return u.starts_with("data:image/");
@@ -180,7 +237,9 @@ impl UrlValidator {
     }
 }
 
-pub fn is_safe_url(url: &str) -> bool { UrlValidator::is_safe_url(url) }
+pub fn is_safe_url(url: &str) -> bool {
+    UrlValidator::is_safe_url(url)
+}
 
 #[cfg(test)]
 mod tests {
@@ -188,13 +247,17 @@ mod tests {
     #[test]
     fn instant() {
         let mut c = InstantCommands::new();
-        c.run(BrowserCommand::Navigate("https://example.com".into())).unwrap();
+        c.run(BrowserCommand::Navigate("https://example.com".into()))
+            .unwrap();
         assert_eq!(c.history.len(), 1);
         assert!(c.undo_last().is_some());
     }
     #[test]
     fn intent() {
-        assert_eq!(BrowserInstant::match_intent("open gmail"), Some(Intent::Open("gmail".into())));
+        assert_eq!(
+            BrowserInstant::match_intent("open gmail"),
+            Some(Intent::Open("gmail".into()))
+        );
         assert!(BrowserInstant::match_intent("nope").is_none());
     }
     #[test]
@@ -204,6 +267,6 @@ mod tests {
     }
     #[test]
     fn links() {
-        assert_eq!(open_links(&["a","b"]), vec!["a","b"]);
+        assert_eq!(open_links(&["a", "b"]), vec!["a", "b"]);
     }
 }

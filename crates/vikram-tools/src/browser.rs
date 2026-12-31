@@ -1,6 +1,7 @@
 //! Headless Chromium CDP browser automation tools with SSRF protection,
 //! capability-lease enforcement, approval gating, and live viewport streaming.
 
+use crate::hands_guard::{credential_field_hint, is_risky_click_label};
 use crate::viewport::{publish_viewport_closed, publish_viewport_frame};
 use crate::web::{build_rustls_client_config, validate_public_url};
 use async_trait::async_trait;
@@ -470,7 +471,7 @@ impl CdpClient {
         Ok(())
     }
 
-    fn resolve_selector_center(&mut self, selector: &str) -> Result<(f64, f64), CdpError> {
+    fn selector_click_info(&mut self, selector: &str) -> Result<SelectorClickInfo, CdpError> {
         let sel_lit = serde_json::to_string(selector)
             .map_err(|err| CdpError::Protocol(format!("invalid selector: {err}")))?;
         let script = format!(
@@ -479,7 +480,10 @@ impl CdpClient {
                 if (!el) return null; \
                 el.scrollIntoView({{ block: 'center', inline: 'center' }}); \
                 const r = el.getBoundingClientRect(); \
-                return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }}; \
+                const label = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.value] \
+                    .filter((v) => typeof v === 'string' && v.trim()) \
+                    .join(' ').replace(/\\s+/g, ' ').trim().slice(0, 200); \
+                return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, label }}; \
             }})()"
         );
         let val = self.eval_value(&script)?;
@@ -502,7 +506,47 @@ impl CdpClient {
                 "element `{selector}` has zero area"
             )));
         }
-        Ok((x, y))
+        let label = val
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(SelectorClickInfo { x, y, label })
+    }
+
+    fn resolve_selector_center(&mut self, selector: &str) -> Result<(f64, f64), CdpError> {
+        let info = self.selector_click_info(selector)?;
+        Ok((info.x, info.y))
+    }
+
+    fn field_info(&mut self, selector: Option<&str>) -> Result<Option<BrowserFieldInfo>, CdpError> {
+        let lookup = match selector {
+            Some(sel) => {
+                let sel_lit = serde_json::to_string(sel)
+                    .map_err(|err| CdpError::Protocol(format!("invalid selector: {err}")))?;
+                format!("document.querySelector({sel_lit})")
+            }
+            None => "document.activeElement".to_owned(),
+        };
+        let script = format!(
+            "(() => {{ \
+                const el = {lookup}; \
+                if (!el || el === document.body || el === document.documentElement) return null; \
+                return {{ \
+                    tag: String(el.tagName || ''), \
+                    type: String(el.type || el.getAttribute('type') || ''), \
+                    name: String(el.name || el.getAttribute('name') || ''), \
+                    id: String(el.id || ''), \
+                    placeholder: String(el.placeholder || el.getAttribute('placeholder') || ''), \
+                    autocomplete: String(el.autocomplete || el.getAttribute('autocomplete') || ''), \
+                    aria_label: String(el.getAttribute('aria-label') || ''), \
+                    title: String(el.title || el.getAttribute('title') || '') \
+                }}; \
+            }})()"
+        );
+        let val = self.eval_value(&script)?;
+        Ok(BrowserFieldInfo::from_value(&val))
     }
 
     fn focus_selector(&mut self, selector: &str) -> Result<(), CdpError> {
@@ -1353,6 +1397,103 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BrowserFieldInfo {
+    tag: String,
+    input_type: String,
+    name: String,
+    id: String,
+    placeholder: String,
+    autocomplete: String,
+    aria_label: String,
+    title: String,
+}
+
+impl BrowserFieldInfo {
+    fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let field = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        Some(Self {
+            tag: field("tag"),
+            input_type: field("type"),
+            name: field("name"),
+            id: field("id"),
+            placeholder: field("placeholder"),
+            autocomplete: field("autocomplete"),
+            aria_label: field("aria_label"),
+            title: field("title"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SelectorClickInfo {
+    x: f64,
+    y: f64,
+    label: Option<String>,
+}
+
+fn credential_field_reason(
+    selector: Option<&str>,
+    info: Option<&BrowserFieldInfo>,
+) -> Option<String> {
+    if let Some(selector) = selector
+        && let Some(hit) = credential_field_hint(selector)
+    {
+        return Some(format!("selector matched credential hint `{hit}`"));
+    }
+    let info = info?;
+    if info.input_type.eq_ignore_ascii_case("password") {
+        return Some("input type is `password`".to_owned());
+    }
+    for (field, value) in [
+        ("type", info.input_type.as_str()),
+        ("name", info.name.as_str()),
+        ("id", info.id.as_str()),
+        ("placeholder", info.placeholder.as_str()),
+        ("autocomplete", info.autocomplete.as_str()),
+        ("aria-label", info.aria_label.as_str()),
+        ("title", info.title.as_str()),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(hit) = credential_field_hint(value) {
+            return Some(format!("{field} matched credential hint `{hit}`"));
+        }
+    }
+    None
+}
+
+fn parse_optional_string_field(input: &Value, field: &str) -> Result<Option<String>, ToolError> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "`{field}` must be a string"
+        ))),
+    }
+}
+
+fn parse_confirm_risky_bool(input: &Value) -> Result<bool, ToolError> {
+    match input.get("confirm_risky") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ToolError::InvalidArguments(
+            "`confirm_risky` must be a boolean".to_owned(),
+        )),
+    }
+}
+
 fn viewport_title(title: &str, url: &str) -> String {
     let t = title.trim();
     if !t.is_empty() {
@@ -1526,7 +1667,9 @@ impl Tool for BrowserClickTool {
             "properties": {
                 "selector": { "type": "string", "description": "CSS selector to click" },
                 "x": { "type": "number", "minimum": 0, "description": "X coordinate in CSS pixels" },
-                "y": { "type": "number", "minimum": 0, "description": "Y coordinate in CSS pixels" }
+                "y": { "type": "number", "minimum": 0, "description": "Y coordinate in CSS pixels" },
+                "label": { "type": "string", "description": "Human-readable target control label/text used for risky-action checks" },
+                "confirm_risky": { "type": "boolean", "default": false, "description": "Explicitly confirm clicking a destructive/financial/auth control" }
             }
         })
     }
@@ -1566,31 +1709,85 @@ impl Tool for BrowserClickTool {
             }
         }
 
-        if !ctx.pre_approved {
-            let target_desc = match (&selector, x, y) {
-                (Some(sel), _, _) => format!("selector `{sel}`"),
-                (None, Some(xv), Some(yv)) => format!("({xv}, {yv})"),
-                _ => "target".to_owned(),
-            };
+        let label = match parse_optional_string_field(&input, "label")? {
+            Some(label) => Some(label),
+            None => parse_optional_string_field(&input, "text")?,
+        };
+        let confirm_risky = parse_confirm_risky_bool(&input)?;
+        let target_desc = match (&selector, x, y) {
+            (Some(sel), _, _) => format!("selector `{sel}`"),
+            (None, Some(xv), Some(yv)) => format!("({xv}, {yv})"),
+            _ => "target".to_owned(),
+        };
+        if let Some(risky_label) = label
+            .as_deref()
+            .filter(|target| is_risky_click_label(target))
+            && !confirm_risky
+        {
             return Err(ToolError::ApprovalRequired {
-                preview: format!("browser.click {target_desc}"),
+                preview: format!(
+                    "browser.click {target_desc} targets risky control \"{risky_label}\" — WARNING: destructive/financial/auth action requires explicit confirmation; set confirm_risky=true to proceed"
+                ),
             });
         }
 
-        let sel_clone = selector.clone();
-        let (clicked_x, clicked_y, snapshot) = self
-            .manager
-            .with_cdp(false, &ctx.cancel, move |cdp| {
-                let (cx, cy) = if let Some(ref sel) = sel_clone {
-                    cdp.resolve_selector_center(sel)?
-                } else {
-                    (x.unwrap_or(0.0), y.unwrap_or(0.0))
-                };
-                cdp.click_point(cx, cy)?;
-                let snap = cdp.page_snapshot()?;
-                Ok((cx, cy, snap))
-            })
-            .await?;
+        if !ctx.pre_approved {
+            let mut desc = target_desc.clone();
+            if let Some(target) = &label {
+                desc.push_str(&format!(" label \"{target}\""));
+            }
+            return Err(ToolError::ApprovalRequired {
+                preview: format!("browser.click {desc}"),
+            });
+        }
+
+        let pre_info = if let Some(sel) = selector.clone()
+            && !confirm_risky
+        {
+            let info = self
+                .manager
+                .with_cdp(false, &ctx.cancel, move |cdp| cdp.selector_click_info(&sel))
+                .await?;
+            if let Some(dom_label) = info.label.as_deref()
+                && is_risky_click_label(dom_label)
+            {
+                return Err(ToolError::ApprovalRequired {
+                    preview: format!(
+                        "browser.click selector `{}` targets risky control \"{dom_label}\" — WARNING: destructive/financial/auth action requires explicit confirmation; set confirm_risky=true to proceed",
+                        selector.as_deref().unwrap_or("")
+                    ),
+                });
+            }
+            Some(info)
+        } else {
+            None
+        };
+
+        let (clicked_x, clicked_y, snapshot) = if let Some(info) = pre_info {
+            let (cx, cy) = (info.x, info.y);
+            let snapshot = self
+                .manager
+                .with_cdp(false, &ctx.cancel, move |cdp| {
+                    cdp.click_point(cx, cy)?;
+                    cdp.page_snapshot()
+                })
+                .await?;
+            (cx, cy, snapshot)
+        } else {
+            let sel_clone = selector.clone();
+            self.manager
+                .with_cdp(false, &ctx.cancel, move |cdp| {
+                    let (cx, cy) = if let Some(ref sel) = sel_clone {
+                        cdp.resolve_selector_center(sel)?
+                    } else {
+                        (x.unwrap_or(0.0), y.unwrap_or(0.0))
+                    };
+                    cdp.click_point(cx, cy)?;
+                    let snap = cdp.page_snapshot()?;
+                    Ok((cx, cy, snap))
+                })
+                .await?
+        };
 
         let artifact_uri = ctx.store.put_artifact(&snapshot.png).await?;
         let title = viewport_title(&snapshot.title, &snapshot.url);
@@ -1701,10 +1898,24 @@ impl Tool for BrowserTypeTool {
             });
         }
 
+        if let Some(reason) = credential_field_reason(selector.as_deref(), None) {
+            return Err(ToolError::ExecutionFailed(format!(
+                "refusing to type into password/credential/card field: {reason}"
+            )));
+        }
+
         let sel_clone = selector.clone();
         let snapshot = self
             .manager
             .with_cdp(false, &ctx.cancel, move |cdp| {
+                let field_info = cdp.field_info(sel_clone.as_deref())?;
+                if let Some(reason) =
+                    credential_field_reason(sel_clone.as_deref(), field_info.as_ref())
+                {
+                    return Err(CdpError::Protocol(format!(
+                        "refusing to type into password/credential/card field: {reason}"
+                    )));
+                }
                 if let Some(ref sel) = sel_clone {
                     cdp.focus_selector(sel)?;
                 }
@@ -3173,5 +3384,138 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolError::ExecutionFailed(_)));
         assert!(!mgr.user_stopped_stream.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn browser_credential_field_reason_detects_password_card_and_cvv_metadata() {
+        let mut password = BrowserFieldInfo::default();
+        password.input_type = "password".into();
+        assert!(credential_field_reason(None, Some(&password)).is_some());
+
+        let mut passcode = BrowserFieldInfo::default();
+        passcode.name = "user_passcode".into();
+        assert!(credential_field_reason(None, Some(&passcode)).is_some());
+
+        let mut card = BrowserFieldInfo::default();
+        card.placeholder = "Card number".into();
+        assert!(credential_field_reason(None, Some(&card)).is_some());
+
+        let mut otp = BrowserFieldInfo::default();
+        otp.autocomplete = "one-time-code".into();
+        assert!(credential_field_reason(None, Some(&otp)).is_some());
+
+        let mut email = BrowserFieldInfo::default();
+        email.input_type = "email".into();
+        email.name = "email".into();
+        email.placeholder = "you@example.com".into();
+        assert!(credential_field_reason(Some("#email"), Some(&email)).is_none());
+        assert!(credential_field_reason(Some("#password"), None).is_some());
+        assert!(credential_field_reason(Some("input[type=password]"), None).is_some());
+        assert!(credential_field_reason(Some("#btn"), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_click_risky_label_requires_confirm_risky() {
+        let ws = TempDir::new().unwrap();
+        let manager = Arc::new(BrowserManager::default());
+        let click = BrowserClickTool::new(Arc::clone(&manager));
+        let schema = click.input_schema();
+        assert!(schema.pointer("/properties/label").is_some());
+        assert!(schema.pointer("/properties/confirm_risky").is_some());
+
+        let approved = make_ctx(&ws, true, true).await;
+        let err = click
+            .execute(
+                json!({ "selector": "#btn", "label": "Delete account" }),
+                approved.clone(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ApprovalRequired { preview } => {
+                assert!(preview.contains("Delete account"));
+                assert!(preview.contains("risky"));
+                assert!(preview.contains("confirm_risky"));
+            }
+            other => panic!("expected risky click approval, got {other:?}"),
+        }
+
+        let unapproved = make_ctx(&ws, true, false).await;
+        let err = click
+            .execute(
+                json!({ "selector": "#btn", "label": "Open settings" }),
+                unapproved.clone(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ApprovalRequired { preview } => {
+                assert!(preview.contains("Open settings"));
+            }
+            other => panic!("expected approval preview, got {other:?}"),
+        }
+
+        let err = click
+            .execute(
+                json!({ "selector": "#btn", "label": "Delete account", "confirm_risky": true }),
+                unapproved,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ApprovalRequired { preview } if preview.contains("Delete account")),
+            "confirmed risky click still requires pre_approved"
+        );
+
+        let err = click
+            .execute(
+                json!({ "selector": "#btn", "label": "Delete account", "confirm_risky": true }),
+                approved,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("no active browser session")),
+            "confirmed risky click should reach session check, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_type_refuses_credential_selectors_before_cdp() {
+        let ws = TempDir::new().unwrap();
+        let manager = Arc::new(BrowserManager::default());
+        let typ = BrowserTypeTool::new(manager);
+        let approved = make_ctx(&ws, true, true).await;
+
+        for selector in [
+            "input[type=password]",
+            "input[name=card_number]",
+            "input[placeholder='CVV']",
+            "#passcode",
+        ] {
+            let err = typ
+                .execute(
+                    json!({ "selector": selector, "text": "hunter2" }),
+                    approved.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("refusing to type")),
+                "expected credential refusal for `{selector}`, got {err:?}"
+            );
+        }
+
+        let err = typ
+            .execute(
+                json!({ "selector": "#email", "text": "user@example.com" }),
+                approved,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("no active browser session")),
+            "ordinary field should reach browser session check, got {err:?}"
+        );
     }
 }

@@ -56,7 +56,7 @@ pub struct MissionSpec {
     pub system_prompt: Option<String>,
     pub allowed_tools: Option<HashSet<String>>,
     pub allow_network: bool,
-    pub max_steps: u32,
+    pub max_steps: Option<u32>,
     pub parent_prefix: Option<Vec<ChatMessage>>,
     pub discovery_space: Option<String>,
     pub discovery_ttl_ms: Option<u64>,
@@ -70,10 +70,6 @@ impl MissionSpec {
         task_prompt: impl Into<String>,
         parent_lease: CapabilityLease,
     ) -> Self {
-        let max_steps = match role {
-            MissionRole::Verifier => 8,
-            _ => 12,
-        };
         Self {
             actor_name: actor_name.into(),
             role,
@@ -84,7 +80,7 @@ impl MissionSpec {
             system_prompt: None,
             allowed_tools: None,
             allow_network: false,
-            max_steps,
+            max_steps: None,
             parent_prefix: None,
             discovery_space: None,
             discovery_ttl_ms: None,
@@ -117,7 +113,7 @@ impl MissionSpec {
     }
 
     pub fn with_max_steps(mut self, max_steps: u32) -> Self {
-        self.max_steps = max_steps;
+        self.max_steps = Some(max_steps);
         self
     }
 
@@ -170,7 +166,7 @@ impl MissionActor {
             writable_roots: &resolved.writable_roots,
             allow_network: resolved.allow_network,
             use_worktree: resolved.use_worktree,
-            max_steps: spec.max_steps.max(1),
+            max_steps: spec.max_steps,
             parent_lease: &spec.parent_lease,
             repo_root,
             provider,
@@ -214,7 +210,8 @@ async fn resolve_actor_params(
 ) -> Result<ResolvedActorParams> {
     match spec.role {
         MissionRole::Verifier => {
-            let readonly_tools = narrow_verifier_tools(&spec.parent_lease, spec.allowed_tools.as_ref());
+            let readonly_tools =
+                narrow_verifier_tools(&spec.parent_lease, spec.allowed_tools.as_ref());
             let system_prompt = spec.system_prompt.clone().unwrap_or_else(|| {
                 "You are an adversarial code reviewer. Evaluate ONLY the supplied diff and \
                  acceptance criteria from a fresh read-only context."
@@ -474,7 +471,11 @@ mod tests {
         .unwrap();
         assert_eq!(bot_res.outcome, TurnOutcome::Completed);
         assert!(bot_res.session_id.starts_with("bot-rust-bot-"));
-        assert!(bot_res.assistant_text.contains("SOUL: check rust lifetimes"));
+        assert!(
+            bot_res
+                .assistant_text
+                .contains("SOUL: check rust lifetimes")
+        );
 
         let subagent_spec = MissionSpec::new(
             "scout",
@@ -530,10 +531,9 @@ mod tests {
             .unwrap();
         assert_eq!(all_discoveries.len(), 4);
 
-        let bot_discoveries =
-            MissionActor::list_discoveries(&store, None, Some(MissionRole::Bot))
-                .await
-                .unwrap();
+        let bot_discoveries = MissionActor::list_discoveries(&store, None, Some(MissionRole::Bot))
+            .await
+            .unwrap();
         assert_eq!(bot_discoveries.len(), 1);
         assert_eq!(bot_discoveries[0].owner, "rust-bot");
         assert_eq!(bot_discoveries[0].payload["session_id"], bot_res.session_id);
@@ -567,8 +567,7 @@ mod tests {
         assert!(matches!(err, HiveError::InvalidInput(_)));
 
         let now = now_ms();
-        let zero_depth =
-            CapabilityLease::new_root(now, now + 60_000, None, vec![], false, 0);
+        let zero_depth = CapabilityLease::new_root(now, now + 60_000, None, vec![], false, 0);
         let exhausted = MissionSpec::new("w1", MissionRole::Subagent, "noop", zero_depth);
         let err = MissionActor::dispatch(
             &exhausted,

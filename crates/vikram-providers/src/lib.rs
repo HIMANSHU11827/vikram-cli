@@ -528,7 +528,7 @@ mod tests {
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"foo.rs\\\"}\"}}]}}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":35,\"prompt_tokens_details\":{\"cached_tokens\":96}}}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":35,\"prompt_tokens_details\":{\"cached_tokens\":96,\"cache_creation_tokens\":4},\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n",
                 "data: [DONE]\n\n"
             );
 
@@ -572,10 +572,11 @@ mod tests {
                 ProviderEvent::Finished {
                     stop_reason: StopReason::ToolUse,
                     usage: TokenUsage {
-                        input_tokens: 120,
-                        output_tokens: 35,
+                        input_tokens: 20,
+                        output_tokens: 23,
+                        reasoning_tokens: 12,
                         cache_read_tokens: 96,
-                        cache_write_tokens: 0,
+                        cache_write_tokens: 4,
                     },
                 },
             ]
@@ -764,7 +765,7 @@ mod tests {
                 "event: content_block_stop\n",
                 "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
                 "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":29}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":29,\"output_tokens_details\":{\"thinking_tokens\":9}}}\n\n",
                 "event: message_stop\n",
                 "data: {\"type\":\"message_stop\"}\n\n"
             );
@@ -817,7 +818,8 @@ mod tests {
                 stop_reason: StopReason::ToolUse,
                 usage: TokenUsage {
                     input_tokens: 50,
-                    output_tokens: 29,
+                    output_tokens: 20,
+                    reasoning_tokens: 9,
                     cache_read_tokens: 400,
                     cache_write_tokens: 10,
                 },
@@ -1655,6 +1657,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 10,
                         output_tokens: 12,
+                        reasoning_tokens: 0,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                     },
@@ -1841,15 +1844,13 @@ mod tests {
             ]),
             ScriptedResponse::error(ProviderError::Stream("primary transient 503".to_owned())),
         ]));
-        let backup = Arc::new(ScriptedProvider::new(vec![ScriptedResponse::events(
-            vec![
-                ProviderEvent::TextDelta("backup".to_owned()),
-                ProviderEvent::Finished {
-                    stop_reason: StopReason::EndTurn,
-                    usage: TokenUsage::default(),
-                },
-            ],
-        )]));
+        let backup = Arc::new(ScriptedProvider::new(vec![ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("backup".to_owned()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ])]));
 
         let fallback = FallbackProvider::new(vec![
             Arc::clone(&primary) as Arc<dyn Provider>,

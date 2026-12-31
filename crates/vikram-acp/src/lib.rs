@@ -4,8 +4,9 @@
 //! [`AcpServer`], and `acp connect` drives an external agent through
 //! [`AcpClient`] (which also streams `session/update` notifications through
 //! [`AcpClient::set_notification_handler`] and sends `session/cancel` as the
-//! spec's bare notification via [`AcpClient::send_notification`]). Known gaps
-//! before use: `new_session` cannot pass `mcpServers`.
+//! spec's bare notification via [`AcpClient::send_notification`]).
+//! [`AcpClient::new_session_with_mcp_servers`] passes `mcpServers` through to
+//! the agent; `new_session` stays the no-MCP convenience wrapper.
 //! `WorkspaceAgentRequestHandler` implements
 //! `session/request_permission`, `fs/read_text_file`, and `fs/write_text_file` for real,
 //! confined to a workspace root. The `terminal/*` methods stay `-32601` unless the handler is
@@ -275,15 +276,6 @@ pub struct QueueStatusParams {
     pub session_id: String,
 }
 
-/// The goal budget carried on the wire.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GoalBudgetStatus {
-    #[serde(rename = "maxSteps")]
-    pub max_steps: u32,
-    #[serde(rename = "stepsUsed")]
-    pub steps_used: u32,
-}
-
 /// Goal data available for one session, mapped from the loop's canonical goal state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GoalStatusResult {
@@ -294,7 +286,6 @@ pub struct GoalStatusResult {
     #[serde(rename = "completionCondition")]
     pub completion_condition: String,
     pub status: GoalStatus,
-    pub budget: GoalBudgetStatus,
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<GoalVerification>,
@@ -309,10 +300,6 @@ impl GoalStatusResult {
             goal_id: goal.goal_id().to_owned(),
             completion_condition: goal.completion_condition().to_owned(),
             status: goal.status(),
-            budget: GoalBudgetStatus {
-                max_steps: goal.budget().max_steps(),
-                steps_used: goal.budget().steps_used(),
-            },
             epoch: goal.epoch(),
             verification: goal.verification(),
         }
@@ -1442,9 +1429,20 @@ impl AcpClient {
     }
 
     pub fn new_session(&mut self, cwd: &str) -> Result<String> {
+        self.new_session_with_mcp_servers(cwd, Vec::new())
+    }
+
+    /// Create a session with ACP `mcpServers` passed through verbatim to the
+    /// agent. Each entry is one ACP MCP server descriptor (typically
+    /// `{"name", "command", "args", "env"}` or `{"name", "url"}`).
+    pub fn new_session_with_mcp_servers(
+        &mut self,
+        cwd: &str,
+        mcp_servers: Vec<Value>,
+    ) -> Result<String> {
         let params = serde_json::to_value(NewSessionParams {
             cwd: cwd.to_string(),
-            mcp_servers: vec![],
+            mcp_servers,
         })?;
         let resp = self.send_request("session/new", Some(params))?;
         if let Some(err) = resp.error {
@@ -4003,12 +4001,7 @@ mod tests {
 
     impl GoalReportProvider for StaticGoalProvider {
         fn goal_status(&self, params: &GoalStatusParams) -> Option<GoalStatusResult> {
-            let mut goal = GoalState::new(
-                "goal-1",
-                "tests pass",
-                vikram_loop::goal::GoalBudget::new(4),
-            );
-            goal.consume_step(goal.epoch()).ok()?;
+            let goal = GoalState::new("goal-1", "tests pass");
             Some(GoalStatusResult::from_goal(
                 params.session_id.clone(),
                 &goal,
@@ -4052,9 +4045,8 @@ mod tests {
         assert_eq!(response["result"]["goalId"], "goal-1");
         assert_eq!(response["result"]["completionCondition"], "tests pass");
         assert_eq!(response["result"]["status"], "Active");
-        assert_eq!(response["result"]["budget"]["maxSteps"], 4);
-        assert_eq!(response["result"]["budget"]["stepsUsed"], 1);
-        assert_eq!(response["result"]["epoch"], 1);
+        assert_eq!(response["result"]["epoch"], 0);
+        assert!(response["result"].get("budget").is_none());
         assert_eq!(response["result"]["verification"], Value::Null);
 
         drop(in_tx);

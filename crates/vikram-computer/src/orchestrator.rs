@@ -70,9 +70,17 @@ impl ComputerUseSession {
             .elements
             .iter()
             .find(|e| e.id == id)
-            .or_else(|| id.parse::<usize>().ok().and_then(|n| self.elements.elements.get(n.saturating_sub(1))))?;
+            .or_else(|| {
+                id.parse::<usize>()
+                    .ok()
+                    .and_then(|n| self.elements.elements.get(n.saturating_sub(1)))
+            })?;
         let (x, y) = el.center();
-        Some(TargetPreview { label: format!("#{} {}", el.id, el.name), x, y })
+        Some(TargetPreview {
+            label: format!("#{} {}", el.id, el.name),
+            x,
+            y,
+        })
     }
 
     pub fn pending_preview(&self) -> Option<TargetPreview> {
@@ -80,7 +88,9 @@ impl ComputerUseSession {
     }
 
     pub fn capture_frame(&self) -> Frame {
-        self.capturer.capture().unwrap_or_else(|_| CapturedFrame::new(0, 0, vec![]))
+        self.capturer
+            .capture()
+            .unwrap_or_else(|_| CapturedFrame::new(0, 0, vec![]))
     }
 
     pub fn perceive(&self) -> Vec<crate::accessibility::Element> {
@@ -187,7 +197,11 @@ impl ComputerUseSession {
                 break;
             }
         }
-        Ok(ActOutcome { action, verified, settle_attempts: attempts })
+        Ok(ActOutcome {
+            action,
+            verified,
+            settle_attempts: attempts,
+        })
     }
 
     pub fn verify_action(&mut self) -> bool {
@@ -216,12 +230,17 @@ pub struct DryRunCapturer {
 
 impl DryRunCapturer {
     pub fn new() -> Self {
-        Self { counter: Mutex::new(0), frames: vec![CapturedFrame::new(1, 1, vec![1])] }
+        Self {
+            counter: Mutex::new(0),
+            frames: vec![CapturedFrame::new(1, 1, vec![1])],
+        }
     }
 }
 
 impl Default for DryRunCapturer {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Capturer for DryRunCapturer {
@@ -243,7 +262,15 @@ mod tests {
     fn capture_and_perceive() {
         let capt = Box::new(DryRunCapturer::new());
         let mut table = ElementTable::new();
-        table.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        table.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let exec = Box::new(DryRunExecutor::new());
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let f = sess.capture_frame();
@@ -256,7 +283,15 @@ mod tests {
     fn act_click() {
         let capt = Box::new(DryRunCapturer::new());
         let mut table = ElementTable::new();
-        table.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        table.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let exec = Box::new(DryRunExecutor::new());
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let r = sess.act("click #1");
@@ -284,7 +319,15 @@ mod tests {
     fn act_and_verify_reports_change_on_first_settle_capture() {
         let capt = Box::new(DryRunCapturer::new());
         let mut table = ElementTable::new();
-        table.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        table.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let exec = Box::new(DryRunExecutor::new());
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let out = sess.act_and_verify("click #1").unwrap();
@@ -297,7 +340,15 @@ mod tests {
     fn act_and_verify_reports_unverified_when_screen_never_changes() {
         let capt = Box::new(StaticCapturer);
         let mut table = ElementTable::new();
-        table.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        table.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let exec = Box::new(DryRunExecutor::new());
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         sess.settle_steps = 2;
@@ -310,7 +361,8 @@ mod tests {
     fn act_and_verify_refused_action_returns_error_without_verifying() {
         let capt = Box::new(StaticCapturer);
         let exec = Box::new(DryRunExecutor::new());
-        let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, ElementTable::new(), true, exec);
+        let mut sess =
+            ComputerUseSession::new(SafetyGate::new(), capt, ElementTable::new(), true, exec);
         let err = sess.act_and_verify("rm -rf /").unwrap_err();
         assert!(err.starts_with("denied"));
     }
@@ -319,7 +371,15 @@ mod tests {
     fn preview_target_resolves_by_id_and_index() {
         let capt = Box::new(DryRunCapturer::new());
         let mut table = ElementTable::new();
-        table.insert(Element { id: "7".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        table.insert(Element {
+            id: "7".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let exec = Box::new(DryRunExecutor::new());
         let sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let by_id = sess.preview_target("click #7").unwrap();
@@ -333,7 +393,15 @@ mod tests {
     fn preview_is_available_even_when_gate_asks() {
         let capt = Box::new(DryRunCapturer::new());
         let mut table = ElementTable::new();
-        table.insert(Element { id: "9".into(), role: "button".into(), name: "Delete all".into(), x: 2, y: 4, width: 10, height: 10 });
+        table.insert(Element {
+            id: "9".into(),
+            role: "button".into(),
+            name: "Delete all".into(),
+            x: 2,
+            y: 4,
+            width: 10,
+            height: 10,
+        });
         let exec = Box::new(DryRunExecutor::new());
         let mut sess = ComputerUseSession::new(SafetyGate::new(), capt, table, true, exec);
         let r = sess.act("click #9");

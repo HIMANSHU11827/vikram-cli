@@ -255,16 +255,25 @@ mod tests {
 
     #[test]
     fn thinking_and_silent_output_never_cancel_the_turn() {
-        let mut controller = DuplexController::new(BargeGate::new(0.02, Duration::from_millis(100)));
+        let mut controller =
+            DuplexController::new(BargeGate::new(0.02, Duration::from_millis(100)));
         controller.start_thinking();
         let t0 = Instant::now();
         for i in 0..30 {
-            assert!(!controller.on_mic_rms_with_output(0.5, 0.0, t0 + Duration::from_millis(i * 25)));
+            assert!(!controller.on_mic_rms_with_output(
+                0.5,
+                0.0,
+                t0 + Duration::from_millis(i * 25)
+            ));
         }
         assert_eq!(controller.phase(), DuplexPhase::Thinking);
         controller.start_speaking();
         for i in 0..30 {
-            assert!(!controller.on_mic_rms_with_output(0.5, 0.0, t0 + Duration::from_millis(i * 25)));
+            assert!(!controller.on_mic_rms_with_output(
+                0.5,
+                0.0,
+                t0 + Duration::from_millis(i * 25)
+            ));
         }
         assert_eq!(controller.phase(), DuplexPhase::Speaking);
     }
@@ -319,11 +328,7 @@ mod tests {
         let t1 = t0 + Duration::from_millis(450);
         let mut barged = false;
         for i in 0..12 {
-            if controller.on_mic_rms_with_output(
-                0.30,
-                0.50,
-                t1 + Duration::from_millis(i * 25),
-            ) {
+            if controller.on_mic_rms_with_output(0.30, 0.50, t1 + Duration::from_millis(i * 25)) {
                 barged = true;
                 break;
             }

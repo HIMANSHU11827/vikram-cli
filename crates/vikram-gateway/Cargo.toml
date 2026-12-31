@@ -38,6 +38,8 @@ ring = "0.17"
 k256 = { version = "0.14", features = ["schnorr"] }
 # Weixin media uploads are AES-128-ECB encrypted.
 aes = "0.8"
+# DingTalk `DINGTALK_MENTION_PATTERNS` wake-word regexes (Hermes-compatible).
+regex = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

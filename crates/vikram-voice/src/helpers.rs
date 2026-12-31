@@ -81,8 +81,12 @@ pub fn probe(config: &VoiceConfig) -> VoiceStatus {
         Some(TtsProvider::OpenAi | TtsProvider::Custom) => {
             crate::cloud_tts::probe_openai_tts(config)
         }
+        Some(TtsProvider::Cartesia) => crate::cloud_tts::probe_cartesia_tts(config),
+        Some(TtsProvider::Kokoro) => crate::kokoro::probe_kokoro_tts(config),
         _ => probe_local_tts(config),
     };
+    let wake = crate::wake::probe_acoustic_wake(config);
+    let voice_id = crate::voice_id::probe_voice_id(config);
     let playback = if let Some(device) = crate::player::probe_playback() {
         StageStatus::Ready(format!("built-in cpal output ({device})"))
     } else if let Some(helper) = first_available(&[
@@ -102,11 +106,15 @@ pub fn probe(config: &VoiceConfig) -> VoiceStatus {
         degraded: capture.is_degraded()
             || asr.is_degraded()
             || tts.is_degraded()
-            || playback.is_degraded(),
+            || playback.is_degraded()
+            || (config.wake_acoustic && wake.is_degraded())
+            || (config.voice_id_enabled && voice_id.is_degraded()),
         capture,
         asr,
         tts,
         playback,
+        wake,
+        voice_id,
         notes: Vec::new(),
     }
 }

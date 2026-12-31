@@ -72,10 +72,7 @@ pub fn merge_sync_files(
             if tomb_at >= env.at {
                 continue;
             }
-            let replace = local
-                .items
-                .get(key)
-                .is_none_or(|cur| env.at > cur.at);
+            let replace = local.items.get(key).is_none_or(|cur| env.at > cur.at);
             if replace {
                 local.items.insert(key.clone(), env.clone());
                 added_or_updated += 1;
@@ -85,7 +82,12 @@ pub fn merge_sync_files(
     (added_or_updated, deleted)
 }
 
-pub fn sync_folder(folder: &Path, device_id: &str, local: &mut DeviceSyncFile, now_ms: u64) -> Result<(usize, usize), String> {
+pub fn sync_folder(
+    folder: &Path,
+    device_id: &str,
+    local: &mut DeviceSyncFile,
+    now_ms: u64,
+) -> Result<(usize, usize), String> {
     let dir = folder.join(SYNC_SUBDIR);
     fs::create_dir_all(&dir).map_err(|e| format!("create sync dir failed: {e}"))?;
     let mut remotes = Vec::new();

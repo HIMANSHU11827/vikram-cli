@@ -165,13 +165,13 @@ export async function saveHermesConfig(
 ): Promise<{ ok: boolean }> {
   void preserveLanguage
   void profile
-  if (unset.length > 0) {
-    vikramUnavailable('Unsetting config keys')
-  }
   await v2Fetch('/v2/config/update', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ patch: config })
+    body: JSON.stringify({
+      patch: config,
+      ...(unset.length > 0 ? { unset: unset.map(path => [...path]) } : {})
+    })
   })
   return { ok: true }
 }

@@ -157,9 +157,7 @@ impl BargeMonitor {
                 let ring = trigger_ring.lock().unwrap_or_else(|e| e.into_inner());
                 ring.iter().copied().collect()
             };
-            *trigger_captured
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = snapshot;
+            *trigger_captured.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
         });
         let device = config.input_device.clone();
         let thread_stop = stop.clone();
@@ -195,11 +193,7 @@ impl BargeMonitor {
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             let observed = guard.sample_rate();
-                            if observed == 0 {
-                                sample_rate
-                            } else {
-                                observed
-                            }
+                            if observed == 0 { sample_rate } else { observed }
                         };
                         match MonitorAec::new(sample_rate, render_rate, aec, reference) {
                             Ok(filter) => Some(filter),
@@ -527,11 +521,8 @@ impl MonitorAec {
             let observed = reference.sample_rate();
             if observed != 0
                 && observed != self.aec.render_rate()
-                && let Ok(rebuilt) = AecProcessor::with_config(
-                    self.aec.capture_rate(),
-                    observed,
-                    self.aec.config(),
-                )
+                && let Ok(rebuilt) =
+                    AecProcessor::with_config(self.aec.capture_rate(), observed, self.aec.config())
             {
                 self.aec = rebuilt;
             }
@@ -568,7 +559,11 @@ fn push_pre_roll(ring: &mut VecDeque<i16>, samples: &[i16], max_len: usize) {
 }
 
 fn resample_pre_roll(raw: Vec<i16>, native_rate: u32, target_rate: u16) -> Vec<i16> {
-    if raw.is_empty() || native_rate == 0 || target_rate == 0 || native_rate == u32::from(target_rate) {
+    if raw.is_empty()
+        || native_rate == 0
+        || target_rate == 0
+        || native_rate == u32::from(target_rate)
+    {
         return raw;
     }
     capture::resample(&raw, native_rate, u32::from(target_rate))
@@ -969,15 +964,16 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_cb = Arc::clone(&captured);
         let ring_cb = Arc::clone(&ring);
-        let mut state = BargeMonitorState::new(Arc::clone(&duplex), CancelToken::new(), move || {
-            fires_ref.fetch_add(1, Ordering::SeqCst);
-            *captured_cb.lock().unwrap() = ring_cb
-                .lock()
-                .unwrap()
-                .iter()
-                .copied()
-                .collect::<Vec<i16>>();
-        });
+        let mut state =
+            BargeMonitorState::new(Arc::clone(&duplex), CancelToken::new(), move || {
+                fires_ref.fetch_add(1, Ordering::SeqCst);
+                *captured_cb.lock().unwrap() = ring_cb
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<i16>>();
+            });
 
         let reference = Arc::new(Mutex::new(RenderReference::new(rate, 2.0)));
         let mut filter =
@@ -1018,12 +1014,18 @@ mod tests {
             state.triggered(),
             "the user's speech over the playing reply must barge in"
         );
-        assert!(tts_token.is_cancelled(), "barge-in cancels the active TTS token");
+        assert!(
+            tts_token.is_cancelled(),
+            "barge-in cancels the active TTS token"
+        );
         assert_eq!(duplex.lock().unwrap().phase(), DuplexPhase::Listening);
         assert_eq!(fires.load(Ordering::SeqCst), 1, "exactly one trigger");
 
         let pre_roll = captured.lock().unwrap().clone();
-        assert!(!pre_roll.is_empty(), "the pre-roll holds the interrupted audio");
+        assert!(
+            !pre_roll.is_empty(),
+            "the pre-roll holds the interrupted audio"
+        );
         assert!(
             pre_roll.len() <= max_samples,
             "the pre-roll ring stays bounded: {} > {max_samples}",
@@ -1054,7 +1056,10 @@ mod tests {
         let mut filter =
             MonitorAec::new(rate, rate, AecConfig::default(), Arc::clone(&reference)).unwrap();
         assert_eq!(filter.aec.render_rate(), rate);
-        reference.lock().unwrap().push_with_rate(&[0.0; 480], 48_000);
+        reference
+            .lock()
+            .unwrap()
+            .push_with_rate(&[0.0; 480], 48_000);
         let out = filter.process_chunk(&[0i16; 400]);
         assert!(
             !out.is_empty(),

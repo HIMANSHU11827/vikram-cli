@@ -660,7 +660,11 @@ mod tests {
         let before = guard.total_pushed();
         publish_render(&[0i16; 8], 1, &mut scratch, &sink, 44_100);
         assert_eq!(guard.total_pushed(), before);
-        assert_eq!(guard.sample_rate(), 48_000, "a skipped push changes nothing");
+        assert_eq!(
+            guard.sample_rate(),
+            48_000,
+            "a skipped push changes nothing"
+        );
         drop(guard);
 
         // The next successful push with the real device rate updates the rate and drops stale

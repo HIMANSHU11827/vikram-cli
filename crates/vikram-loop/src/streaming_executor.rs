@@ -1,10 +1,11 @@
 //! Mid-stream concurrent tool execution with conflict-lane serialization,
 //! sibling shell cancellation, capability enforcement, and durable effect-log replay.
 
-use crate::approval_broker::PendingState;
+use crate::approval_broker::{ApprovalClaim, PendingState};
 use crate::locks::{FileStampTracker, PathLockTable};
 use crate::permissions::{
-    ActionClass, ApprovalFingerprint, Danger, PermissionPosture, PermissionRequest, Verdict,
+    ActionClass, ApprovalFingerprint, Danger, IntoPermissionPolicy, PermissionLayers,
+    PermissionPolicy, PermissionPosture, PermissionRequest, SavedPermissionStore, Verdict,
     action_class_for_tool, action_key, classify_command,
 };
 use crate::policy::{HookDecision, LoopHook};
@@ -161,6 +162,8 @@ pub struct StreamingToolExecutor {
     lease: CapabilityLease,
     approvals: SessionApprovals,
     permissions: PermissionPosture,
+    permission_policy: PermissionPolicy,
+    saved_permissions: Option<SavedPermissionStore>,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
     taint: Arc<StdMutex<TaintState>>,
@@ -215,6 +218,8 @@ impl StreamingToolExecutor {
             lease,
             approvals: SessionApprovals::new(),
             permissions: PermissionPosture::default(),
+            permission_policy: PermissionPolicy::empty(),
+            saved_permissions: None,
             belief: None,
             hooks: Vec::new(),
             taint,
@@ -236,6 +241,31 @@ impl StreamingToolExecutor {
 
     pub fn with_permissions(mut self, permissions: PermissionPosture) -> Self {
         self.permissions = permissions;
+        self
+    }
+
+    /// Install an ordered permission rule policy evaluated in addition to the posture.
+    pub fn with_permission_policy(mut self, policy: PermissionPolicy) -> Self {
+        self.permission_policy = policy;
+        self
+    }
+
+    /// Install ordered rules (a rule list, `PermissionRules`, a policy, or `PermissionLayers`).
+    pub fn with_permission_rules<P: IntoPermissionPolicy>(mut self, rules: P) -> Self {
+        self.permission_policy = rules.into_permission_policy();
+        self
+    }
+
+    /// Install layered defaults/agent/session/saved rules using OpenCode precedence.
+    pub fn with_permission_layers(mut self, layers: PermissionLayers) -> Self {
+        self.permission_policy = layers.into_permission_policy();
+        self
+    }
+
+    /// Install a trusted project-scoped saved approval store. `AllowAlways` answers persist a
+    /// saved rule here in addition to the existing kernel approval tuples.
+    pub fn with_saved_permissions(mut self, store: SavedPermissionStore) -> Self {
+        self.saved_permissions = Some(store);
         self
     }
 
@@ -307,12 +337,18 @@ impl StreamingToolExecutor {
             };
         let approvals = self.approvals.clone();
         let permissions = self.permissions;
+        let permission_policy = self.permission_policy.clone();
+        let saved_permissions = self.saved_permissions.clone();
         let belief = self.belief.clone();
         let hooks = self.hooks.clone();
         let taint = Arc::clone(&self.taint);
         let shell_abort = self.shell_abort.clone();
         let parent_cancel = self.parent_cancel.clone();
         let semaphore = self.semaphore.clone();
+        // The fingerprint is registered before the call is queued for execution, so a
+        // decision covers every call that was already queued when the operator answered.
+        let fingerprint = ApprovalFingerprint::new(&self.session_id, &call.name, &call.arguments);
+        let claim = self.approvals.pending_approvals().register(&fingerprint);
 
         let handle = tokio::spawn(async move {
             let _drop_guard = GateDropGuard(Some(gate_tx));
@@ -337,9 +373,12 @@ impl StreamingToolExecutor {
                 lease,
                 approvals,
                 permissions,
+                permission_policy,
+                saved_permissions,
                 belief,
                 hooks,
                 taint,
+                claim,
             )
             .await;
             let _ = res_tx.send(result);
@@ -519,9 +558,12 @@ async fn execute_task(
     lease: CapabilityLease,
     approvals: SessionApprovals,
     permissions: PermissionPosture,
+    permission_policy: PermissionPolicy,
+    saved_permissions: Option<SavedPermissionStore>,
     belief: Option<SharedBeliefStore>,
     hooks: Vec<Arc<dyn LoopHook>>,
     taint: Arc<StdMutex<TaintState>>,
+    mut claim: ApprovalClaim,
 ) -> ToolExecutionOutcome {
     for gate in wait_gates {
         if !wait_gate(gate, &task_cancel).await {
@@ -576,6 +618,36 @@ async fn execute_task(
                 .await;
             }
         }
+    }
+
+    if let Err(reason) = tool.validate_input(&call.arguments) {
+        let msg = format!("invalid tool arguments: {reason}");
+        let _ = bus
+            .publish(
+                &session_id,
+                epoch,
+                EventMsg::ToolCallCompleted {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    ok: false,
+                    duration_ms: 0,
+                    artifact_uri: None,
+                    output_preview: Some(msg.clone()),
+                },
+            )
+            .await;
+        return ToolExecutionOutcome {
+            result: ExecutedToolResult {
+                call_id: call.id,
+                tool: call.name,
+                output: ToolOutput::error(msg),
+                duration_ms: 0,
+                artifact_uri: None,
+                from_effect_log: false,
+                aborted: false,
+            },
+            effect_state: None,
+        };
     }
 
     let summary = summarize_tool_call(&call.name, &call.arguments);
@@ -732,6 +804,7 @@ async fn execute_task(
     // The permission posture, judged independently of confinement: a denial ends this call
     // here; an ask is fed into the same approval flow a tool raises itself, so the
     // once/session/always handling stays in one place.
+    let taint_resource = extract_resource_for_taint(&call);
     let request = permission_request_for(
         &call,
         effect_class,
@@ -739,7 +812,9 @@ async fn execute_task(
         action_approved,
         tool_approved,
     );
-    let taint_resource = extract_resource_for_taint(&call);
+    let rule_resource = taint_resource.as_deref().unwrap_or_default();
+    let effective_verdict =
+        permissions.judge_with_rules(&request, &call.name, rule_resource, &permission_policy);
     let (is_tainted_or_private, is_tainted, url_allowed) = {
         let guard = taint.lock().unwrap_or_else(|e| e.into_inner());
         let contract_req = contract_permission_request_for(
@@ -793,7 +868,7 @@ async fn execute_task(
     // consequential standing approvals are downgraded to require explicit approval.
     let initial_pre_approved = !taint_downgrade
         && (action_approved || (tool_approved && request.danger != Danger::Destructive));
-    let posture_preview = match permissions.judge(&request) {
+    let posture_preview = match effective_verdict {
         Verdict::Allow if taint_downgrade => {
             Some(format!("[taint-downgraded] {}", posture_preview_for(&call)))
         }
@@ -823,7 +898,7 @@ async fn execute_task(
     let ctx = ToolContext {
         session_id: session_id.clone(),
         step_seq,
-        workspace_root,
+        workspace_root: workspace_root.clone(),
         cancel: task_cancel.clone(),
         store: store.clone(),
         locks,
@@ -935,11 +1010,15 @@ async fn execute_task(
                         &preview,
                         &session_id,
                         epoch,
+                        &workspace_root,
                         &store,
                         &bus,
                         &belief,
                         &approvals,
                         &task_cancel,
+                        &mut claim,
+                        &rule_resource,
+                        saved_permissions.as_ref(),
                     )
                     .await
                     {
@@ -1034,6 +1113,10 @@ async fn execute_task(
         Err(err) => ToolOutput::error(err.to_string()),
     };
     let duration_ms = started.elapsed().as_millis() as u64;
+
+    if let Err(reason) = tool.validate_output(&output) {
+        output = ToolOutput::error(format!("tool output failed schema validation: {reason}"));
+    }
 
     for hook in &hooks {
         match hook.on_post_tool_use(&session_id, &call, &mut output).await {
@@ -1256,7 +1339,11 @@ fn contract_permission_request_for(
             }
         }
     };
-    let trust = if tainted { Trust::External } else { Trust::User };
+    let trust = if tainted {
+        Trust::External
+    } else {
+        Trust::User
+    };
     ContractPermissionRequest::new(
         action,
         call.name.clone(),
@@ -1352,21 +1439,26 @@ async fn resolve_tool_approval(
     preview: &str,
     session_id: &str,
     epoch: u64,
+    workspace_root: &std::path::Path,
     store: &KernelStore,
     bus: &EventBus,
     belief: &Option<SharedBeliefStore>,
     approvals: &SessionApprovals,
     cancel: &CancellationToken,
+    claim: &mut ApprovalClaim,
+    rule_resource: &str,
+    saved_permissions: Option<&SavedPermissionStore>,
 ) -> Result<Option<ToolOutput>, ApprovalOutcome> {
     let fingerprint = ApprovalFingerprint::new(session_id, &call.name, &call.arguments);
     let broker = approvals.pending_approvals();
+    // A hook may have rewritten the arguments, so the hold follows the action the
+    // operator is actually asked about.
+    claim.rekey(&fingerprint);
 
-    let (approval, mut request_id) = loop {
-        let acquired = broker.acquire(&fingerprint).await;
-        if acquired.leader {
-            break (acquired.pending, None);
-        }
-
+    let acquired = broker.acquire(claim).await;
+    let (approval, mut request_id) = if acquired.leader {
+        (acquired.pending, None)
+    } else {
         let state = match acquired.pending.wait_until_initialized(cancel).await {
             Ok(state) => state,
             Err(()) => {
@@ -1375,31 +1467,7 @@ async fn resolve_tool_approval(
             }
         };
         match state {
-            PendingState::Ready(id) => {
-                if acquired.was_initialized {
-                    let record = match store.get_awakeable(&id).await {
-                        Ok(Some(record)) => record,
-                        Ok(None) => {
-                            let _ = broker.release(&fingerprint, &acquired.pending).await;
-                            return Err(ApprovalOutcome::Failed(
-                                "approval awakeable disappeared".to_owned(),
-                            ));
-                        }
-                        Err(err) => {
-                            let _ = broker.release(&fingerprint, &acquired.pending).await;
-                            return Err(ApprovalOutcome::Failed(format!(
-                                "failed to inspect approval awakeable: {err}"
-                            )));
-                        }
-                    };
-                    if record.status == "resolved" {
-                        broker.remove_if_same(&fingerprint, &acquired.pending).await;
-                        let _ = broker.release(&fingerprint, &acquired.pending).await;
-                        continue;
-                    }
-                }
-                break (acquired.pending, Some(id));
-            }
+            PendingState::Ready(id) => (acquired.pending, Some(id)),
             PendingState::Cancelled => {
                 let _ = broker.release(&fingerprint, &acquired.pending).await;
                 return Err(ApprovalOutcome::Cancelled);
@@ -1415,7 +1483,7 @@ async fn resolve_tool_approval(
     if request_id.is_none() {
         if cancel.is_cancelled() {
             approval.initialize(PendingState::Cancelled);
-            broker.remove_if_same(&fingerprint, &approval).await;
+            broker.close(&approval);
             let _ = broker.release(&fingerprint, &approval).await;
             return Err(ApprovalOutcome::Cancelled);
         }
@@ -1427,7 +1495,7 @@ async fn resolve_tool_approval(
             Err(err) => {
                 let message = format!("failed to create awakeable: {err}");
                 approval.initialize(PendingState::Failed(message.clone()));
-                broker.remove_if_same(&fingerprint, &approval).await;
+                broker.close(&approval);
                 let _ = broker.release(&fingerprint, &approval).await;
                 return Err(ApprovalOutcome::Failed(message));
             }
@@ -1442,7 +1510,7 @@ async fn resolve_tool_approval(
                 )
                 .await;
             approval.initialize(PendingState::Cancelled);
-            broker.remove_if_same(&fingerprint, &approval).await;
+            broker.close(&approval);
             let _ = broker.release(&fingerprint, &approval).await;
             return Err(ApprovalOutcome::Cancelled);
         }
@@ -1512,6 +1580,7 @@ async fn resolve_tool_approval(
     let payload = match payload_res {
         Some(Ok(payload)) => payload,
         Some(Err(err)) => {
+            broker.close(&approval);
             let last = broker.release(&fingerprint, &approval).await;
             if last {
                 let _ = store
@@ -1528,6 +1597,7 @@ async fn resolve_tool_approval(
             )));
         }
         None => {
+            broker.close(&approval);
             let last = broker.release(&fingerprint, &approval).await;
             if last {
                 let _ = store
@@ -1543,8 +1613,11 @@ async fn resolve_tool_approval(
         }
     };
 
-    broker.remove_if_same(&fingerprint, &approval).await;
+    // The operator answered: the round is closed, so a call queued from now on asks again
+    // instead of inheriting this decision.
+    broker.close(&approval);
     let _ = broker.release(&fingerprint, &approval).await;
+    claim.settle();
     restore_belief_after_approval(belief, session_id, &request_id);
     publish_entity_activity(bus, session_id, epoch, ActivityState::Thinking, None).await;
 
@@ -1596,6 +1669,22 @@ async fn resolve_tool_approval(
             for tuple in [tool_rule, action_rule] {
                 if let Err(err) = store.put_tuple(tuple).await {
                     warn!(tool = %call.name, error = %err, "failed to persist AllowAlways approval rule");
+                }
+            }
+            if let Some(saved) = saved_permissions {
+                let resource = if rule_resource.trim().is_empty() {
+                    "*".to_owned()
+                } else {
+                    rule_resource.to_owned()
+                };
+                if let Err(err) =
+                    saved.record_for_workspace(workspace_root, true, &call.name, &[resource])
+                {
+                    warn!(
+                        tool = %call.name,
+                        error = %err,
+                        "failed to persist AllowAlways saved permission rule"
+                    );
                 }
             }
             Ok(None)
@@ -3384,7 +3473,12 @@ mod effect_journal_tests {
         assert!(!res2[0].output.is_error);
         assert!(res2[1].aborted);
         assert!(res2[1].output.is_error);
-        assert!(res2[1].output.text.contains("taint guard blocked unseen URL"));
+        assert!(
+            res2[1]
+                .output
+                .text
+                .contains("taint guard blocked unseen URL")
+        );
 
         store.shutdown().await.unwrap();
     }
@@ -3460,11 +3554,8 @@ mod effect_journal_tests {
         let mut saw_approval_prompt = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(env) = tokio::time::timeout(
-                std::time::Duration::from_millis(50),
-                rx.recv(),
-            )
-            .await
+            if let Ok(env) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
                 && let Ok(env) = env
                 && matches!(env.msg, EventMsg::AwakeableSuspended { .. })
             {
@@ -3474,7 +3565,10 @@ mod effect_journal_tests {
         }
         cancel.cancel();
         let res2 = ex2.finish_all().await;
-        assert!(saw_approval_prompt, "expected taint downgrade to prompt for approval");
+        assert!(
+            saw_approval_prompt,
+            "expected taint downgrade to prompt for approval"
+        );
         assert!(res2[0].aborted);
         assert_eq!(executions.load(Ordering::SeqCst), 0);
 

@@ -34,6 +34,10 @@ pub const MANIFEST_FILE: &str = "platform.json";
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound on a single `send.command` content argument; larger payloads are refused
+/// before spawning the child process.
+const MAX_COMMAND_CONTENT_BYTES: usize = 64 * 1024;
+
 const RESERVED_PLATFORM_NAMES: &[&str] = &[
     platform_names::LOCAL,
     platform_names::WEBHOOK,
@@ -193,11 +197,29 @@ impl BridgeConfig {
             _ => return Err("body must be a JSON object or array of objects".to_string()),
         };
         let mut events = Vec::with_capacity(items.len());
+        let mut first_error: Option<String> = None;
+        let mut invalid = 0usize;
         for (index, item) in items.iter().enumerate() {
-            events.push(
-                self.parse_one(item)
-                    .map_err(|err| format!("event {index}: {err}"))?,
-            );
+            match self.parse_one(item) {
+                Ok(event) => events.push(event),
+                Err(err) => {
+                    let detail = format!("event {index}: {err}");
+                    eprintln!(
+                        "[gateway] platform '{}': skipping invalid webhook event: {detail}",
+                        self.name
+                    );
+                    invalid += 1;
+                    if first_error.is_none() {
+                        first_error = Some(detail);
+                    }
+                }
+            }
+        }
+        if !items.is_empty() && events.is_empty() {
+            return Err(format!(
+                "no valid events ({invalid} invalid): {}",
+                first_error.unwrap_or_default()
+            ));
         }
         Ok(events)
     }
@@ -401,10 +423,12 @@ impl WebhookBridgeAdapter {
                 if status.is_success() {
                     SendResult::ok("")
                 } else {
-                    SendResult::failed(
-                        format!("platform '{}' send returned HTTP {status}", self.name),
-                        Some("http_error"),
-                    )
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    http_failure_result(self.name.as_str(), status.as_u16(), retry_after.as_deref())
                 }
             }
             Err(err) => SendResult::failed(
@@ -415,6 +439,40 @@ impl WebhookBridgeAdapter {
     }
 
     async fn send_command(&self, argv: &[String], chat_id: &str, content: &str) -> SendResult {
+        if content.len() > MAX_COMMAND_CONTENT_BYTES {
+            return SendResult::failed(
+                format!(
+                    "platform '{}' send command content exceeds {MAX_COMMAND_CONTENT_BYTES} bytes",
+                    self.name
+                ),
+                Some("bad_format"),
+            );
+        }
+        if chat_id.contains('\0') || content.contains('\0') {
+            return SendResult::failed(
+                format!(
+                    "platform '{}' send command input contains a NUL byte",
+                    self.name
+                ),
+                Some("bad_format"),
+            );
+        }
+        // A substitution placed at the start of an argument must not begin with '-': the
+        // child process would parse it as an option. Values embedded after a literal prefix
+        // (e.g. `--text={text}`) stay in the option's value and are not rejected here.
+        for arg in argv {
+            let chat_in_flag_position = arg.starts_with("{chat_id}") && chat_id.starts_with('-');
+            let text_in_flag_position = arg.starts_with("{text}") && content.starts_with('-');
+            if chat_in_flag_position || text_in_flag_position {
+                return SendResult::failed(
+                    format!(
+                        "platform '{}' send command refused a value starting with '-' in option position",
+                        self.name
+                    ),
+                    Some("bad_format"),
+                );
+            }
+        }
         let rendered: Vec<String> = argv
             .iter()
             .map(|arg| arg.replace("{chat_id}", chat_id).replace("{text}", content))
@@ -457,6 +515,31 @@ impl WebhookBridgeAdapter {
                 Some("io"),
             )
         }
+    }
+}
+
+/// Map a non-2xx HTTP status onto the shared send-error taxonomy, honoring a numeric
+/// `Retry-After` header on retryable outcomes.
+fn http_failure_result(platform: &str, status: u16, retry_after: Option<&str>) -> SendResult {
+    let (kind, retryable) = match status {
+        429 => ("rate_limited", true),
+        401 | 403 => ("forbidden", false),
+        404 => ("not_found", false),
+        400 => ("bad_format", false),
+        500..=599 => ("transient", true),
+        _ => ("http_error", false),
+    };
+    let result = SendResult::failed(
+        format!("platform '{platform}' send returned HTTP {status}"),
+        Some(kind),
+    );
+    if retryable {
+        let delay = retry_after
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+        result.retryable(delay)
+    } else {
+        result
     }
 }
 
@@ -685,5 +768,156 @@ mod tests {
         let result = adapter.send("chat-1", "hi", None, None).await;
         assert!(!result.success);
         assert!(result.error.unwrap().contains("no send path"));
+    }
+
+    #[test]
+    fn http_statuses_map_to_send_error_taxonomy() {
+        for (status, kind, retryable) in [
+            (400u16, "bad_format", false),
+            (401, "forbidden", false),
+            (403, "forbidden", false),
+            (404, "not_found", false),
+            (418, "http_error", false),
+            (302, "http_error", false),
+            (429, "rate_limited", true),
+            (500, "transient", true),
+            (503, "transient", true),
+        ] {
+            let result = http_failure_result("mychat", status, None);
+            assert!(!result.success);
+            assert_eq!(result.error_kind.as_deref(), Some(kind), "status {status}");
+            assert_eq!(result.retryable, retryable, "status {status}");
+            assert_eq!(result.retry_after, None, "status {status}");
+        }
+
+        let limited = http_failure_result("mychat", 429, Some(" 12.5 "));
+        assert_eq!(limited.retry_after, Some(12.5));
+        assert!(limited.retryable);
+        let bad_header = http_failure_result("mychat", 429, Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(bad_header.retry_after, None);
+        assert!(bad_header.retryable);
+        let negative = http_failure_result("mychat", 429, Some("-1"));
+        assert_eq!(negative.retry_after, None);
+    }
+
+    async fn spawn_http_once(response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        format!("http://{addr}/send")
+    }
+
+    fn url_config(url: &str) -> BridgeConfig {
+        let mut manifest: BridgeManifest = serde_json::from_str(&manifest_json()).unwrap();
+        manifest.send = Some(SendSpec {
+            url: Some(url.to_string()),
+            headers: BTreeMap::new(),
+            command: None,
+        });
+        BridgeConfig::from_manifest(manifest, PathBuf::new()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn send_http_accepts_2xx_and_honors_retry_after_on_429() {
+        let url =
+            spawn_http_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        let adapter = WebhookBridgeAdapter::new(url_config(&url)).unwrap();
+        assert!(adapter.send("chat-1", "hi", None, None).await.success);
+
+        let url = spawn_http_once(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let adapter = WebhookBridgeAdapter::new(url_config(&url)).unwrap();
+        let result = adapter.send("chat-1", "hi", None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("rate_limited"));
+        assert!(result.retryable);
+        assert_eq!(result.retry_after, Some(7.0));
+    }
+
+    #[test]
+    fn parse_events_skips_invalid_entries_but_errors_when_all_are_invalid() {
+        let config = config();
+        let body = r#"[
+            {"conversation": {"id": "c-1"}, "message": {"text": "one"}},
+            {"conversation": {"id": "c-2"}},
+            {"conversation": {"id": "c-3"}, "message": {"text": "three"}}
+        ]"#;
+        let events = config.parse_events(body).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].source.chat_id, "c-1");
+        assert_eq!(events[0].text, "one");
+        assert_eq!(events[1].source.chat_id, "c-3");
+        assert_eq!(events[1].text, "three");
+
+        let all_bad = r#"[
+            {"conversation": {"id": "c-1"}},
+            {"message": {"text": "missing chat"}}
+        ]"#;
+        let err = config.parse_events(all_bad).unwrap_err();
+        assert!(err.contains("no valid events"), "{err}");
+        assert!(
+            err.contains("missing text") || err.contains("missing chat_id"),
+            "{err}"
+        );
+        assert!(config.parse_events("[]").unwrap().is_empty());
+    }
+
+    fn command_config(argv: Vec<&str>) -> BridgeConfig {
+        let mut manifest: BridgeManifest = serde_json::from_str(&manifest_json()).unwrap();
+        manifest.send = Some(SendSpec {
+            url: None,
+            headers: BTreeMap::new(),
+            command: Some(argv.into_iter().map(str::to_string).collect()),
+        });
+        BridgeConfig::from_manifest(manifest, PathBuf::new()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn send_command_rejects_option_injection_and_bad_inputs() {
+        let adapter = WebhookBridgeAdapter::new(command_config(vec!["echo", "{text}"])).unwrap();
+        let result = adapter.send("chat-1", "-rf /", None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+        assert!(result.error.unwrap().contains("option position"));
+
+        let adapter = WebhookBridgeAdapter::new(command_config(vec!["echo", "{chat_id}"])).unwrap();
+        let result = adapter.send("-channel", "hi", None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+
+        let adapter = WebhookBridgeAdapter::new(command_config(vec!["echo", "{text}"])).unwrap();
+        let result = adapter.send("chat-1", "bad\0text", None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+
+        let oversized = "x".repeat(MAX_COMMAND_CONTENT_BYTES + 1);
+        let result = adapter.send("chat-1", &oversized, None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+        assert!(result.error.unwrap().contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn send_command_allows_dash_value_after_literal_option_prefix() {
+        let adapter = WebhookBridgeAdapter::new(command_config(vec![
+            "sh",
+            "-c",
+            "test \"$1\" = \"--text=-hello\"",
+            "sh",
+            "--text={text}",
+        ]))
+        .unwrap();
+        let result = adapter.send("chat-1", "-hello", None, None).await;
+        assert!(result.success, "{:?}", result.error);
     }
 }

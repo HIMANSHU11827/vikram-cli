@@ -49,7 +49,11 @@ impl Persona {
         format!(
             "You are {}. Tone: {}. Behavioral cues: {}.",
             self.name,
-            if self.tone.is_empty() { "neutral" } else { &self.tone },
+            if self.tone.is_empty() {
+                "neutral"
+            } else {
+                &self.tone
+            },
             cues
         )
     }

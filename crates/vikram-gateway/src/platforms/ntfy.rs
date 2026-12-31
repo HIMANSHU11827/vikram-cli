@@ -22,24 +22,26 @@
 //! - Inbound: [`NtfyAdapter::poll_once`] reads the newline-delimited JSON `/json` feed and turns
 //!   each `event == "message"` line into a [`MessageEvent`].
 //!
+//! Ported safety/correctness behaviours: publishes carry the hermes `hermes-agent` echo tag and
+//! inbound events carrying that tag are skipped; inbound message ids are deduplicated with a
+//! bounded TTL/capacity cache; `since` is percent-encoded in the poll URL; `user:pass` tokens use
+//! HTTP Basic auth while plain tokens stay Bearer; publisher titles land in metadata instead of
+//! being prefixed into the prompt text; and chunks are measured in UTF-8 bytes.
+//!
 //! Deliberately not ported (they need state this stateless wire adapter does not own — see
 //! `docs/gateway-port-plan.md`): the long-lived `poll=false` streaming subscription with its
-//! reconnect backoff (`RECONNECT_BACKOFF`), the fatal-401/404 latch, the message deduplicator, the
-//! `hermes-agent` echo tag that suppresses the adapter's own publishes from its own feed, the
-//! `publish_topic` override, the `user:pass` → Basic auth form, the markdown config/env flags, the
-//! allowlist/`NTFY_*` env seeding, and the out-of-process `_standalone_send` cron path.
-//! `poll_once` is the runner-callable substitute for the stream; a caller that wants dedup keeps
-//! the ids.
-//!
-//! ntfy counts its 4096 limit in **bytes** while this port chunks by code points (hermes'
-//! `len(message)`): ASCII payloads are identical, a chunk of multi-byte text can exceed the wire
-//! cap and is then refused by the server as `bad_format`.
+//! reconnect backoff (`RECONNECT_BACKOFF`), the fatal-401/404 latch, the `publish_topic` override,
+//! the markdown config/env flags, the allowlist/`NTFY_*` env seeding, and the out-of-process
+//! `_standalone_send` cron path. `poll_once` is the runner-callable substitute for the stream.
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::event::{MessageEvent, Platform, SessionSource};
-use crate::helpers::{body_excerpt, codepoint_len, mark_partial, truncate_message};
+use crate::helpers::{body_excerpt, mark_partial, truncate_message};
 use crate::platform::{ChatInfo, PlatformAdapter, SendResult};
 use crate::transport::{HttpRequest, HttpResponse, SharedTransport, TransportError};
 
@@ -67,30 +69,90 @@ const CHAT_TYPE_CHANNEL: &str = "channel";
 /// port the service name, and keeps the topic on `source.chat_id`).
 const NTFY_USER_ID: &str = "ntfy";
 
+/// Tag added to every publish so the adapter can skip its own echoes from the topic feed.
+const ECHO_TAG: &str = "hermes-agent";
+
 /// `since=all` — replay the topic's retained messages instead of starting from now.
 const POLL_SINCE_ALL: &str = "all";
 
 /// Publish body type: ntfy treats the body as plain text unless a `Markdown` header says otherwise.
 const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
+/// How long an inbound message id stays in the dedup cache (hermes `DEDUP_WINDOW_SECONDS`).
+const DEDUP_TTL: Duration = Duration::from_secs(300);
+
+/// Maximum number of inbound message ids retained in the dedup cache (hermes `DEDUP_MAX_SIZE`).
+const DEDUP_MAX_SIZE: usize = 1000;
+
+/// Bounded, TTL-expiring set of inbound message ids used to suppress overlapping polls/replays.
+struct MessageDedup {
+    ttl: Duration,
+    max_size: usize,
+    seen: HashMap<String, Instant>,
+}
+
+impl MessageDedup {
+    fn new(ttl: Duration, max_size: usize) -> Self {
+        Self {
+            ttl,
+            max_size,
+            seen: HashMap::new(),
+        }
+    }
+
+    fn is_duplicate(&mut self, id: &str) -> bool {
+        self.is_duplicate_at(id, Instant::now())
+    }
+
+    fn is_duplicate_at(&mut self, id: &str, now: Instant) -> bool {
+        self.prune(now);
+        if self.seen.contains_key(id) {
+            return true;
+        }
+        if self.seen.len() >= self.max_size
+            && let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(id, _)| id.clone())
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(id.to_string(), now);
+        false
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.seen
+            .retain(|_, seen| now.saturating_duration_since(*seen) < ttl);
+    }
+
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
 /// ntfy platform adapter: HTTP publish out, JSON poll in.
 ///
-/// Every method is stateless — `connect` only probes the server, so a failed `connect` can be
-/// retried on the same instance and a poll cursor lives with the caller.
+/// `connect` only probes the server; the poll cursor lives with the caller and the adapter keeps
+/// only a bounded message-id dedup cache across polls.
 pub struct NtfyAdapter {
     transport: SharedTransport,
     server: String,
     topic: String,
     token: Option<String>,
+    dedup: Mutex<MessageDedup>,
 }
 
 impl NtfyAdapter {
     /// Build an adapter over `transport` for `topic` on `server`.
     ///
     /// An empty `server` selects `https://ntfy.sh` and a trailing `/` is stripped so endpoints
-    /// never double up, matching hermes' `_server_url`. `token` is an ntfy access token, sent as
-    /// `Authorization: Bearer <token>`; `None` (or a blank token) sends no credentials at all.
-    /// Nothing is sent anywhere until a method is called.
+    /// never double up, matching hermes' `_server_url`. `token` is an ntfy access token: a
+    /// `user:pass` credential is sent as HTTP Basic, anything else as `Authorization: Bearer
+    /// <token>`; `None` (or a blank token) sends no credentials at all. Nothing is sent anywhere
+    /// until a method is called.
     pub fn new(
         transport: SharedTransport,
         server: impl Into<String>,
@@ -109,6 +171,7 @@ impl NtfyAdapter {
             server: server.trim_end_matches('/').to_string(),
             topic: topic.into().trim().to_string(),
             token,
+            dedup: Mutex::new(MessageDedup::new(DEDUP_TTL, DEDUP_MAX_SIZE)),
         }
     }
 
@@ -117,15 +180,30 @@ impl NtfyAdapter {
         format!("{}/{}", self.server, encode_segment(topic))
     }
 
-    /// The poll URL for `since`: `{server}/{topic}/json?poll=1&since=<since>`.
+    /// The poll URL for `since`: `{server}/{topic}/json?poll=1&since=<since>`, with the cursor
+    /// percent-encoded so crafted values cannot smuggle extra query parameters.
     fn poll_url(&self, since: &str) -> String {
-        format!("{}/json?poll=1&since={since}", self.topic_url(&self.topic))
+        format!(
+            "{}/json?poll=1&since={}",
+            self.topic_url(&self.topic),
+            encode_segment(since)
+        )
     }
 
-    /// Add `Authorization: Bearer <token>` when a usable token is configured.
+    /// Add credentials when a usable token is configured: `user:pass` becomes Basic auth, any
+    /// other token stays Bearer (hermes `_build_auth_header`).
     fn authorized(&self, request: HttpRequest) -> HttpRequest {
         match self.token.as_deref().map(str::trim) {
-            Some(token) if !token.is_empty() => request.bearer(token),
+            Some(token) if !token.is_empty() => {
+                if token.contains(':') {
+                    request.header(
+                        "Authorization",
+                        format!("Basic {}", base64_encode(token.as_bytes())),
+                    )
+                } else {
+                    request.bearer(token)
+                }
+            }
             _ => request,
         }
     }
@@ -133,8 +211,9 @@ impl NtfyAdapter {
     /// The publish request for one already-sized `chunk`.
     ///
     /// `Content-Type` plus the ntfy publish headers ntfy accepts without the legacy `X-` prefix:
-    /// `Title`, `Priority` (1–5 or a name), `Tags` (comma-separated) and `Markdown: yes`. Absent or
-    /// unusable metadata keys are omitted rather than sent empty.
+    /// `Title`, `Priority` (1–5 or a name), `Tags` (comma-separated, always including the
+    /// `hermes-agent` echo tag) and `Markdown: yes`. Absent or unusable metadata keys are omitted
+    /// rather than sent empty.
     fn publish_request(
         &self,
         topic: &str,
@@ -151,12 +230,15 @@ impl NtfyAdapter {
             if let Some(priority) = priority_header(metadata.get("priority")) {
                 request = request.header("Priority", priority);
             }
-            if let Some(tags) = tags_header(metadata.get("tags")) {
-                request = request.header("Tags", tags);
-            }
-            if metadata.get("markdown").and_then(Value::as_bool) == Some(true) {
-                request = request.header("Markdown", "yes");
-            }
+        }
+        let tags = publish_tags(metadata.and_then(|metadata| metadata.get("tags")));
+        request = request.header("Tags", tags);
+        if metadata
+            .and_then(|metadata| metadata.get("markdown"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            request = request.header("Markdown", "yes");
         }
         self.authorized(request)
     }
@@ -190,10 +272,11 @@ impl NtfyAdapter {
     ///
     /// Each `event == "message"` line becomes a [`MessageEvent`] whose `source.chat_id` is the
     /// event's `topic` (falling back to the configured topic), `source.chat_type` is `"channel"`,
-    /// `text` is the body prefixed with `"<title>: "` when a title is present, `message_id` the
-    /// ntfy id, `platform_update_id` the event `time` (unix seconds), and `raw_message` the parsed
-    /// line. `priority` and `tags` land in `MessageEvent::metadata`. Transport errors and non-2xx
-    /// statuses are reported as `Err` so a caller can back off.
+    /// `text` is the message body, `message_id` the ntfy id, `platform_update_id` the event
+    /// `time` (unix seconds), and `raw_message` the parsed line. `title` (when present),
+    /// `priority` and `tags` land in `MessageEvent::metadata`. Messages carrying the adapter's
+    /// echo tag are skipped, and seen message ids are deduplicated across calls. Transport errors
+    /// and non-2xx statuses are reported as `Err` so a caller can back off.
     pub async fn poll_once(&self, since: Option<&str>) -> Result<Vec<MessageEvent>, String> {
         let since = match since.map(str::trim) {
             Some(value) if !value.is_empty() => value,
@@ -212,7 +295,18 @@ impl NtfyAdapter {
                 body_excerpt(&response.body)
             ));
         }
-        Ok(parse_events(&response.body, &self.topic))
+        let events = parse_events(&response.body, &self.topic);
+        let mut dedup = self
+            .dedup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(events
+            .into_iter()
+            .filter(|event| match event.message_id.as_deref() {
+                Some(id) => !dedup.is_duplicate(id),
+                None => true,
+            })
+            .collect())
     }
 }
 
@@ -239,8 +333,14 @@ impl PlatformAdapter for NtfyAdapter {
         }
     }
 
-    /// Nothing to tear down: the adapter holds a transport handle, not a connection.
-    async fn disconnect(&mut self) {}
+    /// Nothing to tear down beyond the dedup cache: the adapter holds a transport handle, not a
+    /// connection.
+    async fn disconnect(&mut self) {
+        self.dedup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
 
     /// Publish `content` to `chat_id` (a topic name), falling back to the configured topic.
     ///
@@ -276,7 +376,7 @@ impl PlatformAdapter for NtfyAdapter {
         if content.trim().is_empty() {
             return SendResult::failed("ntfy send rejected blank content", Some("bad_format"));
         }
-        let chunks = truncate_message(content, NTFY_MAX_MESSAGE_LENGTH, codepoint_len);
+        let chunks = truncate_message(content, NTFY_MAX_MESSAGE_LENGTH, str::len);
         if chunks.is_empty() {
             return SendResult::failed(
                 "ntfy send produced no chunks for the content",
@@ -319,9 +419,14 @@ impl PlatformAdapter for NtfyAdapter {
         true
     }
 
-    /// The ntfy cap the chunker measures against; length is counted in code points (the default).
+    /// The ntfy cap the chunker measures against; length is counted in UTF-8 bytes (the wire cap).
     fn max_message_length(&self) -> usize {
         NTFY_MAX_MESSAGE_LENGTH
+    }
+
+    /// ntfy counts bytes, so the router and the sender share the byte unit.
+    fn message_length(&self, text: &str) -> usize {
+        text.len()
     }
 }
 
@@ -343,8 +448,9 @@ fn parse_events(body: &str, fallback_topic: &str) -> Vec<MessageEvent> {
 /// Turn one `/json` line into an event, or `None` when it is not an inbound message.
 ///
 /// hermes streams the same feed and dispatches only `event == "message"` lines, skipping blank
-/// lines and JSON decode errors; this port does the same and additionally drops a message that
-/// carries no text at all (hermes `if not text: return`), because an empty turn is not actionable.
+/// lines and JSON decode errors; this port does the same, skips messages carrying the adapter's
+/// echo tag (own publishes), and drops a message with an empty body (hermes `if not text: return`).
+/// A publisher title is carried in metadata rather than prefixed into the prompt text.
 fn parse_event(line: &str, fallback_topic: &str) -> Option<MessageEvent> {
     let line = line.trim();
     if line.is_empty() {
@@ -352,6 +458,9 @@ fn parse_event(line: &str, fallback_topic: &str) -> Option<MessageEvent> {
     }
     let payload: Value = serde_json::from_str(line).ok()?;
     if payload.get("event").and_then(Value::as_str) != Some(EVENT_MESSAGE) {
+        return None;
+    }
+    if has_echo_tag(payload.get("tags")) {
         return None;
     }
     let topic = payload
@@ -363,21 +472,11 @@ fn parse_event(line: &str, fallback_topic: &str) -> Option<MessageEvent> {
     if topic.is_empty() {
         return None;
     }
-    let message = payload
+    let text = payload
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    let title = payload
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|title| !title.is_empty());
-    let text = match title {
-        Some(title) if message.is_empty() => title.to_string(),
-        Some(title) => format!("{title}: {message}"),
-        None => message.to_string(),
-    };
     if text.is_empty() {
         return None;
     }
@@ -389,17 +488,74 @@ fn parse_event(line: &str, fallback_topic: &str) -> Option<MessageEvent> {
     source.user_id = Some(NTFY_USER_ID.to_string());
     source.message_id = message_id.clone();
 
-    let mut event = MessageEvent::new(text, source);
+    let mut event = MessageEvent::new(text.to_string(), source);
     event.user_id = Some(NTFY_USER_ID.to_string());
     event.message_id = message_id;
     event.platform_update_id = payload.get("time").and_then(Value::as_i64);
     event.raw_message = Some(payload.clone());
+    if let Some(title) = non_empty_str(payload.get("title")) {
+        event
+            .metadata
+            .insert("title".to_string(), Value::String(title.to_string()));
+    }
     for key in ["priority", "tags"] {
         if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
             event.metadata.insert(key.to_string(), value.clone());
         }
     }
     Some(event)
+}
+
+/// Whether an ntfy `tags` field (array or comma-separated string) contains our echo tag.
+fn has_echo_tag(tags: Option<&Value>) -> bool {
+    let is_echo = |tag: &str| tag.trim().eq_ignore_ascii_case(ECHO_TAG);
+    match tags {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).any(is_echo),
+        Some(Value::String(text)) => text.split(',').any(is_echo),
+        _ => false,
+    }
+}
+
+/// The publish `Tags` header: metadata tags with the echo tag appended (without duplicates).
+fn publish_tags(value: Option<&Value>) -> String {
+    let mut tags: Vec<String> = tags_header(value)
+        .map(|joined| {
+            joined
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !tags.iter().any(|tag| tag.eq_ignore_ascii_case(ECHO_TAG)) {
+        tags.push(ECHO_TAG.to_string());
+    }
+    tags.join(",")
+}
+
+/// Standard base64 encoding for the `user:pass` Basic auth header.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// An ntfy id as a string: ids arrive as strings, but a numeric id (fixtures, proxies) is accepted.
@@ -714,12 +870,34 @@ mod tests {
             header(&requests[0], "Content-Type").as_deref(),
             Some("text/plain; charset=utf-8")
         );
-        // No metadata and no token: no publish headers invented.
+        // No metadata and no token: only the echo tag header is present.
         assert!(header(&requests[0], "Title").is_none());
         assert!(header(&requests[0], "Priority").is_none());
-        assert!(header(&requests[0], "Tags").is_none());
+        assert_eq!(
+            header(&requests[0], "Tags").as_deref(),
+            Some(ECHO_TAG),
+            "every publish carries the echo tag so the adapter can skip its own feed entries"
+        );
         assert!(header(&requests[0], "Markdown").is_none());
         assert!(header(&requests[0], "Authorization").is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_uses_basic_auth_for_user_pass_credentials() {
+        let mock = MockTransport::new(vec![published("id-basic")]);
+        let adapter = NtfyAdapter::new(
+            mock.clone(),
+            DEFAULT_SERVER,
+            "mytopic",
+            Some("  alice:s3cret  ".to_string()),
+        );
+        assert!(adapter.send("mytopic", "hi", None, None).await.success);
+        let requests = mock.requests();
+        assert_eq!(
+            header(&requests[0], "Authorization").as_deref(),
+            Some("Basic YWxpY2U6czNjcmV0"),
+            "user:pass credentials must be base64 Basic auth"
+        );
     }
 
     #[tokio::test]
@@ -758,7 +936,10 @@ mod tests {
         let request = &mock.requests()[0];
         assert_eq!(header(request, "Title").as_deref(), Some("Deploy finished"));
         assert_eq!(header(request, "Priority").as_deref(), Some("4"));
-        assert_eq!(header(request, "Tags").as_deref(), Some("rocket,ci"));
+        assert_eq!(
+            header(request, "Tags").as_deref(),
+            Some("rocket,ci,hermes-agent")
+        );
         assert_eq!(header(request, "Markdown").as_deref(), Some("yes"));
         // The body stays the caller's markdown; only the header announces it.
         assert_eq!(request_text(request), "**done** in 12s");
@@ -781,7 +962,7 @@ mod tests {
         let request = &partial.requests()[0];
         assert!(header(request, "Title").is_none());
         assert_eq!(header(request, "Priority").as_deref(), Some("urgent"));
-        assert_eq!(header(request, "Tags").as_deref(), Some("a,b"));
+        assert_eq!(header(request, "Tags").as_deref(), Some("a,b,hermes-agent"));
         assert!(header(request, "Markdown").is_none());
     }
 
@@ -797,9 +978,9 @@ mod tests {
         for request in &requests {
             let chunk = request_text(request);
             assert!(
-                chunk.chars().count() <= NTFY_MAX_MESSAGE_LENGTH,
-                "chunk of {} chars exceeds the cap: {chunk:?}",
-                chunk.chars().count()
+                chunk.len() <= NTFY_MAX_MESSAGE_LENGTH,
+                "chunk of {} bytes exceeds the cap: {chunk:?}",
+                chunk.len()
             );
         }
         // The last chunk's id is the message id; every id rides along in send order.
@@ -812,6 +993,28 @@ mod tests {
         // Chunking loses no visible content.
         let joined: String = requests.iter().map(request_text).collect();
         assert_eq!(non_whitespace(&joined), non_whitespace(&content));
+    }
+
+    #[tokio::test]
+    async fn multibyte_content_is_chunked_by_bytes() {
+        // 2000 x 2-byte chars = 4000 bytes, but only 2000 code points: it must still stay under
+        // the 4096-byte wire cap (3000 chars would be 6000 bytes).
+        let content = "é".repeat(3000);
+        let mock = MockTransport::new(vec![published("a"), published("b"), published("c")]);
+        let result = adapter(&mock).send("mytopic", &content, None, None).await;
+        assert!(result.success);
+        let requests = mock.requests();
+        assert!(requests.len() >= 2, "multi-byte content must be split");
+        for request in &requests {
+            let chunk = request_text(request);
+            assert!(
+                chunk.len() <= NTFY_MAX_MESSAGE_LENGTH,
+                "chunk of {} bytes exceeds byte cap",
+                chunk.len()
+            );
+        }
+        let joined: String = requests.iter().map(request_text).collect();
+        assert_eq!(joined, content);
     }
 
     #[tokio::test]
@@ -959,7 +1162,7 @@ mod tests {
         );
 
         let first = &events[0];
-        assert_eq!(first.text, "Deploy: finished");
+        assert_eq!(first.text, "finished");
         assert_eq!(first.message_id.as_deref(), Some("msg1"));
         assert_eq!(first.platform_update_id, Some(1_700_000_002));
         assert_eq!(first.user_id.as_deref(), Some("ntfy"));
@@ -967,6 +1170,11 @@ mod tests {
         assert_eq!(first.source.chat_type, "channel");
         assert_eq!(first.source.chat_name.as_deref(), Some("mytopic"));
         assert_eq!(first.source.platform.as_str(), PLATFORM_NAME);
+        assert_eq!(
+            first.metadata.get("title"),
+            Some(&json!("Deploy")),
+            "publisher title is carried in metadata, not prefixed into text"
+        );
         assert_eq!(first.metadata.get("priority"), Some(&json!(4)));
         assert_eq!(
             first.metadata.get("tags"),
@@ -1105,14 +1313,25 @@ mod tests {
 
     #[test]
     fn parse_event_keeps_titles_and_drops_empty_bodies() {
-        let titled = parse_event(
-            r#"{"id":"m3","event":"message","topic":"t","title":"Only a title"}"#,
-            "fallback",
+        // Hermes skips an empty message body even when a publisher-provided title exists; the
+        // title must not be promoted into prompt text or identity.
+        assert!(
+            parse_event(
+                r#"{"id":"m3","event":"message","topic":"t","title":"Only a title"}"#,
+                "fallback",
+            )
+            .is_none()
         );
-        match titled {
-            Some(event) => assert_eq!(event.text, "Only a title"),
-            None => panic!("a titled message is still a message"),
-        }
+        let titled = parse_event(
+            r#"{"id":"m6","event":"message","topic":"t","title":"Heads up","message":"body"}"#,
+            "fallback",
+        )
+        .expect("message with body is kept");
+        assert_eq!(titled.text, "body");
+        assert_eq!(
+            titled.metadata.get("title").and_then(Value::as_str),
+            Some("Heads up")
+        );
 
         assert!(parse_event(r#"{"id":"m4","event":"message","topic":"t"}"#, "fallback").is_none());
         // A message with no topic falls back to the configured one.

@@ -144,10 +144,8 @@ mod tests {
         high_pass_80hz(&mut hum, sr);
         high_pass_80hz(&mut speech, sr);
 
-        let hum_tail_rms =
-            (hum[4000..].iter().map(|s| s * s).sum::<f32>() / 4000.0).sqrt();
-        let speech_tail_rms =
-            (speech[4000..].iter().map(|s| s * s).sum::<f32>() / 4000.0).sqrt();
+        let hum_tail_rms = (hum[4000..].iter().map(|s| s * s).sum::<f32>() / 4000.0).sqrt();
+        let speech_tail_rms = (speech[4000..].iter().map(|s| s * s).sum::<f32>() / 4000.0).sqrt();
 
         assert!(
             hum_tail_rms < 0.15,

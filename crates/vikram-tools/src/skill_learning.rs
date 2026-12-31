@@ -21,7 +21,9 @@ impl FeedbackDetector {
         let lower = text.to_ascii_lowercase();
         if lower.contains("save") || lower.contains("remember") || lower.contains("skill") {
             // Distinguish an explicit save request from casual mention.
-            if lower.contains("save") || lower.contains("remember this") || lower.contains("as a skill")
+            if lower.contains("save")
+                || lower.contains("remember this")
+                || lower.contains("as a skill")
             {
                 return Some(FeedbackKind::SaveRequest);
             }
@@ -80,17 +82,11 @@ impl SkillLearner {
     }
 }
 
-pub fn process_feedback(
-    feedback: FeedbackKind,
-    last_tool_calls: &[String],
-) -> Option<SkillDraft> {
+pub fn process_feedback(feedback: FeedbackKind, last_tool_calls: &[String]) -> Option<SkillDraft> {
     SkillLearner::process_feedback(feedback, last_tool_calls)
 }
 
-pub fn maybe_learn_skill(
-    feedback: FeedbackKind,
-    tool_calls: &[String],
-) -> Option<SkillDraft> {
+pub fn maybe_learn_skill(feedback: FeedbackKind, tool_calls: &[String]) -> Option<SkillDraft> {
     SkillLearner::process_feedback(feedback, tool_calls)
 }
 

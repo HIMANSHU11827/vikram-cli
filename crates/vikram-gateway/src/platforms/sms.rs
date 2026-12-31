@@ -34,6 +34,9 @@
 
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
 use crate::helpers::{codepoint_len, mark_partial, truncate_message};
@@ -60,6 +63,45 @@ pub struct SmsAdapter {
     auth_token: String,
     from_number: String,
     api_base: String,
+    seen: Mutex<SmsDedup>,
+}
+
+/// Twilio signs timestamp-free webhooks, so a captured request replays forever unless the
+/// adapter remembers recent `MessageSid`s. 24 hours matches Hermes (`REPLAY_TTL_SECONDS`).
+const SMS_DEDUP_TTL: Duration = Duration::from_secs(86_400);
+const SMS_DEDUP_CAPACITY: usize = 4096;
+
+struct SmsDedup {
+    seen: HashMap<String, Instant>,
+}
+
+impl SmsDedup {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+        }
+    }
+
+    /// `true` the first time a SID is presented inside the TTL window.
+    fn first_seen(&mut self, sid: &str) -> bool {
+        let now = Instant::now();
+        self.seen
+            .retain(|_, at| now.duration_since(*at) < SMS_DEDUP_TTL);
+        if self.seen.contains_key(sid) {
+            return false;
+        }
+        if self.seen.len() >= SMS_DEDUP_CAPACITY
+            && let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(sid.to_string(), now);
+        true
+    }
 }
 
 impl SmsAdapter {
@@ -77,6 +119,7 @@ impl SmsAdapter {
             auth_token: auth_token.into(),
             from_number: from_number.into(),
             api_base: "https://api.twilio.com".to_string(),
+            seen: Mutex::new(SmsDedup::new()),
         }
     }
 
@@ -118,9 +161,16 @@ impl SmsAdapter {
         if self.auth_token.trim().is_empty() {
             return false;
         }
-        let data = signature_payload(url, params);
-        let computed = base64_encode(&hmac_sha1(self.auth_token.as_bytes(), data.as_bytes()));
-        constant_time_eq(computed.as_bytes(), signature.as_bytes())
+        let check = |candidate: &str| {
+            let data = signature_payload(candidate, params);
+            let computed = base64_encode(&hmac_sha1(self.auth_token.as_bytes(), data.as_bytes()));
+            constant_time_eq(computed.as_bytes(), signature.as_bytes())
+        };
+        if check(url) {
+            return true;
+        }
+        // Twilio may sign either form of the URL when the port is the scheme default.
+        default_port_variant(url).is_some_and(|variant| check(&variant))
     }
 
     /// Normalize one Twilio webhook POST into a [`MessageEvent`].
@@ -159,6 +209,16 @@ impl SmsAdapter {
             .map(str::trim)
             .filter(|sid| !sid.is_empty())
             .map(str::to_string);
+        if let Some(sid) = message_id.as_deref() {
+            let fresh = self
+                .seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .first_seen(sid);
+            if !fresh {
+                return Ok(None);
+            }
+        }
 
         let mut source = SessionSource::new(sms_platform(), from.to_string());
         source.chat_name = Some(from.to_string());
@@ -222,7 +282,8 @@ impl PlatformAdapter for SmsAdapter {
         if content.trim().is_empty() {
             return SendResult::failed("sms send skipped: content is empty", Some("bad_format"));
         }
-        let chunks = truncate_message(content, SMS_MAX_MESSAGE_LENGTH, codepoint_len);
+        let formatted = strip_markdown(content);
+        let chunks = truncate_message(&formatted, SMS_MAX_MESSAGE_LENGTH, codepoint_len);
         let total = chunks.len();
         if total == 0 {
             return SendResult::failed("sms send produced no chunks", Some("bad_format"));
@@ -331,6 +392,133 @@ fn signature_payload(url: &str, params: &[(&str, String)]) -> String {
         data.push_str(value);
     }
     data
+}
+
+/// Toggle the scheme's default port on a URL (`https` 443 / `http` 80), or `None` when the URL
+/// uses a non-default port or has no recognized scheme. Mirrors Hermes `_port_variant_url`.
+fn default_port_variant(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    // Keep path/query/fragment untouched; only the authority may change.
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let suffix = &rest[end..];
+    if authority.contains('@') || authority.starts_with('[') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let new_authority = match port {
+        None => format!("{host}:{default_port}"),
+        Some(value) if value.parse::<u16>().ok() == Some(default_port) => host.to_string(),
+        Some(_) => return None,
+    };
+    Some(format!("{scheme}://{new_authority}{suffix}"))
+}
+
+/// Strip Markdown that SMS renders literally: emphasis markers, inline/fenced code markers,
+/// headings, and `[label](url)` links reduced to `label` (Hermes `strip_markdown`).
+fn strip_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' | '_' | '`' => {
+                // Collapse runs of emphasis/code markers; keep legitimate single underscores in
+                // identifiers (`snake_case`) by only dropping `_` when it wraps words.
+                let mut run = 1usize;
+                while chars.peek() == Some(&ch) {
+                    chars.next();
+                    run += 1;
+                }
+                if ch == '_' && run == 1 {
+                    out.push('_');
+                }
+                let _ = run;
+            }
+            '#' => {
+                // Drop a heading marker only at the start of a line followed by whitespace.
+                let at_line_start = out.is_empty() || out.ends_with('\n');
+                if at_line_start {
+                    let mut look = chars.clone();
+                    let mut count = 1usize;
+                    while look.peek() == Some(&'#') {
+                        look.next();
+                        count += 1;
+                    }
+                    if count <= 6 && look.peek().is_some_and(|c| *c == ' ') {
+                        for _ in 1..count {
+                            chars.next();
+                        }
+                        chars.next();
+                    } else {
+                        out.push('#');
+                    }
+                } else {
+                    out.push('#');
+                }
+            }
+            '[' => {
+                // `[label](url)` -> `label`; anything else keeps the bracket.
+                let mut label = String::new();
+                let mut look = chars.clone();
+                let mut closed = false;
+                while let Some(c) = look.next() {
+                    if c == ']' {
+                        closed = true;
+                        break;
+                    }
+                    label.push(c);
+                }
+                if closed && look.peek() == Some(&'(') {
+                    look.next();
+                    let mut target = String::new();
+                    let mut target_closed = false;
+                    for c in look.by_ref() {
+                        if c == ')' {
+                            target_closed = true;
+                            break;
+                        }
+                        target.push(c);
+                    }
+                    if target_closed && !label.is_empty() && !label.contains('\n') {
+                        out.push_str(&label);
+                        chars = look;
+                        continue;
+                    }
+                }
+                out.push('[');
+            }
+            other => out.push(other),
+        }
+    }
+    // Collapse three or more consecutive newlines to a blank line.
+    let mut squeezed = String::with_capacity(out.len());
+    let mut newlines = 0usize;
+    for ch in out.chars() {
+        if ch == '\n' {
+            newlines += 1;
+            if newlines <= 2 {
+                squeezed.push(ch);
+            }
+        } else {
+            newlines = 0;
+            squeezed.push(ch);
+        }
+    }
+    squeezed.trim().to_string()
 }
 
 /// First occurrence of `key` (Twilio's `parse_qs(...)[0]` semantics).
@@ -1138,5 +1326,40 @@ mod tests {
         // A Body with no sender cannot be routed, so it is a rejection rather than a silent skip.
         let senderless: Vec<(&str, String)> = vec![("Body", "who sent this?".to_string())];
         assert!(adapter.parse_webhook(&senderless).is_err());
+    }
+
+    #[test]
+    fn replayed_message_sid_is_dropped() {
+        let mock = MockTransport::new(Vec::new());
+        let adapter = adapter(&mock);
+        let params = webhook_params();
+        assert!(adapter.parse_webhook(&params).unwrap().is_some());
+        assert!(adapter.parse_webhook(&params).unwrap().is_none());
+    }
+
+    #[test]
+    fn signature_accepts_default_port_variant() {
+        let adapter = adapter(&MockTransport::new(Vec::new()));
+        let params = webhook_params();
+        let url = "https://gateway.test/webhook";
+        let signed_variant = "https://gateway.test:443/webhook";
+        let payload = signature_payload(signed_variant, &params);
+        let sig = base64_encode(&hmac_sha1(AUTH_TOKEN.as_bytes(), payload.as_bytes()));
+        assert!(adapter.verify_webhook(url, &params, &sig));
+        // Both directions: sign bare URL, verify with default port too.
+        let payload = signature_payload(url, &params);
+        let sig = base64_encode(&hmac_sha1(AUTH_TOKEN.as_bytes(), payload.as_bytes()));
+        assert!(adapter.verify_webhook(signed_variant, &params, &sig));
+    }
+
+    #[test]
+    fn markdown_is_stripped_before_sms_chunking() {
+        assert_eq!(strip_markdown("**bold** and `code`"), "bold and code");
+        assert_eq!(
+            strip_markdown("see [docs](https://example.test)"),
+            "see docs"
+        );
+        assert_eq!(strip_markdown("snake_case stays"), "snake_case stays");
+        assert_eq!(strip_markdown("# Title\nbody"), "Title\nbody");
     }
 }

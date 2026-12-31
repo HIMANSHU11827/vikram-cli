@@ -448,7 +448,7 @@ impl HiveOrchestrator {
                                                 bot_name,
                                                 &prompt,
                                                 is_mutating,
-                                                12,
+                                                None,
                                                 Some(&task.writable_paths),
                                                 parent_lease,
                                                 repo_root,
@@ -823,7 +823,7 @@ impl Tool for SubagentSpawnTool {
                 "allowed_tools": { "type": "array", "items": { "type": "string" } },
                 "writable_roots": { "type": "array", "items": { "type": "string" } },
                 "use_worktree": { "type": "boolean", "default": false },
-                "max_steps": { "type": "integer", "minimum": 1, "default": 12 }
+                "max_steps": { "type": "integer", "minimum": 1 }
             },
             "required": ["name", "objective"]
         })
@@ -898,8 +898,7 @@ impl Tool for SubagentSpawnTool {
         let max_steps = input
             .get("max_steps")
             .and_then(|v| v.as_u64())
-            .map(|n| n.max(1) as u32)
-            .unwrap_or(12);
+            .map(|n| n.max(1) as u32);
 
         let spec = SubagentSpec {
             name: name.to_owned(),
@@ -1341,7 +1340,7 @@ mod tests {
                             allowed_tools: Some(HashSet::from(["fs.read".to_owned()])),
                             writable_roots: Vec::new(),
                             use_worktree: false,
-                            max_steps: 4,
+                            max_steps: None,
                         },
                     },
                 },
@@ -1356,7 +1355,7 @@ mod tests {
                             allowed_tools: Some(HashSet::from(["fs.write".to_owned()])),
                             writable_roots: vec![PathBuf::from("out.txt")],
                             use_worktree: true,
-                            max_steps: 4,
+                            max_steps: None,
                         },
                     },
                 },
@@ -1397,7 +1396,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(report.completed, "expected completed mission, got {report:?}");
+        assert!(
+            report.completed,
+            "expected completed mission, got {report:?}"
+        );
         assert!(matches!(report.verdict, Verdict::Approve { .. }));
         assert!(graph.all_merged());
         assert_eq!(report.task_reports.len(), 2);
@@ -1439,7 +1441,7 @@ mod tests {
                     allowed_tools: Some(HashSet::from(["fs.write".to_owned()])),
                     writable_roots: vec![PathBuf::from("shared")],
                     use_worktree: true,
-                    max_steps: 4,
+                    max_steps: None,
                 },
             },
         };
@@ -1487,7 +1489,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(report.completed, "expected completed mission, got {report:?}");
+        assert!(
+            report.completed,
+            "expected completed mission, got {report:?}"
+        );
         assert!(matches!(report.verdict, Verdict::Approve { .. }));
         assert!(graph.all_merged());
         assert_eq!(report.task_reports.len(), 2);

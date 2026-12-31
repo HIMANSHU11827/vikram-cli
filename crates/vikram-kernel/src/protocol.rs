@@ -100,10 +100,22 @@ pub enum Op {
     Shutdown,
 }
 
+/// Normalized token accounting, matching OpenCode's contract:
+///
+/// - `input_tokens` is fresh (non-cached) input.
+/// - `output_tokens` is visible output, excluding reasoning.
+/// - `reasoning_tokens` is the subset of total output spent on reasoning.
+/// - `cache_read_tokens` and `cache_write_tokens` are separate prompt slices.
+///
+/// Invariant: `input + cache_read + cache_write` is the total prompt, and
+/// `input + output + reasoning + cache_read + cache_write` is the total billable
+/// token count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
 }
@@ -113,12 +125,41 @@ impl TokenUsage {
         Self {
             input_tokens: self.input_tokens.saturating_add(other.input_tokens),
             output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(other.reasoning_tokens),
             cache_read_tokens: self
                 .cache_read_tokens
                 .saturating_add(other.cache_read_tokens),
             cache_write_tokens: self
                 .cache_write_tokens
                 .saturating_add(other.cache_write_tokens),
+        }
+    }
+
+    /// Total prompt/context tokens: fresh input plus cache reads and writes.
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    /// Total output tokens: visible output plus reasoning.
+    pub fn total_output_tokens(&self) -> u64 {
+        self.output_tokens.saturating_add(self.reasoning_tokens)
+    }
+
+    /// Total billable tokens across input, output (including reasoning), and cache.
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens()
+            .saturating_add(self.total_output_tokens())
+    }
+
+    /// Share of prompt tokens served from cache, in percent (`0.0` when empty).
+    pub fn cache_read_rate_pct(&self) -> f64 {
+        let prompt = self.prompt_tokens();
+        if prompt == 0 {
+            0.0
+        } else {
+            self.cache_read_tokens as f64 / prompt as f64 * 100.0
         }
     }
 }
@@ -450,20 +491,62 @@ mod tests {
         let a = TokenUsage {
             input_tokens: u64::MAX - 5,
             output_tokens: 10,
+            reasoning_tokens: u64::MAX - 2,
             cache_read_tokens: 20,
             cache_write_tokens: 30,
         };
         let b = TokenUsage {
             input_tokens: 100,
             output_tokens: 15,
+            reasoning_tokens: 4,
             cache_read_tokens: 5,
             cache_write_tokens: 7,
         };
         let sum = a.saturating_add(&b);
         assert_eq!(sum.input_tokens, u64::MAX);
         assert_eq!(sum.output_tokens, 25);
+        assert_eq!(sum.reasoning_tokens, u64::MAX);
         assert_eq!(sum.cache_read_tokens, 25);
         assert_eq!(sum.cache_write_tokens, 37);
+    }
+
+    #[test]
+    fn token_usage_normalizes_totals_and_cache_rate() {
+        let usage = TokenUsage {
+            input_tokens: 24,
+            output_tokens: 30,
+            reasoning_tokens: 5,
+            cache_read_tokens: 96,
+            cache_write_tokens: 0,
+        };
+        // Fresh input + cache read/write is the prompt; 96 / 120 is 80% cache hit.
+        assert_eq!(usage.prompt_tokens(), 120);
+        assert_eq!(usage.total_output_tokens(), 35);
+        assert_eq!(usage.total_tokens(), 155);
+        assert!((usage.cache_read_rate_pct() - 80.0).abs() < 1e-9);
+        assert_eq!(TokenUsage::default().cache_read_rate_pct(), 0.0);
+    }
+
+    #[test]
+    fn token_usage_json_defaults_reasoning_for_older_records() {
+        let parsed: TokenUsage = serde_json::from_str(
+            r#"{"input_tokens":10,"output_tokens":2,"cache_read_tokens":3,"cache_write_tokens":4}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.reasoning_tokens, 0);
+        assert_eq!(parsed.total_tokens(), 19);
+        let round: TokenUsage = serde_json::from_str(
+            &serde_json::to_string(&TokenUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                reasoning_tokens: 3,
+                cache_read_tokens: 4,
+                cache_write_tokens: 5,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(round.reasoning_tokens, 3);
     }
 
     #[test]

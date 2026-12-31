@@ -88,9 +88,10 @@ fn download_file(
     dest: &Path,
     min_bytes: u64,
 ) -> Result<(), VoiceError> {
-    let mut response = agent.get(url).call().map_err(|err| {
-        VoiceError::Helper(format!("download {}: {err}", dest.display()))
-    })?;
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|err| VoiceError::Helper(format!("download {}: {err}", dest.display())))?;
     let status = response.status();
     if !status.is_success() {
         return Err(VoiceError::Helper(format!(
@@ -144,7 +145,9 @@ mod tests {
         let path = default_piper_voice_path();
         assert!(path.ends_with(DEFAULT_PIPER_VOICE_FILE));
         assert_eq!(
-            path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
             Some("piper")
         );
     }

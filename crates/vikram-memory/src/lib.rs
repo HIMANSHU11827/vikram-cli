@@ -3,27 +3,27 @@
 //! 4-Phase Sleep-Time `Dreamer`, and Eval-Gated Procedural `SkillCompiler`.
 
 pub mod commitments;
-pub mod facts;
 pub mod dreamer;
+pub mod facts;
 pub mod folding;
-pub mod redaction;
 pub mod graph;
 pub mod memfs;
+pub mod redaction;
 pub mod skill_compiler;
 
+pub use commitments::{CommitmentStore, KernelCommitmentStore};
 pub use dreamer::{
     DreamReport, Dreamer, DreamerHealthSummary, MAX_MEMORY_LINES, prune_memory_lines,
     scrub_secrets, summarize_health,
 };
+pub use facts::{Fact, FactStore, InMemoryFactStore};
+pub use folding::{FoldedSummary, fold_turns};
 pub use graph::{
     BiTemporalStore, DEFAULT_ACT_R_DECAY, GRAPH_CHANNEL_CAPACITY, KgFact, PurgeReport,
     SkillTelemetryRow, act_r_activation, rank_by_act_r,
 };
-pub use commitments::{CommitmentStore, KernelCommitmentStore};
-pub use facts::{Fact, FactStore, InMemoryFactStore};
-pub use folding::{FoldedSummary, fold_turns};
-pub use redaction::{is_greeting_memory_line, is_secret, redact_text, strip_greeting_memory_lines};
 pub use memfs::{GitCommit, MemFs};
+pub use redaction::{is_greeting_memory_line, is_secret, redact_text, strip_greeting_memory_lines};
 pub use skill_compiler::{
     CandidateSkill, DEFAULT_MIN_PASS_RATE, EvalCaseResult, HoldoutCase, MIN_RUNS_FOR_QUARANTINE,
     QUARANTINE_SUCCESS_THRESHOLD, ReplaySkillEvaluator, SandboxedSkillEvalCase,

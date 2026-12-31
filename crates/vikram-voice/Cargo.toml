@@ -32,6 +32,12 @@ base64.workspace = true
 # when a device opens, with the CPU path as the fallback everywhere.
 vikram-gpu = { path = "../vikram-gpu" }
 uuid.workspace = true
+# Pure-Rust ONNX inference for the WeSpeaker ResNet34 speaker-ID model. Default features pull in
+# tract-transformers, which this model does not need; keeping them off trims build time.
+tract-onnx = { version = "0.23", default-features = false }
+sha2 = "0.10"
+flate2 = "1"
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -4,7 +4,7 @@
 use crate::fs::{lexical_normalize, resolve_workspace_path};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -16,6 +16,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use vikram_runtime::config::Config as RuntimeConfig;
+use vikram_runtime::config_schema::LspConfig;
+use vikram_runtime::lsp::{
+    builtin_language_for_server_name, merge_initialization, resolve_lsp_config,
+};
 use vikram_sandbox::{Sandbox, SandboxProfile};
 
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -84,6 +89,100 @@ fn default_command_for_language(lang_id: &str) -> Vec<String> {
 
 fn split_command_line(raw: &str) -> Vec<String> {
     raw.split_whitespace().map(str::to_owned).collect()
+}
+
+fn builtin_language_for_tool_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "rs" => Some("rust"),
+        "py" | "pyi" => Some("python"),
+        "ts" | "tsx" | "js" | "jsx" => Some("typescript"),
+        "go" => Some("go"),
+        "c" | "cpp" | "cc" | "h" | "hpp" => Some("cpp"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedServer {
+    lang_id: String,
+    command: Vec<String>,
+    env: BTreeMap<String, String>,
+    initialization: BTreeMap<String, Value>,
+}
+
+fn resolve_tool_server(
+    path: &Path,
+    config: Option<&LspConfig>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedServer, ToolError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| {
+            ToolError::InvalidArguments(format!(
+                "cannot detect language for `{}`: missing file extension",
+                path.display()
+            ))
+        })?;
+
+    let resolution = resolve_lsp_config(config, &ext);
+    if resolution.disabled {
+        return Err(ToolError::ExecutionFailed(
+            resolution
+                .disabled_reason
+                .unwrap_or_else(|| format!("LSP is disabled by config for .{ext}")),
+        ));
+    }
+
+    let lang_id = builtin_language_for_tool_extension(&ext)
+        .map(str::to_owned)
+        .or_else(|| {
+            resolution
+                .server_name
+                .as_deref()
+                .and_then(builtin_language_for_server_name)
+                .map(str::to_owned)
+        });
+
+    if let Some(command) = &resolution.command {
+        if command.is_empty() || command[0].trim().is_empty() {
+            return Err(ToolError::ExecutionFailed(format!(
+                "configured LSP server `{}` for .{ext} has an empty command",
+                resolution.server_name.as_deref().unwrap_or("unnamed")
+            )));
+        }
+        return Ok(ResolvedServer {
+            lang_id: lang_id.unwrap_or_else(|| ext.clone()),
+            command: command.clone(),
+            env: resolution.env,
+            initialization: resolution.initialization,
+        });
+    }
+
+    let Some(lang_id) = lang_id else {
+        if let Some(name) = resolution.server_name {
+            return Err(ToolError::ExecutionFailed(format!(
+                "configured LSP server `{name}` for .{ext} has no `command`"
+            )));
+        }
+        return Err(ToolError::InvalidArguments(format!(
+            "unsupported LSP file extension `.{ext}` for `{}`",
+            path.display()
+        )));
+    };
+
+    let env_key = format!("LSP_SERVER_{}", lang_id.to_ascii_uppercase());
+    let command = env(&env_key)
+        .map(|raw| split_command_line(&raw))
+        .filter(|parts| !parts.is_empty())
+        .unwrap_or_else(|| default_command_for_language(&lang_id));
+    Ok(ResolvedServer {
+        lang_id,
+        command,
+        env: resolution.env,
+        initialization: resolution.initialization,
+    })
 }
 
 fn binary_on_path(bin: &str) -> bool {
@@ -195,6 +294,8 @@ impl LspClient {
         lang_id: &str,
         cmd: &[String],
         sandbox_profile: SandboxProfile,
+        env: &BTreeMap<String, String>,
+        initialization: &BTreeMap<String, Value>,
     ) -> Result<Self, ToolError> {
         let bin = cmd.first().ok_or_else(|| {
             ToolError::ExecutionFailed(format!("empty LSP server command for `{lang_id}`"))
@@ -203,7 +304,8 @@ impl LspClient {
             sandbox_profile,
             sandbox_profile.wants_network(),
             Vec::new(),
-        );
+        )
+        .with_child_env(env.iter().map(|(key, value)| (key.clone(), value.clone())));
         let mut std_command = std::process::Command::new(bin);
         if cmd.len() > 1 {
             std_command.args(&cmd[1..]);
@@ -264,7 +366,7 @@ impl LspClient {
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
 
-        let init_params = json!({
+        let mut init_params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
             "workspaceFolders": [
@@ -283,6 +385,7 @@ impl LspClient {
                 }
             }
         });
+        merge_initialization(&mut init_params, initialization);
 
         let _ = client
             .send_request("initialize", init_params, LSP_REQUEST_TIMEOUT)
@@ -452,6 +555,8 @@ pub struct LspManager {
     clients: Mutex<HashMap<LspClientKey, SharedLspClient>>,
     command_overrides: HashMap<String, Vec<String>>,
     sandbox_profile: SandboxProfile,
+    #[cfg(test)]
+    config_override: Option<Option<LspConfig>>,
 }
 
 impl std::fmt::Debug for LspClient {
@@ -469,6 +574,8 @@ impl LspManager {
             clients: Mutex::new(HashMap::new()),
             command_overrides: HashMap::new(),
             sandbox_profile,
+            #[cfg(test)]
+            config_override: None,
         }
     }
 
@@ -480,31 +587,65 @@ impl LspManager {
             clients: Mutex::new(HashMap::new()),
             command_overrides,
             sandbox_profile: SandboxProfile::Off,
+            #[cfg(test)]
+            config_override: None,
         }
     }
 
-    fn resolve_command(&self, path: &Path) -> Result<(&'static str, Vec<String>), ToolError> {
-        let (lang_id, detected_cmd) = detect_language_and_command(path)?;
-        if let Some(override_cmd) = self.command_overrides.get(lang_id) {
-            return Ok((lang_id, override_cmd.clone()));
+    #[cfg(test)]
+    pub(crate) fn with_config(mut self, config: Option<LspConfig>) -> Self {
+        self.config_override = Some(config);
+        self
+    }
+
+    fn load_lsp_config(&self, workspace: &Path) -> Result<Option<LspConfig>, ToolError> {
+        #[cfg(test)]
+        if let Some(config) = &self.config_override {
+            return Ok(config.clone());
         }
-        Ok((lang_id, detected_cmd))
+        RuntimeConfig::load_in_workspace(workspace)
+            .map(|config| config.lsp)
+            .map_err(|err| {
+                ToolError::ExecutionFailed(format!(
+                    "failed to load LSP config for workspace `{}`: {err}",
+                    workspace.display()
+                ))
+            })
+    }
+
+    fn resolve_command(
+        &self,
+        workspace_canon: &Path,
+        path: &Path,
+    ) -> Result<ResolvedServer, ToolError> {
+        let config = self.load_lsp_config(workspace_canon)?;
+        let mut resolved =
+            resolve_tool_server(path, config.as_ref(), |key| std::env::var(key).ok())?;
+        if let Some(override_cmd) = self.command_overrides.get(&resolved.lang_id) {
+            resolved.command = override_cmd.clone();
+        }
+        Ok(resolved)
     }
 
     async fn get_or_start_client(
         &self,
         workspace_canon: &Path,
-        lang_id: &str,
-        cmd: &[String],
+        resolved: &ResolvedServer,
     ) -> Result<Arc<Mutex<LspClient>>, ToolError> {
-        let key = (workspace_canon.to_path_buf(), lang_id.to_owned());
+        let key = (workspace_canon.to_path_buf(), resolved.lang_id.clone());
         if let Some(existing) = self.clients.lock().await.get(&key).cloned() {
             return Ok(existing);
         }
 
-        let client =
-            LspClient::spawn_and_initialize(workspace_canon, lang_id, cmd, self.sandbox_profile)
-                .await?;
+        let client = LspClient::spawn_and_initialize(
+            workspace_canon,
+            &resolved.lang_id,
+            &resolved.command,
+            self.sandbox_profile,
+            &resolved.env,
+            &resolved.initialization,
+        )
+        .await?;
         let arc = Arc::new(Mutex::new(client));
         let mut guard = self.clients.lock().await;
         let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
@@ -527,14 +668,12 @@ impl LspManager {
         workspace_canon: &Path,
         file_path: &Path,
     ) -> Result<Vec<Value>, ToolError> {
-        let (lang_id, cmd) = self.resolve_command(file_path)?;
-        let client_arc = self
-            .get_or_start_client(workspace_canon, lang_id, &cmd)
-            .await?;
+        let resolved = self.resolve_command(workspace_canon, file_path)?;
+        let client_arc = self.get_or_start_client(workspace_canon, &resolved).await?;
 
         let result = {
             let mut client = client_arc.lock().await;
-            let uri = client.sync_document(file_path, lang_id).await?;
+            let uri = client.sync_document(file_path, &resolved.lang_id).await?;
             let gen_before = client.diag_generation.get(&uri).copied().unwrap_or(0);
 
             match client
@@ -580,7 +719,8 @@ impl LspManager {
         };
 
         if result.is_err() {
-            self.invalidate_client(workspace_canon, lang_id).await;
+            self.invalidate_client(workspace_canon, &resolved.lang_id)
+                .await;
         }
         result
     }
@@ -592,14 +732,12 @@ impl LspManager {
         method: &str,
         params_builder: impl FnOnce(String) -> Value,
     ) -> Result<Value, ToolError> {
-        let (lang_id, cmd) = self.resolve_command(file_path)?;
-        let client_arc = self
-            .get_or_start_client(workspace_canon, lang_id, &cmd)
-            .await?;
+        let resolved = self.resolve_command(workspace_canon, file_path)?;
+        let client_arc = self.get_or_start_client(workspace_canon, &resolved).await?;
 
         let result = {
             let mut client = client_arc.lock().await;
-            let uri = client.sync_document(file_path, lang_id).await?;
+            let uri = client.sync_document(file_path, &resolved.lang_id).await?;
             let params = params_builder(uri);
             client
                 .send_request(method, params, LSP_REQUEST_TIMEOUT)
@@ -607,7 +745,8 @@ impl LspManager {
         };
 
         if result.is_err() {
-            self.invalidate_client(workspace_canon, lang_id).await;
+            self.invalidate_client(workspace_canon, &resolved.lang_id)
+                .await;
         }
         result
     }
@@ -1364,5 +1503,215 @@ while True:
             .await
             .unwrap();
         assert_eq!(refs_out.text, "src/lib.rs:1:8");
+    }
+
+    fn lsp_config(value: Value) -> LspConfig {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn config_extension_claims_are_normalized_and_beat_env_overrides() {
+        let config = lsp_config(json!({
+            "lua": {
+                "command": ["custom-lua", "--stdio"],
+                "extensions": [".LUA"],
+                "env": {"LUA_FLAG": "on"},
+                "initialization": {"initializationOptions": {"setting": 1}}
+            }
+        }));
+        let resolved = resolve_tool_server(Path::new("/w/init.lua"), Some(&config), |key| {
+            (key == "LSP_SERVER_LUA").then(|| "env-lua".to_string())
+        })
+        .unwrap();
+        assert_eq!(resolved.lang_id, "lua");
+        assert_eq!(resolved.command, vec!["custom-lua", "--stdio"]);
+        assert_eq!(resolved.env.get("LUA_FLAG").map(String::as_str), Some("on"));
+        assert_eq!(
+            resolved.initialization["initializationOptions"]["setting"],
+            json!(1)
+        );
+
+        let rust_config = lsp_config(json!({
+            "rust": {
+                "command": ["config-ra", "--stdio"],
+                "env": {"RUST_LOG": "debug"}
+            }
+        }));
+        let rust = resolve_tool_server(Path::new("/w/src/main.rs"), Some(&rust_config), |key| {
+            (key == "LSP_SERVER_RUST").then(|| "env-ra --x".to_string())
+        })
+        .unwrap();
+        assert_eq!(rust.lang_id, "rust");
+        assert_eq!(rust.command, vec!["config-ra", "--stdio"]);
+        assert_eq!(rust.env.get("RUST_LOG").map(String::as_str), Some("debug"));
+    }
+
+    #[test]
+    fn env_override_remains_the_fallback_for_unmatched_builtins() {
+        let config = lsp_config(json!({
+            "lua": {"command": ["lua-ls"], "extensions": ["lua"]}
+        }));
+        let resolved = resolve_tool_server(Path::new("/w/src/main.rs"), Some(&config), |key| {
+            (key == "LSP_SERVER_RUST").then(|| "env-ra --stdio".to_string())
+        })
+        .unwrap();
+        assert_eq!(resolved.lang_id, "rust");
+        assert_eq!(resolved.command, vec!["env-ra", "--stdio"]);
+    }
+
+    #[test]
+    fn disabled_builtin_and_custom_servers_fail_closed_even_with_env_override() {
+        let config = lsp_config(json!({
+            "rust": {"disabled": true},
+            "other": {"disabled": true, "extensions": ["lua"]}
+        }));
+        let env = |key: &str| (key == "LSP_SERVER_RUST").then(|| "env-ra".to_string());
+        let rust = resolve_tool_server(Path::new("/w/src/main.rs"), Some(&config), env)
+            .unwrap_err()
+            .to_string();
+        assert!(rust.contains("disabled by config"), "{rust}");
+        let lua = resolve_tool_server(Path::new("/w/init.lua"), Some(&config), env)
+            .unwrap_err()
+            .to_string();
+        assert!(lua.contains("disabled by config"), "{lua}");
+    }
+
+    #[test]
+    fn configured_server_without_command_fails_closed() {
+        let config = lsp_config(json!({
+            "custom": {"extensions": ["lua"], "env": {"A": "B"}}
+        }));
+        let err = resolve_tool_server(Path::new("/w/init.lua"), Some(&config), |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("custom"), "{err}");
+        assert!(err.contains("no `command`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn lsp_disabled_by_config_fails_all_tools_without_spawning() {
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/lib.rs"), "pub fn greet() {}\n").unwrap();
+        let ctx = make_ctx(&ws).await;
+        let mgr = Arc::new(
+            LspManager::new(SandboxProfile::Off).with_config(Some(lsp_config(json!(false)))),
+        );
+
+        let diag = LspDiagnosticsTool::new(Arc::clone(&mgr))
+            .execute(json!({ "path": "src/lib.rs" }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(diag.to_string().contains("disabled by config"), "{diag}");
+        let hover = LspHoverTool::new(mgr)
+            .execute(json!({ "path": "src/lib.rs", "line": 1, "column": 1 }), ctx)
+            .await
+            .unwrap_err();
+        assert!(hover.to_string().contains("disabled by config"), "{hover}");
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_server_is_rejected_by_the_tool() {
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/lib.rs"), "pub fn greet() {}\n").unwrap();
+        let ctx = make_ctx(&ws).await;
+        let config = lsp_config(json!({"rust": {"disabled": true}}));
+        let mgr = Arc::new(LspManager::new(SandboxProfile::Off).with_config(Some(config)));
+        let err = LspDiagnosticsTool::new(mgr)
+            .execute(json!({ "path": "src/lib.rs" }), ctx)
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("disabled by config"), "{message}");
+        assert!(message.contains("rust"), "{message}");
+    }
+
+    const CONFIG_MOCK_LSP_SERVER: &str = r#"import json, os, sys
+
+def read_msg():
+    content_length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("utf-8", errors="replace").strip()
+        if s == "":
+            if content_length is not None:
+                break
+            continue
+        if ":" in s:
+            k, v = s.split(":", 1)
+            if k.strip().lower() == "content-length":
+                content_length = int(v.strip())
+    body = sys.stdin.buffer.read(content_length)
+    return json.loads(body.decode("utf-8"))
+
+def write_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+init_params = {}
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        init_params = msg.get("params") or {}
+        write_msg({"jsonrpc": "2.0", "id": msg_id, "result": {"capabilities": {}}})
+    elif method == "textDocument/hover":
+        payload = {
+            "env": os.environ.get("MOCK_LSP_FLAG"),
+            "initializationOptions": init_params.get("initializationOptions"),
+            "rootExtra": init_params.get("rootExtra"),
+            "hoverCapability": ((init_params.get("capabilities") or {}).get("textDocument") or {}).get("hover"),
+        }
+        write_msg({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"contents": {"kind": "plaintext", "value": json.dumps(payload, sort_keys=True)}},
+        })
+"#;
+
+    #[tokio::test]
+    async fn config_env_and_initialization_reach_the_spawned_server() {
+        if !binary_on_path("python3") {
+            return;
+        }
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/script.lua"), "local x = 1\n").unwrap();
+        let mock_script = ws.path().join("mock_config_lsp.py");
+        std::fs::write(&mock_script, CONFIG_MOCK_LSP_SERVER).unwrap();
+
+        let config = lsp_config(json!({
+            "custom-lua": {
+                "command": ["python3", mock_script.to_string_lossy()],
+                "extensions": ["LUA"],
+                "env": {"MOCK_LSP_FLAG": "declared-value"},
+                "initialization": {
+                    "initializationOptions": {"setting": 7},
+                    "rootExtra": "merged"
+                }
+            }
+        }));
+        let mgr = Arc::new(LspManager::new(SandboxProfile::Off).with_config(Some(config)));
+        let ctx = make_ctx(&ws).await;
+        let hover = LspHoverTool::new(mgr)
+            .execute(
+                json!({ "path": "src/script.lua", "line": 1, "column": 1 }),
+                ctx,
+            )
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&hover.text).unwrap();
+        assert_eq!(parsed["env"], json!("declared-value"));
+        assert_eq!(parsed["initializationOptions"]["setting"], json!(7));
+        assert_eq!(parsed["rootExtra"], json!("merged"));
+        assert!(parsed["hoverCapability"].is_object(), "{parsed}");
     }
 }

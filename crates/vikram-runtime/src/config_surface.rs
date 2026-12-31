@@ -72,7 +72,18 @@ impl ConfigSurface for RuntimeConfigSurface {
                 }
                 let mut config = self.inner.config.write().unwrap_or_else(|e| e.into_inner());
                 config.context.memory_budget_tokens = budget;
-                config.save().map_err(|e| e.to_string())
+                crate::runtime::persist_global_config_update(|doc| {
+                    let context = doc
+                        .entry("context".to_owned())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !context.is_object() {
+                        *context = serde_json::json!({});
+                    }
+                    if let Some(obj) = context.as_object_mut() {
+                        obj.insert("memory_budget_tokens".to_owned(), serde_json::json!(budget));
+                    }
+                })
+                .map_err(|e| e.to_string())
             }
             MEMORY_POLICY | SKILL_POLICY => {
                 let policy = LearningPolicy::parse(value);

@@ -52,8 +52,22 @@ pub fn says_goodbye(text: &str) -> bool {
     loop {
         let mut changed = false;
         for p in [
-            "ok ", "okay ", "alright ", "right ", "thanks ", "thank you ", "cool ", "great ",
-            "perfect ", "awesome ", "nice ", "that's it ", "yeah ", "yes ", "no ", "nope ",
+            "ok ",
+            "okay ",
+            "alright ",
+            "right ",
+            "thanks ",
+            "thank you ",
+            "cool ",
+            "great ",
+            "perfect ",
+            "awesome ",
+            "nice ",
+            "that's it ",
+            "yeah ",
+            "yes ",
+            "no ",
+            "nope ",
         ] {
             if let Some(rest) = c.strip_prefix(p) {
                 c = rest.trim().to_owned();
@@ -68,7 +82,14 @@ pub fn says_goodbye(text: &str) -> bool {
     loop {
         let mut changed = false;
         for s in [
-            " for now", " then", " now", " thanks", " thank you", " bye", " buddy", " vikram",
+            " for now",
+            " then",
+            " now",
+            " thanks",
+            " thank you",
+            " bye",
+            " buddy",
+            " vikram",
             " mate",
         ] {
             if let Some(rest) = c.strip_suffix(s) {

@@ -17,6 +17,17 @@
 //!   requested delay, `403` → `forbidden`, other 4xx → `bad_format`, 5xx / transport → `transient`.
 //! - Partial send: message ids that already landed ride on the failure as
 //!   `continuation_message_ids` plus the `partial_overflow` marker (`_with_partial_send`).
+//!   `metadata["skip_chunks"]` resumes a partial send from the first undelivered chunk and drops
+//!   the reply anchor when resuming.
+//! - Group admission: `parse_update`/`parse_message` gate group/supergroup/channel messages with
+//!   Hermes' `_should_process_message` rules (`TELEGRAM_REQUIRE_MENTION`,
+//!   `TELEGRAM_FREE_RESPONSE_CHATS`, `TELEGRAM_FREE_RESPONSE_TOPICS`,
+//!   `TELEGRAM_GROUP_ALLOWED_CHATS`, `TELEGRAM_BOTS_REQUIRE_MENTION`, bot @mention / text_mention
+//!   / `/cmd@bot` / reply-to-bot detection against the identity learned by `getMe`). DMs pass
+//!   unrestricted; `source.is_bot` is preserved and a bounded per-chat bot-loop window drops
+//!   runaway bot peers.
+//! - Oversized edits: final edits split into the existing message plus sendMessage
+//!   continuations (`telegram_overflow_edit.py`); non-final previews truncate to one chunk.
 //! - Outbound media ([`PlatformAdapter::send_media`]): `sendPhoto` / `sendVideo` / `sendAudio` /
 //!   `sendDocument` chosen per [`MediaKind`], matching hermes' `send_photo` / `send_video` /
 //!   `send_audio` / `send_document` helpers. A [`MediaSource::Url`] rides as the media field's
@@ -38,16 +49,25 @@
 //! (`sendMediaGroup`), GIF animations (`sendAnimation`), voice bubbles (`sendVoice`), video
 //! thumbnail/geometry probing,
 //! image pre-compression, DM topics/forum routing, per-chat flood cooldowns, reconnect ladders,
-//! webhook mode and allowlist gating. Those need runtime state (locks, background tasks, stores,
-//! ffmpeg/ffprobe) that does not belong to a stateless wire adapter.
+//! webhook mode and guest-mode group bypass. Those need runtime state (locks, background tasks,
+//! stores, ffmpeg/ffprobe) that does not belong to a stateless wire adapter.
+//!
+//! Limit acknowledged here: only `message`/`edited_message` are requested from `getUpdates`;
+//! callback queries, reactions, channel posts and other update kinds still have no event shape in
+//! this gateway, so requesting them would only fetch and drop updates. Native draft streaming is
+//! sent only for positive numeric (private) chat ids; the trait capability flag has no chat context,
+//! so callers that know the chat class should use [`TelegramAdapter::supports_draft_streaming_for`].
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::access::{allows, coerce_allow_set};
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{mark_partial, truncate_message};
+use crate::helpers::truncate_message;
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult, utf16_len,
 };
@@ -92,6 +112,13 @@ pub const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
 /// Process-wide counter that keeps two uploads in one process from framing with the same boundary.
 static MULTIPART_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Hermes `gateway.bot_loop_guard` defaults: 20 bot-authored events per 300s window per chat,
+/// then a 600s cooldown. Kept small and bounded so a bot ping-pong cannot grow state forever.
+const BOT_LOOP_MAX_EVENTS: usize = 20;
+const BOT_LOOP_WINDOW: Duration = Duration::from_secs(300);
+const BOT_LOOP_COOLDOWN: Duration = Duration::from_secs(600);
+const BOT_LOOP_MAX_CHATS: usize = 1024;
+
 /// Characters MarkdownV2 requires escaped outside `pre`/`code` entities (`_MDV2_ESCAPE_RE` minus
 /// the backslash, which this port leaves alone; see [`escape_markdown_v2`]).
 const MARKDOWN_V2_SPECIALS: [char; 18] = [
@@ -110,15 +137,238 @@ pub struct ParsedUpdate {
     pub update_id: i64,
 }
 
+/// The bot's own Telegram identity, learned from `getMe` (or injected in tests). Used to detect
+/// @mentions, `text_mention` entities, `/cmd@bot` commands, reply-to-bot anchors and self echoes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelegramBotIdentity {
+    pub id: Option<String>,
+    pub username: Option<String>,
+}
+
+impl TelegramBotIdentity {
+    /// Extract id/username from a `getMe` result object.
+    pub fn from_get_me(result: &Value) -> Option<Self> {
+        let id = result.get("id").and_then(value_to_id);
+        let username = result
+            .get("username")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|username| !username.is_empty())
+            .map(|username| username.trim_start_matches('@').to_ascii_lowercase());
+        if id.is_none() && username.is_none() {
+            None
+        } else {
+            Some(Self { id, username })
+        }
+    }
+
+    fn username_lower(&self) -> Option<String> {
+        self.username
+            .as_deref()
+            .map(str::trim)
+            .map(|username| username.trim_start_matches('@').to_ascii_lowercase())
+            .filter(|username| !username.is_empty())
+    }
+}
+
+/// Group trigger policy ported from Hermes `_should_process_message`.
+///
+/// Construct from the environment with [`TelegramGroupPolicy::from_env`] or deterministically via
+/// [`TelegramGroupPolicy::from_lookup`] / struct fields in tests (no process-env mutation needed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelegramGroupPolicy {
+    pub require_mention: bool,
+    pub bots_require_mention: bool,
+    pub free_response_chats: HashSet<String>,
+    pub free_response_topics: HashSet<String>,
+    pub allowed_group_chats: HashSet<String>,
+}
+
+impl TelegramGroupPolicy {
+    /// Read Hermes' Telegram group-gate env vars. `TELEGRAM_REQUIRE_MENTION` defaults to `false`
+    /// exactly as Hermes `_telegram_require_mention` (`adapter.py:5215-5217`).
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Deterministic env view: tests pass a closure/map instead of mutating process env.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let truthy = |name: &str| {
+            lookup(name).is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            })
+        };
+        let csv = |name: &str| coerce_allow_set(lookup(name).as_deref());
+        Self {
+            require_mention: truthy("TELEGRAM_REQUIRE_MENTION"),
+            bots_require_mention: truthy("TELEGRAM_BOTS_REQUIRE_MENTION"),
+            free_response_chats: csv("TELEGRAM_FREE_RESPONSE_CHATS"),
+            free_response_topics: csv("TELEGRAM_FREE_RESPONSE_TOPICS"),
+            allowed_group_chats: csv("TELEGRAM_GROUP_ALLOWED_CHATS"),
+        }
+    }
+
+    /// Pure admission decision for one inbound message: DMs always pass; group/supergroup/channel
+    /// messages are gated in Hermes order (own echo, allowed chats, bot suppression, free-response
+    /// chat/topic, require-mention, reply-to-bot, @mention).
+    pub fn allows_message(&self, message: &Value, identity: &TelegramBotIdentity) -> bool {
+        let Some(chat) = message.get("chat").filter(|chat| chat.is_object()) else {
+            return false;
+        };
+        let raw_type = chat
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("private");
+        let chat_type = chat_type_from_telegram(raw_type);
+        if is_own_bot_message(message, identity) {
+            return false;
+        }
+        if chat_type == "dm" {
+            return true;
+        }
+        let Some(chat_id) = chat.get("id").and_then(value_to_id) else {
+            return false;
+        };
+        if !self.allowed_group_chats.is_empty() && !allows(&self.allowed_group_chats, &chat_id) {
+            return false;
+        }
+        if self.bots_require_mention
+            && is_other_bot_message(message, identity)
+            && !message_mentions_bot(message, identity)
+        {
+            return false;
+        }
+        if self.free_response_chats.contains(&chat_id) {
+            return true;
+        }
+        if self.is_free_response_topic(message, &chat_id) {
+            return true;
+        }
+        if !self.require_mention {
+            return true;
+        }
+        if is_reply_to_bot(message, identity) {
+            return true;
+        }
+        message_mentions_bot(message, identity)
+    }
+
+    fn is_free_response_topic(&self, message: &Value, chat_id: &str) -> bool {
+        if self.free_response_topics.is_empty() {
+            return false;
+        }
+        let Some(thread_id) = effective_topic_thread_id(message) else {
+            return false;
+        };
+        let key = format!("{chat_id}:{thread_id}");
+        self.free_response_topics.contains(&key) || self.free_response_topics.contains("*")
+    }
+}
+
+#[derive(Debug, Default)]
+struct BotLoopChatState {
+    events: VecDeque<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+/// Bounded per-chat sliding-window budget for admitted bot-authored messages.
+/// Mirrors Hermes `gateway/bot_loop_guard.py` defaults (20 events / 300s / 600s cooldown) and
+/// caps the number of tracked chats so memory stays bounded.
+#[derive(Debug)]
+pub struct TelegramBotLoopGuard {
+    max_events: usize,
+    window: Duration,
+    cooldown: Duration,
+    max_chats: usize,
+    chats: HashMap<String, BotLoopChatState>,
+}
+
+impl Default for TelegramBotLoopGuard {
+    fn default() -> Self {
+        Self {
+            max_events: BOT_LOOP_MAX_EVENTS,
+            window: BOT_LOOP_WINDOW,
+            cooldown: BOT_LOOP_COOLDOWN,
+            max_chats: BOT_LOOP_MAX_CHATS,
+            chats: HashMap::new(),
+        }
+    }
+}
+
+impl TelegramBotLoopGuard {
+    /// Count one bot-authored message in `chat_id`; false when the chat is cooling down or this
+    /// message trips the budget.
+    pub fn admit(&mut self, chat_id: &str) -> bool {
+        self.admit_at(chat_id, Instant::now())
+    }
+
+    /// Deterministic counterpart of [`Self::admit`] with an injected clock.
+    pub fn admit_at(&mut self, chat_id: &str, now: Instant) -> bool {
+        if !self.chats.contains_key(chat_id) {
+            if self.chats.len() >= self.max_chats {
+                let window = self.window;
+                self.chats.retain(|_, state| {
+                    state.cooldown_until.is_some_and(|until| until > now)
+                        || state.events.iter().any(|event| {
+                            now.checked_duration_since(*event)
+                                .is_some_and(|age| age < window)
+                        })
+                });
+                if self.chats.len() >= self.max_chats
+                    && let Some(key) = self.chats.keys().next().cloned()
+                {
+                    self.chats.remove(&key);
+                }
+            }
+            self.chats
+                .insert(chat_id.to_string(), BotLoopChatState::default());
+        }
+        let Some(state) = self.chats.get_mut(chat_id) else {
+            return false;
+        };
+        if let Some(until) = state.cooldown_until {
+            if now < until {
+                return false;
+            }
+            state.cooldown_until = None;
+            state.events.clear();
+        }
+        while let Some(front) = state.events.front().copied() {
+            if now
+                .checked_duration_since(front)
+                .is_some_and(|age| age >= self.window)
+            {
+                state.events.pop_front();
+            } else {
+                break;
+            }
+        }
+        if state.events.len() >= self.max_events {
+            state.events.clear();
+            state.cooldown_until = now.checked_add(self.cooldown);
+            return false;
+        }
+        state.events.push_back(now);
+        true
+    }
+}
+
 /// Telegram Bot API adapter.
 ///
 /// Holds one shared [`crate::transport::Transport`] and the bot token; all state a hermes
-/// adapter keeps in `self._bot`/PTB is passed in or returned here, so two calls never share
-/// mutable state.
+/// adapter keeps in `self._bot`/PTB is passed in or returned here, so calls only share the
+/// bot identity, group policy and bounded bot-loop guard.
 pub struct TelegramAdapter {
     transport: SharedTransport,
     token: String,
     api_base: String,
+    bot_identity: RwLock<Option<TelegramBotIdentity>>,
+    group_policy_override: RwLock<Option<TelegramGroupPolicy>>,
+    bot_loop_guard: Mutex<TelegramBotLoopGuard>,
+    poll_cursor: Mutex<Option<i64>>,
 }
 
 impl TelegramAdapter {
@@ -128,6 +378,10 @@ impl TelegramAdapter {
             transport,
             token: token.into(),
             api_base: TELEGRAM_API_BASE.to_string(),
+            bot_identity: RwLock::new(None),
+            group_policy_override: RwLock::new(None),
+            bot_loop_guard: Mutex::new(TelegramBotLoopGuard::default()),
+            poll_cursor: Mutex::new(None),
         }
     }
 
@@ -135,6 +389,27 @@ impl TelegramAdapter {
     pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
         self.api_base = base.into().trim_end_matches('/').to_string();
         self
+    }
+
+    /// Override the env-derived group trigger policy (deterministic tests/config injection).
+    pub fn with_group_policy(mut self, policy: TelegramGroupPolicy) -> Self {
+        self.group_policy_override = RwLock::new(Some(policy));
+        self
+    }
+
+    /// Inject the bot identity normally learned from `getMe`.
+    pub fn with_bot_identity(mut self, identity: TelegramBotIdentity) -> Self {
+        self.bot_identity = RwLock::new(Some(identity));
+        self
+    }
+
+    /// Whether native draft streaming is valid for a known chat class: Hermes allows
+    /// `sendMessageDraft` for private chats only (`adapter.py:3735-3743`).
+    pub fn supports_draft_streaming_for(&self, chat_type: &str) -> bool {
+        matches!(
+            chat_type.trim().to_ascii_lowercase().as_str(),
+            "dm" | "private"
+        )
     }
 
     /// `{base}/bot{token}/{method}`, the Bot API URL shape.
@@ -176,17 +451,32 @@ impl TelegramAdapter {
     }
 
     /// Deliver already-rendered `chunks` in order, returning the shared [`SendResult`] contract.
+    ///
+    /// `skip_chunks` resumes a partial send: the first N chunks already landed (the host omits
+    /// `reply_to` on resume, and the anchor is suppressed whenever any chunk is skipped). Partial
+    /// accounting still uses the original total chunk count and counts skipped chunks as delivered.
     async fn send_rendered_chunks(
         &self,
         chat_id: &str,
         chunks: &[String],
         reply_to: Option<&str>,
+        skip_chunks: usize,
     ) -> SendResult {
         let total = chunks.len();
-        // hermes `_reply_to_mode` defaults to "first": only the opening chunk carries the anchor.
-        let reply_anchor = reply_to.and_then(|value| value.trim().parse::<i64>().ok());
-        let mut delivered: Vec<String> = Vec::with_capacity(total);
-        for (index, chunk) in chunks.iter().enumerate() {
+        let skip = skip_chunks.min(total);
+        if skip >= total {
+            return empty_send_result();
+        }
+        // hermes `_reply_to_mode` defaults to "first": only the opening chunk carries the anchor,
+        // and a resumed send never re-attaches it.
+        let reply_anchor = if skip == 0 {
+            reply_to.and_then(|value| value.trim().parse::<i64>().ok())
+        } else {
+            None
+        };
+        let tail = &chunks[skip..];
+        let mut delivered: Vec<String> = Vec::with_capacity(tail.len());
+        for (index, chunk) in tail.iter().enumerate() {
             let mut payload = json!({
                 "chat_id": chat_id,
                 "text": chunk,
@@ -214,18 +504,24 @@ impl TelegramAdapter {
                 Ok(result) => match message_id_from(&result) {
                     Some(message_id) => delivered.push(message_id),
                     None => {
-                        return mark_partial(
+                        return mark_partial_offset(
                             SendResult::failed(
                                 "telegram sendMessage response carried no message_id",
                                 Some("unknown"),
                             ),
                             &delivered,
+                            skip,
                             total,
                         );
                     }
                 },
                 Err(failure) => {
-                    return mark_partial(failure.into_send_result(), &delivered, total);
+                    return mark_partial_offset(
+                        failure.into_send_result(),
+                        &delivered,
+                        skip,
+                        total,
+                    );
                 }
             }
         }
@@ -253,6 +549,140 @@ impl TelegramAdapter {
             Err(_) => false,
         }
     }
+
+    /// Send one already-rendered chunk with the shared MarkdownV2 → plain parse fallback.
+    async fn send_rendered_single_chunk(
+        &self,
+        chat_id: &str,
+        chunk: &str,
+        reply_to: Option<i64>,
+    ) -> Result<Value, ApiFailure> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": MARKDOWN_V2,
+        });
+        if let Some(message_id) = reply_to {
+            payload["reply_parameters"] = json!({
+                "message_id": message_id,
+                "allow_sending_without_reply": true,
+            });
+        }
+        match self.call_api(SEND_MESSAGE, &payload).await {
+            Err(failure) if failure.is_parse_rejection() => {
+                let mut plain = payload.clone();
+                if let Some(object) = plain.as_object_mut() {
+                    object.remove("parse_mode");
+                }
+                self.call_api(SEND_MESSAGE, &plain).await
+            }
+            other => other,
+        }
+    }
+
+    /// Edit one rendered message with the shared MarkdownV2 → plain parse fallback.
+    async fn edit_text_with_fallback(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<Value, ApiFailure> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id_value(message_id),
+            "text": text,
+            "parse_mode": MARKDOWN_V2,
+        });
+        match self.call_api(EDIT_MESSAGE_TEXT, &payload).await {
+            Err(failure) if failure.is_parse_rejection() => {
+                let mut plain = payload.clone();
+                if let Some(object) = plain.as_object_mut() {
+                    object.remove("parse_mode");
+                }
+                self.call_api(EDIT_MESSAGE_TEXT, &plain).await
+            }
+            other => other,
+        }
+    }
+
+    async fn edit_rendered_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        rendered: &str,
+    ) -> SendResult {
+        match self
+            .edit_text_with_fallback(chat_id, message_id, rendered)
+            .await
+        {
+            Ok(result) => {
+                SendResult::ok(message_id_from(&result).unwrap_or_else(|| message_id.to_string()))
+            }
+            Err(failure) if failure.is_not_modified() => SendResult::ok(message_id),
+            Err(failure) => failure.into_send_result(),
+        }
+    }
+
+    /// Hermes `edit_overflow_split`: edit chunk 1 into `message_id` and send the remaining chunks
+    /// as chained continuations, returning the last message id plus continuation ids.
+    async fn edit_overflow_split(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        chunks: &[String],
+    ) -> SendResult {
+        let total = chunks.len();
+        if total <= 1 {
+            return self
+                .edit_rendered_message(
+                    chat_id,
+                    message_id,
+                    chunks.first().map_or("", String::as_str),
+                )
+                .await;
+        }
+        let first_id = match self
+            .edit_text_with_fallback(chat_id, message_id, &chunks[0])
+            .await
+        {
+            Ok(result) => message_id_from(&result).unwrap_or_else(|| message_id.to_string()),
+            Err(failure) if failure.is_not_modified() => message_id.to_string(),
+            Err(failure) => return failure.into_send_result(),
+        };
+        let mut continuation_ids: Vec<String> = Vec::with_capacity(total - 1);
+        let mut last_id = first_id;
+        for chunk in &chunks[1..] {
+            let reply_to = last_id.trim().parse::<i64>().ok();
+            let outcome = self
+                .send_rendered_single_chunk(chat_id, chunk, reply_to)
+                .await;
+            let next_id = match outcome {
+                Ok(result) => message_id_from(&result),
+                Err(failure) => {
+                    let mut failed = failure.into_send_result();
+                    failed.message_id = Some(last_id);
+                    failed = failed
+                        .with_partial_overflow((1 + continuation_ids.len()) as u32, total as u32);
+                    failed.continuation_message_ids = continuation_ids;
+                    return failed;
+                }
+            };
+            let Some(next_id) = next_id else {
+                let mut failed = SendResult::failed(
+                    "telegram sendMessage response carried no message_id",
+                    Some("unknown"),
+                );
+                failed.message_id = Some(last_id);
+                failed =
+                    failed.with_partial_overflow((1 + continuation_ids.len()) as u32, total as u32);
+                failed.continuation_message_ids = continuation_ids;
+                return failed;
+            };
+            last_id = next_id.clone();
+            continuation_ids.push(next_id);
+        }
+        SendResult::ok_split(last_id, continuation_ids)
+    }
 }
 
 #[async_trait]
@@ -271,11 +701,21 @@ impl PlatformAdapter for TelegramAdapter {
         }
         match response.json() {
             Ok(body) => {
-                body.get("ok").and_then(Value::as_bool) == Some(true)
+                let ready = body.get("ok").and_then(Value::as_bool) == Some(true)
                     && body
                         .get("result")
                         .and_then(|result| result.get("id"))
-                        .is_some_and(|id| !id.is_null())
+                        .is_some_and(|id| !id.is_null());
+                if ready
+                    && let Some(result) = body.get("result")
+                    && let Some(identity) = TelegramBotIdentity::from_get_me(result)
+                {
+                    *self
+                        .bot_identity
+                        .write()
+                        .unwrap_or_else(|err| err.into_inner()) = Some(identity);
+                }
+                ready
             }
             Err(_) => false,
         }
@@ -294,7 +734,7 @@ impl PlatformAdapter for TelegramAdapter {
         chat_id: &str,
         content: &str,
         reply_to: Option<&str>,
-        _metadata: Option<Value>,
+        metadata: Option<Value>,
     ) -> SendResult {
         if content.trim().is_empty() {
             return empty_send_result();
@@ -304,7 +744,13 @@ impl PlatformAdapter for TelegramAdapter {
         if chunks.is_empty() {
             return empty_send_result();
         }
-        self.send_rendered_chunks(chat_id, &chunks, reply_to).await
+        let skip_chunks = metadata
+            .as_ref()
+            .and_then(|value| value.get("skip_chunks"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        self.send_rendered_chunks(chat_id, &chunks, reply_to, skip_chunks)
+            .await
     }
 
     /// Telegram delivers photos, videos, audio and documents as first-class messages, so
@@ -424,14 +870,13 @@ impl PlatformAdapter for TelegramAdapter {
         }
     }
 
-    /// `sendMessageDraft` is available to every bot on Bot API 9.5, so the native preview is
-    /// advertised.
+    /// `sendMessageDraft` is available to every bot on Bot API 9.5, so the trait-level native
+    /// preview is advertised.
     ///
-    /// hermes gates the capability on the chat class: `sendMessageDraft` works for private chats
-    /// only, so `supports_draft_streaming(chat_type)` answers false for groups, which keep the
-    /// edit-based preview (`adapter.py:4085-4090`). This trait method is asked without a chat, and
-    /// the adapter cannot know the class of a chat it has not seen, so the flag reports the API's
-    /// availability; the private-chat condition belongs to the caller that knows the chat.
+    /// hermes gates the capability on the chat class (`adapter.py:4085-4090`); this trait has no
+    /// chat argument, so callers that know the chat class should consult
+    /// [`TelegramAdapter::supports_draft_streaming_for`]. `send_draft` additionally refuses
+    /// non-private numeric chat ids / `@username` targets locally as a safe guard.
     fn supports_draft_streaming(&self) -> bool {
         true
     }
@@ -466,6 +911,12 @@ impl PlatformAdapter for TelegramAdapter {
         let chat_id = chat_id.trim();
         if chat_id.is_empty() {
             return SendResult::failed("telegram send draft: chat id is empty", Some("bad_format"));
+        }
+        if !draft_chat_id_is_private(chat_id) {
+            return SendResult::failed(
+                "telegram send draft: sendMessageDraft is private-chat only",
+                Some("bad_format"),
+            );
         }
         if content.trim().is_empty() {
             return SendResult::failed("telegram send draft: content is empty", Some("bad_format"));
@@ -612,39 +1063,36 @@ impl PlatformAdapter for TelegramAdapter {
     /// `editMessageText` with MarkdownV2, falling back once to plain text on a parse rejection.
     ///
     /// A `not modified` 400 is reported as success: the message already shows that exact text.
-    /// `finalize` is a DingTalk-style contract; Telegram has no final-edit notion, so it is accepted
-    /// and ignored. The text is not chunked here (an edit targets one message); an oversized edit is
-    /// rejected by Telegram and surfaces as a failure.
+    /// Oversized edits follow Hermes: `finalize=true` edits the first chunk into the existing
+    /// message and sends the rest as continuation messages (`editMessageText` + `sendMessage`,
+    /// returning continuation ids / partial overflow accounting); non-final streaming previews are
+    /// truncated to one safe chunk so the next edit still targets the original message id.
     async fn edit_message(
         &self,
         chat_id: &str,
         message_id: &str,
         content: &str,
-        _finalize: bool,
+        finalize: bool,
     ) -> SendResult {
-        let payload = json!({
-            "chat_id": chat_id,
-            "message_id": message_id_value(message_id),
-            "text": markdown_to_telegram(content),
-            "parse_mode": MARKDOWN_V2,
-        });
-        let outcome = match self.call_api(EDIT_MESSAGE_TEXT, &payload).await {
-            Err(failure) if failure.is_parse_rejection() => {
-                let mut plain = payload.clone();
-                if let Some(object) = plain.as_object_mut() {
-                    object.remove("parse_mode");
+        let rendered = markdown_to_telegram(content);
+        if utf16_len(&rendered) > MAX_MESSAGE_LENGTH {
+            let chunks = truncate_message(&rendered, MAX_MESSAGE_LENGTH, utf16_len);
+            if chunks.len() > 1 {
+                if finalize {
+                    return self.edit_overflow_split(chat_id, message_id, &chunks).await;
                 }
-                self.call_api(EDIT_MESSAGE_TEXT, &plain).await
+                return self
+                    .edit_rendered_message(chat_id, message_id, &chunks[0])
+                    .await;
             }
-            other => other,
-        };
-        match outcome {
-            Ok(result) => {
-                SendResult::ok(message_id_from(&result).unwrap_or_else(|| message_id.to_string()))
+            if let Some(single) = chunks.first() {
+                return self
+                    .edit_rendered_message(chat_id, message_id, single)
+                    .await;
             }
-            Err(failure) if failure.is_not_modified() => SendResult::ok(message_id),
-            Err(failure) => failure.into_send_result(),
         }
+        self.edit_rendered_message(chat_id, message_id, &rendered)
+            .await
     }
 
     /// `deleteMessage`, best effort (the Bot API only allows the bot's own messages, ~48 h back).
@@ -670,6 +1118,18 @@ impl TelegramAdapter {
         offset: Option<i64>,
         timeout_secs: u32,
     ) -> Result<Vec<ParsedUpdate>, String> {
+        let offset = {
+            let stored = *self
+                .poll_cursor
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            match (offset, stored) {
+                (Some(caller), Some(local)) => Some(caller.max(local)),
+                (Some(caller), None) => Some(caller),
+                (None, Some(local)) => Some(local),
+                (None, None) => None,
+            }
+        };
         let mut url = format!("{}/bot{}/{GET_UPDATES}?", self.api_base, self.token);
         if let Some(offset) = offset {
             url.push_str("offset=");
@@ -705,7 +1165,53 @@ impl TelegramAdapter {
             Some(updates) => updates,
             None => return Ok(Vec::new()),
         };
-        let mut parsed: Vec<ParsedUpdate> = updates.iter().filter_map(parse_update).collect();
+        let identity = self
+            .bot_identity
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .unwrap_or_default();
+        let policy = self
+            .group_policy_override
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .unwrap_or_else(TelegramGroupPolicy::from_env);
+        let now = Instant::now();
+        let mut parsed: Vec<ParsedUpdate> = Vec::new();
+        let mut next_offset: Option<i64> = None;
+        {
+            let mut guard = self
+                .bot_loop_guard
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for update in updates {
+                if let Some(update_id) = update.get("update_id").and_then(Value::as_i64) {
+                    next_offset = Some(match next_offset {
+                        Some(current) => current.max(update_id + 1),
+                        None => update_id + 1,
+                    });
+                }
+                let Some(parsed_update) = parse_update(update, &policy, &identity) else {
+                    continue;
+                };
+                if parsed_update.event.source.is_bot
+                    && !guard.admit_at(&parsed_update.event.source.chat_id, now)
+                {
+                    continue;
+                }
+                parsed.push(parsed_update);
+            }
+        }
+        // Advance the adapter-local cursor past gated/skipped updates too, so an ignored group
+        // message does not keep getting redelivered by the next getUpdates call.
+        if let Some(next_offset) = next_offset {
+            let mut cursor = self
+                .poll_cursor
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            *cursor = Some(cursor.map_or(next_offset, |current| current.max(next_offset)));
+        }
         for update in &mut parsed {
             self.resolve_media_urls(&mut update.event).await;
         }
@@ -1043,6 +1549,36 @@ pub fn escape_markdown_v2(text: &str) -> String {
     out
 }
 
+/// Record a mid-loop failure after resuming from `skip_chunks`: `delivered` are the new tail ids,
+/// while the partial marker counts skipped chunks as already delivered against the original total.
+fn mark_partial_offset(
+    mut result: SendResult,
+    delivered: &[String],
+    skipped: usize,
+    total: usize,
+) -> SendResult {
+    if delivered.is_empty() {
+        return result;
+    }
+    result = result.with_partial_overflow((skipped + delivered.len()) as u32, total as u32);
+    result.continuation_message_ids = delivered.to_vec();
+    result
+}
+
+/// `sendMessageDraft` is private-chat only. Numeric negative ids are groups/supergroups/channels
+/// and `@username` targets are public chats, so both are refused before the wire; an opaque
+/// non-numeric id is left alone because the adapter cannot know its class.
+fn draft_chat_id_is_private(chat_id: &str) -> bool {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() || chat_id.starts_with('@') {
+        return false;
+    }
+    match chat_id.parse::<i64>() {
+        Ok(id) => id > 0,
+        Err(_) => true,
+    }
+}
+
 /// A successful send that produced no message (empty content), keeping `message_id` empty rather
 /// than inventing one.
 fn empty_send_result() -> SendResult {
@@ -1344,17 +1880,243 @@ fn message_thread_id(message: &Value) -> Option<String> {
     message.get("message_thread_id").and_then(value_to_id)
 }
 
+/// Hermes `_effective_message_thread_id`: forum General-topic messages may omit
+/// `message_thread_id`, which Telegram addresses as topic `1`; plain replies are not routing ids.
+fn effective_topic_thread_id(message: &Value) -> Option<String> {
+    let chat = message.get("chat")?;
+    let chat_type = chat
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("private");
+    let raw = message.get("message_thread_id").and_then(value_to_id);
+    let is_topic = message.get("is_topic_message").and_then(Value::as_bool) == Some(true);
+    let is_forum = chat.get("is_forum").and_then(Value::as_bool) == Some(true);
+    let is_group = matches!(chat_type, "group" | "supergroup");
+    if let Some(raw) = raw {
+        if (is_group && (is_forum || is_topic)) || (chat_type == "private" && is_topic) {
+            return Some(raw);
+        }
+        return None;
+    }
+    if is_group && is_forum {
+        Some("1".to_string())
+    } else {
+        None
+    }
+}
+
+/// Slice `text` with Telegram's UTF-16 entity offsets; `None` for out-of-range or mid-surrogate
+/// spans.
+fn utf16_span(text: &str, offset: usize, length: usize) -> Option<String> {
+    let end = offset.checked_add(length)?;
+    let mut utf16_offset = 0usize;
+    let mut start_byte = None;
+    let mut end_byte = None;
+    for (byte_index, ch) in text.char_indices() {
+        if utf16_offset == offset {
+            start_byte = Some(byte_index);
+        }
+        if utf16_offset == end {
+            end_byte = Some(byte_index);
+            break;
+        }
+        let next = utf16_offset + ch.len_utf16();
+        if (next > offset && start_byte.is_none()) || next > end {
+            return None;
+        }
+        utf16_offset = next;
+    }
+    if start_byte.is_none() && utf16_offset == offset {
+        start_byte = Some(text.len());
+    }
+    if end_byte.is_none() && utf16_offset == end {
+        end_byte = Some(text.len());
+    }
+    let (start, end) = (start_byte?, end_byte?);
+    if start <= end {
+        text.get(start..end).map(str::to_string)
+    } else {
+        None
+    }
+}
+
+fn entity_span(text: &str, entity: &Value) -> Option<String> {
+    let offset = entity.get("offset").and_then(Value::as_u64)? as usize;
+    let length = entity.get("length").and_then(Value::as_u64)? as usize;
+    utf16_span(text, offset, length)
+}
+
+/// Whether a message authored by this bot itself (an echoed getUpdates message) must be dropped.
+fn is_own_bot_message(message: &Value, identity: &TelegramBotIdentity) -> bool {
+    let Some(bot_id) = identity.id.as_deref() else {
+        return false;
+    };
+    message
+        .get("from")
+        .and_then(|user| user.get("id"))
+        .and_then(value_to_id)
+        .as_deref()
+        == Some(bot_id)
+}
+
+/// Whether the sender is a bot other than this one (own echoes are checked separately).
+fn is_other_bot_message(message: &Value, identity: &TelegramBotIdentity) -> bool {
+    let Some(sender) = message.get("from").filter(|user| user.is_object()) else {
+        return false;
+    };
+    if sender.get("is_bot").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    match identity.id.as_deref() {
+        Some(bot_id) => sender
+            .get("id")
+            .and_then(value_to_id)
+            .as_deref()
+            .is_none_or(|sender_id| sender_id != bot_id),
+        None => true,
+    }
+}
+
+/// Hermes `_is_reply_to_bot`: reply_to_message authored by this bot, excluding a forum topic's
+/// creation anchor (a plain topic post is not a reply to the bot).
+fn is_reply_to_bot(message: &Value, identity: &TelegramBotIdentity) -> bool {
+    let Some(bot_id) = identity.id.as_deref() else {
+        return false;
+    };
+    let Some(reply) = message
+        .get("reply_to_message")
+        .filter(|reply| reply.is_object())
+    else {
+        return false;
+    };
+    if reply
+        .get("forum_topic_created")
+        .is_some_and(|value| !value.is_null())
+        && let (Some(thread_id), Some(reply_id)) = (
+            message.get("message_thread_id").and_then(value_to_id),
+            reply.get("message_id").and_then(value_to_id),
+        )
+        && thread_id == reply_id
+    {
+        return false;
+    }
+    reply
+        .get("from")
+        .and_then(|user| user.get("id"))
+        .and_then(value_to_id)
+        .as_deref()
+        == Some(bot_id)
+}
+
+/// Whether `text` contains `@username` outside code/link-like contexts (entity-less fallback).
+fn text_mentions_username_loose(text: &str, username: &str) -> bool {
+    if username.is_empty() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(relative) = text[search_from..].find('@') {
+        let at = search_from + relative;
+        let prev_ok = at == 0
+            || text[..at].chars().next_back().is_none_or(|prev| {
+                !(prev.is_ascii_alphanumeric() || prev == '_' || prev == '`' || prev == '/')
+            });
+        if prev_ok {
+            let rest = &text[at + 1..];
+            let handle_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            if handle_len > 0 && rest[..handle_len].eq_ignore_ascii_case(username) {
+                return true;
+            }
+        }
+        search_from = at + 1;
+        if search_from >= text.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Hermes `_message_mentions_bot`: Telegram entities are authoritative (mention, text_mention,
+/// `/cmd@bot` bot_command); raw-text scanning is only the fallback when no entities were sent.
+fn message_mentions_bot(message: &Value, identity: &TelegramBotIdentity) -> bool {
+    let own = identity.username_lower();
+    let bot_id = identity.id.as_deref();
+    for (text_key, entities_key) in [("text", "entities"), ("caption", "caption_entities")] {
+        let text = message
+            .get(text_key)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let entities = message.get(entities_key).and_then(Value::as_array);
+        let has_entities = entities.is_some_and(|entities| !entities.is_empty());
+        if let Some(entities) = entities {
+            for entity in entities {
+                let kind = entity.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "mention" => {
+                        if let Some(own) = own.as_deref()
+                            && entity_span(text, entity).is_some_and(|span| {
+                                span.trim()
+                                    .trim_start_matches('@')
+                                    .eq_ignore_ascii_case(own)
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    "text_mention" => {
+                        if let Some(bot_id) = bot_id
+                            && entity
+                                .get("user")
+                                .and_then(|user| user.get("id"))
+                                .and_then(value_to_id)
+                                .as_deref()
+                                == Some(bot_id)
+                        {
+                            return true;
+                        }
+                    }
+                    "bot_command" => {
+                        if let Some(own) = own.as_deref()
+                            && entity_span(text, entity).is_some_and(|span| {
+                                span.find('@').is_some_and(|at| {
+                                    span[at + 1..].trim().eq_ignore_ascii_case(own)
+                                })
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_entities
+            && let Some(own) = own.as_deref()
+            && text_mentions_username_loose(text, own)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse one `getUpdates` entry into a [`ParsedUpdate`], or `None` for update kinds without an event
-/// shape here (or payloads missing a chat/id).
-fn parse_update(update: &Value) -> Option<ParsedUpdate> {
+/// shape here, payloads missing a chat/id, or messages rejected by the group trigger policy.
+fn parse_update(
+    update: &Value,
+    policy: &TelegramGroupPolicy,
+    identity: &TelegramBotIdentity,
+) -> Option<ParsedUpdate> {
     let update_id = update.get("update_id").and_then(Value::as_i64)?;
     if let Some(message) = update.get("message").filter(|message| message.is_object()) {
-        return parse_message(message, update_id, false);
+        return parse_message(message, update_id, false, policy, identity);
     }
     let message = update
         .get("edited_message")
         .filter(|message| message.is_object())?;
-    parse_message(message, update_id, true)
+    parse_message(message, update_id, true, policy, identity)
 }
 
 /// Build the normalized [`MessageEvent`] from a Telegram `Message` object.
@@ -1362,7 +2124,16 @@ fn parse_update(update: &Value) -> Option<ParsedUpdate> {
 /// Port of hermes `_build_message_event` plus `_media_message_type`. An edited message carries
 /// `edit_revision = "u{update_id}"` (hermes `_edit_revision`'s update-id form): `edit_date` has
 /// whole-second resolution, so the update id is the stable identity of one edit.
-fn parse_message(message: &Value, update_id: i64, edited: bool) -> Option<ParsedUpdate> {
+fn parse_message(
+    message: &Value,
+    update_id: i64,
+    edited: bool,
+    policy: &TelegramGroupPolicy,
+    identity: &TelegramBotIdentity,
+) -> Option<ParsedUpdate> {
+    if !policy.allows_message(message, identity) {
+        return None;
+    }
     let chat = message.get("chat")?;
     let chat_id = value_to_id(chat.get("id")?)?;
     let chat_type = chat_type_from_telegram(
@@ -3463,5 +4234,481 @@ mod tests {
         assert!(result.success);
         assert!(result.message_id.is_none());
         assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_honors_skip_chunks_and_omits_the_reply_anchor_on_resume() {
+        let content: String = (0..400)
+            .map(|idx| format!("sentence {idx} with a few words to fill the message\n"))
+            .collect();
+        let escaped = markdown_to_telegram(&content);
+        let chunks = truncate_message(&escaped, MAX_MESSAGE_LENGTH, utf16_len);
+        assert!(chunks.len() >= 3, "need a multi-chunk payload");
+
+        let tail = &chunks[1..];
+        let responses: Vec<_> = (0..tail.len())
+            .map(|idx| sent_message(500 + idx as i64))
+            .collect();
+        let mock = MockTransport::new(responses);
+        let result = adapter(&mock)
+            .send(
+                "4242",
+                &content,
+                Some("9"),
+                Some(json!({ "skip_chunks": 1 })),
+            )
+            .await;
+
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.partial_overflow(), None);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), tail.len());
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(request_text(request), tail[index]);
+            assert!(
+                request_body(request).get("reply_parameters").is_none(),
+                "a resumed send must not re-attach the reply anchor: {}",
+                request_body(request)
+            );
+        }
+        assert_eq!(result.continuation_message_ids.len(), tail.len());
+        assert_eq!(
+            result.message_id.as_deref(),
+            Some((500 + tail.len() as i64 - 1).to_string().as_str())
+        );
+
+        // A failure after resuming keeps original chunk accounting: skipped + newly delivered.
+        let mock = MockTransport::new(vec![
+            sent_message(501),
+            api_error(403, "Forbidden: bot was kicked from the group chat"),
+        ]);
+        let result = adapter(&mock)
+            .send("4242", &content, None, Some(json!({ "skip_chunks": 1 })))
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("forbidden"));
+        assert_eq!(result.continuation_message_ids, vec!["501"]);
+        assert_eq!(result.partial_overflow(), Some((2, chunks.len() as u32)));
+    }
+
+    #[tokio::test]
+    async fn finalize_oversized_edit_splits_into_first_edit_and_continuations() {
+        let content: String = (0..700).map(|idx| format!("word{idx} ")).collect();
+        let rendered = markdown_to_telegram(&content);
+        let chunks = truncate_message(&rendered, MAX_MESSAGE_LENGTH, utf16_len);
+        assert!(chunks.len() >= 2, "need a multi-chunk edit payload");
+
+        let mut responses = vec![api_ok(json!({ "message_id": 55, "text": "ok" }))];
+        responses.extend((0..chunks.len() - 1).map(|idx| sent_message(60 + idx as i64)));
+        let mock = MockTransport::new(responses);
+        let result = adapter(&mock)
+            .edit_message("4242", "55", &content, true)
+            .await;
+
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.partial_overflow(), None);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), chunks.len());
+        assert_eq!(
+            requests[0].url,
+            "https://api.telegram.org/botTEST-TOKEN/editMessageText"
+        );
+        assert_eq!(request_body(&requests[0])["text"], json!(chunks[0]));
+        for (idx, request) in requests[1..].iter().enumerate() {
+            assert_eq!(
+                request.url,
+                "https://api.telegram.org/botTEST-TOKEN/sendMessage"
+            );
+            let body = request_body(request);
+            assert_eq!(body["text"], json!(chunks[idx + 1]));
+            assert!(utf16_len(&request_text(request)) <= MAX_MESSAGE_LENGTH);
+            // Continuations chain off the previous chunk, and only the first edit is unanchored.
+            let expected_reply = if idx == 0 { 55 } else { 60 + idx as i64 - 1 };
+            assert_eq!(
+                body["reply_parameters"]["message_id"],
+                json!(expected_reply)
+            );
+        }
+        let expected_cont: Vec<String> = (0..chunks.len() - 1)
+            .map(|idx| (60 + idx as i64).to_string())
+            .collect();
+        assert_eq!(result.continuation_message_ids, expected_cont);
+        assert_eq!(
+            result.message_id.as_deref(),
+            Some((60 + chunks.len() as i64 - 2).to_string().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_oversized_edit_reports_partial_when_a_continuation_fails() {
+        let content: String = (0..700).map(|idx| format!("word{idx} ")).collect();
+        let rendered = markdown_to_telegram(&content);
+        let chunks = truncate_message(&rendered, MAX_MESSAGE_LENGTH, utf16_len);
+        assert!(chunks.len() >= 2);
+
+        let mock = MockTransport::new(vec![
+            api_ok(json!({ "message_id": 55 })),
+            api_error(403, "Forbidden: bot was blocked by the user"),
+        ]);
+        let result = adapter(&mock)
+            .edit_message("4242", "55", &content, true)
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("forbidden"));
+        assert_eq!(result.message_id.as_deref(), Some("55"));
+        assert!(result.continuation_message_ids.is_empty());
+        assert_eq!(result.partial_overflow(), Some((1, chunks.len() as u32)));
+    }
+
+    #[tokio::test]
+    async fn non_final_oversized_edit_truncates_to_a_safe_preview() {
+        let content: String = (0..700).map(|idx| format!("word{idx} ")).collect();
+        let rendered = markdown_to_telegram(&content);
+        let chunks = truncate_message(&rendered, MAX_MESSAGE_LENGTH, utf16_len);
+        assert!(chunks.len() >= 2);
+
+        let mock = MockTransport::new(vec![api_ok(json!({ "message_id": 55 }))]);
+        let result = adapter(&mock)
+            .edit_message("4242", "55", &content, false)
+            .await;
+
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("55"));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "https://api.telegram.org/botTEST-TOKEN/editMessageText"
+        );
+        assert_eq!(request_body(&requests[0])["text"], json!(chunks[0]));
+        assert!(utf16_len(&request_text(&requests[0])) <= MAX_MESSAGE_LENGTH);
+    }
+
+    #[test]
+    fn group_policy_matches_hermes_trigger_rules() {
+        let identity = TelegramBotIdentity {
+            id: Some("999".to_string()),
+            username: Some("vikram_bot".to_string()),
+        };
+        let mention_required = TelegramGroupPolicy {
+            require_mention: true,
+            ..Default::default()
+        };
+        let private_msg = json!({
+            "message_id": 1,
+            "chat": { "id": 4242, "type": "private" },
+            "from": { "id": 4242, "is_bot": false },
+            "text": "hello"
+        });
+        // DMs always pass, even with require_mention enabled and no mention.
+        assert!(mention_required.allows_message(&private_msg, &identity));
+
+        let base_group = |text: &str, extra: Value| {
+            let mut message = json!({
+                "message_id": 2,
+                "chat": { "id": -100, "type": "supergroup", "title": "Team" },
+                "from": { "id": 7, "is_bot": false, "first_name": "Ann" },
+                "text": text,
+            });
+            if let (Some(target), Some(extra)) = (message.as_object_mut(), extra.as_object()) {
+                target.extend(extra.clone());
+            }
+            message
+        };
+        let unmentioned = base_group("hello there", json!({}));
+        assert!(!mention_required.allows_message(&unmentioned, &identity));
+        // Default (no env) has require_mention=false, matching Hermes.
+        assert!(
+            TelegramGroupPolicy::default().allows_message(&unmentioned, &identity),
+            "default policy has require_mention=false"
+        );
+
+        let mentioned = base_group(
+            "hello @vikram_bot",
+            json!({ "entities": [{ "type": "mention", "offset": 6, "length": 11 }] }),
+        );
+        assert!(mention_required.allows_message(&mentioned, &identity));
+        let text_mention = base_group(
+            "hello",
+            json!({ "entities": [{ "type": "text_mention", "offset": 0, "length": 5, "user": { "id": 999, "is_bot": true } }] }),
+        );
+        assert!(mention_required.allows_message(&text_mention, &identity));
+        let command_mention = base_group(
+            "/help@vikram_bot",
+            json!({ "entities": [{ "type": "bot_command", "offset": 0, "length": 16 }] }),
+        );
+        assert!(mention_required.allows_message(&command_mention, &identity));
+
+        // Entity-less raw fallback matches the bot handle but not emails/URLs.
+        let loose_mention = base_group("ping @vikram_bot now", json!({}));
+        assert!(mention_required.allows_message(&loose_mention, &identity));
+        let email_like = base_group("mail foo@vikram_bot.example", json!({}));
+        assert!(!mention_required.allows_message(&email_like, &identity));
+
+        let reply_to_bot = base_group(
+            "yes",
+            json!({ "reply_to_message": { "message_id": 5, "from": { "id": 999, "is_bot": true } } }),
+        );
+        assert!(mention_required.allows_message(&reply_to_bot, &identity));
+
+        let free_chat = TelegramGroupPolicy {
+            require_mention: true,
+            free_response_chats: HashSet::from(["-100".to_string()]),
+            ..Default::default()
+        };
+        assert!(free_chat.allows_message(&unmentioned, &identity));
+
+        let free_topic = TelegramGroupPolicy {
+            require_mention: true,
+            free_response_topics: HashSet::from(["-100:42".to_string()]),
+            ..Default::default()
+        };
+        let topic_msg = base_group(
+            "hello topic",
+            json!({ "message_thread_id": 42, "is_topic_message": true }),
+        );
+        assert!(free_topic.allows_message(&topic_msg, &identity));
+        let other_topic = base_group(
+            "hello other",
+            json!({ "message_thread_id": 43, "is_topic_message": true }),
+        );
+        assert!(!free_topic.allows_message(&other_topic, &identity));
+
+        // Forum General topic without message_thread_id is topic 1.
+        let general_topic = TelegramGroupPolicy {
+            require_mention: true,
+            free_response_topics: HashSet::from(["-100:1".to_string()]),
+            ..Default::default()
+        };
+        let forum_general = json!({
+            "message_id": 3,
+            "chat": { "id": -100, "type": "supergroup", "is_forum": true },
+            "from": { "id": 7, "is_bot": false },
+            "text": "general chatter"
+        });
+        assert!(general_topic.allows_message(&forum_general, &identity));
+
+        let allowed = TelegramGroupPolicy {
+            require_mention: true,
+            allowed_group_chats: HashSet::from(["-200".to_string()]),
+            ..Default::default()
+        };
+        assert!(
+            !allowed.allows_message(&mentioned, &identity),
+            "allowed group chats is a hard gate"
+        );
+        let allowed_open = TelegramGroupPolicy {
+            allowed_group_chats: HashSet::from(["-200".to_string()]),
+            ..Default::default()
+        };
+        assert!(
+            allowed_open.allows_message(
+                &json!({
+                    "message_id": 4,
+                    "chat": { "id": -200, "type": "group" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "hi"
+                }),
+                &identity
+            ),
+            "require_mention=false still passes an allowed group"
+        );
+    }
+
+    #[test]
+    fn group_policy_from_lookup_reads_env_surface_without_mutating_process_env() {
+        let env = HashMap::from([
+            ("TELEGRAM_REQUIRE_MENTION".to_string(), "true".to_string()),
+            ("TELEGRAM_BOTS_REQUIRE_MENTION".to_string(), "1".to_string()),
+            (
+                "TELEGRAM_FREE_RESPONSE_CHATS".to_string(),
+                "-1001, -1002".to_string(),
+            ),
+            (
+                "TELEGRAM_FREE_RESPONSE_TOPICS".to_string(),
+                "-1001:1, -1001:7".to_string(),
+            ),
+            (
+                "TELEGRAM_GROUP_ALLOWED_CHATS".to_string(),
+                "-1001,-1002".to_string(),
+            ),
+        ]);
+        let policy = TelegramGroupPolicy::from_lookup(|name| env.get(name).cloned());
+        assert!(policy.require_mention);
+        assert!(policy.bots_require_mention);
+        assert!(policy.free_response_chats.contains("-1001"));
+        assert!(policy.free_response_topics.contains("-1001:7"));
+        assert!(policy.allowed_group_chats.contains("-1002"));
+
+        let defaults = TelegramGroupPolicy::from_lookup(|_| None);
+        assert!(!defaults.require_mention);
+        assert!(defaults.free_response_chats.is_empty());
+        assert!(defaults.allowed_group_chats.is_empty());
+    }
+
+    #[test]
+    fn parse_message_gates_group_messages_but_preserves_is_bot_for_admitted_events() {
+        let identity = TelegramBotIdentity {
+            id: Some("999".to_string()),
+            username: Some("vikram_bot".to_string()),
+        };
+        let policy = TelegramGroupPolicy {
+            require_mention: true,
+            ..Default::default()
+        };
+        let unmentioned = private_update(
+            720,
+            json!({
+                "message_id": 20,
+                "chat": { "id": -100, "type": "supergroup" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "chatter"
+            }),
+        );
+        assert!(parse_update(&unmentioned, &policy, &identity).is_none());
+
+        let bot_mentioned = private_update(
+            721,
+            json!({
+                "message_id": 21,
+                "chat": { "id": -100, "type": "supergroup" },
+                "from": { "id": 777, "is_bot": true, "first_name": "Peer" },
+                "text": "@vikram_bot hello",
+                "entities": [{ "type": "mention", "offset": 0, "length": 11 }]
+            }),
+        );
+        let parsed = parse_update(&bot_mentioned, &policy, &identity)
+            .expect("mentioned bot message must be admitted");
+        assert!(parsed.event.source.is_bot);
+        assert_eq!(parsed.event.source.user_id.as_deref(), Some("777"));
+    }
+
+    #[test]
+    fn bot_loop_guard_trips_cools_down_and_stays_bounded() {
+        let base = Instant::now();
+        let mut guard = TelegramBotLoopGuard::default();
+        for _ in 0..BOT_LOOP_MAX_EVENTS {
+            assert!(guard.admit_at("chat-a", base));
+        }
+        assert!(
+            !guard.admit_at("chat-a", base),
+            "one message over the budget trips the cooldown"
+        );
+        assert!(!guard.admit_at("chat-a", base + Duration::from_secs(1)));
+        assert!(
+            guard.admit_at("chat-b", base + Duration::from_secs(1)),
+            "the budget is per chat"
+        );
+        assert!(guard.admit_at("chat-a", base + BOT_LOOP_COOLDOWN + Duration::from_secs(1)));
+
+        let mut small = TelegramBotLoopGuard {
+            max_events: 2,
+            window: Duration::from_secs(10),
+            cooldown: Duration::from_secs(30),
+            max_chats: 1,
+            chats: HashMap::new(),
+        };
+        assert!(small.admit_at("one", base));
+        assert!(small.admit_at("one", base + Duration::from_secs(10)));
+        assert!(small.admit_at("one", base + Duration::from_secs(30)));
+        assert!(small.admit_at("two", base + Duration::from_secs(31)));
+        assert_eq!(small.chats.len(), 1, "tracked chats stay bounded");
+        assert!(small.chats.contains_key("two"));
+    }
+
+    #[tokio::test]
+    async fn poll_once_gates_unmentioned_group_messages_and_advances_past_them() {
+        let identity = TelegramBotIdentity {
+            id: Some("999".to_string()),
+            username: Some("vikram_bot".to_string()),
+        };
+        let policy = TelegramGroupPolicy {
+            require_mention: true,
+            ..Default::default()
+        };
+        let updates = json!([
+            {
+                "update_id": 710,
+                "message": {
+                    "message_id": 30,
+                    "chat": { "id": -100, "type": "supergroup" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "unmentioned chatter"
+                }
+            },
+            {
+                "update_id": 711,
+                "message": {
+                    "message_id": 31,
+                    "chat": { "id": -100, "type": "supergroup" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "@vikram_bot hello",
+                    "entities": [{ "type": "mention", "offset": 0, "length": 11 }]
+                }
+            }
+        ]);
+        let mock = MockTransport::new(vec![api_ok(updates), api_ok(json!([]))]);
+        let adapter = adapter(&mock)
+            .with_group_policy(policy)
+            .with_bot_identity(identity);
+        let parsed = polled(adapter.poll_once(None, 0).await);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].update_id, 711);
+        assert_eq!(parsed[0].event.text, "@vikram_bot hello");
+
+        // A second poll acknowledges skipped update ids via the adapter-local cursor.
+        let more = polled(adapter.poll_once(None, 0).await);
+        assert!(more.is_empty());
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].url.contains("offset=712"),
+            "expected skipped update to advance cursor: {}",
+            requests[1].url
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_once_enforces_the_per_chat_bot_loop_budget() {
+        let updates: Vec<Value> = (0..(BOT_LOOP_MAX_EVENTS + 1))
+            .map(|idx| {
+                json!({
+                    "update_id": 800 + idx as i64,
+                    "message": {
+                        "message_id": 100 + idx as i64,
+                        "chat": { "id": -200, "type": "supergroup" },
+                        "from": { "id": 777, "is_bot": true, "first_name": "Peer" },
+                        "text": format!("ping {idx}")
+                    }
+                })
+            })
+            .collect();
+        let mock = MockTransport::new(vec![api_ok(json!(updates))]);
+        let adapter = adapter(&mock).with_group_policy(TelegramGroupPolicy::default());
+        let parsed = polled(adapter.poll_once(None, 0).await);
+        assert_eq!(parsed.len(), BOT_LOOP_MAX_EVENTS);
+        assert!(parsed.iter().all(|update| update.event.source.is_bot));
+    }
+
+    #[tokio::test]
+    async fn draft_streaming_gates_non_private_chats_locally() {
+        let mock = MockTransport::new(Vec::new());
+        let adapter = adapter(&mock);
+        assert!(adapter.supports_draft_streaming_for("dm"));
+        assert!(adapter.supports_draft_streaming_for("private"));
+        assert!(!adapter.supports_draft_streaming_for("group"));
+        assert!(!adapter.supports_draft_streaming_for("supergroup"));
+        assert!(!adapter.supports_draft_streaming_for("channel"));
+
+        for chat_id in ["-100123", "-4242", "@publicchannel"] {
+            let result = adapter.send_draft(chat_id, 1, "hello").await;
+            assert!(!result.success, "{chat_id}");
+            assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+            assert!(result.message_id.is_none());
+        }
+        assert!(
+            mock.requests().is_empty(),
+            "a non-private draft must be refused before the wire"
+        );
     }
 }

@@ -94,7 +94,7 @@ impl AdversarialVerifier {
         let mut transcript = vec![ChatMessage::user(prompt)];
 
         let config = TurnPolicyConfig {
-            max_steps: 8,
+            max_steps: None,
             max_vetoes: 0,
             strict_completion: false,
             // The verifier is the harness's own trusted check on a read-only toolset; there

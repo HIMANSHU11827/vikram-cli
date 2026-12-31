@@ -31,7 +31,11 @@ pub fn normalize_key(key: &str) -> String {
         "left" | "arrowleft" => "ArrowLeft".into(),
         "right" | "arrowright" => "ArrowRight".into(),
         other => {
-            if other.len() == 1 { other.to_uppercase() } else { key.to_string() }
+            if other.len() == 1 {
+                other.to_uppercase()
+            } else {
+                key.to_string()
+            }
         }
     }
 }
@@ -45,14 +49,26 @@ pub struct KeyCombo {
 pub fn parse_combo(combo: &str) -> KeyCombo {
     let parts: Vec<&str> = combo.split('+').map(|s| s.trim()).collect();
     if parts.is_empty() {
-        return KeyCombo { modifiers: vec![], key: String::new() };
+        return KeyCombo {
+            modifiers: vec![],
+            key: String::new(),
+        };
     }
     let (mods, key) = if parts.len() == 1 {
         (vec![], parts[0].to_string())
     } else {
-        (parts[..parts.len()-1].iter().map(|s| s.to_lowercase()).collect(), parts[parts.len()-1].to_string())
+        (
+            parts[..parts.len() - 1]
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect(),
+            parts[parts.len() - 1].to_string(),
+        )
     };
-    KeyCombo { modifiers: mods, key: normalize_key(&key) }
+    KeyCombo {
+        modifiers: mods,
+        key: normalize_key(&key),
+    }
 }
 
 pub fn flags(combo: &str) -> u32 {
@@ -76,12 +92,26 @@ pub struct HeldState {
 }
 
 impl HeldState {
-    pub fn new() -> Self { Self { held: HashSet::new() } }
-    pub fn press(&mut self, key: &str) { self.held.insert(normalize_key(key)); }
-    pub fn release(&mut self, key: &str) { self.held.remove(&normalize_key(key)); }
-    pub fn is_held(&self, key: &str) -> bool { self.held.contains(&normalize_key(key)) }
-    pub fn release_all(&mut self) { self.held.clear(); }
-    pub fn held_keys(&self) -> Vec<String> { self.held.iter().cloned().collect() }
+    pub fn new() -> Self {
+        Self {
+            held: HashSet::new(),
+        }
+    }
+    pub fn press(&mut self, key: &str) {
+        self.held.insert(normalize_key(key));
+    }
+    pub fn release(&mut self, key: &str) {
+        self.held.remove(&normalize_key(key));
+    }
+    pub fn is_held(&self, key: &str) -> bool {
+        self.held.contains(&normalize_key(key))
+    }
+    pub fn release_all(&mut self) {
+        self.held.clear();
+    }
+    pub fn held_keys(&self) -> Vec<String> {
+        self.held.iter().cloned().collect()
+    }
 }
 
 pub struct DryRunExecutor {
@@ -89,21 +119,47 @@ pub struct DryRunExecutor {
 }
 
 impl DryRunExecutor {
-    pub fn new() -> Self { Self { log: Mutex::new(Vec::new()) } }
-    fn record(&self, s: String) { self.log.lock().unwrap().push(s); }
+    pub fn new() -> Self {
+        Self {
+            log: Mutex::new(Vec::new()),
+        }
+    }
+    fn record(&self, s: String) {
+        self.log.lock().unwrap().push(s);
+    }
 }
 
 impl Default for DryRunExecutor {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InputExecutor for DryRunExecutor {
-    fn type_text(&self, text: &str) -> Result<(), ComputerError> { self.record(format!("type:{}", text)); Ok(()) }
-    fn press_key(&self, key: &str) -> Result<(), ComputerError> { self.record(format!("key:{}", key)); Ok(()) }
-    fn click(&self, x: i32, y: i32) -> Result<(), ComputerError> { self.record(format!("click:{},{}", x, y)); Ok(()) }
-    fn move_mouse(&self, x: i32, y: i32) -> Result<(), ComputerError> { self.record(format!("move:{},{}", x, y)); Ok(()) }
-    fn scroll(&self, dx: i32, dy: i32) -> Result<(), ComputerError> { self.record(format!("scroll:{},{}", dx, dy)); Ok(()) }
-    fn release_all(&self) -> Result<(), ComputerError> { self.record("release_all".into()); Ok(()) }
+    fn type_text(&self, text: &str) -> Result<(), ComputerError> {
+        self.record(format!("type:{}", text));
+        Ok(())
+    }
+    fn press_key(&self, key: &str) -> Result<(), ComputerError> {
+        self.record(format!("key:{}", key));
+        Ok(())
+    }
+    fn click(&self, x: i32, y: i32) -> Result<(), ComputerError> {
+        self.record(format!("click:{},{}", x, y));
+        Ok(())
+    }
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), ComputerError> {
+        self.record(format!("move:{},{}", x, y));
+        Ok(())
+    }
+    fn scroll(&self, dx: i32, dy: i32) -> Result<(), ComputerError> {
+        self.record(format!("scroll:{},{}", dx, dy));
+        Ok(())
+    }
+    fn release_all(&self) -> Result<(), ComputerError> {
+        self.record("release_all".into());
+        Ok(())
+    }
 }
 
 /// Minimum number of pointer samples required to classify continuous human motion.
@@ -183,7 +239,8 @@ impl PointerMotionDetector {
         for i in 1..n {
             let prev = self.window[i - 1];
             let curr = self.window[i];
-            let step = (((curr.x - prev.x) as f64).powi(2) + ((curr.y - prev.y) as f64).powi(2)).sqrt();
+            let step =
+                (((curr.x - prev.x) as f64).powi(2) + ((curr.y - prev.y) as f64).powi(2)).sqrt();
             if step > 0.0 {
                 moving_steps += 1;
             }
@@ -206,7 +263,8 @@ impl PointerMotionDetector {
 
         let first = self.window.front().expect("n >= 2");
         let last = self.window.back().expect("n >= 2");
-        let displacement_px = (((last.x - first.x) as f64).powi(2) + ((last.y - first.y) as f64).powi(2)).sqrt();
+        let displacement_px =
+            (((last.x - first.x) as f64).powi(2) + ((last.y - first.y) as f64).powi(2)).sqrt();
 
         if path_px < self.min_displacement_px && displacement_px < self.min_displacement_px {
             return MotionClassification::Stationary;
@@ -228,7 +286,10 @@ impl PointerMotionDetector {
 
     /// Returns `true` when the buffered samples represent continuous human mouse motion.
     pub fn is_human_motion(&self) -> bool {
-        matches!(self.classify(), MotionClassification::HumanContinuous { .. })
+        matches!(
+            self.classify(),
+            MotionClassification::HumanContinuous { .. }
+        )
     }
 
     /// Clears all buffered pointer samples.
@@ -248,7 +309,7 @@ mod tests {
     #[test]
     fn combo_parse() {
         let c = parse_combo("ctrl+shift+t");
-        assert_eq!(c.modifiers, vec!["ctrl","shift"]);
+        assert_eq!(c.modifiers, vec!["ctrl", "shift"]);
         assert_eq!(c.key, "T");
         assert_eq!(flags("ctrl+shift+t"), 3);
     }
@@ -263,7 +324,7 @@ mod tests {
     #[test]
     fn dryrun() {
         let d = DryRunExecutor::new();
-        d.click(1,2).unwrap();
+        d.click(1, 2).unwrap();
         assert_eq!(d.log.lock().unwrap().len(), 1);
     }
 
@@ -271,7 +332,10 @@ mod tests {
     fn pointer_motion_detector_distinguishes_human_from_synthetic_teleport() {
         // Synthetic teleport: single instant jump >= 30px
         let mut synthetic = PointerMotionDetector::default();
-        assert_eq!(synthetic.record(100, 100, 0), MotionClassification::InsufficientSamples);
+        assert_eq!(
+            synthetic.record(100, 100, 0),
+            MotionClassification::InsufficientSamples
+        );
         assert!(matches!(
             synthetic.record(500, 500, 10),
             MotionClassification::SyntheticTeleport { .. }

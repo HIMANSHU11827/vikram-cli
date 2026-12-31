@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 vikram-kernel.workspace = true
 vikram-loop.workspace = true
+vikram-runtime.workspace = true
 vikram-tools.workspace = true
 vikram-skills.workspace = true
 vikram-hive.workspace = true

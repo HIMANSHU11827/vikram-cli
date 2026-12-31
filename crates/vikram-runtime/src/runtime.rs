@@ -43,6 +43,50 @@ use crate::types::{
 use crate::workspace::WorkspaceManager;
 use vikram_mcp::visibility::VisibilityManager;
 
+/// Patch only selected top-level keys in the user's global config file.
+///
+/// Runtime mutations (`mode`, `model`, provider endpoints) must not serialize the
+/// whole in-memory [`Config`]: it also carries caller-supplied or project-layer
+/// values such as `workspace_root`, which must not leak into the global file.
+pub(crate) fn persist_global_config_update(
+    apply: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<()> {
+    let path = crate::config::config_path();
+    if cfg!(test)
+        && std::env::var_os("VIKRAM_HOME").is_none()
+        && std::env::var_os("VIKRAM_ALLOW_REAL_HOME").is_none()
+    {
+        return Err(RuntimeError::Config {
+            path,
+            reason: "a test tried to write the real config; set VIKRAM_HOME to a temp dir \
+                     (or VIKRAM_ALLOW_REAL_HOME=1 if that is genuinely intended)"
+                .into(),
+        });
+    }
+    let mut document = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| crate::config_jsonc::parse_jsonc(&raw).ok())
+        .and_then(|value| match value {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    apply(&mut document);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| RuntimeError::Config {
+            path: parent.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+    }
+    let body = serde_json::to_string_pretty(&serde_json::Value::Object(document))
+        .expect("config update is serializable");
+    std::fs::write(&path, body).map_err(|e| RuntimeError::Config {
+        path: path.clone(),
+        reason: e.to_string(),
+    })?;
+    Ok(())
+}
+
 pub(crate) struct PendingApproval {
     pub prompt: ApprovalPrompt,
     pub respond: oneshot::Sender<bool>,
@@ -5132,13 +5176,16 @@ impl RuntimeHandle {
     /// naming that layer, never a silent step down to something else.
     pub fn set_mode(&self, session: &SessionId, mode: PermissionMode) -> Result<()> {
         self.set_mode_ephemeral(session, mode)?;
-        // A posture the operator picked is a standing choice, not a per-turn one. It is written
-        // down the same way the model is, so a restart starts on what they chose instead of on the
-        // default. The file is re-read first: the running copy predates any model chosen since
-        // boot, and saving that copy would quietly undo it.
-        let mut config = crate::config::Config::load()?;
-        config.mode = mode;
-        config.save()?;
+        // A posture the operator picked is a standing choice, not a per-turn one. Patch only the
+        // `mode` key: re-saving a whole merged config would write project-layer or
+        // caller-supplied values (such as `workspace_root`) into the global file, and
+        // re-reading it would undo a live model choice.
+        persist_global_config_update(|doc| {
+            doc.insert(
+                "mode".to_owned(),
+                serde_json::to_value(mode).expect("permission mode serializes"),
+            );
+        })?;
         Ok(())
     }
 
@@ -5421,7 +5468,9 @@ impl RuntimeHandle {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         config.model = model.clone();
-        config.save()?;
+        persist_global_config_update(|doc| {
+            doc.insert("model".to_owned(), serde_json::Value::String(model.clone()));
+        })?;
         // Keep the in-process config copy in step with the file just written, so
         // readers of `inner.config` (title model, served-list base, pricing) see
         // the switch now instead of at some later reload.
@@ -5525,7 +5574,31 @@ impl RuntimeHandle {
             model: String::new(),
             context_window: None,
         });
-        config.save()?;
+        persist_global_config_update(|doc| {
+            // Reload below re-reads the global file. Persist the model in force so
+            // switching endpoints cannot drop a model that was only held in memory
+            // (for example one supplied by the boot config rather than the file).
+            doc.insert(
+                "model".to_owned(),
+                serde_json::Value::String(config.model.clone()),
+            );
+            doc.insert(
+                "base_url".to_owned(),
+                serde_json::Value::String(config.base_url.clone()),
+            );
+            doc.insert(
+                "api_key_env".to_owned(),
+                serde_json::Value::String(config.api_key_env.clone()),
+            );
+            doc.insert(
+                "provider".to_owned(),
+                serde_json::Value::String(config.provider.clone()),
+            );
+            doc.insert(
+                "providers".to_owned(),
+                serde_json::to_value(&config.providers).expect("providers serialize"),
+            );
+        })?;
         self.reload_config()?;
 
         let key_state = if self.config().api_key().is_some() {
@@ -5612,7 +5685,16 @@ impl RuntimeHandle {
     pub fn add_provider(&self, provider: crate::config::ConfiguredProvider) -> Result<()> {
         let mut config = self.config();
         config.upsert_provider(provider);
-        config.save()?;
+        persist_global_config_update(|doc| {
+            doc.insert(
+                "model".to_owned(),
+                serde_json::Value::String(config.model.clone()),
+            );
+            doc.insert(
+                "providers".to_owned(),
+                serde_json::to_value(&config.providers).expect("providers serialize"),
+            );
+        })?;
         self.reload_config()
     }
 
@@ -5623,7 +5705,16 @@ impl RuntimeHandle {
         let mut config = self.config();
         match config.remove_provider(name) {
             Ok(true) => {
-                config.save()?;
+                persist_global_config_update(|doc| {
+                    doc.insert(
+                        "model".to_owned(),
+                        serde_json::Value::String(config.model.clone()),
+                    );
+                    doc.insert(
+                        "providers".to_owned(),
+                        serde_json::to_value(&config.providers).expect("providers serialize"),
+                    );
+                })?;
                 self.reload_config()
             }
             Ok(false) => Err(RuntimeError::InvalidState(format!(
@@ -5687,7 +5778,28 @@ impl RuntimeHandle {
             config.upsert_provider(provider.clone());
         }
         config.model = model.clone();
-        config.save()?;
+        persist_global_config_update(|doc| {
+            doc.insert(
+                "base_url".to_owned(),
+                serde_json::Value::String(config.base_url.clone()),
+            );
+            doc.insert(
+                "api_key_env".to_owned(),
+                serde_json::Value::String(config.api_key_env.clone()),
+            );
+            doc.insert(
+                "provider".to_owned(),
+                serde_json::Value::String(config.provider.clone()),
+            );
+            doc.insert(
+                "model".to_owned(),
+                serde_json::Value::String(config.model.clone()),
+            );
+            doc.insert(
+                "providers".to_owned(),
+                serde_json::to_value(&config.providers).expect("providers serialize"),
+            );
+        })?;
         *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = config;
 
         self.set_model(session, model.clone())?;
@@ -8226,5 +8338,48 @@ mod direct_accessor_tests {
         assert_eq!(saved.base_url, live.base_url);
         assert_eq!(saved.model, live.model);
         assert_eq!(saved.providers, live.providers);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn global_config_writes_patch_only_changed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::config::lock_security_env();
+        let home = dir.path().join("home");
+        unsafe { std::env::set_var("VIKRAM_HOME", &home) };
+        std::fs::create_dir_all(&home).unwrap();
+        let config_path = home.join("config.json");
+        std::fs::write(&config_path, r#"{"fallback_model":"keep-me"}"#).unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let runtime = Runtime::start(crate::config::Config {
+            model: "test-model".into(),
+            workspace_root: Some(workspace),
+            ..crate::config::Config::default()
+        })
+        .await
+        .unwrap();
+        let handle = runtime.handle();
+        let session = handle.create_session(Some("persist probe".into())).unwrap();
+
+        handle.set_mode(&session, PermissionMode::Plan).unwrap();
+        handle.set_model(&session, "test-model-2".into()).unwrap();
+
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            document.get("fallback_model"),
+            Some(&serde_json::json!("keep-me")),
+            "unrelated keys in the global config survive runtime mutations"
+        );
+        assert_eq!(
+            document.get("model"),
+            Some(&serde_json::json!("test-model-2"))
+        );
+        assert!(document.get("mode").is_some(), "mode is persisted");
+        assert!(
+            document.get("workspace_root").is_none(),
+            "a caller-supplied workspace root must not leak into the global config"
+        );
     }
 }

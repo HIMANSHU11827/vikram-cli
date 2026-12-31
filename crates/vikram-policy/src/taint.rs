@@ -99,7 +99,8 @@ pub fn extract_urls(text: &str) -> Vec<String> {
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
             .unwrap_or(slice.len());
         let raw = &slice[..end];
-        let cleaned = raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'));
+        let cleaned = raw
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'));
         if cleaned.len() > "http://".len() {
             urls.push(cleaned.to_owned());
         }
@@ -206,7 +207,11 @@ mod tests {
 
         taint.observe_owner_prompt("Check https://docs.rs/tokio and http://localhost:8080/health.");
         assert!(taint.allowed_urls().contains("https://docs.rs/tokio"));
-        assert!(taint.allowed_urls().contains("http://localhost:8080/health"));
+        assert!(
+            taint
+                .allowed_urls()
+                .contains("http://localhost:8080/health")
+        );
         assert!(!taint.is_tainted_or_private());
     }
 

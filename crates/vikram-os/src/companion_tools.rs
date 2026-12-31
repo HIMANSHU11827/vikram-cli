@@ -1046,7 +1046,7 @@ impl Tool for PinAvatarTool {
     }
 }
 
-/// Inspects a local image file on disk and reports its format and byte size.
+/// Loads a local image file and attaches it to the conversation so the model can see it.
 pub struct SeePhotoTool;
 
 #[async_trait]
@@ -1056,7 +1056,7 @@ impl Tool for SeePhotoTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect a local image file (PNG/JPEG/WebP/GIF) on disk and return its path, format, and byte size."
+        "Open a local image file (PNG/JPEG/WebP/GIF) and attach it to the conversation so you can see and answer questions about it, not just its metadata."
     }
 
     fn input_schema(&self) -> Value {
@@ -1091,18 +1091,23 @@ impl Tool for SeePhotoTool {
         } else {
             ctx.workspace_root.join(path)
         };
-        let bytes = std::fs::read(&resolved).map_err(|err| {
-            ToolError::ExecutionFailed(format!("cannot read `{}`: {err}", resolved.display()))
-        })?;
+        let images = crate::commands::load_image_attachments(std::slice::from_ref(&resolved))
+            .map_err(|err| {
+                ToolError::ExecutionFailed(format!("cannot attach `{}`: {err}", resolved.display()))
+            })?;
         let ext = resolved
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("unknown");
+        let bytes = std::fs::metadata(&resolved)
+            .map(|m| m.len())
+            .unwrap_or_default();
         Ok(ToolOutput::ok(format!(
-            "Inspected image `{}` ({} bytes, format={ext}).",
+            "Attached image `{}` ({} bytes, format={ext}); it is attached to this conversation.",
             resolved.display(),
-            bytes.len()
-        )))
+            bytes
+        ))
+        .with_images(images))
     }
 }
 
@@ -1627,8 +1632,7 @@ impl Tool for SendAgentTool {
                 .execute(
                     json!({
                         "name": name_task,
-                        "objective": task_text,
-                        "max_steps": 12
+                        "objective": task_text
                     }),
                     sub_ctx,
                 )
@@ -2044,6 +2048,43 @@ mod tests {
         let (due5, repeat5) = parse_reminder_when("every 2 hours", now);
         assert_eq!(due5 - now, 2 * 3_600_000);
         assert_eq!(repeat5, RepeatRule::EveryHours(2));
+    }
+
+    #[tokio::test]
+    async fn see_photo_attaches_image_bytes_for_the_model() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (_, ctx) = test_env().await;
+        let path = dir.path().join("photo.png");
+        let raw = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        std::fs::write(&path, raw).expect("write png");
+
+        let out = SeePhotoTool
+            .execute(json!({ "path": path.to_string_lossy() }), ctx)
+            .await
+            .expect("see_photo succeeds");
+        assert!(out.text.contains("Attached image"));
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].media_type, "image/png");
+        assert_eq!(out.images[0].label.as_deref(), Some("photo.png"));
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&out.images[0].data_base64)
+            .expect("valid base64");
+        assert_eq!(decoded.as_slice(), raw);
+    }
+
+    #[tokio::test]
+    async fn see_photo_rejects_unsupported_format() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (_, ctx) = test_env().await;
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, b"hello").expect("write file");
+
+        let err = SeePhotoTool
+            .execute(json!({ "path": path.to_string_lossy() }), ctx)
+            .await
+            .expect_err("unsupported format rejected");
+        assert!(err.to_string().contains("unsupported image format"));
     }
 
     #[test]

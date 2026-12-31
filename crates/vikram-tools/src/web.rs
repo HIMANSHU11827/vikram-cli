@@ -733,20 +733,44 @@ impl Tool for WebFetchTool {
 
 /// Searches the public web with optional API backends (Brave, Tavily, SearXNG) and
 /// resilient keyless fallbacks (Google News RSS, Bing RSS, DuckDuckGo Lite, Wikipedia OpenSearch).
+///
+/// A `selection` from OpenCode-compatible `websearch` configuration pins a provider
+/// (`brave`, `tavily`, `searxng`, or `random`) or disables the tool. When unset, behavior
+/// stays environment-driven as before.
 #[derive(Debug, Clone)]
 pub struct WebSearchTool {
     client: Client,
+    selection: Option<vikram_runtime::WebSearchSelection>,
 }
 
 impl Default for WebSearchTool {
     fn default() -> Self {
         Self {
             client: build_web_client(),
+            selection: None,
         }
     }
 }
 
 impl WebSearchTool {
+    /// Builds a search tool with an explicit OpenCode-compatible `websearch` selection.
+    pub fn with_selection(selection: Option<vikram_runtime::WebSearchSelection>) -> Self {
+        Self {
+            client: build_web_client(),
+            selection,
+        }
+    }
+
+    /// Resolves the effective selection, reading `websearch` from layered config for the
+    /// current workspace when no explicit selection was supplied.
+    fn effective_selection(&self, ctx: &ToolContext) -> Option<vikram_runtime::WebSearchSelection> {
+        if self.selection.is_some() {
+            return self.selection.clone();
+        }
+        vikram_runtime::Config::load_in_workspace(&ctx.workspace_root)
+            .ok()
+            .and_then(|config| config.websearch)
+    }
     async fn search_brave(
         &self,
         api_key: &str,
@@ -1086,30 +1110,90 @@ impl Tool for WebSearchTool {
             .map(|n| n.clamp(1, 10) as usize)
             .unwrap_or(5);
 
-        // 1. Optional configured API backends.
-        if let Ok(key) = std::env::var("BRAVE_API_KEY")
-            && !key.trim().is_empty()
-            && let Some((backend, results)) =
-                self.search_brave(key.trim(), query, limit, &ctx).await
+        let env_value = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let pinned_provider = match self.effective_selection(&ctx) {
+            Some(vikram_runtime::WebSearchSelection::Disabled(false)) => {
+                return Err(ToolError::CapabilityDenied(
+                    "web search is disabled by configuration (`websearch: false`)".to_owned(),
+                ));
+            }
+            Some(vikram_runtime::WebSearchSelection::Disabled(true)) | None => None,
+            Some(vikram_runtime::WebSearchSelection::Provider(config)) => {
+                let provider = config.provider.trim().to_ascii_lowercase();
+                match provider.as_str() {
+                    "" | "random" | "auto" => None,
+                    "brave" => Some("brave"),
+                    "tavily" => Some("tavily"),
+                    "searxng" => Some("searxng"),
+                    other => {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "unsupported websearch provider `{other}`; supported providers: brave, tavily, searxng, random"
+                        )));
+                    }
+                }
+            }
+        };
+        if let Some(provider) = pinned_provider {
+            let outcome = match provider {
+                "brave" => {
+                    let Some(key) = env_value("BRAVE_API_KEY") else {
+                        return Err(ToolError::ExecutionFailed(
+                            "web search provider `brave` requires BRAVE_API_KEY".to_owned(),
+                        ));
+                    };
+                    self.search_brave(&key, query, limit, &ctx).await
+                }
+                "tavily" => {
+                    let Some(key) = env_value("TAVILY_API_KEY") else {
+                        return Err(ToolError::ExecutionFailed(
+                            "web search provider `tavily` requires TAVILY_API_KEY".to_owned(),
+                        ));
+                    };
+                    self.search_tavily(&key, query, topic, limit, &ctx).await
+                }
+                "searxng" => {
+                    let Some(url) = env_value("SEARXNG_URL") else {
+                        return Err(ToolError::ExecutionFailed(
+                            "web search provider `searxng` requires SEARXNG_URL".to_owned(),
+                        ));
+                    };
+                    self.search_searxng(&url, query, limit, &ctx).await
+                }
+                _ => None,
+            };
+            return match outcome {
+                Some((backend, results)) => Ok(ToolOutput::ok(format_search_output(
+                    query, backend, &results,
+                ))),
+                None => Err(ToolError::ExecutionFailed(format!(
+                    "web search provider `{provider}` failed or returned no usable results"
+                ))),
+            };
+        }
+
+        // 1. Optional configured API backends (auto / random selection).
+        if let Some(key) = env_value("BRAVE_API_KEY")
+            && let Some((backend, results)) = self.search_brave(&key, query, limit, &ctx).await
         {
             return Ok(ToolOutput::ok(format_search_output(
                 query, backend, &results,
             )));
         }
-        if let Ok(key) = std::env::var("TAVILY_API_KEY")
-            && !key.trim().is_empty()
-            && let Some((backend, results)) = self
-                .search_tavily(key.trim(), query, topic, limit, &ctx)
-                .await
+        if let Some(key) = env_value("TAVILY_API_KEY")
+            && let Some((backend, results)) =
+                self.search_tavily(&key, query, topic, limit, &ctx).await
         {
             return Ok(ToolOutput::ok(format_search_output(
                 query, backend, &results,
             )));
         }
-        if let Ok(url) = std::env::var("SEARXNG_URL")
-            && !url.trim().is_empty()
-            && let Some((backend, results)) =
-                self.search_searxng(url.trim(), query, limit, &ctx).await
+        if let Some(url) = env_value("SEARXNG_URL")
+            && let Some((backend, results)) = self.search_searxng(&url, query, limit, &ctx).await
         {
             return Ok(ToolOutput::ok(format_search_output(
                 query, backend, &results,
@@ -1249,6 +1333,43 @@ mod tests {
             .expect_err("search must be denied when lease denies network");
         assert!(
             matches!(err, super::ToolError::CapabilityDenied(_)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_respects_disabled_and_unsupported_provider_config() {
+        use vikram_runtime::config_schema::{WebSearchConfig, WebSearchSelection};
+
+        let disabled =
+            super::WebSearchTool::with_selection(Some(WebSearchSelection::Disabled(false)));
+        let err = disabled
+            .execute(
+                serde_json::json!({"query": "rust tokio"}),
+                make_ctx(true).await,
+            )
+            .await
+            .expect_err("disabled web search must fail");
+        assert!(
+            matches!(err, super::ToolError::CapabilityDenied(ref message) if message.contains("disabled")),
+            "{err:?}"
+        );
+
+        let unsupported = super::WebSearchTool::with_selection(Some(WebSearchSelection::Provider(
+            WebSearchConfig {
+                provider: "exa".to_owned(),
+                ..Default::default()
+            },
+        )));
+        let err = unsupported
+            .execute(
+                serde_json::json!({"query": "rust tokio"}),
+                make_ctx(true).await,
+            )
+            .await
+            .expect_err("unsupported provider must fail explicitly");
+        assert!(
+            matches!(err, super::ToolError::InvalidArguments(ref message) if message.contains("unsupported websearch provider `exa`")),
             "{err:?}"
         );
     }

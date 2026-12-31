@@ -2,6 +2,17 @@
 //! `wtype`, `wlrctl`, `ydotool`) and X11 (`scrot`, `import`, `xdotool`, `wmctrl`)
 //! with approval gating and live desktop viewport streaming.
 
+use crate::atspi_elements::{
+    CachedElementSnapshot, ElementInfo, ElementSnapshot, FetchOptions, MAX_ITEMS_CAP,
+    parse_element_id_str, prepare_snapshot_view, resolve_snapshot_element,
+};
+use crate::hands_guard::{
+    credential_input_context_reason, is_risky_click_label, sensitive_app_window_reason,
+};
+use crate::pilot::{
+    ActionAuditEntry, DEFAULT_PILOT_MAX_STEPS, MAX_PILOT_STEPS, PilotError, PilotSession,
+    PilotStatus, PilotStatusView, observation_hash, push_audit_entry,
+};
 use crate::viewport::publish_viewport_frame;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -9,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -35,6 +46,8 @@ const DESKTOP_STREAM_HEARTBEAT_MS: u64 = 2000;
 const DEFAULT_POINTER_PREEMPT_THRESHOLD_PX: i32 = 48;
 /// Default pre-click pointer settle window (in milliseconds) for [`CalmClickGuard`].
 pub const DEFAULT_CALM_PRE_CLICK_MS: u64 = 300;
+/// Maximum time `wait_for_calm` will sleep before proceeding.
+pub const MAX_CALM_WAIT_MS: u64 = 500;
 /// Cache-safe screenshot history budget (`768 KiB`).
 pub const CACHE_SAFE_SCREENSHOT_BUDGET_BYTES: usize = 768 * 1024;
 /// Latest-only compaction target (`192 KiB`) for HTTP 413 recovery.
@@ -178,7 +191,9 @@ impl ScreenshotBudget {
         self.history.clear();
 
         if latest.bytes.len() > self.compact_budget_bytes {
-            if let Some(jpeg) = jpeg_encoder.and_then(|enc| enc(&latest.bytes, self.compact_budget_bytes)) {
+            if let Some(jpeg) =
+                jpeg_encoder.and_then(|enc| enc(&latest.bytes, self.compact_budget_bytes))
+            {
                 latest.bytes = jpeg;
                 latest.encoding = ScreenshotEncoding::Jpeg;
             }
@@ -199,7 +214,11 @@ pub struct ElementIdentity {
 impl ElementIdentity {
     /// Builds a normalized [`ElementIdentity`] from raw `role` and `name` strings.
     pub fn new(role: &str, name: &str) -> Self {
-        let norm_role = role.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let norm_role = role
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         let head = name
             .split(", Value: ")
             .next()
@@ -210,7 +229,11 @@ impl ElementIdentity {
             .split(" Selected text: ")
             .next()
             .unwrap_or(name);
-        let norm_name = head.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let norm_name = head
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         Self {
             role: norm_role,
             name: norm_name,
@@ -463,9 +486,7 @@ impl SameControlGuard {
             let sim = jaccard_token_similarity(&before.window_text, &after.window_text);
             if sim < SAME_CONTROL_MIN_JACCARD {
                 return SameControlVerdict::Failed {
-                    reason: format!(
-                        "window text Jaccard {sim:.3} < {SAME_CONTROL_MIN_JACCARD:.2}"
-                    ),
+                    reason: format!("window text Jaccard {sim:.3} < {SAME_CONTROL_MIN_JACCARD:.2}"),
                 };
             }
         }
@@ -747,18 +768,6 @@ impl CalmClickGuard {
     }
 }
 
-const SENSITIVE_WINDOW_PATTERNS: &[&str] = &[
-    "1password",
-    "bitwarden",
-    "keepassxc",
-    "keepass",
-    "gnome-keyring",
-    "pinentry",
-    "polkit",
-    "gpg-agent",
-    "ssh-askpass",
-];
-
 fn normalize_reflex_modifier(token: &str) -> Option<&'static str> {
     match token.trim().to_ascii_lowercase().as_str() {
         "ctrl" | "control" => Some("ctrl"),
@@ -832,17 +841,18 @@ pub fn evaluate_desktop_reflex(
             ));
         }
 
-        let class_lower = active_class.map(str::to_ascii_lowercase);
-        let title_lower = active_title.map(str::to_ascii_lowercase);
+        if let Some(reason) = sensitive_app_window_reason(active_class, active_title) {
+            return Err(format!(
+                "Layer-0 Reflex blocked automated `{action}` input over sensitive credential/auth window ({reason})"
+            ));
+        }
 
-        for pattern in SENSITIVE_WINDOW_PATTERNS {
-            let class_hit = class_lower.as_deref().is_some_and(|c| c.contains(pattern));
-            let title_hit = title_lower.as_deref().is_some_and(|t| t.contains(pattern));
-            if class_hit || title_hit {
-                return Err(format!(
-                    "Layer-0 Reflex blocked automated `{action}` input over sensitive credential/auth window (matched `{pattern}`)"
-                ));
-            }
+        if matches!(action.as_str(), "type" | "key")
+            && let Some(reason) = credential_input_context_reason(active_class, active_title)
+        {
+            return Err(format!(
+                "Layer-0 Reflex refused automated `{action}` input in a password/credential/card entry context ({reason})"
+            ));
         }
     }
 
@@ -1235,6 +1245,11 @@ pub struct ComputerController {
     mode: Arc<std::sync::Mutex<ComputerControlMode>>,
     guide_overlays: Arc<std::sync::Mutex<GuideOverlayState>>,
     screenshot_budget: Arc<std::sync::Mutex<ScreenshotBudget>>,
+    pilot: Arc<std::sync::Mutex<Option<PilotSession>>>,
+    audit_log: Arc<std::sync::Mutex<Vec<ActionAuditEntry>>>,
+    last_screenshot_hash: Arc<std::sync::Mutex<Option<u64>>>,
+    last_windows_hash: Arc<std::sync::Mutex<Option<u64>>>,
+    element_snapshot: Arc<std::sync::Mutex<Option<CachedElementSnapshot>>>,
     #[cfg(test)]
     forced_headless: bool,
 }
@@ -1259,6 +1274,11 @@ impl ComputerController {
             mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
             guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
             screenshot_budget: Arc::new(std::sync::Mutex::new(ScreenshotBudget::default())),
+            pilot: Arc::new(std::sync::Mutex::new(None)),
+            audit_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_screenshot_hash: Arc::new(std::sync::Mutex::new(None)),
+            last_windows_hash: Arc::new(std::sync::Mutex::new(None)),
+            element_snapshot: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             forced_headless: false,
         }
@@ -1277,6 +1297,11 @@ impl ComputerController {
             mode: Arc::new(std::sync::Mutex::new(ComputerControlMode::default())),
             guide_overlays: Arc::new(std::sync::Mutex::new(GuideOverlayState::default())),
             screenshot_budget: Arc::new(std::sync::Mutex::new(ScreenshotBudget::default())),
+            pilot: Arc::new(std::sync::Mutex::new(None)),
+            audit_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_screenshot_hash: Arc::new(std::sync::Mutex::new(None)),
+            last_windows_hash: Arc::new(std::sync::Mutex::new(None)),
+            element_snapshot: Arc::new(std::sync::Mutex::new(None)),
             forced_headless: true,
         }
     }
@@ -1336,6 +1361,34 @@ impl ComputerController {
         &self.screenshot_budget
     }
 
+    /// Stores the latest AT-SPI accessibility snapshot and its capture timestamp.
+    pub fn set_element_snapshot(&self, snapshot: ElementSnapshot, captured_at_ms: u64) {
+        let mut guard = self
+            .element_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(CachedElementSnapshot {
+            snapshot,
+            captured_at_ms,
+        });
+    }
+
+    /// Returns a clone of the latest cached accessibility snapshot, if any.
+    pub fn element_snapshot(&self) -> Option<CachedElementSnapshot> {
+        self.element_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Clears the cached accessibility snapshot used for element-id clicks.
+    pub fn clear_element_snapshot(&self) {
+        *self
+            .element_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
     /// Sets whether `vikram-companion` HUD overlay exclusion is active for screenshots.
     pub fn set_hud_excluded(&self, excluded: bool) {
         self.hud_excluded.store(excluded, Ordering::SeqCst);
@@ -1383,6 +1436,217 @@ impl ComputerController {
             ));
         }
         Ok(())
+    }
+
+    /// Waits for the pointer to be calm before clicking, bounded by
+    /// [`MAX_CALM_WAIT_MS`] and cancellable through `cancel`.
+    pub async fn wait_for_calm(&self, cancel: &CancellationToken) -> Result<(), ToolError> {
+        let deadline = Instant::now() + Duration::from_millis(MAX_CALM_WAIT_MS);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let remaining_ms = self.calm_guard.remaining_calm_ms(vikram_kernel::now_ms());
+            if remaining_ms == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let budget_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            let sleep_ms = remaining_ms
+                .min(MAX_CALM_WAIT_MS)
+                .min(budget_ms.max(1))
+                .max(1);
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+            }
+        }
+    }
+
+    /// Best-effort active-window probe used for approval previews.
+    pub async fn probe_active_window_best_effort(&self) -> (Option<String>, Option<String>) {
+        match self.detect_backend() {
+            Ok(backend) => self.probe_active_window(backend).await,
+            Err(_) => (None, None),
+        }
+    }
+
+    /// Returns `true` when a Pilot session is currently running.
+    pub fn pilot_is_running(&self) -> bool {
+        self.pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(PilotSession::is_running)
+    }
+
+    /// Starts a bounded Pilot goal session, refusing if one is already running.
+    pub fn start_pilot(
+        &self,
+        goal: &str,
+        max_steps: Option<usize>,
+    ) -> Result<PilotStatusView, ToolError> {
+        let mut guard = self
+            .pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.as_ref()
+            && existing.is_running()
+        {
+            return Err(pilot_error_to_tool_error(PilotError::AlreadyRunning(
+                existing.goal.clone(),
+            )));
+        }
+        let session = PilotSession::start(goal, max_steps.unwrap_or(DEFAULT_PILOT_MAX_STEPS))
+            .map_err(pilot_error_to_tool_error)?;
+        let view = session.status();
+        *guard = Some(session);
+        drop(guard);
+        *self
+            .last_screenshot_hash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .last_windows_hash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        Ok(view)
+    }
+
+    /// Returns the current Pilot status snapshot if a session exists.
+    pub fn pilot_status(&self) -> Option<PilotStatusView> {
+        self.pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(PilotSession::status)
+    }
+
+    /// Finishes the active Pilot session after verification checks pass.
+    pub fn finish_pilot(&self) -> Result<PilotStatusView, ToolError> {
+        let mut guard = self
+            .pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| pilot_error_to_tool_error(PilotError::NoActiveSession))?;
+        session.finish().map_err(pilot_error_to_tool_error)
+    }
+
+    /// Stops the active Pilot session.
+    pub fn stop_pilot(&self) -> Result<PilotStatusView, ToolError> {
+        let mut guard = self
+            .pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| pilot_error_to_tool_error(PilotError::NoActiveSession))?;
+        Ok(session.stop())
+    }
+
+    /// Checks Pilot budget/stall constraints before a mutating tool runs.
+    /// No-op when no pilot is running or the pilot has finished/stopped.
+    pub fn pilot_preflight_action(&self, tool: &str, summary: &str) -> Result<(), ToolError> {
+        let mut guard = self
+            .pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.as_mut() else {
+            return Ok(());
+        };
+        match session.status {
+            PilotStatus::Running | PilotStatus::BudgetExhausted => session
+                .preflight_action(tool, summary)
+                .map_err(pilot_error_to_tool_error),
+            PilotStatus::Done | PilotStatus::Stopped => Ok(()),
+        }
+    }
+
+    /// Records a completed mutating action in the active Pilot session.
+    pub fn pilot_record_action(&self, tool: &str, summary: &str) -> Result<(), ToolError> {
+        let mut guard = self
+            .pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.as_mut() else {
+            return Ok(());
+        };
+        if !session.is_running() {
+            return Ok(());
+        }
+        session
+            .record_action(tool, summary)
+            .map_err(pilot_error_to_tool_error)
+    }
+
+    /// Records observed screen/window change evidence in an active Pilot session.
+    pub fn pilot_record_observation(&self, changed: bool) {
+        let mut guard = self
+            .pilot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(session) = guard.as_mut() {
+            session.record_observation(changed);
+        }
+    }
+
+    /// Appends a redacted mutating-action entry to the controller audit ring.
+    pub fn record_action_audit(&self, tool: &str, summary: &str, approved: bool, outcome: &str) {
+        let mut guard = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        push_audit_entry(&mut guard, tool, summary, approved, outcome);
+    }
+
+    /// Returns a snapshot of the redacted action audit ring.
+    pub fn audit_log_snapshot(&self) -> Vec<ActionAuditEntry> {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Observes a screenshot capture; returns `true` when bytes differ from the
+    /// previous screenshot while a Pilot session is running.
+    pub fn note_screenshot_observation(&self, png: &[u8]) -> bool {
+        let running = self.pilot_is_running();
+        let hash = observation_hash(png);
+        let mut last = self
+            .last_screenshot_hash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = running && last.is_some_and(|prev| prev != hash);
+        *last = Some(hash);
+        drop(last);
+        if changed {
+            self.pilot_record_observation(true);
+        }
+        changed
+    }
+
+    /// Observes a window listing; returns `true` when the listing differs from
+    /// the previous one while a Pilot session is running.
+    pub fn note_windows_observation(&self, windows: &Value) -> bool {
+        let running = self.pilot_is_running();
+        let bytes = serde_json::to_vec(windows).unwrap_or_default();
+        let hash = observation_hash(&bytes);
+        let mut last = self
+            .last_windows_hash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = running && last.is_some_and(|prev| prev != hash);
+        *last = Some(hash);
+        drop(last);
+        if changed {
+            self.pilot_record_observation(true);
+        }
+        changed
     }
 
     /// Returns the optional kernel event bus associated with this controller.
@@ -1670,6 +1934,141 @@ impl ComputerController {
     }
 }
 
+fn pilot_error_to_tool_error(err: PilotError) -> ToolError {
+    match err {
+        PilotError::EmptyGoal | PilotError::InvalidMaxSteps(..) => {
+            ToolError::InvalidArguments(err.to_string())
+        }
+        _ => ToolError::ExecutionFailed(err.to_string()),
+    }
+}
+
+fn approval_preview_with_window(
+    base: String,
+    active_class: Option<&str>,
+    active_title: Option<&str>,
+) -> String {
+    match (active_class, active_title) {
+        (Some(class), Some(title)) => {
+            format!("{base} [active window: app={class}, title={title}]")
+        }
+        (Some(class), None) => format!("{base} [active window: app={class}]"),
+        (None, Some(title)) => format!("{base} [active window: title={title}]"),
+        (None, None) => base,
+    }
+}
+
+fn parse_element_id_input(input: &Value) -> Result<Option<u32>, ToolError> {
+    match input.get("element_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let raw = number.as_u64().ok_or_else(|| {
+                ToolError::InvalidArguments(
+                    "`element_id` must be a positive integer or a string like \"#3\"".to_owned(),
+                )
+            })?;
+            if raw == 0 || raw > u64::from(u32::MAX) {
+                return Err(ToolError::InvalidArguments(format!(
+                    "`element_id` must be a positive integer, got {raw}"
+                )));
+            }
+            Ok(Some(raw as u32))
+        }
+        Some(Value::String(raw)) => parse_element_id_str(raw).map(Some).ok_or_else(|| {
+            ToolError::InvalidArguments(format!(
+                "invalid `element_id` `{raw}`; expected a positive integer or a string like \"#3\""
+            ))
+        }),
+        Some(_) => Err(ToolError::InvalidArguments(
+            "`element_id` must be a positive integer or a string like \"#3\"".to_owned(),
+        )),
+    }
+}
+
+fn parse_optional_click_coord(input: &Value, field: &str) -> Result<Option<i64>, ToolError> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_i64().filter(|&v| v >= 0).map(Some).ok_or_else(|| {
+            ToolError::InvalidArguments(format!("`{field}` must be a non-negative integer"))
+        }),
+    }
+}
+
+fn resolve_click_element(
+    controller: &ComputerController,
+    element_id: Option<u32>,
+    label: Option<&str>,
+) -> Result<ElementInfo, ToolError> {
+    let cached = controller.element_snapshot();
+    let now_ms = vikram_kernel::now_ms();
+    resolve_snapshot_element(cached.as_ref(), now_ms, element_id, label)
+        .map_err(|err| ToolError::ExecutionFailed(err.to_string()))
+}
+
+fn click_target_description(
+    button: &str,
+    x: i64,
+    y: i64,
+    label: Option<&str>,
+    resolved: Option<&ElementInfo>,
+) -> String {
+    let mut base = format!("computer.click {button} at ({x}, {y})");
+    if let Some(el) = resolved {
+        base.push_str(&format!(
+            " element #{} role \"{}\" name \"{}\" app=\"{}\"",
+            el.id, el.role, el.name, el.app
+        ));
+        if let Some(explicit) = label
+            && explicit != el.name
+        {
+            base.push_str(&format!(" label \"{explicit}\""));
+        }
+    } else if let Some(target) = label {
+        base.push_str(&format!(" label \"{target}\""));
+    }
+    base
+}
+
+fn parse_click_label(input: &Value) -> Result<Option<String>, ToolError> {
+    for field in ["label", "element"] {
+        match input.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains('\0') {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "`{field}` must not contain NUL bytes"
+                    )));
+                }
+                return Ok(Some(trimmed.to_owned()));
+            }
+            Some(_) => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "`{field}` must be a string"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn parse_confirm_risky(input: &Value) -> Result<bool, ToolError> {
+    match input.get("confirm_risky") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ToolError::InvalidArguments(
+            "`confirm_risky` must be a boolean".to_owned(),
+        )),
+    }
+}
+
+fn safe_type_summary(text: &str) -> String {
+    format!("type \"{text}\"")
+}
+
 fn json_output(val: Value) -> ToolOutput {
     ToolOutput::ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()))
 }
@@ -1771,6 +2170,7 @@ impl Tool for ComputerScreenshotTool {
             .controller
             .capture_screen_png(backend, &ctx.cancel)
             .await?;
+        let observed_change = self.controller.note_screenshot_observation(&png);
         let (budget_total_bytes, budget_screenshots) = {
             let (w, h) = if png.len() >= 24 && &png[..8] == b"\x89PNG\r\n\x1a\n" {
                 (
@@ -1811,6 +2211,7 @@ impl Tool for ComputerScreenshotTool {
             "size_bytes": png.len(),
             "budget_total_bytes": budget_total_bytes,
             "budget_screenshots": budget_screenshots,
+            "observed_change": observed_change,
         });
         if hud_excluded {
             payload["hud_excluded"] = json!(true);
@@ -1905,10 +2306,131 @@ impl Tool for ComputerWindowsTool {
             }
         };
 
-        Ok(json_output(json!({
+        let payload = json!({
             "backend": backend.name(),
             "windows": windows,
-        })))
+        });
+        self.controller.note_windows_observation(&payload);
+        Ok(json_output(payload))
+    }
+}
+
+/// Reads the Linux AT-SPI2 accessibility tree as a bounded numbered element snapshot.
+#[derive(Debug, Clone)]
+pub struct ComputerElementsTool {
+    controller: Arc<ComputerController>,
+}
+
+impl ComputerElementsTool {
+    /// Creates a `computer.elements` tool backed by `controller`.
+    pub fn new(controller: Arc<ComputerController>) -> Self {
+        Self { controller }
+    }
+}
+
+fn parse_elements_max_items(input: &Value) -> Result<usize, ToolError> {
+    match input.get("max_items") {
+        None | Some(Value::Null) => Ok(MAX_ITEMS_CAP),
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                ToolError::InvalidArguments("`max_items` must be a positive integer".to_owned())
+            })?;
+            if raw == 0 {
+                return Err(ToolError::InvalidArguments(
+                    "`max_items` must be at least 1".to_owned(),
+                ));
+            }
+            Ok((raw as usize).min(MAX_ITEMS_CAP))
+        }
+    }
+}
+
+fn parse_elements_filter(input: &Value) -> Result<Option<String>, ToolError> {
+    for field in ["filter", "query"] {
+        match input.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains('\0') {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "`{field}` must not contain NUL bytes"
+                    )));
+                }
+                return Ok(Some(trimmed.to_owned()));
+            }
+            Some(_) => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "`{field}` must be a string"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[async_trait]
+impl Tool for ComputerElementsTool {
+    fn name(&self) -> &str {
+        "computer.elements"
+    }
+
+    fn description(&self) -> &str {
+        "Read the Linux AT-SPI2 accessibility tree for the active/focused application (or all applications when no active app can be determined) as a bounded numbered snapshot (max 120 visible items, 9000 chars). Returns element id, role, name, app, rectangle, center coordinates, enabled, and focused state for named clicking. Pass an element id to computer.click's `element_id` (or a unique `label`/`name`). Read-only and allowed in guide/dry_run modes. Snapshots older than 30s are rejected as stale; re-read after UI changes. Skip for in-page web content handled by browser.dom/browser.click."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "max_items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_ITEMS_CAP,
+                    "description": "Maximum numbered elements to return (capped at 120)"
+                },
+                "filter": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter on element name, role, or app"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Alias for `filter`"
+                }
+            }
+        })
+    }
+
+    fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let max_items = parse_elements_max_items(&input)?;
+        let query = parse_elements_filter(&input)?;
+
+        let snapshot = crate::atspi_elements::fetch_elements_snapshot(&FetchOptions::default())
+            .await
+            .map_err(|err| ToolError::ExecutionFailed(err.to_string()))?;
+        let view = prepare_snapshot_view(&snapshot, max_items, query.as_deref());
+        let captured_at_ms = vikram_kernel::now_ms();
+        self.controller
+            .set_element_snapshot(view.clone(), captured_at_ms);
+
+        let mut payload = view.to_json();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("captured_at_ms".to_owned(), json!(captured_at_ms));
+        }
+        Ok(json_output(payload))
     }
 }
 
@@ -1932,22 +2454,41 @@ impl Tool for ComputerClickTool {
     }
 
     fn description(&self) -> &str {
-        "Move the desktop cursor to screen pixel (x, y) and click left, right, or middle via ydotool/wlrctl/xdotool on Wayland or xdotool on X11, then refresh the desktop viewport artifact. Requires approval and a graphical display; take a computer.screenshot first to pick coordinates, and computer.focus if the target window is not focused. Skip for in-page clicks, use browser.click instead."
+        "Move the desktop cursor to screen pixel (x, y) and click left, right, or middle via ydotool/wlrctl/xdotool on Wayland or xdotool on X11, then refresh the desktop viewport artifact. Pass `element_id` (or a unique `label`/`element` name) from the last `computer.elements` snapshot to resolve coordinates and click a named accessibility element instead of raw x/y; snapshots older than 30s are rejected. Requires approval and a graphical display; take a computer.screenshot for raw coordinates and `computer.focus` if the target window is not focused. Skip for in-page clicks, use browser.click instead."
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "x": { "type": "integer", "minimum": 0, "description": "Screen X coordinate in pixels" },
-                "y": { "type": "integer", "minimum": 0, "description": "Screen Y coordinate in pixels" },
+                "x": { "type": "integer", "minimum": 0, "description": "Screen X coordinate in pixels; optional when `element_id` is given or `label` resolves from the last computer.elements snapshot" },
+                "y": { "type": "integer", "minimum": 0, "description": "Screen Y coordinate in pixels; optional when `element_id` is given or `label` resolves from the last computer.elements snapshot" },
+                "element_id": {
+                    "oneOf": [
+                        { "type": "integer", "minimum": 1 },
+                        { "type": "string", "pattern": "^\\s*#?[0-9]+\\s*$" }
+                    ],
+                    "description": "Numbered element id from the last `computer.elements` snapshot (integer like 3 or string like \"#3\"); resolves x/y from the cached snapshot center"
+                },
                 "button": {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
                     "default": "left"
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Human-readable name of the target control/button (e.g. `Delete account`) used for risky-action checks and, when x/y are omitted, to resolve a unique element from the last `computer.elements` snapshot"
+                },
+                "element": {
+                    "type": "string",
+                    "description": "Alias for `label` describing the target control name"
+                },
+                "confirm_risky": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Explicitly confirm clicking a label matching a destructive/financial/auth action"
                 }
-            },
-            "required": ["x", "y"]
+            }
         })
     }
 
@@ -1964,29 +2505,126 @@ impl Tool for ComputerClickTool {
             return Err(ToolError::Cancelled);
         }
 
-        let x = input
-            .get("x")
-            .and_then(Value::as_i64)
-            .filter(|&v| v >= 0)
-            .ok_or_else(|| {
-                ToolError::InvalidArguments("missing non-negative integer field `x`".to_owned())
-            })?;
-        let y = input
-            .get("y")
-            .and_then(Value::as_i64)
-            .filter(|&v| v >= 0)
-            .ok_or_else(|| {
-                ToolError::InvalidArguments("missing non-negative integer field `y`".to_owned())
-            })?;
         let button = parse_click_button(input.get("button").and_then(Value::as_str))?;
+        let label = parse_click_label(&input)?;
+        let confirm_risky = parse_confirm_risky(&input)?;
+        let element_id = parse_element_id_input(&input)?;
+        let raw_x = parse_optional_click_coord(&input, "x")?;
+        let raw_y = parse_optional_click_coord(&input, "y")?;
+
+        let (x, y, resolved) = match (raw_x, raw_y) {
+            (Some(x), Some(y)) => {
+                if element_id.is_some() {
+                    let resolved = resolve_click_element(&self.controller, element_id, None)?;
+                    let (cx, cy) = resolved.center();
+                    if cx < 0 || cy < 0 {
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "resolved element #{} center ({cx}, {cy}) is off-screen",
+                            resolved.id
+                        )));
+                    }
+                    (i64::from(cx), i64::from(cy), Some(resolved))
+                } else {
+                    (x, y, None)
+                }
+            }
+            (None, None) => {
+                if element_id.is_none() && label.is_none() {
+                    return Err(ToolError::InvalidArguments(
+                        "missing x/y coordinates or `element_id`/`label` to resolve from the last computer.elements snapshot"
+                            .to_owned(),
+                    ));
+                }
+                let resolved =
+                    resolve_click_element(&self.controller, element_id, label.as_deref())?;
+                let (cx, cy) = resolved.center();
+                if cx < 0 || cy < 0 {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "resolved element #{} center ({cx}, {cy}) is off-screen",
+                        resolved.id
+                    )));
+                }
+                (i64::from(cx), i64::from(cy), Some(resolved))
+            }
+            _ => {
+                return Err(ToolError::InvalidArguments(
+                    "`x` and `y` must be provided together".to_owned(),
+                ));
+            }
+        };
+
+        let risky_label = label
+            .as_deref()
+            .filter(|target| is_risky_click_label(target))
+            .map(str::to_owned)
+            .or_else(|| {
+                resolved
+                    .as_ref()
+                    .map(|el| el.name.as_str())
+                    .filter(|name| !name.is_empty() && is_risky_click_label(name))
+                    .map(str::to_owned)
+            });
+
+        if let Some(risky) = risky_label.as_deref()
+            && !confirm_risky
+        {
+            let (active_class, active_title) =
+                self.controller.probe_active_window_best_effort().await;
+            let mut base =
+                click_target_description(button, x, y, label.as_deref(), resolved.as_ref());
+            base.push_str(&format!(
+                " targets risky control \"{risky}\" — WARNING: destructive/financial/auth action requires explicit confirmation; set confirm_risky=true to proceed"
+            ));
+            return Err(ToolError::ApprovalRequired {
+                preview: approval_preview_with_window(
+                    base,
+                    active_class.as_deref(),
+                    active_title.as_deref(),
+                ),
+            });
+        }
 
         if !ctx.pre_approved {
+            let (active_class, active_title) =
+                self.controller.probe_active_window_best_effort().await;
+            let mut base =
+                click_target_description(button, x, y, label.as_deref(), resolved.as_ref());
+            if risky_label.is_some() {
+                base.push_str(" [risky label confirmed]");
+            }
             return Err(ToolError::ApprovalRequired {
-                preview: format!("computer.click {button} at ({x}, {y})"),
+                preview: approval_preview_with_window(
+                    base,
+                    active_class.as_deref(),
+                    active_title.as_deref(),
+                ),
             });
         }
 
         self.controller.ensure_control_active()?;
+        let summary = if let Some(el) = &resolved {
+            format!(
+                "click {button} ({x}, {y}) element #{} {} \"{}\"",
+                el.id, el.role, el.name
+            )
+        } else {
+            match &label {
+                Some(target) => format!("click {button} ({x}, {y}) label \"{target}\""),
+                None => format!("click {button} ({x}, {y})"),
+            }
+        };
+        if let Err(err) = self
+            .controller
+            .pilot_preflight_action("computer.click", &summary)
+        {
+            self.controller.record_action_audit(
+                "computer.click",
+                &summary,
+                ctx.pre_approved,
+                "pilot_blocked",
+            );
+            return Err(err);
+        }
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -1996,6 +2634,7 @@ impl Tool for ComputerClickTool {
             Some(button),
         )
         .map_err(ToolError::ExecutionFailed)?;
+        self.controller.wait_for_calm(&ctx.cancel).await?;
 
         if let (Ok(xi), Ok(yi)) = (i32::try_from(x), i32::try_from(y)) {
             self.controller.take_control.observe_cursor_delta(
@@ -2110,6 +2749,9 @@ impl Tool for ComputerClickTool {
             }
             _ => false,
         };
+        if window_swapped {
+            self.controller.pilot_record_observation(true);
+        }
 
         let action = format!("click {button} ({x}, {y})");
         let artifact_uri = self
@@ -2119,15 +2761,40 @@ impl Tool for ComputerClickTool {
         self.controller
             .ensure_live_stream(ctx.session_id.clone(), backend, action.clone())
             .await;
+        let pilot_result = self
+            .controller
+            .pilot_record_action("computer.click", &summary);
+        self.controller.record_action_audit(
+            "computer.click",
+            &summary,
+            ctx.pre_approved,
+            if pilot_result.is_ok() {
+                "ok"
+            } else {
+                "pilot_rejected"
+            },
+        );
+        pilot_result?;
 
-        Ok(json_output(json!({
+        let mut payload = json!({
             "backend": backend.name(),
             "x": x,
             "y": y,
             "button": button,
             "artifact_uri": artifact_uri,
             "window_swapped": window_swapped,
-        })))
+        });
+        if let Some(el) = &resolved {
+            payload["element"] = json!({
+                "id": el.id,
+                "role": el.role,
+                "name": el.name,
+                "app": el.app,
+                "app_role": el.app_role,
+                "center": [x, y],
+            });
+        }
+        Ok(json_output(payload))
     }
 }
 
@@ -2195,12 +2862,32 @@ impl Tool for ComputerTypeTool {
 
         if !ctx.pre_approved {
             let preview: String = text.chars().take(60).collect();
+            let (active_class, active_title) =
+                self.controller.probe_active_window_best_effort().await;
+            let base = format!("computer.type \"{preview}\"");
             return Err(ToolError::ApprovalRequired {
-                preview: format!("computer.type \"{preview}\""),
+                preview: approval_preview_with_window(
+                    base,
+                    active_class.as_deref(),
+                    active_title.as_deref(),
+                ),
             });
         }
 
         self.controller.ensure_control_active()?;
+        let summary = safe_type_summary(text);
+        if let Err(err) = self
+            .controller
+            .pilot_preflight_action("computer.type", &summary)
+        {
+            self.controller.record_action_audit(
+                "computer.type",
+                &summary,
+                ctx.pre_approved,
+                "pilot_blocked",
+            );
+            return Err(err);
+        }
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -2250,6 +2937,20 @@ impl Tool for ComputerTypeTool {
         self.controller
             .ensure_live_stream(ctx.session_id.clone(), backend, action.clone())
             .await;
+        let pilot_result = self
+            .controller
+            .pilot_record_action("computer.type", &summary);
+        self.controller.record_action_audit(
+            "computer.type",
+            &summary,
+            ctx.pre_approved,
+            if pilot_result.is_ok() {
+                "ok"
+            } else {
+                "pilot_rejected"
+            },
+        );
+        pilot_result?;
 
         Ok(json_output(json!({
             "backend": backend.name(),
@@ -2451,12 +3152,32 @@ impl Tool for ComputerKeyTool {
         }
 
         if !ctx.pre_approved {
+            let (active_class, active_title) =
+                self.controller.probe_active_window_best_effort().await;
+            let base = format!("computer.key `{key}`");
             return Err(ToolError::ApprovalRequired {
-                preview: format!("computer.key `{key}`"),
+                preview: approval_preview_with_window(
+                    base,
+                    active_class.as_deref(),
+                    active_title.as_deref(),
+                ),
             });
         }
 
         self.controller.ensure_control_active()?;
+        let summary = format!("key {key}");
+        if let Err(err) = self
+            .controller
+            .pilot_preflight_action("computer.key", &summary)
+        {
+            self.controller.record_action_audit(
+                "computer.key",
+                &summary,
+                ctx.pre_approved,
+                "pilot_blocked",
+            );
+            return Err(err);
+        }
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -2511,6 +3232,20 @@ impl Tool for ComputerKeyTool {
         self.controller
             .ensure_live_stream(ctx.session_id.clone(), backend, action.clone())
             .await;
+        let pilot_result = self
+            .controller
+            .pilot_record_action("computer.key", &summary);
+        self.controller.record_action_audit(
+            "computer.key",
+            &summary,
+            ctx.pre_approved,
+            if pilot_result.is_ok() {
+                "ok"
+            } else {
+                "pilot_rejected"
+            },
+        );
+        pilot_result?;
 
         Ok(json_output(json!({
             "backend": backend.name(),
@@ -2593,12 +3328,32 @@ impl Tool for ComputerScrollTool {
         };
 
         if !ctx.pre_approved {
+            let (active_class, active_title) =
+                self.controller.probe_active_window_best_effort().await;
+            let base = format!("computer.scroll {direction} {clicks} click(s)");
             return Err(ToolError::ApprovalRequired {
-                preview: format!("computer.scroll {direction} {clicks} click(s)"),
+                preview: approval_preview_with_window(
+                    base,
+                    active_class.as_deref(),
+                    active_title.as_deref(),
+                ),
             });
         }
 
         self.controller.ensure_control_active()?;
+        let summary = format!("scroll {direction} {clicks}");
+        if let Err(err) = self
+            .controller
+            .pilot_preflight_action("computer.scroll", &summary)
+        {
+            self.controller.record_action_audit(
+                "computer.scroll",
+                &summary,
+                ctx.pre_approved,
+                "pilot_blocked",
+            );
+            return Err(err);
+        }
         let backend = self.controller.detect_backend()?;
         let (active_class, active_title) = self.controller.probe_active_window(backend).await;
         evaluate_desktop_reflex(
@@ -2668,6 +3423,20 @@ impl Tool for ComputerScrollTool {
         self.controller
             .ensure_live_stream(ctx.session_id.clone(), backend, action.clone())
             .await;
+        let pilot_result = self
+            .controller
+            .pilot_record_action("computer.scroll", &summary);
+        self.controller.record_action_audit(
+            "computer.scroll",
+            &summary,
+            ctx.pre_approved,
+            if pilot_result.is_ok() {
+                "ok"
+            } else {
+                "pilot_rejected"
+            },
+        );
+        pilot_result?;
 
         Ok(json_output(json!({
             "backend": backend.name(),
@@ -2869,6 +3638,12 @@ impl Tool for ComputerFocusTool {
         self.controller
             .ensure_live_stream(ctx.session_id.clone(), backend, action.clone())
             .await;
+        self.controller.record_action_audit(
+            "computer.focus",
+            &format!("focus {target_desc}"),
+            ctx.pre_approved,
+            "ok",
+        );
 
         Ok(json_output(json!({
             "backend": backend.name(),
@@ -3027,6 +3802,242 @@ impl Tool for ComputerGuideTool {
             "overlays": state.shapes,
             "updated_ms": state.updated_ms,
         })))
+    }
+}
+
+/// Pauses, resumes, or inspects autonomous desktop control and its redacted action audit log.
+#[derive(Debug, Clone)]
+pub struct ComputerControlTool {
+    controller: Arc<ComputerController>,
+}
+
+impl ComputerControlTool {
+    /// Creates a `computer.control` tool backed by `controller`.
+    pub fn new(controller: Arc<ComputerController>) -> Self {
+        Self { controller }
+    }
+}
+
+#[async_trait]
+impl Tool for ComputerControlTool {
+    fn name(&self) -> &str {
+        "computer.control"
+    }
+
+    fn description(&self) -> &str {
+        "Pause autonomous desktop control (TakeControlGuard human preemption), resume it, or inspect paused state/reason plus the redacted mutating-action audit log. Use pause when a human takes over or presses Esc, resume after handback, and status to inspect preemption state. Skip for desktop input; use computer.click/type/key/scroll instead."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["pause", "resume", "status"],
+                    "description": "Control action: pause, resume, or status"
+                }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn effect_class(&self, input: &Value) -> ToolEffectClass {
+        match input.get("action").and_then(Value::as_str) {
+            Some(action) if action.eq_ignore_ascii_case("status") => ToolEffectClass::PureRead,
+            _ => ToolEffectClass::Mutating,
+        }
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("desktop".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("missing non-empty string field `action`".to_owned())
+            })?
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "pause" => self.controller.trigger_take_control(),
+            "resume" => self.controller.resume_control(),
+            "status" => {}
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "invalid `computer.control` action `{other}`; expected `pause`, `resume`, or `status`"
+                )));
+            }
+        }
+        let pilot = self.controller.pilot_status();
+        let pilot_active = pilot
+            .as_ref()
+            .is_some_and(|session| session.status == PilotStatus::Running);
+        Ok(json_output(json!({
+            "action": action,
+            "paused": self.controller.is_control_paused(),
+            "reason": self.controller.take_control_guard().last_preempt_reason(),
+            "mode": self.controller.mode(),
+            "pilot_active": pilot_active,
+            "pilot": pilot,
+            "audit_log": self.controller.audit_log_snapshot(),
+        })))
+    }
+}
+
+/// Bounded, verified Pilot goal loop control (start, status, finish, stop).
+#[derive(Debug, Clone)]
+pub struct ComputerPilotTool {
+    controller: Arc<ComputerController>,
+}
+
+impl ComputerPilotTool {
+    /// Creates a `computer.pilot` tool backed by `controller`.
+    pub fn new(controller: Arc<ComputerController>) -> Self {
+        Self { controller }
+    }
+}
+
+#[async_trait]
+impl Tool for ComputerPilotTool {
+    fn name(&self) -> &str {
+        "computer.pilot"
+    }
+
+    fn description(&self) -> &str {
+        "Run a bounded, verified desktop Pilot goal loop: start a session with a goal and step budget (default 20), inspect status/audit, stop it, or finish only after observing a screenshot/window change. Use for multi-step computer-use tasks; computer.click/type/key/scroll consume steps and stall detection stops repeated identical actions. Skip for single one-off actions; use computer.control to pause/resume human preemption."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "status", "finish", "stop"],
+                    "description": "Pilot lifecycle action"
+                },
+                "goal": {
+                    "type": "string",
+                    "description": "Goal description for `start`"
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_PILOT_STEPS,
+                    "default": DEFAULT_PILOT_MAX_STEPS,
+                    "description": "Step budget for `start` (default 20)"
+                }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn effect_class(&self, input: &Value) -> ToolEffectClass {
+        match input.get("action").and_then(Value::as_str) {
+            Some(action) if action.eq_ignore_ascii_case("status") => ToolEffectClass::PureRead,
+            _ => ToolEffectClass::Mutating,
+        }
+    }
+
+    fn conflict_key(&self, _input: &Value) -> Option<String> {
+        Some("desktop".to_owned())
+    }
+
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("missing non-empty string field `action`".to_owned())
+            })?
+            .to_ascii_lowercase();
+        let audit_log = self.controller.audit_log_snapshot();
+        match action.as_str() {
+            "start" => {
+                let goal = match input.get("goal") {
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => raw.clone(),
+                    Some(Value::String(_)) | None | Some(Value::Null) => {
+                        return Err(ToolError::InvalidArguments(
+                            "missing non-empty string field `goal`".to_owned(),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(ToolError::InvalidArguments(
+                            "`goal` must be a string".to_owned(),
+                        ));
+                    }
+                };
+                let max_steps = match input.get("max_steps") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let raw = value.as_u64().ok_or_else(|| {
+                            ToolError::InvalidArguments(
+                                "`max_steps` must be a positive integer".to_owned(),
+                            )
+                        })?;
+                        if raw == 0 || raw > MAX_PILOT_STEPS as u64 {
+                            return Err(ToolError::InvalidArguments(format!(
+                                "`max_steps` must be between 1 and {MAX_PILOT_STEPS}, got {raw}"
+                            )));
+                        }
+                        Some(raw as usize)
+                    }
+                };
+                let session = self.controller.start_pilot(&goal, max_steps)?;
+                Ok(json_output(json!({
+                    "action": "start",
+                    "active": true,
+                    "session": session,
+                    "audit_log": self.controller.audit_log_snapshot(),
+                })))
+            }
+            "status" => {
+                let session = self.controller.pilot_status();
+                let active = session
+                    .as_ref()
+                    .is_some_and(|view| view.status == PilotStatus::Running);
+                Ok(json_output(json!({
+                    "action": "status",
+                    "active": active,
+                    "session": session,
+                    "audit_log": audit_log,
+                })))
+            }
+            "finish" => {
+                let session = self.controller.finish_pilot()?;
+                Ok(json_output(json!({
+                    "action": "finish",
+                    "active": false,
+                    "session": session,
+                    "audit_log": self.controller.audit_log_snapshot(),
+                })))
+            }
+            "stop" => {
+                let session = self.controller.stop_pilot()?;
+                Ok(json_output(json!({
+                    "action": "stop",
+                    "active": false,
+                    "session": session,
+                    "audit_log": self.controller.audit_log_snapshot(),
+                })))
+            }
+            other => Err(ToolError::InvalidArguments(format!(
+                "invalid `computer.pilot` action `{other}`; expected `start`, `status`, `finish`, or `stop`"
+            ))),
+        }
     }
 }
 
@@ -3823,7 +4834,12 @@ mod tests {
         let shot2 = vec![2u8; 400 * 1024];
         let shot1_copy = shot1.clone();
 
-        let s1 = budget.push_with_encoder(1920, 1080, shot1, None::<fn(&[u8], usize) -> Option<Vec<u8>>>);
+        let s1 = budget.push_with_encoder(
+            1920,
+            1080,
+            shot1,
+            None::<fn(&[u8], usize) -> Option<Vec<u8>>>,
+        );
         assert_eq!(s1.encoding, ScreenshotEncoding::Png);
         assert_eq!((s1.width, s1.height), (1920, 1080));
 
@@ -3839,9 +4855,11 @@ mod tests {
         assert_eq!(budget.history()[0].bytes, shot1_copy);
 
         // HTTP 413 compaction drops earlier shots and targets 192 KiB for latest only
-        assert!(budget.compact_for_http_413(Some(|_png: &[u8], target: usize| {
-            Some(vec![7u8; target.min(100 * 1024)])
-        })));
+        assert!(
+            budget.compact_for_http_413(Some(|_png: &[u8], target: usize| {
+                Some(vec![7u8; target.min(100 * 1024)])
+            }))
+        );
         assert!(budget.is_compacted_413());
         assert_eq!(budget.history().len(), 1);
         assert!(budget.total_bytes() <= COMPACT_413_SCREENSHOT_BUDGET_BYTES);
@@ -3957,10 +4975,468 @@ mod tests {
     }
 
     #[test]
+    fn approval_preview_includes_active_window_context() {
+        let both = approval_preview_with_window(
+            "computer.click left at (10, 20)".to_owned(),
+            Some("firefox"),
+            Some("Vikram Docs"),
+        );
+        assert!(both.contains("app=firefox"));
+        assert!(both.contains("title=Vikram Docs"));
+        let app_only = approval_preview_with_window("computer.type".to_owned(), Some("code"), None);
+        assert!(app_only.contains("app=code"));
+        let title_only =
+            approval_preview_with_window("computer.key".to_owned(), None, Some("Docs"));
+        assert!(title_only.contains("title=Docs"));
+        let none = approval_preview_with_window("computer.scroll".to_owned(), None, None);
+        assert_eq!(none, "computer.scroll");
+    }
+
+    #[tokio::test]
+    async fn risky_click_label_requires_confirm_risky_and_previews_label() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let click = ComputerClickTool::new(Arc::clone(&controller));
+        let schema = click.input_schema();
+        assert!(schema.pointer("/properties/label").is_some());
+        assert!(schema.pointer("/properties/element").is_some());
+        assert!(schema.pointer("/properties/confirm_risky").is_some());
+
+        let approved = make_ctx(&ws, true).await;
+        let err = click
+            .execute(
+                json!({ "x": 10, "y": 20, "label": "Delete account" }),
+                approved.clone(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ApprovalRequired { preview } => {
+                assert!(preview.contains("Delete account"));
+                assert!(preview.contains("risky"));
+                assert!(preview.contains("confirm_risky"));
+            }
+            other => panic!("expected risky approval, got {other:?}"),
+        }
+
+        let err = click
+            .execute(
+                json!({ "x": 10, "y": 20, "element": "Confirm payment" }),
+                approved.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::ApprovalRequired { preview } if preview.contains("Confirm payment")
+        ));
+
+        let err = click
+            .execute(
+                json!({ "x": 10, "y": 20, "label": "Delete account", "confirm_risky": true }),
+                approved,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(_)),
+            "confirmed risky click should pass safety and reach display backend, got {err:?}"
+        );
+
+        let unapproved = make_ctx(&ws, false).await;
+        let err = click
+            .execute(
+                json!({ "x": 10, "y": 20, "label": "Delete account", "confirm_risky": true }),
+                unapproved,
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ApprovalRequired { preview } => {
+                assert!(preview.contains("Delete account"));
+                assert!(preview.contains("risky label confirmed"));
+            }
+            other => panic!("expected pre_approved check, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_calm_is_cancellable_and_bounded() {
+        let controller = ComputerController::headless_for_test(None);
+        let cancel = CancellationToken::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), controller.wait_for_calm(&cancel))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        controller
+            .calm_guard()
+            .record_pointer_activity(vikram_kernel::now_ms());
+        cancel.cancel();
+        let err = controller.wait_for_calm(&cancel).await.unwrap_err();
+        assert!(matches!(err, ToolError::Cancelled));
+
+        let mut slow = ComputerController::headless_for_test(None);
+        slow.calm_guard = Arc::new(CalmClickGuard::new(5_000));
+        slow.calm_guard()
+            .record_pointer_activity(vikram_kernel::now_ms());
+        let started = Instant::now();
+        slow.wait_for_calm(&CancellationToken::new()).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1_200),
+            "calm wait should be bounded, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn credential_context_refuses_type_and_key_but_allows_editor_docs() {
+        for (class, title) in [
+            ("firefox", "Enter your password"),
+            ("firefox", "Change password"),
+            ("firefox", "One-time code"),
+            ("firefox", "Verification code"),
+            ("firefox", "Card number"),
+            ("firefox", "CVV entry"),
+            ("firefox", "Online Banking"),
+            ("firefox", "Payment"),
+            ("org.gnome.Passwords", "Main"),
+        ] {
+            for action in ["type", "key"] {
+                let res = evaluate_desktop_reflex(Some(class), Some(title), action, None);
+                assert!(
+                    res.is_err(),
+                    "expected `{action}` refused on `{class}` / `{title}`"
+                );
+            }
+        }
+        for (class, title) in [
+            ("code", "README password notes"),
+            ("code", "README password notes - Visual Studio Code"),
+            ("code", "computer.rs - Visual Studio Code"),
+            ("firefox", "Vikram Docs - Mozilla Firefox"),
+        ] {
+            for action in ["click", "type", "key", "scroll"] {
+                assert!(
+                    evaluate_desktop_reflex(
+                        Some(class),
+                        Some(title),
+                        action,
+                        if action == "key" {
+                            Some("Return")
+                        } else {
+                            None
+                        }
+                    )
+                    .is_ok(),
+                    "expected `{action}` allowed on `{class}` / `{title}`"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn computer_control_tool_pauses_resumes_and_exposes_redacted_audit() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let control = ComputerControlTool::new(Arc::clone(&controller));
+        assert_eq!(control.name(), "computer.control");
+        assert_eq!(
+            control.effect_class(&json!({ "action": "status" })),
+            ToolEffectClass::PureRead
+        );
+        assert_eq!(
+            control.effect_class(&json!({ "action": "pause" })),
+            ToolEffectClass::Mutating
+        );
+
+        let ctx = make_ctx(&ws, false).await;
+        let status_out = control
+            .execute(json!({ "action": "status" }), ctx.clone())
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_str(&status_out.text).unwrap();
+        assert_eq!(status_json["paused"], false);
+        assert_eq!(status_json["reason"], Value::Null);
+
+        let pause_out = control
+            .execute(json!({ "action": "pause" }), ctx.clone())
+            .await
+            .unwrap();
+        let pause_json: Value = serde_json::from_str(&pause_out.text).unwrap();
+        assert_eq!(pause_json["paused"], true);
+        assert_eq!(pause_json["reason"], "esc_or_manual");
+        assert!(controller.is_control_paused());
+
+        let click = ComputerClickTool::new(Arc::clone(&controller));
+        let approved = make_ctx(&ws, true).await;
+        let err = click
+            .execute(json!({ "x": 1, "y": 2 }), approved)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("TakeControlGuard")),
+            "paused guard should block click, got {err:?}"
+        );
+
+        controller.record_action_audit("computer.type", "type \"supersecret42\"", true, "ok");
+        let resume_out = control
+            .execute(json!({ "action": "resume" }), ctx)
+            .await
+            .unwrap();
+        let resume_json: Value = serde_json::from_str(&resume_out.text).unwrap();
+        assert_eq!(resume_json["paused"], false);
+        assert_eq!(resume_json["reason"], Value::Null);
+        let audit = resume_json["audit_log"].as_array().unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["summary"], "type [redacted text]");
+        assert!(
+            !audit[0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("supersecret42")
+        );
+    }
+
+    #[test]
+    fn action_audit_redacts_secrets_and_caps_ring_buffer() {
+        let controller = ComputerController::headless_for_test(None);
+        controller.record_action_audit(
+            "computer.click",
+            "click left (1234, 567) token aB3dE6fG9hJ2kL4m",
+            true,
+            "ok",
+        );
+        controller.record_action_audit("computer.type", "type \"hunter2-secret\"", true, "ok");
+        let snapshot = controller.audit_log_snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot[0].summary.contains("(1234, 567)"));
+        assert!(!snapshot[0].summary.contains("aB3dE6fG9hJ2kL4m"));
+        assert!(snapshot[0].summary.contains("[redacted]"));
+        assert_eq!(snapshot[1].summary, "type [redacted text]");
+
+        let cap = crate::pilot::ACTION_AUDIT_CAP;
+        for i in 0..(cap + 5) {
+            controller.record_action_audit("computer.key", &format!("key F{i}"), true, "ok");
+        }
+        let capped = controller.audit_log_snapshot();
+        assert_eq!(capped.len(), cap);
+        assert_eq!(capped[0].summary, "key F5");
+        assert_eq!(capped.last().unwrap().summary, format!("key F{}", cap + 4));
+    }
+
+    #[tokio::test]
+    async fn pilot_tool_lifecycle_enforces_verification_budget_and_stop() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let pilot = ComputerPilotTool::new(Arc::clone(&controller));
+        assert_eq!(pilot.name(), "computer.pilot");
+        let ctx = make_ctx(&ws, true).await;
+
+        let initial = pilot
+            .execute(json!({ "action": "status" }), ctx.clone())
+            .await
+            .unwrap();
+        let initial_json: Value = serde_json::from_str(&initial.text).unwrap();
+        assert_eq!(initial_json["active"], false);
+        assert_eq!(initial_json["session"], Value::Null);
+
+        assert!(matches!(
+            pilot
+                .execute(json!({ "action": "start" }), ctx.clone())
+                .await
+                .unwrap_err(),
+            ToolError::InvalidArguments(_)
+        ));
+
+        let started = pilot
+            .execute(
+                json!({ "action": "start", "goal": "Enable dark mode", "max_steps": 3 }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        let started_json: Value = serde_json::from_str(&started.text).unwrap();
+        assert_eq!(started_json["active"], true);
+        assert_eq!(started_json["session"]["status"], "running");
+        assert_eq!(started_json["session"]["max_steps"], 3);
+
+        let dup = pilot
+            .execute(
+                json!({ "action": "start", "goal": "Another goal" }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup, ToolError::ExecutionFailed(ref msg) if msg.contains("already running")),
+            "expected already-running error, got {dup:?}"
+        );
+
+        let finish_unverified = pilot
+            .execute(json!({ "action": "finish" }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(finish_unverified, ToolError::ExecutionFailed(ref msg) if msg.contains("screenshot") || msg.contains("verification")),
+            "expected verification error, got {finish_unverified:?}"
+        );
+        assert!(controller.pilot_is_running());
+
+        controller
+            .pilot_preflight_action("computer.click", "click left (10, 20)")
+            .unwrap();
+        controller
+            .pilot_record_action("computer.click", "click left (10, 20)")
+            .unwrap();
+        controller.record_action_audit("computer.click", "click left (10, 20)", true, "ok");
+        let mid = pilot
+            .execute(json!({ "action": "status" }), ctx.clone())
+            .await
+            .unwrap();
+        let mid_json: Value = serde_json::from_str(&mid.text).unwrap();
+        assert_eq!(mid_json["session"]["steps_used"], 1);
+        assert_eq!(
+            mid_json["session"]["audit_log"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(mid_json["audit_log"].as_array().unwrap().len(), 1);
+
+        controller.pilot_record_observation(true);
+        let finished = pilot
+            .execute(json!({ "action": "finish" }), ctx.clone())
+            .await
+            .unwrap();
+        let finished_json: Value = serde_json::from_str(&finished.text).unwrap();
+        assert_eq!(finished_json["active"], false);
+        assert_eq!(finished_json["session"]["status"], "done");
+
+        let stopped_start = pilot
+            .execute(
+                json!({ "action": "start", "goal": "Second goal", "max_steps": 1 }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        let stopped_start_json: Value = serde_json::from_str(&stopped_start.text).unwrap();
+        assert_eq!(stopped_start_json["session"]["status"], "running");
+
+        let stopped = pilot
+            .execute(json!({ "action": "stop" }), ctx.clone())
+            .await
+            .unwrap();
+        let stopped_json: Value = serde_json::from_str(&stopped.text).unwrap();
+        assert_eq!(stopped_json["active"], false);
+        assert_eq!(stopped_json["session"]["status"], "stopped");
+        assert!(matches!(
+            pilot
+                .execute(json!({ "action": "finish" }), ctx.clone())
+                .await
+                .unwrap_err(),
+            ToolError::ExecutionFailed(_)
+        ));
+
+        let budget_start = pilot
+            .execute(
+                json!({ "action": "start", "goal": "Budget goal", "max_steps": 1 }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        let budget_start_json: Value = serde_json::from_str(&budget_start.text).unwrap();
+        assert_eq!(budget_start_json["session"]["max_steps"], 1);
+        controller
+            .pilot_preflight_action("computer.key", "key Return")
+            .unwrap();
+        controller
+            .pilot_record_action("computer.key", "key Return")
+            .unwrap();
+        let budget_err = controller
+            .pilot_preflight_action("computer.key", "key Escape")
+            .unwrap_err();
+        assert!(
+            matches!(budget_err, ToolError::ExecutionFailed(ref msg) if msg.contains("budget")),
+            "expected budget error, got {budget_err:?}"
+        );
+        assert_eq!(
+            controller.pilot_status().unwrap().status,
+            PilotStatus::BudgetExhausted
+        );
+    }
+
+    #[tokio::test]
+    async fn pilot_observation_evidence_tracks_screenshots_and_window_lists() {
+        let controller = ComputerController::headless_for_test(None);
+        assert!(!controller.note_screenshot_observation(b"one"));
+        assert!(!controller.note_windows_observation(&json!({ "windows": ["a"] })));
+
+        controller.start_pilot("Observe", Some(5)).unwrap();
+        assert!(!controller.note_screenshot_observation(b"shot-a"));
+        assert!(!controller.note_screenshot_observation(b"shot-a"));
+        assert!(
+            !controller
+                .pilot_status()
+                .unwrap()
+                .last_verified_change_ms
+                .is_some()
+        );
+        assert!(controller.note_screenshot_observation(b"shot-b"));
+        assert!(
+            controller
+                .pilot_status()
+                .unwrap()
+                .last_verified_change_ms
+                .is_some()
+        );
+        let first = controller.finish_pilot().unwrap();
+        assert_eq!(first.status, PilotStatus::Done);
+
+        controller.start_pilot("Observe windows", Some(5)).unwrap();
+        assert!(!controller.note_windows_observation(&json!({ "windows": ["a"] })));
+        assert!(!controller.note_windows_observation(&json!({ "windows": ["a"] })));
+        assert!(controller.note_windows_observation(&json!({ "windows": ["a", "b"] })));
+        assert!(
+            controller
+                .pilot_status()
+                .unwrap()
+                .last_verified_change_ms
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn pilot_stall_detected_through_controller_preflight() {
+        let controller = ComputerController::headless_for_test(None);
+        controller.start_pilot("Stall check", Some(10)).unwrap();
+        for _ in 0..2 {
+            controller
+                .pilot_preflight_action("computer.click", "click left (5, 5)")
+                .unwrap();
+            controller
+                .pilot_record_action("computer.click", "click left (5, 5)")
+                .unwrap();
+        }
+        let err = controller
+            .pilot_preflight_action("computer.click", "click left (5, 5)")
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("stall")),
+            "expected stall error, got {err:?}"
+        );
+        assert_eq!(controller.pilot_status().unwrap().repeat_count, 2);
+    }
+
+    #[test]
     fn same_control_guard_window_corner_exclusion() {
         let mut tl = base_control_snapshot();
         tl.box_rect = ControlBox::new(10, 6, 24, 24);
-        assert!(is_in_window_corner_zone(&tl.box_rect, tl.screen_w, tl.screen_h));
+        assert!(is_in_window_corner_zone(
+            &tl.box_rect,
+            tl.screen_w,
+            tl.screen_h
+        ));
         assert!(matches!(
             SameControlGuard::verify(&tl, &tl),
             SameControlVerdict::Failed { .. }
@@ -3968,7 +5444,11 @@ mod tests {
 
         let mut tr = base_control_snapshot();
         tr.box_rect = ControlBox::new(1240, 6, 24, 24);
-        assert!(is_in_window_corner_zone(&tr.box_rect, tr.screen_w, tr.screen_h));
+        assert!(is_in_window_corner_zone(
+            &tr.box_rect,
+            tr.screen_w,
+            tr.screen_h
+        ));
         assert!(matches!(
             SameControlGuard::verify(&tr, &tr),
             SameControlVerdict::Failed { .. }
@@ -3985,5 +5465,283 @@ mod tests {
             SameControlGuard::verify(&top_center, &top_center),
             SameControlVerdict::Matched
         );
+    }
+
+    fn test_element(
+        id: u32,
+        role: &str,
+        name: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> ElementInfo {
+        ElementInfo {
+            id,
+            role: role.to_owned(),
+            name: name.to_owned(),
+            app: "Firefox".to_owned(),
+            app_role: "application".to_owned(),
+            x,
+            y,
+            w,
+            h,
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    fn test_snapshot(elements: Vec<ElementInfo>) -> ElementSnapshot {
+        ElementSnapshot {
+            app: Some("Firefox".to_owned()),
+            apps: vec!["Firefox".to_owned()],
+            elements,
+            total_nodes: 10,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn controller_element_snapshot_cache_roundtrip() {
+        let controller = ComputerController::headless_for_test(None);
+        assert!(controller.element_snapshot().is_none());
+        let snapshot = test_snapshot(vec![test_element(1, "push button", "Save", 10, 20, 40, 20)]);
+        controller.set_element_snapshot(snapshot.clone(), 1234);
+        let cached = controller.element_snapshot().expect("snapshot cached");
+        assert_eq!(cached.captured_at_ms, 1234);
+        assert_eq!(cached.snapshot, snapshot);
+        controller.clear_element_snapshot();
+        assert!(controller.element_snapshot().is_none());
+    }
+
+    #[test]
+    fn click_target_description_includes_element_role_and_name() {
+        let el = test_element(3, "push button", "Save", 100, 200, 40, 20);
+        let base = click_target_description("left", 120, 210, None, Some(&el));
+        assert!(base.contains("at (120, 210)"));
+        assert!(base.contains("element #3"));
+        assert!(base.contains("role \"push button\""));
+        assert!(base.contains("name \"Save\""));
+        assert!(base.contains("app=\"Firefox\""));
+
+        let with_alias = click_target_description("left", 120, 210, Some("Save file"), Some(&el));
+        assert!(with_alias.contains("label \"Save file\""));
+        let plain = click_target_description("left", 1, 2, Some("Cancel"), None);
+        assert_eq!(plain, "computer.click left at (1, 2) label \"Cancel\"");
+    }
+
+    #[test]
+    fn element_id_and_coordinate_argument_parsing() {
+        assert_eq!(
+            parse_element_id_input(&json!({ "element_id": 3 })).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            parse_element_id_input(&json!({ "element_id": "#4" })).unwrap(),
+            Some(4)
+        );
+        assert_eq!(parse_element_id_input(&json!({})).unwrap(), None);
+        assert!(parse_element_id_input(&json!({ "element_id": 0 })).is_err());
+        assert!(parse_element_id_input(&json!({ "element_id": "abc" })).is_err());
+        assert_eq!(
+            parse_optional_click_coord(&json!({ "x": 5 }), "x").unwrap(),
+            Some(5)
+        );
+        assert_eq!(parse_optional_click_coord(&json!({}), "x").unwrap(), None);
+        assert!(parse_optional_click_coord(&json!({ "x": -1 }), "x").is_err());
+    }
+
+    #[test]
+    fn elements_tool_schema_and_argument_caps() {
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let tool = ComputerElementsTool::new(controller);
+        assert_eq!(tool.name(), "computer.elements");
+        assert_eq!(tool.effect_class(&json!({})), ToolEffectClass::PureRead);
+        let schema = tool.input_schema();
+        assert!(schema.pointer("/properties/max_items").is_some());
+        assert!(schema.pointer("/properties/filter").is_some());
+        assert!(schema.pointer("/properties/query").is_some());
+        assert_eq!(parse_elements_max_items(&json!({})).unwrap(), MAX_ITEMS_CAP);
+        assert_eq!(
+            parse_elements_max_items(&json!({ "max_items": 999 })).unwrap(),
+            MAX_ITEMS_CAP
+        );
+        assert!(parse_elements_max_items(&json!({ "max_items": 0 })).is_err());
+        assert_eq!(
+            parse_elements_filter(&json!({ "query": " Save " })).unwrap(),
+            Some("Save".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn click_element_id_and_label_resolve_center_in_approval_preview() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let el = test_element(2, "push button", "Save", 100, 200, 40, 20);
+        controller.set_element_snapshot(test_snapshot(vec![el]), vikram_kernel::now_ms());
+        let click = ComputerClickTool::new(Arc::clone(&controller));
+        let ctx = make_ctx(&ws, false).await;
+
+        let err = click
+            .execute(json!({ "element_id": 2 }), ctx.clone())
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ApprovalRequired { preview } => {
+                assert!(preview.contains("at (120, 210)"), "{preview}");
+                assert!(preview.contains("element #2"), "{preview}");
+                assert!(preview.contains("role \"push button\""), "{preview}");
+                assert!(preview.contains("name \"Save\""), "{preview}");
+            }
+            other => panic!("expected approval preview, got {other:?}"),
+        }
+
+        let err = click
+            .execute(json!({ "element_id": "#2" }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::ApprovalRequired { preview } if preview.contains("at (120, 210)")
+        ));
+
+        let err = click
+            .execute(json!({ "label": "Save" }), ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::ApprovalRequired { preview }
+                if preview.contains("at (120, 210)") && preview.contains("name \"Save\"")
+        ));
+    }
+
+    #[tokio::test]
+    async fn click_element_errors_on_missing_stale_unknown_and_ambiguous_snapshot() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let click = ComputerClickTool::new(Arc::clone(&controller));
+        let ctx = make_ctx(&ws, true).await;
+
+        let err = click
+            .execute(json!({ "element_id": 1 }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg)
+                if msg.contains("no accessibility elements snapshot") && msg.contains("computer.elements")),
+            "unexpected missing snapshot error: {err:?}"
+        );
+
+        controller.set_element_snapshot(
+            test_snapshot(vec![test_element(1, "push button", "Save", 0, 0, 20, 20)]),
+            vikram_kernel::now_ms()
+                .saturating_sub(crate::atspi_elements::ELEMENT_SNAPSHOT_MAX_AGE_MS + 1000),
+        );
+        let stale = click
+            .execute(json!({ "element_id": 1 }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(stale, ToolError::ExecutionFailed(ref msg)
+                if msg.contains("stale") && msg.contains("computer.elements")),
+            "unexpected stale snapshot error: {stale:?}"
+        );
+
+        controller.set_element_snapshot(
+            test_snapshot(vec![
+                test_element(1, "push button", "Save", 0, 0, 20, 20),
+                test_element(2, "link", "Save", 40, 0, 20, 20),
+            ]),
+            vikram_kernel::now_ms(),
+        );
+        let ambiguous = click
+            .execute(json!({ "label": "Save" }), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ambiguous, ToolError::ExecutionFailed(ref msg)
+                if msg.contains("ambiguous") && msg.contains("element_id")),
+            "unexpected ambiguous error: {ambiguous:?}"
+        );
+
+        let unknown = click
+            .execute(json!({ "element_id": 9 }), ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unknown, ToolError::ExecutionFailed(ref msg)
+                if msg.contains("not found") && msg.contains("computer.elements")),
+            "unexpected unknown id error: {unknown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_resolved_element_checks_risky_label_pause_and_mode() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        controller.set_element_snapshot(
+            test_snapshot(vec![test_element(
+                1,
+                "push button",
+                "Delete account",
+                10,
+                20,
+                40,
+                20,
+            )]),
+            vikram_kernel::now_ms(),
+        );
+        let click = ComputerClickTool::new(Arc::clone(&controller));
+        let approved = make_ctx(&ws, true).await;
+
+        let err = click
+            .execute(json!({ "element_id": 1 }), approved.clone())
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ApprovalRequired { preview } => {
+                assert!(preview.contains("Delete account"), "{preview}");
+                assert!(preview.contains("risky"), "{preview}");
+                assert!(preview.contains("confirm_risky"), "{preview}");
+                assert!(preview.contains("element #1"), "{preview}");
+                assert!(preview.contains("role \"push button\""), "{preview}");
+            }
+            other => panic!("expected risky approval, got {other:?}"),
+        }
+
+        controller.trigger_take_control();
+        let paused = click
+            .execute(
+                json!({ "element_id": 1, "confirm_risky": true }),
+                approved.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(paused, ToolError::ExecutionFailed(ref msg) if msg.contains("TakeControlGuard")),
+            "paused guard should block resolved click, got {paused:?}"
+        );
+        controller.resume_control();
+
+        controller.set_mode(ComputerControlMode::Guide);
+        let guided = click
+            .execute(json!({ "element_id": 1, "confirm_risky": true }), approved)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(guided, ToolError::ExecutionFailed(ref msg) if msg.contains("guide")),
+            "guide mode should block resolved click, got {guided:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_without_coordinates_or_resolvable_target_is_invalid() {
+        let ws = TempDir::new().unwrap();
+        let controller = Arc::new(ComputerController::headless_for_test(None));
+        let click = ComputerClickTool::new(controller);
+        let ctx = make_ctx(&ws, true).await;
+        let err = click.execute(json!({}), ctx).await.unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)));
     }
 }

@@ -37,7 +37,9 @@ pub struct RealtimeProviderRegistry {
 
 impl RealtimeProviderRegistry {
     pub fn new() -> Self {
-        Self { providers: BTreeMap::new() }
+        Self {
+            providers: BTreeMap::new(),
+        }
     }
 
     pub fn default_registry() -> Self {
@@ -78,7 +80,10 @@ mod tests {
     #[test]
     fn register_get_list() {
         let mut r = RealtimeProviderRegistry::new();
-        r.register(RealtimeProviderConfig::new("openai", RealtimeProviderKind::OpenAI));
+        r.register(RealtimeProviderConfig::new(
+            "openai",
+            RealtimeProviderKind::OpenAI,
+        ));
         assert!(r.get("openai").is_some());
         assert_eq!(r.list().len(), 1);
     }

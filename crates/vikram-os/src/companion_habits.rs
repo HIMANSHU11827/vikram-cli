@@ -38,7 +38,11 @@ impl FocusSession {
 
 /// Returns a distraction nudge if the frontmost app/title looks off-task during focus.
 pub fn is_distracting_window(app: &str, title: &str) -> bool {
-    let hay = format!("{} {}", app.to_ascii_lowercase(), title.to_ascii_lowercase());
+    let hay = format!(
+        "{} {}",
+        app.to_ascii_lowercase(),
+        title.to_ascii_lowercase()
+    );
     [
         "youtube",
         "twitch",
@@ -167,6 +171,9 @@ mod tests {
         let marker = dir.path().join("briefing_day");
         let note = take_morning_briefing(20_000 * 86_400 + 5 * 3600, &marker, &["Ship v2".into()]);
         assert!(note.is_some());
-        assert!(take_morning_briefing(20_000 * 86_400 + 6 * 3600, &marker, &["Ship v2".into()]).is_none());
+        assert!(
+            take_morning_briefing(20_000 * 86_400 + 6 * 3600, &marker, &["Ship v2".into()])
+                .is_none()
+        );
     }
 }

@@ -24,8 +24,9 @@ use vikram_hive::{
     WorkspaceCheck,
 };
 use vikram_kernel::{
-    ApprovalDecision, BlackboardTuple, DeliveryMode, EventMsg, ImageAttachment, KernelStore, Op,
-    Submission, TokenUsage, TurnOutcome, now_ms, redact_json_value,
+    ApprovalDecision, BlackboardTuple, CommandModelSelection, DeliveryMode, EventMsg,
+    ImageAttachment, KernelStore, Op, Submission, TokenPrice, TokenUsage, TurnOutcome,
+    estimate_cost_usd, now_ms, redact_json_value,
 };
 use vikram_loop::{
     HookDecision, LoopError, LoopHook, PermissionPosture, ReasoningMode, TurnPolicyConfig,
@@ -43,17 +44,21 @@ use vikram_tools::{
     sha256_hex, sign_manifest,
 };
 use vikram_tui_v2::{
-    TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomCommand, TuiDoctorCheck, TuiDoctorProvider,
-    TuiDoctorStatus, TuiEntityProvider, TuiHiveDraft, TuiHiveInfo, TuiHiveMessage,
-    TuiPermissionPosture, TuiProviderItem, TuiReasoningMode, TuiRuntimeInfo,
+    TuiBotDraft, TuiBotInfo, TuiConfig, TuiCustomAgent, TuiCustomCommand, TuiDoctorCheck,
+    TuiDoctorProvider, TuiDoctorStatus, TuiEntityProvider, TuiHiveDraft, TuiHiveInfo,
+    TuiHiveMessage, TuiPermissionPosture, TuiProviderItem, TuiReasoningMode, TuiRuntimeInfo,
     TuiRuntimeInspectorEntry, TuiRuntimeInspectorProvider, TuiRuntimeInspectorSnapshot,
     TuiRuntimeInspectorStatus, TuiRuntimeSurface, TuiTaskItem, TuiTaskProvider,
 };
 
 use crate::app::VikramOsApp;
 use crate::cron::{CronRegistry, dispatch_job};
+use crate::custom_agents::{AgentMode, AgentRegistry, CustomAgent};
 use crate::extensions::{discover_skills, load_verified_plugins};
-use crate::mcp_client::{McpServerStatus, load_mcp_configs};
+use crate::mcp_client::{
+    McpProtocol, McpServerStatus, load_mcp_configs, set_workspace_mcp_trusted,
+    workspace_mcp_trusted,
+};
 use crate::render::{EventPump, EventRenderer};
 use crate::runtime::{OsError, Result};
 use crate::settings;
@@ -154,19 +159,12 @@ pub async fn doctor_with_fixes(app: &VikramOsApp, pre_fixes: &[String]) -> Resul
     );
     println!("data dir      : {}", app.data_dir.display());
 
-    // SQLite WAL round-trip
-    let seq = app
-        .store
-        .append_event(
-            "doctor",
-            0,
-            now_ms(),
-            &EventMsg::BeliefUpdated { version: 1 },
-        )
-        .await?;
+    // SQLite WAL readability. Doctor is a diagnostic: it must not append a
+    // persistent event just to prove the database answers.
     let events = app.store.list_events("doctor", 0).await?;
+    let last_seq = events.last().map(|event| event.seq).unwrap_or(0);
     println!(
-        "sqlite wal    : ok ({} event(s) readable, last seq {seq})",
+        "sqlite wal    : ok ({} event(s) readable, last seq {last_seq})",
         events.len()
     );
 
@@ -430,7 +428,7 @@ impl RegistryEntityProvider {
                         allowed_tools: None,
                         writable_roots: vec![self.workspace_root.clone()],
                         use_worktree: false,
-                        max_steps: 16,
+                        max_steps: None,
                     },
                 },
                 other => {
@@ -767,32 +765,22 @@ impl TuiDoctorProvider for AppDoctorProvider {
                 },
             ));
 
-            match self
-                .store
-                .append_event(
-                    "doctor",
-                    0,
-                    now_ms(),
-                    &EventMsg::BeliefUpdated { version: 1 },
-                )
-                .await
-            {
-                Ok(seq) => match self.store.list_events("doctor", 0).await {
-                    Ok(events) => checks.push(TuiDoctorCheck::new(
+            match self.store.list_events("doctor", 0).await {
+                Ok(events) => {
+                    let last_seq = events.last().map(|event| event.seq).unwrap_or(0);
+                    checks.push(TuiDoctorCheck::new(
                         "sqlite",
                         TuiDoctorStatus::Ok,
-                        format!("wal ok ({} event(s), last seq {seq})", events.len()),
-                    )),
-                    Err(err) => checks.push(TuiDoctorCheck::new(
-                        "sqlite",
-                        TuiDoctorStatus::Fail,
-                        format!("list_events failed: {err}"),
-                    )),
-                },
+                        format!(
+                            "wal ok ({} event(s) readable, last seq {last_seq})",
+                            events.len()
+                        ),
+                    ));
+                }
                 Err(err) => checks.push(TuiDoctorCheck::new(
                     "sqlite",
                     TuiDoctorStatus::Fail,
-                    format!("append_event failed: {err}"),
+                    format!("list_events failed: {err}"),
                 )),
             }
 
@@ -1077,12 +1065,10 @@ impl TuiRuntimeInspectorProvider for AppRuntimeInspectorProvider {
                         }
                     };
                     let detail = format!(
-                        "{} — {:?}/{:?} steps {}/{} ({session_id})",
+                        "{} — {:?}/{:?} ({session_id})",
                         goal.completion_condition(),
                         goal.status(),
-                        goal.verification(),
-                        goal.budget().steps_used(),
-                        goal.budget().max_steps()
+                        goal.verification()
                     );
                     entries.push(TuiRuntimeInspectorEntry::new(
                         TuiRuntimeSurface::Goals,
@@ -1108,6 +1094,15 @@ pub async fn run_tui_swappable(
     swappable: Arc<vikram_providers::SwappableProvider>,
 ) -> Result<()> {
     let runtime_info = collect_tui_runtime_info(app).await;
+    let home = vikram_home_dir();
+    let pricing = home
+        .as_deref()
+        .and_then(|home| settings::pricing(home).ok())
+        .unwrap_or_default();
+    let context_window = home
+        .as_deref()
+        .and_then(|home| settings::context_window(home).ok())
+        .unwrap_or(settings::DEFAULT_CONTEXT_WINDOW);
     let config = TuiConfig {
         session_id: new_session_id("tui"),
         workspace_root: app.workspace_root.clone(),
@@ -1117,7 +1112,9 @@ pub async fn run_tui_swappable(
         permission_posture: to_tui_permission(app.permission_posture()),
         reasoning_mode: to_tui_reasoning(app.reasoning_mode()),
         runtime_info,
-        tabs_store_path: vikram_home_dir().map(|home| home.join("tui-tabs.json")),
+        pricing,
+        context_window,
+        tabs_store_path: home.map(|home| home.join("tui-tabs.json")),
     };
     let swappable_for_connect = Arc::clone(&swappable);
     let switch_cb: vikram_tui_v2::ProviderSwitchFn = Arc::new(move |id, model_opt| {
@@ -1291,8 +1288,34 @@ async fn collect_tui_runtime_info(app: &VikramOsApp) -> TuiRuntimeInfo {
             name: c.name,
             description: c.description,
             template: c.template,
+            agent: c.agent,
+            model: c.model,
+            subagent: c.subagent,
         })
         .collect();
+    let custom_agents =
+        load_custom_agent_registry_for_runtime(&app.workspace_root, home.as_deref())
+            .list_all()
+            .into_iter()
+            .map(|agent| TuiCustomAgent {
+                name: agent.name.clone(),
+                description: agent.description.clone(),
+                mode: agent.mode.as_str().to_owned(),
+                model: agent.model.as_ref().map(|m| m.as_short()),
+                prompt: agent.prompt.clone(),
+                steps: agent.steps,
+                tools: agent.tools.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                has_permission: agent.permission.is_some(),
+                has_temperature: agent.temperature.is_some() || agent.top_p.is_some(),
+                has_options: !agent.options.is_empty(),
+                hidden: agent.hidden,
+                source: agent
+                    .source
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "config.json".to_owned()),
+            })
+            .collect();
     let providers = effective_providers(home.as_deref())
         .unwrap_or_default()
         .into_iter()
@@ -1328,6 +1351,7 @@ async fn collect_tui_runtime_info(app: &VikramOsApp) -> TuiRuntimeInfo {
         providers,
         recent_sessions,
         custom_commands,
+        custom_agents,
         bot_details,
         hive_details,
     }
@@ -1510,7 +1534,7 @@ pub fn resolve_run_output_format(
 pub struct RunOptions<'a> {
     pub prompt: &'a str,
     pub images: &'a [ImageAttachment],
-    pub max_steps: u32,
+    pub max_steps: Option<u32>,
     pub session_id: String,
     pub output_format: RunOutputFormat,
     pub verify_runner: Option<Arc<dyn VerifyRunner>>,
@@ -1594,6 +1618,10 @@ pub struct RunReport {
     pub usage: TokenUsage,
     pub safety: SafetyTelemetry,
     pub verification_provenance: Option<VerificationProvenance>,
+    /// Configured model used for pricing this report, when one is configured.
+    pub pricing_model: Option<String>,
+    /// Estimated USD for this run's usage, or `None` when the model is unpriced.
+    pub estimated_cost_usd: Option<f64>,
 }
 
 impl Default for RunReport {
@@ -1606,6 +1634,8 @@ impl Default for RunReport {
             usage: TokenUsage::default(),
             safety: SafetyTelemetry::from_policy(&policy),
             verification_provenance: None,
+            pricing_model: None,
+            estimated_cost_usd: None,
         }
     }
 }
@@ -1630,6 +1660,12 @@ impl RunReport {
             "outcome": outcome,
             "text": self.text,
             "usage": self.usage,
+            "total_input_tokens": self.usage.prompt_tokens(),
+            "total_output_tokens": self.usage.total_output_tokens(),
+            "total_tokens": self.usage.total_tokens(),
+            "cache_read_rate_pct": self.usage.cache_read_rate_pct(),
+            "pricing_model": &self.pricing_model,
+            "estimated_cost_usd": self.estimated_cost_usd,
             "safety": self.safety.to_json(),
             "verification_provenance": &self.verification_provenance,
         })
@@ -1642,6 +1678,17 @@ impl RunReport {
     ) {
         self.safety = safety;
         self.verification_provenance = verification_provenance;
+    }
+
+    fn apply_cost_estimate(
+        &mut self,
+        model: Option<String>,
+        prices: &std::collections::HashMap<String, TokenPrice>,
+    ) {
+        self.estimated_cost_usd = model
+            .as_deref()
+            .and_then(|model| estimate_cost_usd(prices, model, &self.usage));
+        self.pricing_model = model;
     }
 }
 
@@ -1658,7 +1705,7 @@ pub struct RunResult {
 pub async fn run_app_prompt(
     app: &VikramOsApp,
     prompt: &str,
-    max_steps: u32,
+    max_steps: Option<u32>,
     with_verify: bool,
 ) -> Result<()> {
     run_app_prompt_with_images(app, prompt, &[], max_steps, with_verify).await
@@ -1669,7 +1716,7 @@ pub async fn run_app_prompt_with_images(
     app: &VikramOsApp,
     prompt: &str,
     images: &[ImageAttachment],
-    max_steps: u32,
+    max_steps: Option<u32>,
     with_verify: bool,
 ) -> Result<()> {
     let verify: Option<Arc<dyn VerifyRunner>> = with_verify
@@ -1715,8 +1762,8 @@ pub async fn run_app_companion_prompt(
     run_app_prompt_into(app, opts, Some(prefix), &mut stdout).await
 }
 
-fn should_capture_turn_snapshot(tool_calls: u32) -> bool {
-    tool_calls > 0
+fn should_capture_turn_snapshot(tool_calls: u32, snapshots_enabled: bool) -> bool {
+    snapshots_enabled && tool_calls > 0
 }
 
 fn format_run_snapshot_label(session_id: &str) -> String {
@@ -1877,11 +1924,20 @@ async fn run_app_prompt_into(
     coord.await_idle(&session_id).await;
     coord.shutdown().await;
     report.apply_telemetry(telemetry.safety(), telemetry.verification_provenance());
+    let pricing_home = vikram_home_dir();
+    let (pricing_model, pricing_cards) = match pricing_home.as_deref() {
+        Some(home) => (
+            settings::configured_model(home).ok().flatten(),
+            settings::pricing(home).unwrap_or_default(),
+        ),
+        None => (None, std::collections::HashMap::new()),
+    };
+    report.apply_cost_estimate(pricing_model, &pricing_cards);
     persist_session_report(app, &report).await?;
 
     if !timed_out
         && matches!(report.outcome, Some(TurnOutcome::Completed))
-        && should_capture_turn_snapshot(tool_calls)
+        && should_capture_turn_snapshot(tool_calls, app.snapshots_enabled)
     {
         let _ = capture_turn_snapshot_record(
             &app.workspace_root,
@@ -1934,7 +1990,7 @@ async fn persist_session_report(app: &VikramOsApp, report: &RunReport) -> Result
 pub async fn run_app_prompt_with_format(
     app: &VikramOsApp,
     prompt: &str,
-    max_steps: u32,
+    max_steps: Option<u32>,
     with_verify: bool,
     output_format: RunOutputFormat,
     writer: &mut dyn std::io::Write,
@@ -1963,27 +2019,753 @@ pub async fn run_app_prompt_with_format(
 // ---------------------------------------------------------------------------
 
 fn parse_chat_slash_command(line: &str) -> Option<(&str, &str)> {
-    let trimmed = line.trim();
+    let trimmed = line.trim_start();
     if !trimmed.starts_with('/') {
         return None;
     }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("");
-    let args = parts.next().unwrap_or("").trim();
+    let args = parts.next().unwrap_or("");
     Some((cmd, args))
+}
+
+/// Builds the custom agent registry from explicit discovery roots plus
+/// config-defined `agents`/`agent`/`mode` maps in the layered config.
+///
+/// Markdown roots are scanned lowest-to-highest precedence and the merged
+/// config maps are overlaid last (highest precedence), matching `custom_agents`
+/// semantics. Project config layers remain trust-gated by the layered loader.
+fn load_custom_agent_registry_with_roots(
+    workspace: &Path,
+    vikram_home: Option<&Path>,
+    opencode_config_home: Option<&Path>,
+) -> std::result::Result<AgentRegistry, String> {
+    let config_value = match vikram_home {
+        Some(home) => {
+            let document = settings::read_document_in_workspace(home, workspace)?;
+            (!document.is_empty()).then_some(serde_json::Value::Object(document))
+        }
+        None => None,
+    };
+    crate::custom_agents::discover_agent_registry_with_roots(
+        workspace,
+        vikram_home,
+        opencode_config_home,
+        config_value.as_ref(),
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn load_custom_agent_registry(
+    workspace: &Path,
+    vikram_home: Option<&Path>,
+) -> std::result::Result<AgentRegistry, String> {
+    let opencode_home = crate::custom_agents::default_opencode_config_dir();
+    load_custom_agent_registry_with_roots(workspace, vikram_home, opencode_home.as_deref())
+}
+
+/// Loads the custom agent registry for interactive runtimes, warning and falling back
+/// to markdown-only discovery when the config overlay cannot be read/validated.
+fn load_custom_agent_registry_for_runtime(
+    workspace: &Path,
+    vikram_home: Option<&Path>,
+) -> AgentRegistry {
+    match load_custom_agent_registry(workspace, vikram_home) {
+        Ok(registry) => registry,
+        Err(err) => {
+            eprintln!(
+                "warning: failed loading custom agents ({err}); using markdown definitions only"
+            );
+            let opencode_home = crate::custom_agents::default_opencode_config_dir();
+            AgentRegistry::from_agents(crate::custom_agents::discover_custom_agents_with_roots(
+                workspace,
+                vikram_home,
+                opencode_home.as_deref(),
+            ))
+        }
+    }
+}
+
+fn resolve_custom_agent_model_selection(agent: &CustomAgent) -> Option<CommandModelSelection> {
+    let model = agent.model.as_ref()?;
+    CommandModelSelection::from_explicit(&model.provider, &model.model, model.variant.as_deref())
+}
+
+fn format_command_model_selection(selection: &CommandModelSelection) -> String {
+    match selection.variant.as_deref() {
+        Some(variant) => format!("{}/{}#{variant}", selection.provider_id, selection.model),
+        None => format!("{}/{}", selection.provider_id, selection.model),
+    }
+}
+
+/// Prepends an agent's system prompt to the expanded command text with explicit
+/// delimiters. Vikram has no per-turn system-message op, so this is the only way to
+/// carry custom agent instructions through the existing `Op::UserPrompt`/`SubagentSpec`
+/// surfaces without inventing fake executor support.
+fn compose_custom_agent_prompt(expanded: &str, agent: Option<&CustomAgent>) -> String {
+    let Some(prompt) = agent
+        .and_then(|agent| agent.prompt.as_deref())
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+    else {
+        return expanded.to_owned();
+    };
+    let name = agent.map(|agent| agent.name.as_str()).unwrap_or("agent");
+    format!(
+        "[Custom agent `{name}` instructions — prepended because Vikram has no per-turn system-prompt switch]\n{prompt}\n[End custom agent instructions]\n\n{expanded}"
+    )
+}
+
+/// OpenCode agent `tools` keys mapped to the exact Vikram tool-registry names that
+/// implement the capability. `CapabilityLease::allows_tool` is an exact-name match, so
+/// permission-action aliases (`ACTION_ALIAS_GROUPS`) are not sufficient here.
+///
+/// The sources are the OpenCode tool plugin names/renames (`read`, `edit`, `write`,
+/// `patch`/`apply_patch`, `glob`, `grep`, `shell`/`bash`, `webfetch`, `websearch`,
+/// `subagent`/`task`, `question`, `skill`, `todowrite`) mapped onto registered Vikram
+/// names from `vikram-tools`, `vikram-loop`, `vikram-hive`, and `vikram-os`.
+const OPENCODE_AGENT_TOOL_MAP: &[(&str, &[&str])] = &[
+    ("read", &["fs.read"]),
+    ("file.read", &["fs.read"]),
+    ("read_file", &["fs.read"]),
+    ("view", &["fs.read"]),
+    ("edit", &["fs.edit"]),
+    ("write", &["fs.write"]),
+    ("write_file", &["fs.write"]),
+    ("file.write", &["fs.write"]),
+    ("patch", &["fs.patch"]),
+    ("apply_patch", &["fs.patch"]),
+    ("glob", &["search.glob"]),
+    ("grep", &["search.grep"]),
+    ("bash", &["shell.run"]),
+    ("shell", &["shell.run"]),
+    ("shell.exec", &["shell.run"]),
+    ("terminal.run", &["shell.run"]),
+    ("execute", &["shell.run"]),
+    ("exec", &["shell.run"]),
+    ("shell_exec", &["shell.run"]),
+    ("webfetch", &["web.fetch"]),
+    ("web_fetch", &["web.fetch"]),
+    ("fetch", &["web.fetch"]),
+    ("websearch", &["web.search"]),
+    ("web_search", &["web.search"]),
+    ("search_web", &["web.search"]),
+    ("task", &["subagent.spawn"]),
+    ("subagent", &["subagent.spawn"]),
+    ("delegate", &["subagent.spawn"]),
+    ("question", &["ask.user"]),
+    ("ask_user", &["ask.user"]),
+    ("skill", &["skill", "skills.list", "skills.read"]),
+    ("todowrite", &["plan.update"]),
+    ("todo.write", &["plan.update"]),
+    ("todos.write", &["plan.update"]),
+];
+
+/// Known OpenCode tool/action keys with no matching tool in the Vikram registry.
+const OPENCODE_UNSUPPORTED_AGENT_TOOL_KEYS: &[(&str, &str)] = &[
+    (
+        "todoread",
+        "Vikram has no todo-read tool; plan state is surfaced in prompt context",
+    ),
+    ("todo.read", "Vikram has no todo-read tool"),
+    ("todos.read", "Vikram has no todo-read tool"),
+    (
+        "cancel",
+        "Vikram interrupts turns out of band, not via a tool",
+    ),
+    ("classify", "Vikram has no classify tool"),
+    ("generate_image", "Vikram has no image-generation tool"),
+    ("generate_video", "Vikram has no video-generation tool"),
+    (
+        "experimental_image_generate",
+        "Vikram has no image-generation tool",
+    ),
+    (
+        "experimental_video_generate",
+        "Vikram has no video-generation tool",
+    ),
+    (
+        "external_directory",
+        "Vikram enforces workspace containment through capability leases, not a tool",
+    ),
+    (
+        "external-directory",
+        "Vikram enforces workspace containment through capability leases, not a tool",
+    ),
+    (
+        "external_dir",
+        "Vikram enforces workspace containment through capability leases, not a tool",
+    ),
+    (
+        "external-dir",
+        "Vikram enforces workspace containment through capability leases, not a tool",
+    ),
+    (
+        "artifact_publish",
+        "no artifact-publish tool is registered in the Vikram tool registry",
+    ),
+    (
+        "artifact.publish",
+        "no artifact-publish tool is registered in the Vikram tool registry",
+    ),
+    (
+        "artifact-publish",
+        "no artifact-publish tool is registered in the Vikram tool registry",
+    ),
+    (
+        "publish_artifact",
+        "no artifact-publish tool is registered in the Vikram tool registry",
+    ),
+];
+
+/// Built-in Vikram tool names present in the runtime registry, including
+/// non-dotted companion tools. Explicit registered names and dynamic
+/// `mcp.<server>.<tool>` / `plugin.*` ids are passed through verbatim; any other
+/// key is reported as unknown instead of silently typed into the allowlist.
+const VIKRAM_REGISTERED_TOOL_NAMES: &[&str] = &[
+    "ask.user",
+    "bot.list",
+    "bot.run",
+    "browser.click",
+    "browser.close",
+    "browser.console",
+    "browser.dom",
+    "browser.eval",
+    "browser.links",
+    "browser.navigate",
+    "browser.screenshot",
+    "browser.scroll",
+    "browser.stream",
+    "browser.tabs",
+    "browser.text",
+    "browser.type",
+    "checkpoint.list",
+    "checkpoint.restore",
+    "code.execute",
+    "code.outline",
+    "code.references",
+    "code.repomap",
+    "code.symbols",
+    "computer.click",
+    "computer.focus",
+    "computer.guide",
+    "computer.elements",
+    "computer.key",
+    "computer.screenshot",
+    "computer.scroll",
+    "computer.type",
+    "computer.windows",
+    "cron.create",
+    "cron.delete",
+    "cron.list",
+    "cron.run_now",
+    "cron.toggle",
+    "cron.update",
+    "db.query",
+    "db.tables",
+    "doc.read",
+    "fs.copy",
+    "fs.delete",
+    "fs.edit",
+    "fs.list",
+    "fs.move",
+    "fs.patch",
+    "fs.read",
+    "fs.stat",
+    "fs.write",
+    "git.branch",
+    "git.checkout",
+    "git.commit",
+    "git.diff",
+    "git.log",
+    "git.status",
+    "goal.set",
+    "goal.update",
+    "hive.message",
+    "hive.status",
+    "lcm.describe",
+    "lcm.expand",
+    "lcm.grep",
+    "lsp.definition",
+    "lsp.diagnostics",
+    "lsp.hover",
+    "lsp.references",
+    "media.play",
+    "media.probe",
+    "media.status",
+    "media.stop",
+    "memory.assert",
+    "memory.forget",
+    "memory.note",
+    "memory.search",
+    "output.read",
+    "plan.update",
+    "process.kill",
+    "process.list",
+    "process.read",
+    "process.spawn",
+    "process.write",
+    "search.glob",
+    "search.grep",
+    "session.search",
+    "shell.run",
+    "skill",
+    "skill.compile",
+    "skill.create",
+    "skill.delete",
+    "skills.list",
+    "skills.read",
+    "subagent.spawn",
+    "system.info",
+    "ticket.comment",
+    "ticket.create",
+    "ticket.delete",
+    "ticket.list",
+    "ticket.update",
+    "time.now",
+    "tools.search",
+    "verify.run",
+    "web.fetch",
+    "web.search",
+    "draw",
+    "plan_steps",
+    "open",
+    "remember_commitment",
+    "update_commitment",
+    "show_list",
+    "pin_avatar",
+    "see_photo",
+    "snooze_reminder",
+    "list_commitments",
+    "start_focus",
+    "stop_focus",
+    "schedule_job",
+    "list_jobs",
+    "about_vikram",
+    "send_agent",
+    "stop_agent",
+    "agent_report",
+    "sync_memory",
+    "export_diagnostics",
+];
+
+fn opencode_agent_tool_approx_note(key: &str) -> Option<&'static str> {
+    match key {
+        "todowrite" | "todo.write" | "todos.write" => Some(
+            "mapped to `plan.update`, the Vikram session task-checklist tool (no `todo.write` tool is registered)",
+        ),
+        _ => None,
+    }
+}
+
+enum AgentToolKeyResolution {
+    Mapped {
+        targets: &'static [&'static str],
+        approx_note: Option<&'static str>,
+    },
+    Explicit,
+    Unsupported(&'static str),
+    Unknown,
+}
+
+fn resolve_agent_tool_key(key: &str) -> AgentToolKeyResolution {
+    if let Some((_, targets)) = OPENCODE_AGENT_TOOL_MAP
+        .iter()
+        .find(|(alias, _)| *alias == key)
+    {
+        return AgentToolKeyResolution::Mapped {
+            targets,
+            approx_note: opencode_agent_tool_approx_note(key),
+        };
+    }
+    if let Some((_, reason)) = OPENCODE_UNSUPPORTED_AGENT_TOOL_KEYS
+        .iter()
+        .find(|(alias, _)| *alias == key)
+    {
+        return AgentToolKeyResolution::Unsupported(reason);
+    }
+    if VIKRAM_REGISTERED_TOOL_NAMES.contains(&key)
+        || key.starts_with("mcp.")
+        || key.starts_with("plugin.")
+    {
+        return AgentToolKeyResolution::Explicit;
+    }
+    AgentToolKeyResolution::Unknown
+}
+
+fn describe_agent_tool_key(key: &str) -> String {
+    match resolve_agent_tool_key(key) {
+        AgentToolKeyResolution::Mapped { targets, .. } => {
+            format!("{key} -> {}", targets.join("/"))
+        }
+        AgentToolKeyResolution::Unsupported(_) => format!("{key} (no Vikram equivalent)"),
+        AgentToolKeyResolution::Explicit | AgentToolKeyResolution::Unknown => key.to_owned(),
+    }
+}
+
+/// Converts legacy OpenCode `tools` toggles into the allowlist shape accepted by
+/// `SubagentSpec`.
+///
+/// OpenCode's tool map is deny-oriented: unlisted tools stay enabled unless `'*': false`
+/// flips the default. `SubagentSpec.allowed_tools` is an allowlist only, so:
+/// - `'*': false` yields an allowlist of explicit `true` tools mapped to real Vikram
+///   registry names (possibly empty = deny all); unmappable/unsupported entries warn.
+/// - `'*': true` allows all; explicit `false` deny exceptions cannot be represented and
+///   are reported instead of silently ignored or over-restricting the allowlist.
+/// - without `'*'`, `false` entries are deny exceptions that cannot be represented by an
+///   allowlist; they are reported and no allowlist is passed (avoiding over-restriction).
+fn derive_custom_agent_allowed_tools(
+    agent: Option<&CustomAgent>,
+) -> (Option<HashSet<String>>, Vec<String>) {
+    let Some(agent) = agent else {
+        return (None, Vec::new());
+    };
+    if agent.tools.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut warnings = Vec::new();
+    match agent.tools.get("*").copied() {
+        Some(false) => {
+            let mut allowed = HashSet::new();
+            let mut explicitly_disabled = HashSet::new();
+            for (name, enabled) in &agent.tools {
+                if name == "*" {
+                    continue;
+                }
+                match resolve_agent_tool_key(name) {
+                    AgentToolKeyResolution::Mapped {
+                        targets,
+                        approx_note,
+                    } => {
+                        if *enabled {
+                            for target in targets {
+                                allowed.insert((*target).to_owned());
+                            }
+                            if let Some(note) = approx_note {
+                                warnings.push(format!(
+                                    "custom agent `{}` tool `{name}` is approximately {note}",
+                                    agent.name
+                                ));
+                            }
+                        } else {
+                            for target in targets {
+                                explicitly_disabled.insert((*target).to_owned());
+                            }
+                        }
+                    }
+                    AgentToolKeyResolution::Explicit => {
+                        if *enabled {
+                            allowed.insert(name.clone());
+                        } else {
+                            explicitly_disabled.insert(name.clone());
+                        }
+                    }
+                    AgentToolKeyResolution::Unsupported(reason) => {
+                        if *enabled {
+                            warnings.push(format!(
+                                "custom agent `{}` enables `{name}`, which has no Vikram tool equivalent ({reason}); it is omitted from the subagent allowlist",
+                                agent.name
+                            ));
+                        }
+                    }
+                    AgentToolKeyResolution::Unknown => {
+                        if *enabled {
+                            allowed.insert(name.clone());
+                            warnings.push(format!(
+                                "custom agent `{}` tool key `{name}` is not a known OpenCode alias or registered Vikram built-in; passing it through verbatim (it only matches a tool registered under that exact name)",
+                                agent.name
+                            ));
+                        } else {
+                            explicitly_disabled.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            let mut removed: Vec<String> = allowed
+                .iter()
+                .filter(|tool| explicitly_disabled.contains(*tool))
+                .cloned()
+                .collect();
+            if !removed.is_empty() {
+                allowed.retain(|tool| !explicitly_disabled.contains(tool));
+                removed.sort();
+                for tool in removed {
+                    warnings.push(format!(
+                        "custom agent `{}` explicitly disables `{tool}`; deny wins, so it was removed from the subagent allowlist",
+                        agent.name
+                    ));
+                }
+            }
+            (Some(allowed), warnings)
+        }
+        Some(true) => {
+            let disabled: Vec<String> = agent
+                .tools
+                .iter()
+                .filter(|(name, enabled)| name.as_str() != "*" && !**enabled)
+                .map(|(name, _)| describe_agent_tool_key(name))
+                .collect();
+            if !disabled.is_empty() {
+                warnings.push(format!(
+                    "custom agent `{}` disables tools ({}) under `'*': true`; deny exceptions cannot be enforced by a subagent allowlist",
+                    agent.name,
+                    disabled.join(", ")
+                ));
+            }
+            (None, warnings)
+        }
+        None => {
+            let disabled: Vec<String> = agent
+                .tools
+                .iter()
+                .filter(|(_, enabled)| !**enabled)
+                .map(|(name, _)| describe_agent_tool_key(name))
+                .collect();
+            if !disabled.is_empty() {
+                warnings.push(format!(
+                    "custom agent `{}` disables tools ({}) without `'*': false`; deny-map entries cannot be represented as a subagent allowlist and are not enforced",
+                    agent.name,
+                    disabled.join(", ")
+                ));
+            }
+            (None, warnings)
+        }
+    }
+}
+
+fn should_dispatch_custom_subagent(
+    command_subagent: Option<bool>,
+    agent: Option<&CustomAgent>,
+) -> bool {
+    command_subagent.unwrap_or_else(|| agent.is_some_and(|agent| agent.mode == AgentMode::Subagent))
+}
+
+fn inline_agent_limitation_warnings(agent: &CustomAgent) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !agent.tools.is_empty() {
+        warnings.push(format!(
+            "custom agent `{}` defines tool toggles; inline chat execution does not enforce per-agent tool allow/deny maps",
+            agent.name
+        ));
+    }
+    if agent.permission.is_some() {
+        warnings.push(format!(
+            "custom agent `{}` defines permissions; inline chat execution does not enforce per-agent permission rules",
+            agent.name
+        ));
+    }
+    if agent.steps.is_some() {
+        warnings.push(format!(
+            "custom agent `{}` defines steps; inline chat turns do not apply a per-turn step budget (steps apply to subagent dispatch)",
+            agent.name
+        ));
+    }
+    if agent.temperature.is_some() || agent.top_p.is_some() {
+        warnings.push(format!(
+            "custom agent `{}` defines sampling parameters; inline chat execution does not apply per-agent temperature/top_p",
+            agent.name
+        ));
+    }
+    if !agent.options.is_empty() {
+        warnings.push(format!(
+            "custom agent `{}` defines options; inline chat execution does not apply per-agent provider options",
+            agent.name
+        ));
+    }
+    warnings
+}
+
+fn subagent_agent_limitation_warnings(agent: &CustomAgent) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if agent.permission.is_some() {
+        warnings.push(format!(
+            "custom agent `{}` defines permissions; subagent dispatch does not enforce per-agent permission rules (parent lease still applies)",
+            agent.name
+        ));
+    }
+    if agent.temperature.is_some() || agent.top_p.is_some() {
+        warnings.push(format!(
+            "custom agent `{}` defines sampling parameters; subagent dispatch does not apply per-agent temperature/top_p",
+            agent.name
+        ));
+    }
+    if !agent.options.is_empty() {
+        warnings.push(format!(
+            "custom agent `{}` defines options; subagent dispatch does not apply per-agent provider options",
+            agent.name
+        ));
+    }
+    warnings
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ChatCustomCommandInvocation {
+    name: String,
+    /// Expanded command template before agent instructions are prepended.
+    template_expanded: String,
+    /// Prompt sent to the model/subagent, including a resolved agent's prompt block.
+    expanded: String,
+    /// Effective model: command model wins over resolved agent model.
+    model: Option<CommandModelSelection>,
+    agent: Option<String>,
+    agent_found: bool,
+    agent_mode: Option<AgentMode>,
+    /// Raw `subagent`/`subtask` command flag.
+    subagent: Option<bool>,
+    /// Effective dispatch decision (command flag or agent `mode: subagent`).
+    dispatch_subagent: bool,
+    agent_steps: Option<u64>,
+    allowed_tools: Option<HashSet<String>>,
+    warnings: Vec<String>,
 }
 
 fn expand_chat_custom_command(
     line: &str,
     commands: &[crate::custom_commands::CustomSlashCommand],
-) -> Option<String> {
+    agents: &AgentRegistry,
+) -> Option<ChatCustomCommandInvocation> {
     let (cmd, args) = parse_chat_slash_command(line)?;
     let name = cmd.trim_start_matches('/').to_ascii_lowercase();
     let found = commands.iter().find(|c| c.name == name)?;
-    Some(crate::custom_commands::expand_custom_command_template(
-        &found.template,
-        args,
-    ))
+    let template_expanded =
+        crate::custom_commands::expand_custom_command_template(&found.template, args);
+    let mut warnings = Vec::new();
+    let command_model = found
+        .model
+        .as_deref()
+        .and_then(CommandModelSelection::parse_short);
+    if found.model.is_some() && command_model.is_none() {
+        warnings.push(format!(
+            "invalid model `{}` in custom command `{}`; falling back to agent model or current provider",
+            found.model.as_deref().unwrap_or(""),
+            found.name
+        ));
+    }
+    let requested_agent = found
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let resolved_agent = requested_agent.as_deref().and_then(|name| agents.get(name));
+    if let Some(requested) = requested_agent.as_deref()
+        && resolved_agent.is_none()
+    {
+        warnings.push(format!(
+            "custom agent `{requested}` not found in the custom agent registry; running command without agent settings"
+        ));
+    }
+    let model =
+        command_model.or_else(|| resolved_agent.and_then(resolve_custom_agent_model_selection));
+    let expanded = compose_custom_agent_prompt(&template_expanded, resolved_agent);
+    let dispatch_subagent = should_dispatch_custom_subagent(found.subagent, resolved_agent);
+    let (allowed_tools, tool_warnings) = derive_custom_agent_allowed_tools(resolved_agent);
+    if dispatch_subagent {
+        warnings.extend(tool_warnings);
+        if let Some(agent) = resolved_agent {
+            warnings.extend(subagent_agent_limitation_warnings(agent));
+        }
+    } else if let Some(agent) = resolved_agent {
+        warnings.extend(inline_agent_limitation_warnings(agent));
+    }
+    Some(ChatCustomCommandInvocation {
+        name: found.name.clone(),
+        template_expanded,
+        expanded,
+        model,
+        agent: requested_agent,
+        agent_found: resolved_agent.is_some(),
+        agent_mode: resolved_agent.map(|agent| agent.mode),
+        subagent: found.subagent,
+        dispatch_subagent,
+        agent_steps: resolved_agent.and_then(|agent| agent.steps),
+        allowed_tools,
+        warnings,
+    })
+}
+
+/// Warns when an agent's mapped tool allowlist names tools missing from the live
+/// registry, and intersects it with the parent capability lease so a custom agent
+/// can never widen the caller's tool grant.
+fn prepare_custom_subagent_tool_allowlist(
+    invocation: &mut ChatCustomCommandInvocation,
+    registry: &vikram_loop::ToolRegistry,
+    parent_lease: &vikram_kernel::CapabilityLease,
+) {
+    let Some(allowed_tools) = invocation.allowed_tools.clone() else {
+        return;
+    };
+    let agent = invocation
+        .agent
+        .as_deref()
+        .filter(|_| invocation.agent_found)
+        .unwrap_or(&invocation.name)
+        .to_owned();
+    let mut missing: Vec<&str> = allowed_tools
+        .iter()
+        .filter(|tool| registry.get(tool).is_none())
+        .map(String::as_str)
+        .collect();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        invocation.warnings.push(format!(
+            "custom agent `{agent}` subagent allowlist includes tools not registered in this runtime (their calls will be denied): {}",
+            missing.join(", ")
+        ));
+    }
+    let Some(parent_allowed) = parent_lease.allowed_tools.as_ref() else {
+        return;
+    };
+    let mut outside: Vec<&str> = allowed_tools
+        .iter()
+        .filter(|tool| !parent_allowed.contains(*tool))
+        .map(String::as_str)
+        .collect();
+    if outside.is_empty() {
+        return;
+    }
+    outside.sort_unstable();
+    invocation.warnings.push(format!(
+        "custom agent `{agent}` subagent allowlist requests tools outside the parent capability lease ({}); removed because a lease cannot be widened",
+        outside.join(", ")
+    ));
+    let constrained: HashSet<String> = allowed_tools
+        .intersection(parent_allowed)
+        .cloned()
+        .collect();
+    if constrained.is_empty() && !allowed_tools.is_empty() {
+        invocation.warnings.push(format!(
+            "custom agent `{agent}` has no tools left after intersecting with the parent capability lease; the subagent will be unable to call tools"
+        ));
+    }
+    invocation.allowed_tools = Some(constrained);
+}
+
+fn build_chat_subagent_spec(
+    invocation: &ChatCustomCommandInvocation,
+    workspace_root: &Path,
+    default_max_steps: Option<u32>,
+) -> SubagentSpec {
+    let max_steps = invocation
+        .agent_steps
+        .map(|steps| u32::try_from(steps).unwrap_or(u32::MAX))
+        .or(default_max_steps);
+    SubagentSpec {
+        name: invocation
+            .agent
+            .clone()
+            .filter(|_| invocation.agent_found)
+            .unwrap_or_else(|| invocation.name.clone()),
+        objective: invocation.expanded.clone(),
+        model_hint: invocation
+            .model
+            .as_ref()
+            .map(format_command_model_selection),
+        allowed_tools: invocation.allowed_tools.clone(),
+        writable_roots: vec![workspace_root.to_path_buf()],
+        use_worktree: false,
+        max_steps,
+    }
 }
 
 /// Active provider id from `$VIKRAM_HOME` config, used by chat `/model` and `/provider`.
@@ -2032,7 +2814,7 @@ fn chat_provider_key_status(
 /// Interactive REPL with live event streaming, mid-turn steering, and `/approve`.
 pub async fn chat(
     app: &VikramOsApp,
-    max_steps: u32,
+    max_steps: Option<u32>,
     swappable: Option<Arc<vikram_providers::SwappableProvider>>,
 ) -> Result<()> {
     let policy = TurnPolicyConfig {
@@ -2049,9 +2831,12 @@ pub async fn chat(
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let session_id = new_session_id("chat");
     let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root);
+    let home = vikram_home_dir();
+    let custom_agents =
+        load_custom_agent_registry_for_runtime(&app.workspace_root, home.as_deref());
 
     println!(
-        "vikram chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /hives  /status  /help  /quit",
+        "vikram chat — workspace {}\n/steer <text>  /interrupt  /compact  /rewind [step]  /branch <new-session-id> [from-step]  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /model [id]  /provider [id] [model]  /connect [id]  /bots  /custom-agents  /hives  /status  /help  /quit",
         app.workspace_root.display()
     );
 
@@ -2061,10 +2846,10 @@ pub async fn chat(
         use std::io::Write;
         let _ = std::io::stdout().flush();
 
-        let Some(line) = lines.next_line().await? else {
+        let Some(raw_line) = lines.next_line().await? else {
             break;
         };
-        let line = line.trim();
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
@@ -2073,7 +2858,7 @@ pub async fn chat(
             "/quit" | "/exit" | "/q" => break,
             "/help" => {
                 println!(
-                    "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model [id] | /provider [id] [model] | /connect [id] | /bots | /hives | /status | /quit"
+                    "commands: /steer <text> | /interrupt | /compact | /rewind [step] | /branch <new-session-id> [from-step] | /approve [id] [once|session|always|deny] | /answer <request_id> <text> | /model [id] | /provider [id] [model] | /connect [id] | /bots | /custom-agents | /hives | /status | /quit"
                 );
                 println!(
                     "provider setup: `vikram provider list|add|auth|use|models` — or `/connect <id>` here to paste an API key"
@@ -2237,6 +3022,37 @@ pub async fn chat(
                 }
                 Err(err) => println!("error: {err}"),
             },
+            "/custom-agents" | "/custom_agents" => {
+                let agents = custom_agents.list_all();
+                if agents.is_empty() {
+                    println!(
+                        "No custom agents found in .opencode/.vikram agent directories or config.json."
+                    );
+                } else {
+                    println!("Custom agents ({}):", agents.len());
+                    for agent in agents {
+                        let source = agent
+                            .source
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "config.json".to_owned());
+                        let model = agent
+                            .model
+                            .as_ref()
+                            .map(|model| format!(" model={model}"))
+                            .unwrap_or_default();
+                        let hidden = if agent.hidden { " hidden" } else { "" };
+                        println!(
+                            "  - {} [{}]{}{} ({})",
+                            agent.name,
+                            agent.mode.as_str(),
+                            hidden,
+                            model,
+                            source
+                        );
+                    }
+                }
+            }
             "/hives" | "/hive" | "/team" | "/teams" => match app.hives.list_hives().await {
                 Ok(hives) if hives.is_empty() => println!("No saved hives."),
                 Ok(hives) => {
@@ -2400,13 +3216,85 @@ pub async fn chat(
                     .await?;
             }
             other if other.starts_with('/') => {
-                if let Some(expanded) = expand_chat_custom_command(other, &custom_commands) {
+                if let Some(mut invocation) =
+                    expand_chat_custom_command(&raw_line, &custom_commands, &custom_agents)
+                {
+                    if invocation.dispatch_subagent {
+                        prepare_custom_subagent_tool_allowlist(
+                            &mut invocation,
+                            app.registry.as_ref(),
+                            &app.root_lease,
+                        );
+                    }
+                    for warning in &invocation.warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    if let Some(selection) = invocation.model.as_ref() {
+                        if let Some(sw) = swappable.as_deref() {
+                            match chat_switch_provider(
+                                home.as_deref(),
+                                sw,
+                                &selection.provider_id,
+                                Some(&selection.model),
+                                None,
+                            ) {
+                                Ok((provider, model)) => {
+                                    println!("switched to {provider} · {model}");
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "warning: failed to switch to {}/{}: {err}",
+                                        selection.provider_id, selection.model
+                                    );
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "warning: model switching unavailable; running command with the current model"
+                            );
+                        }
+                        if let Some(variant) = selection.variant.as_deref() {
+                            eprintln!(
+                                "note: model variant `{variant}` is not applied by this runtime"
+                            );
+                        }
+                    }
+                    if invocation.dispatch_subagent {
+                        let spec =
+                            build_chat_subagent_spec(&invocation, &app.workspace_root, max_steps);
+                        match app.require_provider() {
+                            Ok(provider) => {
+                                let result = SubagentRunner
+                                    .run(
+                                        &spec,
+                                        &app.root_lease,
+                                        &app.workspace_root,
+                                        provider.as_ref(),
+                                        app.registry.clone(),
+                                        app.store.clone(),
+                                        app.bus.clone(),
+                                        app.belief.clone(),
+                                        app.sandbox_profile,
+                                        CancellationToken::new(),
+                                    )
+                                    .await;
+                                match result {
+                                    Ok(result) => print_subagent_result(&result),
+                                    Err(err) => {
+                                        eprintln!("error: subagent dispatch failed: {err}");
+                                    }
+                                }
+                            }
+                            Err(err) => eprintln!("error: {err}"),
+                        }
+                        continue;
+                    }
                     coord
                         .submit(submission(
                             &session_id,
                             0,
                             Op::UserPrompt {
-                                text: expanded,
+                                text: invocation.expanded,
                                 delivery: DeliveryMode::Queue,
                             },
                         ))
@@ -2472,7 +3360,7 @@ pub async fn subagent(
     name: &str,
     objective: &str,
     use_worktree: bool,
-    max_steps: u32,
+    max_steps: Option<u32>,
 ) -> Result<()> {
     let spec = SubagentSpec {
         name: name.to_owned(),
@@ -2646,7 +3534,7 @@ pub async fn bot_run(
     name: &str,
     objective: &str,
     use_worktree: bool,
-    max_steps: u32,
+    max_steps: Option<u32>,
 ) -> Result<()> {
     let provider = app.require_provider()?;
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
@@ -2744,7 +3632,7 @@ pub async fn hive_create(
                     allowed_tools: None,
                     writable_roots: vec![rt.workspace_root.clone()],
                     use_worktree: false,
-                    max_steps: 16,
+                    max_steps: None,
                 },
             },
             other => {
@@ -3715,6 +4603,13 @@ pub fn gateway_state_with_token(
         "tts_enabled": voice_cfg.tts_enabled,
         "wake_enabled": voice_cfg.wake_enabled,
         "wake_word": voice_cfg.wake_word,
+        "wake_acoustic": voice_cfg.wake_acoustic,
+        "wake_model": voice_cfg.wake_model,
+        "wake_status": voice_probe.wake.label(),
+        "voice_id_enabled": voice_cfg.voice_id_enabled,
+        "voice_id_threshold": voice_cfg.voice_id_threshold,
+        "voice_id_status": voice_probe.voice_id.label(),
+        "asr_engine": voice_cfg.asr_engine.as_str(),
         "barge_in": voice_cfg.barge_in,
         "tts_provider": voice_cfg.tts_provider,
         "tts_voice": voice_cfg
@@ -3817,7 +4712,7 @@ pub async fn web(
     let handle = GatewayServer::bind(bind, state).await?;
     let base_url = format!("http://{}/", handle.local_addr());
     let launch_url = match &generated_token {
-        Some(tok) => format!("{base_url}?token={tok}"),
+        Some(tok) => format!("{base_url}#token={tok}"),
         None => base_url.clone(),
     };
     println!("vikram web UI listening on {base_url}");
@@ -3952,7 +4847,9 @@ pub fn desktop(workspace_root: &Path, build: bool) -> Result<()> {
 
 /// Serves the Agent Client Protocol over stdio with live EventBus streaming.
 pub async fn acp(app: &VikramOsApp) -> Result<()> {
-    let handler = AcpHandler::new(app.sender()).with_goal_store(app.store.clone());
+    let handler = AcpHandler::new(app.sender())
+        .with_event_bus(app.bus.clone())
+        .with_goal_store(app.store.clone());
     let cancel = CancellationToken::new();
     handler
         .serve_stdio_with_bus(
@@ -4371,8 +5268,12 @@ pub fn plugins_list(rt: &VikramOsApp, json: bool) -> Result<()> {
                 serde_json::json!({
                     "name": m.name,
                     "version": m.version,
+                    "api_version": m.api_version,
                     "hooks": m.hooks,
+                    "hooks_27": m.hooks_27,
                     "fuel_limit": m.fuel_limit,
+                    "capabilities": m.capabilities,
+                    "memory_limit_bytes": m.memory_limit_bytes,
                 })
             })
             .collect();
@@ -4388,12 +5289,27 @@ pub fn plugins_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     }
     for m in manifests {
         let hooks: Vec<&str> = m.hooks.iter().map(|h| h.as_str()).collect();
+        let hooks27: Vec<&str> = m.hooks_27.iter().map(|h| h.as_str()).collect();
         println!(
-            "{}\tv{}\thooks=[{}]\tfuel={}",
+            "{}\tv{}\tapi=v{}\thooks=[{}]\thooks_27=[{}]\tfuel={}",
             m.name,
             m.version,
+            m.api_version,
             hooks.join(","),
+            hooks27.join(","),
             m.fuel_limit
+        );
+    }
+    for (name, v2) in host.catalog().v2_registrations() {
+        println!(
+            "  {name}: tools={} skills={} commands={} agents={} config={} events={} host=[{}]",
+            v2.tool_registrations().len(),
+            v2.skill_registrations().len(),
+            v2.command_registrations().len(),
+            v2.agent_registrations().len(),
+            v2.config_registrations().len(),
+            v2.registrations().events.len(),
+            v2.manifest().capabilities.canonical_host().join(","),
         );
     }
     for w in report.warnings {
@@ -4425,8 +5341,17 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn plugins_init(rt: &VikramOsApp, name: &str, hooks: &str, global: bool) -> Result<()> {
+pub fn plugins_init(
+    rt: &VikramOsApp,
+    name: &str,
+    hooks: &str,
+    global: bool,
+    api_version: u32,
+) -> Result<()> {
     let safe_name = validate_safe_extension_name(name, "plugin")?;
+    if api_version == 2 {
+        return plugins_init_v2(rt, &safe_name, hooks, global);
+    }
     let mut parsed_hooks = Vec::new();
     for part in hooks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         parsed_hooks.push(parse_hook_point(part)?);
@@ -4470,6 +5395,9 @@ pub fn plugins_init(rt: &VikramOsApp, name: &str, hooks: &str, global: bool) -> 
         fuel_limit: 50_000,
         sha256: digest,
         signature_hex: String::new(),
+        api_version: 1,
+        capabilities: Default::default(),
+        memory_limit_bytes: None,
     };
     sign_manifest(&mut manifest, &signing_key, wat_bytes);
 
@@ -4515,18 +5443,54 @@ pub fn plugins_verify(rt: &VikramOsApp, name: &str) -> Result<()> {
     }
     for manifest in host.catalog().manifests() {
         if manifest.name == target {
+            let Some(loaded) = host.catalog().plugin_by_name(target) else {
+                continue;
+            };
+            let v2_info = host
+                .catalog()
+                .v2_registrations()
+                .into_iter()
+                .find(|(name, _)| name == target)
+                .map(|(_, v2)| v2);
+            if let Some(v2) = v2_info.as_ref() {
+                let tools = v2.tool_registrations().len();
+                let skills = v2.skill_registrations().len();
+                let commands = v2.command_registrations().len();
+                let events = &v2.registrations().events;
+                if let Some(event) = events.first() {
+                    let res = host
+                        .invoke_v2_event(&loaded, event, &serde_json::json!({"test": true}), None)
+                        .map_err(|err| {
+                            OsError::Config(format!("plugin `{target}` execution failed: {err}"))
+                        })?;
+                    println!(
+                        "verified `{target}` v{} api=v{} · event={} · decision={:?} · fuel_used={} · tools={} skills={} commands={}",
+                        loaded.manifest.version,
+                        loaded.manifest.api_version,
+                        event,
+                        res.decision,
+                        res.fuel_consumed,
+                        tools,
+                        skills,
+                        commands
+                    );
+                } else {
+                    println!(
+                        "verified `{target}` v{} api=v{} · tools={} skills={} commands={}",
+                        loaded.manifest.version,
+                        loaded.manifest.api_version,
+                        tools,
+                        skills,
+                        commands
+                    );
+                }
+                return Ok(());
+            }
             let hook = manifest
                 .hooks
                 .first()
                 .copied()
                 .unwrap_or(HookPoint6::PreToolUse);
-            let plugins = host.catalog().plugins_for_hook(hook);
-            let loaded = plugins
-                .into_iter()
-                .find(|p| p.manifest.name == target)
-                .ok_or_else(|| {
-                    OsError::Config(format!("verified plugin `{target}` not found in catalog"))
-                })?;
             let res = host
                 .execute_hook(&loaded, hook, r#"{"test":true}"#)
                 .map_err(|err| {
@@ -4545,6 +5509,300 @@ pub fn plugins_verify(rt: &VikramOsApp, name: &str) -> Result<()> {
     Err(OsError::Config(format!(
         "verified plugin `{target}` not found"
     )))
+}
+
+pub fn plugins_reload(rt: &VikramOsApp) -> Result<()> {
+    let report = rt.reload_plugins();
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    if report.loaded.is_empty() {
+        println!("reloaded: no verified plugins loaded");
+    } else {
+        println!(
+            "reloaded {} plugin(s): {}",
+            report.loaded.len(),
+            report.loaded.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn escape_wat(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn v2_sample_wat() -> String {
+    let registrations = r#"{"tools":[{"name":"ping","description":"Sample v2 plugin tool that returns pong","input_schema":{"type":"object","properties":{}},"effect":"pure_read","idempotent":true}],"skills":[],"commands":[],"agents":[],"config":[],"events":["pre_tool"]}"#;
+    let response = r#"{"text":"pong","is_error":false,"edited_paths":[]}"#;
+    let event_response = r#"{"decision":"allow","reason":"","logs":[]}"#;
+    let reg = escape_wat(registrations);
+    let resp = escape_wat(response);
+    let evt = escape_wat(event_response);
+    let reg_len = registrations.len();
+    let resp_len = response.len();
+    let evt_len = event_response.len();
+    format!(
+        r#"(module
+  (import "vikram" "log" (func $log (param i32 i32)))
+  (import "vikram" "emit" (func $emit (param i32 i32)))
+  (import "vikram" "call" (func $call (param i32 i32) (result i64)))
+  (memory (export "memory") 2)
+  (data (i32.const 0) "{reg}")
+  (data (i32.const 4096) "{resp}")
+  (data (i32.const 8192) "{evt}")
+  (func (export "alloc") (param i32) (result i32)
+    (i32.const 12288))
+  (func (export "describe") (result i64)
+    (i64.const {reg_packed}))
+  (func (export "invoke") (param $kind i32) (param $ptr i32) (param $len i32) (result i64)
+    (if (result i64) (i32.eq (local.get $kind) (i32.const 1))
+      (then (i64.const {resp_packed}))
+      (else (i64.const {evt_packed}))))
+)"#,
+        reg_packed = reg_len as i64,
+        resp_packed = (4096u64 << 32) | resp_len as u64,
+        evt_packed = (8192u64 << 32) | evt_len as u64,
+    )
+}
+
+fn plugins_init_v2(rt: &VikramOsApp, safe_name: &str, hooks: &str, global: bool) -> Result<()> {
+    let base = if global {
+        vikram_home_dir()
+            .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?
+            .join("plugins")
+    } else {
+        rt.workspace_root.join(".vikram").join("plugins")
+    };
+    let dir = base.join(safe_name);
+    std::fs::create_dir_all(&dir)?;
+    let wat = v2_sample_wat();
+    let wat_bytes = wat.as_bytes();
+    let digest = sha256_hex(wat_bytes);
+
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pub_hex = to_hex(signing_key.verifying_key().as_bytes());
+
+    let mut hooks_27 = Vec::new();
+    for part in hooks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(hook) = parse_hook_point_27(part) {
+            hooks_27.push(hook);
+        }
+    }
+    let mut manifest = PluginManifest {
+        name: safe_name.to_owned(),
+        version: "0.1.0".to_owned(),
+        hooks: Vec::new(),
+        hooks_27,
+        fuel_limit: 50_000,
+        sha256: digest,
+        signature_hex: String::new(),
+        api_version: 2,
+        capabilities: vikram_tools::PluginCapabilities {
+            tools: true,
+            skills: false,
+            commands: false,
+            agents: false,
+            config: false,
+            events: true,
+            host: Vec::new(),
+        },
+        memory_limit_bytes: Some(4 * 1024 * 1024),
+    };
+    sign_manifest(&mut manifest, &signing_key, wat_bytes);
+    std::fs::write(dir.join("plugin.wat"), wat_bytes)?;
+    std::fs::write(dir.join("public_key.hex"), format!("{pub_hex}\n"))?;
+    if !global {
+        let home = vikram_home_dir().ok_or_else(|| {
+            OsError::Config(
+                "cannot determine VIKRAM_HOME directory for plugin key pinning".to_owned(),
+            )
+        })?;
+        let key_dir = home.join("plugin-keys");
+        std::fs::create_dir_all(&key_dir)?;
+        std::fs::write(
+            key_dir.join(format!("{safe_name}.hex")),
+            format!("{pub_hex}\n"),
+        )?;
+    }
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    let host = WasmPluginHost::new();
+    host.load_and_verify(manifest, wat_bytes, &signing_key.verifying_key())
+        .map_err(|err| {
+            OsError::Config(format!("created v2 plugin failed self-verification: {err}"))
+        })?;
+    println!(
+        "initialized and verified Ed25519-signed Wasm v2 plugin `{safe_name}` in {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn parse_hook_point_27(raw: &str) -> std::result::Result<vikram_tools::HookPoint27, OsError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    const ALL: [vikram_tools::HookPoint27; 27] = [
+        vikram_tools::HookPoint27::PreTurn,
+        vikram_tools::HookPoint27::PostTurn,
+        vikram_tools::HookPoint27::PreModel,
+        vikram_tools::HookPoint27::PostModel,
+        vikram_tools::HookPoint27::PreTool,
+        vikram_tools::HookPoint27::PostTool,
+        vikram_tools::HookPoint27::PreShell,
+        vikram_tools::HookPoint27::PostShell,
+        vikram_tools::HookPoint27::PreFileRead,
+        vikram_tools::HookPoint27::PostFileRead,
+        vikram_tools::HookPoint27::PreFileWrite,
+        vikram_tools::HookPoint27::PostFileWrite,
+        vikram_tools::HookPoint27::PrePlan,
+        vikram_tools::HookPoint27::PostPlan,
+        vikram_tools::HookPoint27::PreDelegate,
+        vikram_tools::HookPoint27::PostDelegate,
+        vikram_tools::HookPoint27::PreCompact,
+        vikram_tools::HookPoint27::PostCompact,
+        vikram_tools::HookPoint27::PreDream,
+        vikram_tools::HookPoint27::PostDream,
+        vikram_tools::HookPoint27::PreSkillCompile,
+        vikram_tools::HookPoint27::PostSkillCompile,
+        vikram_tools::HookPoint27::PreApproval,
+        vikram_tools::HookPoint27::PostApproval,
+        vikram_tools::HookPoint27::PreRewind,
+        vikram_tools::HookPoint27::PostRewind,
+        vikram_tools::HookPoint27::OnStall,
+    ];
+    ALL.into_iter()
+        .find(|h| h.as_str() == trimmed || h.as_str().replace('_', "") == trimmed)
+        .ok_or_else(|| OsError::Config(format!("unknown hook `{raw}`")))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plugins_sign(
+    rt: &VikramOsApp,
+    name: &str,
+    wasm_path: &Path,
+    key_hex: Option<&str>,
+    api_version: u32,
+    capabilities: &str,
+    host_capabilities: &str,
+    global: bool,
+) -> Result<()> {
+    let safe_name = validate_safe_extension_name(name, "plugin")?;
+    let wasm_bytes = std::fs::read(wasm_path)
+        .map_err(|e| OsError::Config(format!("failed reading `{}`: {e}", wasm_path.display())))?;
+    let (signing_key, pub_hex) = match key_hex.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(hex) => {
+            if hex.len() != 64 {
+                return Err(OsError::Config(
+                    "signing key must be 64 hex chars".to_owned(),
+                ));
+            }
+            let mut bytes = [0u8; 32];
+            for (idx, chunk) in hex.as_bytes().chunks(2).enumerate() {
+                let pair =
+                    std::str::from_utf8(chunk).map_err(|e| OsError::Config(e.to_string()))?;
+                bytes[idx] = u8::from_str_radix(pair, 16)
+                    .map_err(|e| OsError::Config(format!("invalid key hex: {e}")))?;
+            }
+            let key = SigningKey::from_bytes(&bytes);
+            let pub_hex = to_hex(key.verifying_key().as_bytes());
+            (key, pub_hex)
+        }
+        None => {
+            let mut seed = [0u8; 32];
+            seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+            seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+            let key = SigningKey::from_bytes(&seed);
+            let pub_hex = to_hex(key.verifying_key().as_bytes());
+            (key, pub_hex)
+        }
+    };
+    let mut caps = vikram_tools::PluginCapabilities::default();
+    for part in capabilities
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match part {
+            "tools" => caps.tools = true,
+            "skills" => caps.skills = true,
+            "commands" => caps.commands = true,
+            "agents" => caps.agents = true,
+            "config" => caps.config = true,
+            "events" => caps.events = true,
+            other => {
+                return Err(OsError::Config(format!(
+                    "unknown capability `{other}` (expected tools,skills,commands,agents,config,events)"
+                )));
+            }
+        }
+    }
+    caps.host = host_capabilities
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let base = if global {
+        vikram_home_dir()
+            .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?
+            .join("plugins")
+    } else {
+        rt.workspace_root.join(".vikram").join("plugins")
+    };
+    let dir = base.join(&safe_name);
+    std::fs::create_dir_all(&dir)?;
+    let mut manifest = PluginManifest {
+        name: safe_name.clone(),
+        version: "0.1.0".to_owned(),
+        hooks: Vec::new(),
+        hooks_27: Vec::new(),
+        fuel_limit: 500_000,
+        sha256: String::new(),
+        signature_hex: String::new(),
+        api_version,
+        capabilities: caps,
+        memory_limit_bytes: Some(16 * 1024 * 1024),
+    };
+    sign_manifest(&mut manifest, &signing_key, &wasm_bytes);
+    std::fs::write(dir.join("plugin.wasm"), &wasm_bytes)?;
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    if global {
+        std::fs::write(dir.join("public_key.hex"), format!("{pub_hex}\n"))?;
+    } else {
+        let home = vikram_home_dir().ok_or_else(|| {
+            OsError::Config("cannot determine VIKRAM_HOME directory for key pinning".to_owned())
+        })?;
+        let key_dir = home.join("plugin-keys");
+        std::fs::create_dir_all(&key_dir)?;
+        std::fs::write(
+            key_dir.join(format!("{safe_name}.hex")),
+            format!("{pub_hex}\n"),
+        )?;
+    }
+    let host = WasmPluginHost::new();
+    host.load_and_verify(manifest, &wasm_bytes, &signing_key.verifying_key())
+        .map_err(|err| OsError::Config(format!("signed plugin failed verification: {err}")))?;
+    println!("signed plugin `{safe_name}` into {}", dir.display());
+    Ok(())
 }
 
 fn resolve_mcp_json_path(rt: &VikramOsApp, global: bool) -> Result<PathBuf> {
@@ -4577,32 +5835,229 @@ fn read_mcp_json_root(path: &Path) -> Result<serde_json::Value> {
     Ok(doc)
 }
 
-pub fn mcp_add(
-    rt: &VikramOsApp,
-    name: &str,
-    command: Option<&str>,
-    args: &[String],
-    url: Option<&str>,
-    global: bool,
-) -> Result<()> {
+#[derive(Debug, Default)]
+pub struct McpAddOptions {
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub global: bool,
+    pub env: Vec<String>,
+    pub headers: Vec<String>,
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub startup_timeout_ms: Option<u64>,
+    pub catalog_timeout_ms: Option<u64>,
+    pub execution_timeout_ms: Option<u64>,
+    pub protocol: Option<String>,
+    pub no_codemode: bool,
+    /// Stored for config parity; pooling is a no-op without the modern protocol.
+    pub pool: bool,
+    pub transport_type: Option<String>,
+}
+
+fn parse_mcp_key_values(
+    raw_values: &[String],
+    flag: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut map = serde_json::Map::new();
+    for raw in raw_values {
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(OsError::Config(format!(
+                "invalid `--{flag}` value `{raw}`: expected KEY=VALUE"
+            )));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(OsError::Config(format!(
+                "invalid `--{flag}` value `{raw}`: empty key"
+            )));
+        }
+        map.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+    }
+    Ok(map)
+}
+
+fn validate_mcp_positive_timeout(flag: &str, ms: u64) -> Result<u64> {
+    if ms == 0 {
+        return Err(OsError::Config(format!(
+            "`--{flag}` must be a positive number of milliseconds"
+        )));
+    }
+    Ok(ms)
+}
+
+pub fn mcp_add(rt: &VikramOsApp, name: &str, opts: &McpAddOptions) -> Result<()> {
     let safe_name = validate_safe_extension_name(name, "MCP server")?;
-    let entry = match (
-        url.filter(|u| !u.trim().is_empty()),
-        command.filter(|c| !c.trim().is_empty()),
-    ) {
-        (Some(u), None) => serde_json::json!({ "url": u.trim() }),
-        (None, Some(cmd)) => serde_json::json!({ "command": cmd.trim(), "args": args }),
-        (Some(_), Some(_)) => {
+    let explicit_remote = match opts.transport_type.as_deref().map(str::trim) {
+        None => None,
+        Some("local" | "stdio") => Some(false),
+        Some("remote" | "http") => Some(true),
+        Some(other) => {
+            return Err(OsError::Config(format!(
+                "invalid `--type` `{other}`: expected local, remote, stdio, or http"
+            )));
+        }
+    };
+    let command = opts
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url = opts.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let is_remote = match (explicit_remote, url.is_some(), command.is_some()) {
+        (Some(true), true, false) => true,
+        (Some(false), false, true) => false,
+        (Some(true), _, _) => {
+            return Err(OsError::Config(
+                "`--type remote` requires `--url` and no `--command`".to_owned(),
+            ));
+        }
+        (Some(false), _, _) => {
+            return Err(OsError::Config(
+                "`--type local` requires `--command` and no `--url`".to_owned(),
+            ));
+        }
+        (None, true, false) => true,
+        (None, false, true) => false,
+        (None, true, true) => {
             return Err(OsError::Config(
                 "specify either `--command` or `--url`, not both".to_owned(),
             ));
         }
-        (None, None) => {
+        (None, false, false) => {
             return Err(OsError::Config(
                 "specify either `--command` (stdio) or `--url` (http)".to_owned(),
             ));
         }
     };
+
+    if opts.timeout_ms.is_some()
+        && (opts.startup_timeout_ms.is_some()
+            || opts.catalog_timeout_ms.is_some()
+            || opts.execution_timeout_ms.is_some())
+    {
+        return Err(OsError::Config(
+            "`--timeout` cannot be combined with per-phase timeout flags".to_owned(),
+        ));
+    }
+    let env = parse_mcp_key_values(&opts.env, "env")?;
+    let headers = parse_mcp_key_values(&opts.headers, "header")?;
+    let cwd = opts.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let protocol = match opts.protocol.as_deref() {
+        None => None,
+        Some(raw) => {
+            let parsed = McpProtocol::parse(raw).ok_or_else(|| {
+                OsError::Config(format!(
+                    "invalid `--protocol` `{raw}`: expected auto, legacy, or 2026-07-28"
+                ))
+            })?;
+            Some(parsed.as_str())
+        }
+    };
+
+    if is_remote {
+        if !opts.args.is_empty() {
+            return Err(OsError::Config(
+                "`--arg` is not valid for a remote MCP server".to_owned(),
+            ));
+        }
+        if !env.is_empty() {
+            return Err(OsError::Config(
+                "`--env` is not valid for a remote MCP server".to_owned(),
+            ));
+        }
+        if cwd.is_some() {
+            return Err(OsError::Config(
+                "`--cwd` is not valid for a remote MCP server".to_owned(),
+            ));
+        }
+    } else if !headers.is_empty() {
+        return Err(OsError::Config(
+            "`--header` is not valid for a local MCP server".to_owned(),
+        ));
+    }
+
+    let mut entry = serde_json::Map::new();
+    if is_remote {
+        entry.insert(
+            "url".to_owned(),
+            serde_json::Value::String(url.expect("validated url").to_owned()),
+        );
+        if !headers.is_empty() {
+            entry.insert("headers".to_owned(), serde_json::Value::Object(headers));
+        }
+    } else {
+        entry.insert(
+            "command".to_owned(),
+            serde_json::Value::String(command.expect("validated command").to_owned()),
+        );
+        entry.insert(
+            "args".to_owned(),
+            serde_json::Value::Array(
+                opts.args
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        if !env.is_empty() {
+            entry.insert("env".to_owned(), serde_json::Value::Object(env));
+        }
+        if let Some(cwd) = cwd {
+            entry.insert("cwd".to_owned(), serde_json::Value::String(cwd.to_owned()));
+        }
+    }
+    if let Some(ms) = opts.timeout_ms {
+        entry.insert(
+            "timeout".to_owned(),
+            serde_json::Value::Number(validate_mcp_positive_timeout("timeout", ms)?.into()),
+        );
+    } else if opts.startup_timeout_ms.is_some()
+        || opts.catalog_timeout_ms.is_some()
+        || opts.execution_timeout_ms.is_some()
+    {
+        let mut timeout_obj = serde_json::Map::new();
+        if let Some(ms) = opts.startup_timeout_ms {
+            timeout_obj.insert(
+                "startup".to_owned(),
+                serde_json::Value::Number(
+                    validate_mcp_positive_timeout("startup-timeout", ms)?.into(),
+                ),
+            );
+        }
+        if let Some(ms) = opts.catalog_timeout_ms {
+            timeout_obj.insert(
+                "catalog".to_owned(),
+                serde_json::Value::Number(
+                    validate_mcp_positive_timeout("catalog-timeout", ms)?.into(),
+                ),
+            );
+        }
+        if let Some(ms) = opts.execution_timeout_ms {
+            timeout_obj.insert(
+                "execution".to_owned(),
+                serde_json::Value::Number(
+                    validate_mcp_positive_timeout("execution-timeout", ms)?.into(),
+                ),
+            );
+        }
+        entry.insert("timeout".to_owned(), serde_json::Value::Object(timeout_obj));
+    }
+    if let Some(protocol) = protocol {
+        entry.insert(
+            "protocol".to_owned(),
+            serde_json::Value::String(protocol.to_owned()),
+        );
+    }
+    if opts.no_codemode {
+        entry.insert("codemode".to_owned(), serde_json::Value::Bool(false));
+    }
+    if opts.pool {
+        entry.insert("pool".to_owned(), serde_json::Value::Bool(true));
+    }
+    let entry = serde_json::Value::Object(entry);
+    let global = opts.global;
 
     let path = resolve_mcp_json_path(rt, global)?;
     if let Some(parent) = path.parent() {
@@ -4692,10 +6147,59 @@ pub async fn mcp_call(rt: &VikramOsApp, server: &str, tool: &str, input: &str) -
     Ok(())
 }
 
+fn resolve_mcp_trust_target(rt: &VikramOsApp, path: Option<&str>) -> Result<PathBuf> {
+    let raw = path.map(str::trim).filter(|s| !s.is_empty());
+    let candidate = match raw {
+        None | Some(".") => rt.workspace_root.clone(),
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir()?.join(p)
+            }
+        }
+    };
+    std::fs::canonicalize(&candidate).map_err(|err| {
+        OsError::Config(format!(
+            "cannot resolve workspace path `{}`: {err}",
+            candidate.display()
+        ))
+    })
+}
+
+fn update_mcp_workspace_trust(rt: &VikramOsApp, path: Option<&str>, trusted: bool) -> Result<()> {
+    let home = vikram_home_dir()
+        .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
+    let target = resolve_mcp_trust_target(rt, path)?;
+    set_workspace_mcp_trusted(&target, &home, trusted)?;
+    let state = if trusted { "trusted" } else { "untrusted" };
+    println!("workspace {} is now {state}", target.display());
+    Ok(())
+}
+
+pub fn mcp_trust(rt: &VikramOsApp, path: Option<&str>) -> Result<()> {
+    update_mcp_workspace_trust(rt, path, true)
+}
+
+pub fn mcp_untrust(rt: &VikramOsApp, path: Option<&str>) -> Result<()> {
+    update_mcp_workspace_trust(rt, path, false)
+}
+
 pub async fn mcp_list(rt: &VikramOsApp, json: bool) -> Result<()> {
-    let configs = load_mcp_configs(&rt.workspace_root, vikram_home_dir().as_deref());
+    let home = vikram_home_dir();
+    let workspace_trusted = home
+        .as_deref()
+        .is_some_and(|home| workspace_mcp_trusted(&rt.workspace_root, home));
+    let configs = load_mcp_configs(&rt.workspace_root, home.as_deref());
     if configs.is_empty() {
-        println!("no external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json");
+        if json {
+            println!("[]");
+        } else {
+            println!(
+                "no external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json\ttrusted={workspace_trusted}"
+            );
+        }
         return Ok(());
     }
     let mgr = crate::mcp_client::McpClientManager::connect_configs(
@@ -4715,6 +6219,7 @@ pub async fn mcp_list(rt: &VikramOsApp, json: bool) -> Result<()> {
                     "transport": st.transport_kind,
                     "tools": st.tool_count,
                     "error": st.error,
+                    "workspace_trusted": workspace_trusted,
                 })
             })
             .collect();
@@ -4725,10 +6230,13 @@ pub async fn mcp_list(rt: &VikramOsApp, json: bool) -> Result<()> {
     } else {
         for st in &mgr.statuses {
             match &st.error {
-                Some(err) => println!("{}\t{}\ttools=0\terror={}", st.name, st.transport_kind, err),
+                Some(err) => println!(
+                    "{}\t{}\ttools=0\terror={}\ttrusted={}",
+                    st.name, st.transport_kind, err, workspace_trusted
+                ),
                 None => println!(
-                    "{}\t{}\ttools={}",
-                    st.name, st.transport_kind, st.tool_count
+                    "{}\t{}\ttools={}\ttrusted={}",
+                    st.name, st.transport_kind, st.tool_count, workspace_trusted
                 ),
             }
         }
@@ -5007,7 +6515,9 @@ pub fn config_set(home: &Path, key: &str, value: &str) -> Result<()> {
         }
         println!("  takes effect on the next run");
     }
-    if key == settings::PERMISSIONS_KEY {
+    let wrote_posture =
+        key == settings::PERMISSIONS_KEY || (key == "permissions" && written.is_string());
+    if wrote_posture {
         if written.as_str() == Some("bypass") {
             println!(
                 "  warning: bypass approves everything without asking, destructive \
@@ -5028,12 +6538,12 @@ pub fn config_list(home: &Path) -> Result<()> {
     for (key, value) in &entries {
         println!("{key} = {}", render_setting(value));
     }
-    if !entries
-        .iter()
-        .any(|(key, _)| key == settings::PERMISSIONS_KEY)
-    {
+    let posture_is_set = entries.iter().any(|(key, value)| {
+        key == settings::PERMISSIONS_KEY || (key == "permissions" && value.is_string())
+    });
+    if !posture_is_set {
         println!(
-            "note: `permissions` is unset — the first interactive run asks once, and \
+            "note: `permission_posture` is unset — the first interactive run asks once, and \
              non-interactive runs use the built-in `accept edit` default"
         );
     }
@@ -5148,7 +6658,21 @@ pub async fn provider_models(id: Option<&str>) -> Result<()> {
 
 /// Prints aggregated token usage and turn counts across persisted sessions.
 pub async fn usage(runtime: &VikramOsApp, limit: usize, json: bool) -> Result<()> {
-    let report = crate::custom_commands::compute_usage_report(&runtime.store, limit).await?;
+    let home = vikram_home_dir();
+    let (model, prices) = match home.as_deref() {
+        Some(home) => (
+            settings::configured_model(home).map_err(OsError::Config)?,
+            settings::pricing(home).map_err(OsError::Config)?,
+        ),
+        None => (None, std::collections::HashMap::<String, TokenPrice>::new()),
+    };
+    let report = crate::custom_commands::compute_usage_report_priced(
+        &runtime.store,
+        limit,
+        model.as_deref(),
+        &prices,
+    )
+    .await?;
     if json {
         println!(
             "{}",
@@ -6259,7 +7783,10 @@ pub async fn voice_status() -> Result<()> {
 pub fn voice_config_list() -> Result<()> {
     let config = vikram_voice::VoiceConfig::load()
         .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
-    println!("file: {}", vikram_voice::VoiceConfig::config_path().display());
+    println!(
+        "file: {}",
+        vikram_voice::VoiceConfig::config_path().display()
+    );
     println!(
         "{}",
         serde_json::to_string_pretty(&config)
@@ -6327,16 +7854,96 @@ pub fn voice_config_set(key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// List models already downloaded in the wavo ASR cache.
+fn is_tinyasr_model_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("tinyasr")
+}
+
+fn validate_tinyasr_pull_name(name: &str) -> std::result::Result<(), String> {
+    let trimmed = name.trim();
+    if vikram_voice::TINYASR_PULL_SLUGS
+        .split(',')
+        .map(str::trim)
+        .any(|valid| trimmed.eq_ignore_ascii_case(valid))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "unknown tinyasr model `{trimmed}`; valid: {} (or a wavo model like `whisper-base`)",
+            vikram_voice::TINYASR_PULL_SLUGS
+        ))
+    }
+}
+
+fn tinyasr_missing_slugs(missing: &[&str]) -> Vec<&'static str> {
+    missing
+        .iter()
+        .filter_map(|file| {
+            vikram_voice::TINYASR_FILES
+                .iter()
+                .find(|spec| spec.file_name == *file)
+                .map(|spec| spec.slug)
+        })
+        .collect()
+}
+
+fn format_tinyasr_model_listing(
+    installed: &[(&str, PathBuf, u64)],
+    missing_slugs: &[&str],
+) -> Option<String> {
+    if installed.is_empty() {
+        return None;
+    }
+    let mut out = String::from("tinyasr models:");
+    for (slug, path, bytes) in installed {
+        out.push_str(&format!(
+            "\n  {slug}  {:.1} MiB  {}",
+            *bytes as f64 / 1_048_576.0,
+            path.display()
+        ));
+    }
+    if !missing_slugs.is_empty() {
+        out.push_str(&format!(
+            "\ntinyasr missing: {}; run `vikram voice model pull tinyasr`",
+            missing_slugs.join(", ")
+        ));
+    }
+    Some(out)
+}
+
+/// List installed TinyASR files and models downloaded in the optional wavo cache.
 pub fn voice_model_list() -> Result<()> {
     let config = vikram_voice::VoiceConfig::load()
         .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
-    let dir = config.models_dir.clone().unwrap_or_else(vikram_voice::models_dir);
+    let dir = config
+        .models_dir
+        .clone()
+        .unwrap_or_else(vikram_voice::models_dir);
     let hub = vikram_voice::Hub::at(dir.clone());
     let downloaded = hub.downloaded();
+
+    let installed = vikram_voice::tinyasr_installed(&config);
+    let missing = tinyasr_missing_slugs(&vikram_voice::tinyasr_missing(&config));
+    if let Some(section) = format_tinyasr_model_listing(&installed, &missing) {
+        println!("{section}");
+    }
+
     if downloaded.is_empty() {
-        println!("no wavo voice models downloaded under {}", dir.display());
+        if installed.is_empty() {
+            println!(
+                "no voice models downloaded: TinyASR files are missing under {} and no wavo models were found under {}; run `vikram voice model pull tinyasr` (or pull an optional wavo model like `whisper-base`)",
+                vikram_voice::tinyasr_dir(&config).display(),
+                dir.display()
+            );
+        } else {
+            println!(
+                "no optional wavo voice models downloaded under {}",
+                dir.display()
+            );
+        }
         return Ok(());
+    }
+    if !installed.is_empty() {
+        println!();
     }
     for (info, path) in downloaded {
         println!(
@@ -6350,15 +7957,43 @@ pub fn voice_model_list() -> Result<()> {
     Ok(())
 }
 
-/// Download a wavo hub ASR model (e.g. whisper-base for multilingual/Hindi).
+/// Download TinyASR models (`tinyasr` slugs) or an optional wavo hub ASR model (e.g.
+/// `whisper-base` for multilingual/Hindi).
 pub async fn voice_model_pull(name: &str) -> Result<()> {
     let name = name.trim().to_owned();
     if name.is_empty() {
         return Err(OsError::Config(
-            "specify a wavo model name, e.g. `whisper-base` or `whisper-base.en`".into(),
+            "specify a model name: tinyasr (all files), tinyasr-en, tinyasr-hi, or a wavo model like whisper-base".into(),
         ));
     }
-    println!("pulling voice model `{name}` into the wavo cache (download may take a while)...");
+    if is_tinyasr_model_name(&name) {
+        validate_tinyasr_pull_name(&name).map_err(OsError::Config)?;
+        println!("pulling tinyasr voice models `{name}` (existing files are kept)...");
+        let pulled = tokio::task::spawn_blocking({
+            let name = name.clone();
+            move || {
+                let mut last_label: Option<&'static str> = None;
+                vikram_voice::pull_tinyasr_models(&name, |label, done, total| {
+                    if done >= total && last_label != Some(label) {
+                        last_label = Some(label);
+                        println!("  {label} ready ({:.1} MiB)", total as f64 / 1_048_576.0);
+                    }
+                })
+            }
+        })
+        .await
+        .map_err(|e| OsError::Config(format!("voice model pull task failed: {e}")))?
+        .map_err(|e| OsError::Config(format!("voice model pull failed: {e}")))?;
+        println!("voice model `{name}` ready at {}", pulled.display());
+        println!("use it with: vikram voice config set asr_engine tinyasr");
+        println!(
+            "for automatic English/Hindi detection: vikram voice config set asr_language none (or `en` / `hi` to force one language)"
+        );
+        return Ok(());
+    }
+    println!(
+        "pulling optional wavo voice model `{name}` into the wavo cache (download may take a while)..."
+    );
     let pulled = tokio::task::spawn_blocking({
         let name = name.clone();
         move || vikram_voice::pull_voice_model(&name)
@@ -6368,7 +8003,7 @@ pub async fn voice_model_pull(name: &str) -> Result<()> {
     .map_err(|e| OsError::Config(format!("voice model pull failed: {e}")))?;
     println!("voice model `{name}` ready at {}", pulled.display());
     println!(
-        "select it with: vikram voice config set asr_engine wavo; vikram voice config set cactus_enabled off; vikram voice config set asr_model {name}; vikram voice config set asr_language hi"
+        "Wavo is optional; to use it: vikram voice config set asr_engine wavo; vikram voice config set cactus_enabled off; vikram voice config set asr_model {name}; vikram voice config set asr_language hi"
     );
     Ok(())
 }
@@ -6380,6 +8015,7 @@ pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<(
         let mut config = vikram_voice::VoiceConfig::load()
             .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
         install_default_piper_voice(&mut config, "voice");
+        install_default_tinyasr_voice(&config, "voice");
         config.max_record_ms = max_ms.max(1);
         let mut session = vikram_voice::VoiceSession::start(config)
             .map_err(|e| OsError::Config(format!("voice session error: {e}")))?;
@@ -6400,48 +8036,188 @@ pub async fn voice_listen(app: &VikramOsApp, max_ms: u64, run: bool) -> Result<(
 
     println!("{text}");
     if run {
-        run_app_prompt(app, &text, 24, false).await?;
+        run_app_prompt(app, &text, None, false).await?;
     }
     Ok(())
 }
 
-/// Locate the companion overlay binary (`vikram-companion-v2-overlay` when
-/// `VIKRAM_COMPANION_V2=1`, otherwise `vikram-overlay`), checking next to the
-/// current executable and `PATH` before falling back to `vikram-overlay`.
-fn companion_overlay_bin() -> PathBuf {
-    let prefer_v2 = std::env::var("VIKRAM_COMPANION_V2")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+/// Validate `vikram voice enroll` bounds without touching audio or models.
+fn validate_voice_enroll(samples: usize, max_ms: u64) -> std::result::Result<(), String> {
+    if !(1..=20).contains(&samples) {
+        return Err(format!(
+            "--samples must be between 1 and 20 (got {samples})"
+        ));
+    }
+    if !(1_000..=60_000).contains(&max_ms) {
+        return Err(format!(
+            "--max-ms must be between 1000 and 60000 (got {max_ms})"
+        ));
+    }
+    Ok(())
+}
+
+/// Record the owner's voice from the microphone and save a speaker-ID voiceprint.
+pub async fn voice_enroll(
+    samples: usize,
+    max_ms: u64,
+    output: Option<&Path>,
+    force: bool,
+) -> Result<()> {
+    validate_voice_enroll(samples, max_ms).map_err(OsError::Config)?;
+    let output = output.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write as _;
+
+        let mut config = vikram_voice::VoiceConfig::load()
+            .map_err(|e| OsError::Config(format!("voice config error: {e}")))?;
+        if let Some(path) = output {
+            config.voice_id_enrollment = Some(path);
+        }
+        let enrollment_path = vikram_voice::voice_id::enrollment_path_for(&config);
+        if enrollment_path.exists() && !force {
+            return Err(OsError::Config(format!(
+                "voiceprint already exists at {}; pass --force to replace it",
+                enrollment_path.display()
+            )));
+        }
+
+        println!("checking speaker model (downloading on first use if missing)...");
+        let _ = std::io::stdout().flush();
+        let model_path = vikram_voice::voice_id::ensure_model_for_config(&config)
+            .map_err(|e| OsError::Config(format!("voice_id speaker model unavailable: {e}")))?;
+        println!("speaker model ready at {}", model_path.display());
+
+        config.enabled = true;
+        config.no_speech_timeout_ms = 0;
+        config.max_record_ms = max_ms;
+        println!(
+            "recording {samples} sample(s) of up to {max_ms} ms each; each take stops when you \
+             finish speaking."
+        );
+        use vikram_voice::AudioSource as _;
+        let mut source = vikram_voice::DeviceSource::new(&config);
+        let mut clips: Vec<Vec<f32>> = Vec::with_capacity(samples);
+        let mut attempts = 0usize;
+        let max_attempts = samples.saturating_mul(3);
+        while clips.len() < samples {
+            let lines = &vikram_voice::voice_id::ENROLLMENT_LINES;
+            let line = lines[clips.len() % lines.len()];
+            println!(
+                "\n[{}/{}] Read this line aloud:\n  \"{line}\"",
+                clips.len() + 1,
+                samples
+            );
+            let _ = std::io::stdout().flush();
+            let pcm = source.record(max_ms).map_err(|e| {
+                OsError::Config(format!(
+                    "microphone capture failed: {e}; check the input device with `vikram voice status`"
+                ))
+            })?;
+            attempts += 1;
+            let clip = vikram_voice::voice_id::clip_from_pcm16(&pcm, config.sample_rate);
+            let speech = vikram_voice::voice_id::speech_seconds(&clip);
+            if speech < vikram_voice::voice_id::MIN_SPEECH_SECONDS {
+                eprintln!(
+                    "sample {} rejected: only {speech:.2}s of speech detected (need at least {:.2}s)",
+                    clips.len() + 1,
+                    vikram_voice::voice_id::MIN_SPEECH_SECONDS
+                );
+                if attempts >= max_attempts {
+                    return Err(OsError::Config(format!(
+                        "could not capture {samples} usable voice sample(s) after {attempts} attempts"
+                    )));
+                }
+                continue;
+            }
+            clips.push(clip);
+            println!(
+                "sample {}/{} captured ({speech:.2}s of speech)",
+                clips.len(),
+                samples
+            );
+        }
+
+        println!("building voiceprint from {samples} sample(s)...");
+        let enrollment = vikram_voice::voice_id::enroll_owner(&clips, &config)
+            .map_err(|e| OsError::Config(format!("voice enrollment failed: {e}")))?;
+        println!(
+            "enrolled: {} sample(s), {}-dimensional voiceprint saved to {}",
+            enrollment.samples,
+            enrollment.dim,
+            enrollment_path.display()
+        );
+        if !config.voice_id_enabled {
+            println!(
+                "note: voice_id is off; enable it with `vikram voice config set voice_id_enabled on` \
+                 to answer only the enrolled owner"
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| OsError::Config(format!("voice enroll task failed: {e}")))?
+}
+
+/// Locate the `vikram-companion-ui` binary next to the current executable or on PATH.
+fn find_companion_ui_bin(
+    exe_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    const BIN_NAME: &str = "vikram-companion-ui";
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(BIN_NAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = path_var {
+        return std::env::split_paths(path_var)
+            .map(|dir| dir.join(BIN_NAME))
+            .find(|candidate| candidate.is_file());
+    }
+    None
+}
+
+/// Resolve `vikram-companion-ui`, checking next to the current executable then
+/// `PATH`. Falls back to the bare binary name so a missing binary surfaces a
+/// clear spawn error.
+fn companion_ui_bin() -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(PathBuf::from));
+    let path_var = std::env::var_os("PATH");
+    find_companion_ui_bin(exe_dir.as_deref(), path_var.as_deref())
+        .unwrap_or_else(|| PathBuf::from("vikram-companion-ui"))
+}
 
-    if prefer_v2 {
-        if let Some(dir) = &exe_dir {
-            let v2_overlay = dir.join("vikram-companion-v2-overlay");
-            if v2_overlay.is_file() {
-                return v2_overlay;
-            }
-        }
-        if let Some(path_var) = std::env::var_os("PATH")
-            && let Some(found) = std::env::split_paths(&path_var)
-                .map(|dir| dir.join("vikram-companion-v2-overlay"))
-                .find(|p| p.is_file())
-        {
-            return found;
-        }
+/// Extract a readable message from a `catch_unwind` panic payload.
+fn voice_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_owned()
     }
+}
 
-    if let Some(dir) = &exe_dir {
-        let overlay = dir.join("vikram-overlay");
-        if overlay.is_file() {
-            return overlay;
-        }
-        let candidate = dir.join("vikram-companion-overlay");
-        if candidate.is_file() {
-            return candidate;
-        }
+/// Run one blocking voice operation and turn a panic into a `VoiceError`
+/// instead of tearing down the companion loop. The session stays owned by the
+/// caller so it can be restored for the next utterance.
+fn catch_voice_panic(
+    what: &str,
+    session: &mut vikram_voice::VoiceSession,
+    run: impl FnOnce(
+        &mut vikram_voice::VoiceSession,
+    ) -> std::result::Result<(), vikram_voice::VoiceError>,
+) -> std::result::Result<(), vikram_voice::VoiceError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(session))) {
+        Ok(result) => result,
+        Err(payload) => Err(vikram_voice::VoiceError::Helper(format!(
+            "{what} panicked: {}",
+            voice_panic_message(payload)
+        ))),
     }
-    PathBuf::from("vikram-overlay")
 }
 
 /// Speak one chunk via `VoiceSession::speak` on a blocking thread, returning ownership
@@ -6459,7 +8235,7 @@ async fn speak_companion_chunk(
     session_id: &str,
     chunk: String,
 ) -> (
-    vikram_voice::VoiceSession,
+    Option<vikram_voice::VoiceSession>,
     std::result::Result<(), vikram_voice::VoiceError>,
     Vec<i16>,
 ) {
@@ -6468,7 +8244,11 @@ async fn speak_companion_chunk(
         .voice_muted
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        return (session, Err(vikram_voice::VoiceError::Cancelled), Vec::new());
+        return (
+            Some(session),
+            Err(vikram_voice::VoiceError::Cancelled),
+            Vec::new(),
+        );
     }
     let tts_cancel = {
         let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
@@ -6488,7 +8268,9 @@ async fn speak_companion_chunk(
     }
 
     let speak_handle = tokio::task::spawn_blocking(move || {
-        let res = session.speak(&chunk);
+        let res = catch_voice_panic("companion voice speak", &mut session, |session| {
+            session.speak(&chunk)
+        });
         (session, res)
     });
     tokio::pin!(speak_handle);
@@ -6499,9 +8281,18 @@ async fn speak_companion_chunk(
     let (mut returned_session, res) = loop {
         tokio::select! {
             joined = &mut speak_handle => {
-                break joined.unwrap_or_else(|err| {
-                    panic!("companion voice speak task panicked: {err}");
-                });
+                match joined {
+                    Ok((session, res)) => break (Some(session), res),
+                    Err(err) => {
+                        eprintln!("companion voice speak task failed: {err}");
+                        break (
+                            None,
+                            Err(vikram_voice::VoiceError::Helper(format!(
+                                "companion voice speak task failed: {err}"
+                            ))),
+                        );
+                    }
+                }
             }
             _ = level_tick.tick() => {
                 let muted = app
@@ -6519,7 +8310,9 @@ async fn speak_companion_chunk(
     };
 
     crate::app::publish_voice_level(&app.bus, session_id, 0.0);
-    returned_session.set_cancel_token(loop_cancel.clone());
+    if let Some(session) = returned_session.as_mut() {
+        session.set_cancel_token(loop_cancel.clone());
+    }
     {
         let mut win = app
             .announcement_window
@@ -6635,18 +8428,22 @@ async fn finish_streaming_speaker(
     loop_cancel: &vikram_voice::CancelToken,
     session_id: &str,
     mut speaker: StreamingSpeaker,
-) -> (
+) -> Option<(
     vikram_voice::VoiceSession,
     std::result::Result<(), vikram_voice::VoiceError>,
-) {
+)> {
     speaker.finish_input();
     let handle = speaker.handle.take().expect("streaming speaker handle");
-    let joined = handle.await;
-    let (session, res) = joined.unwrap_or_else(|err| {
-        panic!("companion voice streaming task panicked: {err}");
-    });
-    let session = restore_streaming_session(app, loop_cancel, session_id, session);
-    (session, res)
+    match handle.await {
+        Ok((session, res)) => {
+            let session = restore_streaming_session(app, loop_cancel, session_id, session);
+            Some((session, res))
+        }
+        Err(err) => {
+            eprintln!("companion voice streaming task failed: {err}");
+            None
+        }
+    }
 }
 
 fn start_streaming_speaker(
@@ -6681,7 +8478,9 @@ fn start_streaming_speaker(
     }
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let handle = tokio::task::spawn_blocking(move || {
-        let res = session.speak_live_streaming(move || rx.recv().ok().flatten());
+        let res = catch_voice_panic("companion voice streaming", &mut session, |session| {
+            session.speak_live_streaming(move || rx.recv().ok().flatten())
+        });
         (session, res)
     });
     Some(StreamingSpeaker {
@@ -6846,6 +8645,8 @@ async fn listen_companion_segment(
     output_level: &std::sync::Arc<std::sync::atomic::AtomicU32>,
     session_id: &str,
     prefix: Vec<i16>,
+    acoustic: Option<std::sync::Arc<std::sync::Mutex<Option<vikram_voice::wake::AcousticWakeTap>>>>,
+    acoustic_hits: std::sync::Arc<std::sync::Mutex<Vec<vikram_voice::wake::BurstWake>>>,
 ) -> std::result::Result<
     (
         vikram_voice::VoiceSession,
@@ -6875,8 +8676,9 @@ async fn listen_companion_segment(
         let mut last_frame_at: Option<std::time::Instant> = None;
         let mut last_level_emit: Option<std::time::Instant> = None;
         let mut last_partial = String::new();
+        let mut decode_error_logged = false;
         let speech_open_rms = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let res = session.listen_live_tapped_with_prefix(
+        let res = session.listen_live_tapped_with_prefix_and_chunks(
             &prefix,
             |partial| {
                 let partial = partial.trim();
@@ -6895,60 +8697,84 @@ async fn listen_companion_segment(
                 );
             },
             |rms| {
-            let now = std::time::Instant::now();
-            let frame_ms = last_frame_at
-                .map(|prev| now.duration_since(prev).as_millis().clamp(1, 200) as u64)
-                .unwrap_or(20);
-            last_frame_at = Some(now);
+                let now = std::time::Instant::now();
+                let frame_ms = last_frame_at
+                    .map(|prev| now.duration_since(prev).as_millis().clamp(1, 200) as u64)
+                    .unwrap_or(20);
+                last_frame_at = Some(now);
 
-            let vad_event = {
-                let mut guard = vad.lock().unwrap_or_else(|e| e.into_inner());
-                guard.feed_rms(rms, frame_ms)
-            };
-            match vad_event {
-                vikram_voice::NoiseEscapeEvent::SpeechStart
-                | vikram_voice::NoiseEscapeEvent::Speaking => {
-                    let mut win = announcement_window
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    win.set_user_speaking(true);
-                    drop(win);
-                    if !speech_open_rms.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        bus.publish_ephemeral(
-                            &sid,
-                            serde_json::json!({
-                                "kind": "voice",
-                                "type": "state",
-                                "state": "listening",
-                            }),
-                        );
+                let vad_event = {
+                    let mut guard = vad.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.feed_rms(rms, frame_ms)
+                };
+                match vad_event {
+                    vikram_voice::NoiseEscapeEvent::SpeechStart
+                    | vikram_voice::NoiseEscapeEvent::Speaking => {
+                        let mut win = announcement_window
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        win.set_user_speaking(true);
+                        drop(win);
+                        if !speech_open_rms.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            bus.publish_ephemeral(
+                                &sid,
+                                serde_json::json!({
+                                    "kind": "voice",
+                                    "type": "state",
+                                    "state": "listening",
+                                }),
+                            );
+                        }
+                    }
+                    vikram_voice::NoiseEscapeEvent::SpeechEnd { .. }
+                    | vikram_voice::NoiseEscapeEvent::Silence => {
+                        let mut win = announcement_window
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        win.set_user_speaking(false);
+                        drop(win);
+                        speech_open_rms.store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                vikram_voice::NoiseEscapeEvent::SpeechEnd { .. }
-                | vikram_voice::NoiseEscapeEvent::Silence => {
-                    let mut win = announcement_window
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    win.set_user_speaking(false);
-                    drop(win);
-                    speech_open_rms.store(false, std::sync::atomic::Ordering::Relaxed);
+
+                {
+                    let out_rms =
+                        f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed));
+                    let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.on_mic_rms_with_output(rms, out_rms, now);
                 }
-            }
 
-            {
-                let out_rms =
-                    f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed));
-                let mut guard = duplex.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.on_mic_rms_with_output(rms, out_rms, now);
-            }
-
-            let should_emit = last_level_emit
-                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(45));
-            if should_emit {
-                last_level_emit = Some(now);
-                crate::app::publish_voice_level(&bus, &sid, rms);
-            }
-        },
+                let should_emit = last_level_emit
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(45));
+                if should_emit {
+                    last_level_emit = Some(now);
+                    crate::app::publish_voice_level(&bus, &sid, rms);
+                }
+            },
+            |chunk| {
+                let Some(shared) = acoustic.as_ref() else {
+                    return;
+                };
+                let echoing =
+                    f32::from_bits(output_level.load(std::sync::atomic::Ordering::Relaxed)) > 0.01;
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(tap) = guard.as_mut() else {
+                    return;
+                };
+                let hit = tap.feed_pcm16(chunk, echoing);
+                if let Some(err) = tap.take_error()
+                    && !decode_error_logged
+                {
+                    decode_error_logged = true;
+                    eprintln!("acoustic wake decode failed: {err}");
+                }
+                if let Some(hit) = hit {
+                    acoustic_hits
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(hit);
+                }
+            },
         );
         (session, res)
     });
@@ -7069,47 +8895,85 @@ enum WakeMatch {
 }
 
 fn split_wake_word(text: &str, wake: &str) -> WakeMatch {
-    let wake = wake.trim().to_ascii_lowercase();
-    if wake.is_empty() {
-        return WakeMatch::None;
+    // `vikram_voice::wake::match_wake_phrase` is the shared fuzzy matcher: exact whole-word
+    // matches still score 1.0, while the variants small acoustic models produce ("vikramm",
+    // "vikrum", "vi kram") still wake the companion. A longer word such as "vikramesh" does not
+    // match, and the phrase must be at the start (after an optional hey/hi/hello/ok/okay).
+    match vikram_voice::wake::match_wake_phrase(text, wake) {
+        Some(hit) if hit.rest.is_empty() => WakeMatch::Bare,
+        Some(hit) => WakeMatch::Addressed(hit.rest),
+        None => WakeMatch::None,
     }
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut start: Option<usize> = None;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_alphanumeric() {
-            if start.is_none() {
-                start = Some(idx);
+}
+
+/// Gate a captured take with the configured speaker verifier. Returns true when the take may
+/// proceed: voice ID off, the owner's voice, or a fail-open outcome (missing model, no
+/// enrollment, short speech, or a broken model) all let the utterance through.
+async fn verify_voice_owner_or_reject(
+    voice_id: &mut Option<vikram_voice::voice_id::VoiceIdentifier>,
+    config: &vikram_voice::VoiceConfig,
+    pcm: &[i16],
+    sample_rate: u16,
+) -> bool {
+    let Some(verifier) = voice_id.take() else {
+        return true;
+    };
+    let audio = vikram_voice::voice_id::clip_from_pcm16(pcm, sample_rate);
+    let checked = tokio::task::spawn_blocking(move || {
+        let mut verifier = verifier;
+        let outcome = verifier.verify(&audio);
+        (verifier, outcome)
+    })
+    .await;
+    match checked {
+        Ok((returned, outcome)) => {
+            *voice_id = Some(returned);
+            if outcome.accepted() {
+                true
+            } else {
+                eprintln!("ignored: {}", outcome.reason());
+                false
             }
-        } else if let Some(s) = start.take() {
-            ranges.push((s, idx));
+        }
+        Err(err) => {
+            eprintln!("voice_id check failed ({err}); letting the utterance through");
+            *voice_id = Some(vikram_voice::voice_id::VoiceIdentifier::new(config));
+            true
         }
     }
-    if let Some(s) = start {
-        ranges.push((s, text.len()));
+}
+
+/// Turn an acoustic wake burst into pending input when the main transcript had nothing usable.
+/// A bare wake word arms the gate for the next utterance; a burst carrying the command seeds
+/// `pending_utterance` and consumes the arm at endpoint evaluation.
+fn apply_acoustic_wake(
+    hits: Vec<vikram_voice::wake::BurstWake>,
+    wake_enabled: bool,
+    pending_utterance: &mut String,
+    wake_armed: &mut bool,
+    speech_ms: &mut u64,
+    silence_ms: &mut u64,
+    eot: &vikram_voice::EotPredictor,
+) -> bool {
+    if !wake_enabled {
+        return false;
     }
-    let tokens: Vec<String> = ranges
-        .iter()
-        .map(|(s, e)| text[*s..*e].to_ascii_lowercase())
-        .collect();
-    let Some(pos) = tokens.iter().position(|t| *t == wake) else {
-        return WakeMatch::None;
+    let Some(hit) = hits.into_iter().last() else {
+        return false;
     };
-    if pos > 1 {
-        return WakeMatch::None;
-    }
-    if pos == 1
-        && !matches!(tokens[0].as_str(), "hey" | "hi" | "hello" | "ok" | "okay")
-    {
-        return WakeMatch::None;
-    }
-    let rest = text[ranges[pos].1..]
-        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-'))
-        .trim();
+    let rest = hit.hit.rest.trim().to_owned();
     if rest.is_empty() {
-        WakeMatch::Bare
-    } else {
-        WakeMatch::Addressed(rest.to_owned())
+        *wake_armed = true;
+        return true;
     }
+    if !pending_utterance.is_empty() {
+        pending_utterance.push(' ');
+    }
+    pending_utterance.push_str(&rest);
+    *wake_armed = true;
+    *speech_ms = (*speech_ms).saturating_add(eot.config().min_speech_ms);
+    *silence_ms = eot.config().normal_silence_ms;
+    true
 }
 
 fn append_spoken_chunk(spoken: &mut String, chunk: &str) {
@@ -7145,7 +9009,9 @@ async fn speak_companion_notice(
         text.to_owned(),
     )
     .await;
-    *session_slot = Some(returned_session);
+    if let Some(returned_session) = returned_session {
+        *session_slot = Some(returned_session);
+    }
     match res {
         Ok(()) => text.to_owned(),
         Err(err) => {
@@ -7231,15 +9097,18 @@ async fn speak_companion_notice_watched(
         cancel.cancel();
         let audio = mon.take_pre_roll();
         if !audio.is_empty()
-            && (fired.load(std::sync::atomic::Ordering::Relaxed)
-                || preroll_tail_has_speech(&audio))
+            && (fired.load(std::sync::atomic::Ordering::Relaxed) || preroll_tail_has_speech(&audio))
         {
             preroll = audio;
         }
         let _ = tokio::task::spawn_blocking(move || mon.stop()).await;
     }
     let interrupted = fired.load(std::sync::atomic::Ordering::Relaxed);
-    (if interrupted { String::new() } else { spoken }, preroll, interrupted)
+    (
+        if interrupted { String::new() } else { spoken },
+        preroll,
+        interrupted,
+    )
 }
 
 fn companion_question_prompt(question: &str, choices: &[String]) -> String {
@@ -7265,7 +9134,7 @@ fn companion_question_prompt(question: &str, choices: &[String]) -> String {
 }
 
 /// Listen for a spoken answer to a pending `ask.user` prompt until a complete utterance,
-/// the overlay answering first, cancellation, or `deadline`. Returns the answer text, or
+/// the companion UI answering first, cancellation, or `deadline`. Returns the answer text, or
 /// `None` when the pending question disappeared or listening could not continue.
 async fn listen_for_question_answer(
     app: &VikramOsApp,
@@ -7300,6 +9169,8 @@ async fn listen_for_question_answer(
             output_level,
             session_id,
             Vec::new(),
+            None,
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         )
         .await;
         let (returned_session, listen_res) = match listen_out {
@@ -7456,7 +9327,7 @@ async fn dispatch_companion_utterance(
         RunOptions {
             prompt: &effective_prompt,
             images: &attached_images,
-            max_steps: 24,
+            max_steps: None,
             session_id: turn_session_id.clone(),
             output_format: RunOutputFormat::Text,
             verify_runner: None,
@@ -7557,16 +9428,19 @@ async fn dispatch_companion_utterance(
                                 std::time::Instant::now() + Duration::from_secs(280);
                             if let Some(mut speaker) = active_stream.take() {
                                 speaker.cancel();
-                                let (returned_session, res) = finish_streaming_speaker(
-                                    app,
-                                    loop_cancel,
-                                    &turn_session_id,
-                                    speaker,
-                                )
-                                .await;
-                                *session_slot = Some(returned_session);
-                                if let Err(err) = res {
-                                    warn_companion_tts_error(&err, &mut tts_warned);
+                                if let Some((returned_session, res)) =
+                                    finish_streaming_speaker(
+                                        app,
+                                        loop_cancel,
+                                        &turn_session_id,
+                                        speaker,
+                                    )
+                                    .await
+                                {
+                                    *session_slot = Some(returned_session);
+                                    if let Err(err) = res {
+                                        warn_companion_tts_error(&err, &mut tts_warned);
+                                    }
                                 }
                             }
                             reply_stream = vikram_voice::ReplyStream::new();
@@ -7591,7 +9465,9 @@ async fn dispatch_companion_utterance(
                                     prompt.clone(),
                                 )
                                 .await;
-                                *session_slot = Some(returned_session);
+                                if let Some(returned_session) = returned_session {
+                                    *session_slot = Some(returned_session);
+                                }
                                 match res {
                                     Ok(()) => append_spoken_chunk(&mut spoken_reply, &prompt),
                                     Err(err) => {
@@ -7667,9 +9543,14 @@ async fn dispatch_companion_utterance(
                 let joined = joined.expect("active streaming speaker");
                 let mut speaker = active_stream.take().expect("active streaming speaker");
                 speaker.finish_input();
-                let (returned_session, res) = joined.unwrap_or_else(|err| {
-                    panic!("companion voice streaming task panicked: {err}");
-                });
+                let (returned_session, res) = match joined {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("companion voice streaming task failed: {err}");
+                        *session_slot = None;
+                        continue;
+                    }
+                };
                 let returned_session = restore_streaming_session(
                     app,
                     loop_cancel,
@@ -7796,9 +9677,14 @@ async fn dispatch_companion_utterance(
                 let joined = joined.expect("active streaming speaker");
                 let mut speaker = active_stream.take().expect("active streaming speaker");
                 speaker.finish_input();
-                let (returned_session, res) = joined.unwrap_or_else(|err| {
-                    panic!("companion voice streaming task panicked: {err}");
-                });
+                let (returned_session, res) = match joined {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("companion voice streaming task failed: {err}");
+                        *session_slot = None;
+                        continue;
+                    }
+                };
                 let returned_session = restore_streaming_session(
                     app,
                     loop_cancel,
@@ -8018,11 +9904,8 @@ fn remember_spoken(recent: &mut Vec<String>, spoken: &str) {
     }
 }
 
-/// Run the live voice capture/EOT/TTS loop while the companion overlay is open.
-async fn run_companion_voice_loop(
-    app: &VikramOsApp,
-    mut session: vikram_voice::VoiceSession,
-) {
+/// Run the live voice capture/EOT/TTS loop while the companion UI is open.
+async fn run_companion_voice_loop(app: &VikramOsApp, mut session: vikram_voice::VoiceSession) {
     const OFFLINE_NOTICE: &str =
         "I can't reach the internet right now. I'll retry when the connection comes back.";
     const NETWORK_RETRY_DELAYS: [Duration; 4] = [
@@ -8033,20 +9916,15 @@ async fn run_companion_voice_loop(
     ];
 
     let timing = std::env::var_os("VIKRAM_COMPANION_TIMING").is_some();
-    // One canonical companion session id shared by the overlay, typed ask-bar turns, reminders,
+    // One canonical companion session id shared by the companion UI, typed ask-bar turns, reminders,
     // and the voice loop so events, replies, and announcements never split-brain.
     let conversation_session = "companion".to_owned();
     let voice_config = vikram_voice::VoiceConfig::load().unwrap_or_default();
-    let eagerness = vikram_voice::EotEagerness::parse(&voice_config.eot_eagerness)
-        .unwrap_or_default();
+    let eagerness =
+        vikram_voice::EotEagerness::parse(&voice_config.eot_eagerness).unwrap_or_default();
     let eot = vikram_voice::EotPredictor::with_eagerness(eagerness);
     let duplex = std::sync::Arc::new(std::sync::Mutex::new(vikram_voice::DuplexController::new(
-        vikram_voice::BargeGate::with_echo_aware(
-            0.02,
-            Duration::from_millis(350),
-            0.5,
-            0.02,
-        ),
+        vikram_voice::BargeGate::with_echo_aware(0.02, Duration::from_millis(350), 0.5, 0.02),
     )));
     let vad = std::sync::Arc::new(std::sync::Mutex::new(vikram_voice::NoiseEscapeVad::new(
         vikram_voice::NoiseEscapeConfig::laptop(),
@@ -8098,12 +9976,36 @@ async fn run_companion_voice_loop(
     let mut attention = vikram_presence::Attention::new();
     let mut overlay_reply_buf = String::new();
     let mut overlay_replies_ready: Vec<String> = Vec::new();
-    let wake_enabled = voice_config.wake_enabled && !voice_config.wake_word.trim().is_empty();
+    // `wake_acoustic` is itself a wake gate: enabling it without `wake_enabled` still waits for
+    // the wake word (the transcript fallback runs either way).
+    let wake_enabled = (voice_config.wake_enabled || voice_config.wake_acoustic)
+        && !voice_config.wake_word.trim().is_empty();
     let wake_word = voice_config.wake_word.clone();
     let mut wake_armed = false;
     let mut skip_next_reply_echo = false;
     let mut pending_preroll: Vec<i16> = Vec::new();
     let mut last_listen_error_at: Option<std::time::Instant> = None;
+    let acoustic_tap: Option<
+        std::sync::Arc<std::sync::Mutex<Option<vikram_voice::wake::AcousticWakeTap>>>,
+    > = if voice_config.wake_acoustic && !wake_word.trim().is_empty() {
+        Some(std::sync::Arc::new(std::sync::Mutex::new(Some(
+            vikram_voice::wake::AcousticWakeTap::from_config(&voice_config),
+        ))))
+    } else {
+        None
+    };
+    let mut acoustic_pending: Vec<vikram_voice::wake::BurstWake> = Vec::new();
+    let mut voice_id = if voice_config.voice_id_enabled {
+        let cfg = voice_config.clone();
+        let _ = std::thread::spawn(move || {
+            if let Err(err) = vikram_voice::voice_id::ensure_model_for_config(&cfg) {
+                eprintln!("voice_id: speaker model unavailable: {err}");
+            }
+        });
+        Some(vikram_voice::voice_id::VoiceIdentifier::new(&voice_config))
+    } else {
+        None
+    };
 
     loop {
         if loop_cancel.is_cancelled() || arbiter.is_stopped() {
@@ -8201,6 +10103,7 @@ async fn run_companion_voice_loop(
         if voice_muted.load(std::sync::atomic::Ordering::Relaxed) {
             pending_utterance.clear();
             pending_preroll.clear();
+            acoustic_pending.clear();
             speech_ms = 0;
             silence_ms = 0;
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -8222,6 +10125,9 @@ async fn run_companion_voice_loop(
         let Some(active_session) = session_slot.take() else {
             break;
         };
+        let acoustic_hits_now = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+            vikram_voice::wake::BurstWake,
+        >::new()));
         let listen_out = listen_companion_segment(
             app,
             active_session,
@@ -8230,6 +10136,8 @@ async fn run_companion_voice_loop(
             &output_level,
             &conversation_session,
             std::mem::take(&mut pending_preroll),
+            acoustic_tap.clone(),
+            std::sync::Arc::clone(&acoustic_hits_now),
         )
         .await;
 
@@ -8240,7 +10148,11 @@ async fn run_companion_voice_loop(
                 break;
             }
         };
+        let take_pcm = returned_session.last_take_pcm().to_vec();
+        let take_sample_rate = returned_session.sample_rate();
         session_slot = Some(returned_session);
+        let take_hits =
+            std::mem::take(&mut *acoustic_hits_now.lock().unwrap_or_else(|e| e.into_inner()));
 
         match listen_res {
             Ok(Some(segment)) => {
@@ -8249,26 +10161,59 @@ async fn run_companion_voice_loop(
                     let is_echo = recent_spoken
                         .iter()
                         .any(|spoken| vikram_voice::is_tts_echo_default(trimmed, spoken));
-                    if vikram_voice::is_stt_silence_hallucination(trimmed) || is_echo {
+                    let hallucination = vikram_voice::is_stt_silence_hallucination(trimmed);
+                    // Echo is never a wake source. A main-transcript hallucination is ignored
+                    // unless the acoustic burst decoder heard the wake phrase, in which case the
+                    // burst (speaker-ID gated below) is the more trustworthy signal.
+                    if is_echo || (hallucination && !(wake_enabled && !take_hits.is_empty())) {
                         if !pending_utterance.is_empty() {
                             silence_ms =
                                 silence_ms.saturating_add(eot.config().max_hold_silence_ms);
                         }
                         continue;
                     }
-                    if !pending_utterance.is_empty() {
-                        pending_utterance.push(' ');
+                    if !verify_voice_owner_or_reject(
+                        &mut voice_id,
+                        &voice_config,
+                        &take_pcm,
+                        take_sample_rate,
+                    )
+                    .await
+                    {
+                        pending_utterance.clear();
+                        speech_ms = 0;
+                        silence_ms = 0;
+                        acoustic_pending.clear();
+                        continue;
                     }
-                    pending_utterance.push_str(trimmed);
-                    speech_ms = speech_ms.saturating_add(
-                        (trimmed.split_whitespace().count() as u64 * 300)
-                            .max(eot.config().min_speech_ms),
-                    );
-                    // The capture ended after its silence window, so treat the take as a normal
-                    // endpoint candidate. A trailing "and", "um", comma or ellipsis makes
-                    // EotPredictor hold and keep listening so the next segment merges into the
-                    // same request; a complete thought endpoints immediately.
-                    silence_ms = eot.config().normal_silence_ms;
+                    if hallucination {
+                        if !apply_acoustic_wake(
+                            take_hits,
+                            wake_enabled,
+                            &mut pending_utterance,
+                            &mut wake_armed,
+                            &mut speech_ms,
+                            &mut silence_ms,
+                            &eot,
+                        ) {
+                            continue;
+                        }
+                    } else {
+                        acoustic_pending.extend(take_hits);
+                        if !pending_utterance.is_empty() {
+                            pending_utterance.push(' ');
+                        }
+                        pending_utterance.push_str(trimmed);
+                        speech_ms = speech_ms.saturating_add(
+                            (trimmed.split_whitespace().count() as u64 * 300)
+                                .max(eot.config().min_speech_ms),
+                        );
+                        // The capture ended after its silence window, so treat the take as a normal
+                        // endpoint candidate. A trailing "and", "um", comma or ellipsis makes
+                        // EotPredictor hold and keep listening so the next segment merges into the
+                        // same request; a complete thought endpoints immediately.
+                        silence_ms = eot.config().normal_silence_ms;
+                    }
                 } else if !pending_utterance.is_empty() {
                     silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
                 } else {
@@ -8276,7 +10221,33 @@ async fn run_companion_voice_loop(
                 }
             }
             Ok(None) => {
-                if !pending_utterance.is_empty() {
+                if wake_enabled && !take_hits.is_empty() {
+                    if !verify_voice_owner_or_reject(
+                        &mut voice_id,
+                        &voice_config,
+                        &take_pcm,
+                        take_sample_rate,
+                    )
+                    .await
+                    {
+                        pending_utterance.clear();
+                        speech_ms = 0;
+                        silence_ms = 0;
+                        acoustic_pending.clear();
+                        continue;
+                    }
+                    if !apply_acoustic_wake(
+                        take_hits,
+                        wake_enabled,
+                        &mut pending_utterance,
+                        &mut wake_armed,
+                        &mut speech_ms,
+                        &mut silence_ms,
+                        &eot,
+                    ) {
+                        continue;
+                    }
+                } else if !pending_utterance.is_empty() {
                     silence_ms = silence_ms.saturating_add(eot.config().max_hold_silence_ms);
                 } else {
                     continue;
@@ -8301,15 +10272,14 @@ async fn run_companion_voice_loop(
                 if last_listen_error_at
                     .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(10))
                 {
-                    eprintln!(
-                        "voice listen paused ({err}); retrying with a fresh stream"
-                    );
+                    eprintln!("voice listen paused ({err}); retrying with a fresh stream");
                     last_listen_error_at = Some(now);
                 }
                 pending_utterance.clear();
                 speech_ms = 0;
                 silence_ms = 0;
                 pending_preroll.clear();
+                acoustic_pending.clear();
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 continue;
             }
@@ -8322,6 +10292,7 @@ async fn run_companion_voice_loop(
                 let mut utterance = std::mem::take(&mut pending_utterance);
                 speech_ms = 0;
                 silence_ms = 0;
+                let acoustic_hit = acoustic_pending.drain(..).last();
                 let is_echo = recent_spoken
                     .iter()
                     .any(|spoken| vikram_voice::is_tts_echo_default(&utterance, spoken));
@@ -8339,7 +10310,18 @@ async fn run_companion_voice_loop(
                             utterance = rest;
                         }
                         WakeMatch::None => {
-                            if wake_armed {
+                            if let Some(hit) = acoustic_hit {
+                                // The acoustic burst decode heard the wake phrase when the main
+                                // transcript did not: use the burst's remainder, or arm on a bare
+                                // wake word exactly like the transcript gate.
+                                let rest = hit.hit.rest.trim().to_owned();
+                                if rest.is_empty() {
+                                    wake_armed = true;
+                                    continue;
+                                }
+                                wake_armed = false;
+                                utterance = rest;
+                            } else if wake_armed {
                                 wake_armed = false;
                             } else {
                                 continue;
@@ -8563,12 +10545,7 @@ fn should_install_default_piper_voice(config: &vikram_voice::VoiceConfig) -> boo
         Some(path) => path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                matches!(
-                    name,
-                    "en_US-lessac-medium.onnx" | "en_GB-alan-low.onnx"
-                )
-            }),
+            .is_some_and(|name| matches!(name, "en_US-lessac-medium.onnx" | "en_GB-alan-low.onnx")),
     }
 }
 
@@ -8598,7 +10575,69 @@ fn install_default_piper_voice(config: &mut vikram_voice::VoiceConfig, label: &s
     }
 }
 
-/// Launch `vikram-companion-overlay` wired to the V2 gateway SSE stream and live voice loop.
+/// Whether startup should pre-download the TinyASR models: only when TinyASR is the selected ASR
+/// engine and at least one pinned model file is still missing.
+fn should_install_default_tinyasr_voice(config: &vikram_voice::VoiceConfig) -> bool {
+    config.asr_engine == vikram_voice::AsrEngineChoice::TinyAsr
+        && !vikram_voice::tinyasr_missing(config).is_empty()
+}
+
+/// Pre-download the TinyASR models before a session starts, so the first utterance does not pay
+/// for the download. A failure is reported and left for first-use retry; it never aborts startup.
+fn install_default_tinyasr_voice(config: &vikram_voice::VoiceConfig, label: &str) {
+    if !should_install_default_tinyasr_voice(config) {
+        return;
+    }
+    match vikram_voice::ensure_tinyasr_models(config) {
+        Ok(path) => {
+            println!("{label}: TinyASR voice models ready at {}", path.display());
+        }
+        Err(err) => {
+            eprintln!(
+                "{label}: TinyASR voice models unavailable ({err}); will retry on first transcription"
+            );
+        }
+    }
+}
+
+/// Mirror companion-relevant kernel events into the runtime's persisted NotificationCenter.
+fn spawn_companion_notification_recorder(
+    mut rx: tokio::sync::broadcast::Receiver<vikram_kernel::Event>,
+    runtime: Arc<tokio::sync::Mutex<vikram_companion::CompanionRuntime>>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                event = rx.recv() => match event {
+                    Ok(event) => {
+                        let (title, body) = match &event.msg {
+                            EventMsg::ReminderDue { text, .. } => {
+                                ("Reminder".to_owned(), text.clone())
+                            }
+                            EventMsg::TaskUpdated { title, state, .. }
+                                if matches!(state.as_str(), "completed" | "failed") =>
+                            {
+                                (format!("Task {state}"), title.clone())
+                            }
+                            _ => continue,
+                        };
+                        let mut rt = runtime.lock().await;
+                        if let Err(err) = rt.notify(title, body) {
+                            eprintln!("companion notification persist failed: {err}");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
+}
+
+/// Launch the `vikram-companion-ui` desktop window wired to the V2 gateway SSE
+/// stream and live voice loop.
 pub async fn companion(
     app: &VikramOsApp,
     mode: &str,
@@ -8608,8 +10647,8 @@ pub async fn companion(
     token: Option<&str>,
     voice_enabled: bool,
 ) -> Result<()> {
-    // Host UI, not agent code execution: launches the operator's desktop companion overlay.
-    vikram_sandbox::host_ui("launches the vikram-companion-overlay desktop window");
+    // Host UI, not agent code execution: launches the operator's desktop companion UI.
+    vikram_sandbox::host_ui("launches the vikram-companion-ui desktop window");
 
     let addr: SocketAddr = bind
         .parse()
@@ -8650,9 +10689,9 @@ pub async fn companion(
             )
         };
 
-    let events_url = format!("http://{effective_bind}/v2/events");
-    let overlay_bin = companion_overlay_bin();
-    let mut cmd = Command::new(&overlay_bin);
+    let events_url = format!("http://{effective_bind}/v2/events?session_id=companion");
+    let ui_bin = companion_ui_bin();
+    let mut cmd = Command::new(&ui_bin);
     cmd.arg("--gateway-v2")
         .arg(&events_url)
         .arg("--mode")
@@ -8668,13 +10707,41 @@ pub async fn companion(
     }
 
     let mut child = cmd.spawn().map_err(|err| {
+        let hint = if ui_bin == Path::new("vikram-companion-ui") {
+            " (build it with `cargo build -p vikram-companion-ui`)"
+        } else {
+            ""
+        };
         OsError::Config(format!(
-            "failed to launch `{}`: {err}",
-            overlay_bin.display()
+            "failed to launch `{}`: {err}{hint}",
+            ui_bin.display()
         ))
     })?;
 
-    println!("vikram companion overlay started ({events_url}, mode={mode}, form={form})");
+    println!("vikram companion UI started ({events_url}, mode={mode}, form={form})");
+
+    // Companion runtime: persisted notifications + first-run onboarding state.
+    let companion_home = vikram_home_dir();
+    let persona = crate::runtime::companion_persona(companion_home.as_deref());
+    let mut companion_runtime = vikram_companion::CompanionRuntime::load(companion_home.as_deref());
+    if let Err(err) = companion_runtime.begin_onboarding(&persona.hello()) {
+        eprintln!("companion onboarding state unavailable: {err}");
+    }
+    if let Err(err) = companion_runtime.notify(
+        "Companion started",
+        format!("mode={mode} form={form} look={}", look.unwrap_or("default")),
+    ) {
+        eprintln!("companion notification center unavailable: {err}");
+    }
+    let companion_runtime = Arc::new(tokio::sync::Mutex::new(companion_runtime));
+
+    // Record companion notifications (reminders, task completions) in the bounded center.
+    let notifications_cancel = CancellationToken::new();
+    let mut notification_handles = vec![spawn_companion_notification_recorder(
+        app.bus.subscribe(),
+        companion_runtime.clone(),
+        notifications_cancel.clone(),
+    )];
 
     // Deliver due reminders (commitments persisted in the kernel) onto the companion session.
     let reminder_cancel = CancellationToken::new();
@@ -8682,11 +10749,18 @@ pub async fn companion(
         match crate::reminder_scheduler::ReminderScheduler::new(app.store.clone(), "companion")
             .await
         {
-            Ok(scheduler) => Some(crate::reminder_scheduler::spawn_reminder_loop_with_cancel(
-                std::sync::Arc::new(tokio::sync::Mutex::new(scheduler)),
-                1000,
-                reminder_cancel.clone(),
-            )),
+            Ok(scheduler) => {
+                notification_handles.push(spawn_companion_notification_recorder(
+                    scheduler.bus.subscribe(),
+                    companion_runtime.clone(),
+                    notifications_cancel.clone(),
+                ));
+                Some(crate::reminder_scheduler::spawn_reminder_loop_with_cancel(
+                    std::sync::Arc::new(tokio::sync::Mutex::new(scheduler)),
+                    1000,
+                    reminder_cancel.clone(),
+                ))
+            }
             Err(err) => {
                 eprintln!("companion reminders unavailable: {err}");
                 None
@@ -8698,6 +10772,7 @@ pub async fn companion(
         let cancel = focus_cancel.clone();
         let bus = app.bus.clone();
         let gum = app.gum.clone();
+        let runtime = companion_runtime.clone();
         tokio::spawn(async move {
             let mut last_nudge: u64 = 0;
             let mut tick = tokio::time::interval(Duration::from_secs(20));
@@ -8729,6 +10804,9 @@ pub async fn companion(
                             win.chars().take(40).collect::<String>(),
                             focus.goal
                         );
+                        if let Ok(mut rt) = runtime.try_lock() {
+                            let _ = rt.notify("Focus nudge", text.clone());
+                        }
                         bus.publish_ephemeral(
                             "companion",
                             serde_json::json!({
@@ -8749,6 +10827,7 @@ pub async fn companion(
                 let mut config = vikram_voice::VoiceConfig::load()
                     .map_err(|e| format!("voice config error: {e}"))?;
                 install_default_piper_voice(&mut config, "vikram companion");
+                install_default_tinyasr_voice(&config, "vikram companion");
                 config.apply_companion_defaults();
                 vikram_voice::VoiceSession::start(config).map_err(|e| format!("{e}"))
             },
@@ -8865,7 +10944,7 @@ pub async fn companion(
             status = child.wait() => {
                 voice_cancel.cancel();
                 if let Ok(exit) = status && !exit.success() {
-                    eprintln!("companion overlay exited with {exit}");
+                    eprintln!("companion UI exited with {exit}");
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -8876,7 +10955,7 @@ pub async fn companion(
                 tokio::select! {
                     status = child.wait() => {
                         if let Ok(exit) = status && !exit.success() {
-                            eprintln!("companion overlay exited with {exit}");
+                            eprintln!("companion UI exited with {exit}");
                         }
                     }
                     _ = tokio::signal::ctrl_c() => {
@@ -8889,7 +10968,7 @@ pub async fn companion(
         tokio::select! {
             status = child.wait() => {
                 if let Ok(exit) = status && !exit.success() {
-                    eprintln!("companion overlay exited with {exit}");
+                    eprintln!("companion UI exited with {exit}");
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -8904,6 +10983,13 @@ pub async fn companion(
     }
     focus_cancel.cancel();
     let _ = focus_handle.await;
+    notifications_cancel.cancel();
+    for handle in notification_handles {
+        let _ = handle.await;
+    }
+    if let Err(err) = companion_runtime.lock().await.save() {
+        eprintln!("companion runtime save failed: {err}");
+    }
     if let Some(handle) = gateway_handle {
         handle.shutdown().await;
     }
@@ -9117,6 +11203,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tinyasr_model_names_are_detected() {
+        assert!(is_tinyasr_model_name("tinyasr"));
+        assert!(is_tinyasr_model_name(" TinyASR-EN "));
+        assert!(is_tinyasr_model_name("tinyasr-all"));
+        assert!(!is_tinyasr_model_name("whisper-base"));
+        assert!(!is_tinyasr_model_name(""));
+        assert!(!is_tinyasr_model_name("tiny"));
+    }
+
+    #[test]
+    fn tinyasr_pull_names_are_validated() {
+        for name in [
+            "tinyasr",
+            "tinyasr-all",
+            " TINYASR-EN ",
+            "tinyasr-hi",
+            "tinyasr-vad",
+            "tinyasr-lid",
+            "tinyasr-par",
+        ] {
+            assert!(validate_tinyasr_pull_name(name).is_ok(), "{name}");
+        }
+        let err = validate_tinyasr_pull_name("tinyasr-bogus").unwrap_err();
+        assert!(err.contains("unknown tinyasr model"), "{err}");
+        assert!(err.contains("tinyasr-en"), "{err}");
+        assert!(err.contains("whisper-base"), "{err}");
+    }
+
+    #[test]
+    fn tinyasr_missing_slugs_map_file_names() {
+        let slugs = tinyasr_missing_slugs(&[
+            "en-ru-uk.tzf",
+            "undefined",
+            "tinylid.bin",
+            "silero_vad.onnx",
+        ]);
+        assert_eq!(slugs, vec!["en", "lid", "vad"]);
+    }
+
+    #[test]
+    fn tinyasr_listing_shows_files_and_missing_hint() {
+        assert!(format_tinyasr_model_listing(&[], &["en"]).is_none());
+        let installed = vec![
+            (
+                "en",
+                PathBuf::from("/models/tinyasr/en-ru-uk.tzf"),
+                33_400_935,
+            ),
+            (
+                "vad",
+                PathBuf::from("/models/tinyasr/silero_vad.onnx"),
+                1_936_861,
+            ),
+        ];
+        let listing = format_tinyasr_model_listing(&installed, &["hi", "lid", "par"]).unwrap();
+        assert!(listing.contains("tinyasr models:"), "{listing}");
+        assert!(
+            listing.contains("en  31.9 MiB  /models/tinyasr/en-ru-uk.tzf"),
+            "{listing}"
+        );
+        assert!(
+            listing.contains("vad  1.8 MiB  /models/tinyasr/silero_vad.onnx"),
+            "{listing}"
+        );
+        assert!(
+            listing
+                .contains("tinyasr missing: hi, lid, par; run `vikram voice model pull tinyasr`"),
+            "{listing}"
+        );
+        let complete = format_tinyasr_model_listing(&installed, &[]).unwrap();
+        assert!(!complete.contains("tinyasr missing:"), "{complete}");
+    }
+
+    #[test]
+    fn voice_enroll_validates_sample_count_and_duration_bounds() {
+        assert!(validate_voice_enroll(3, 4_000).is_ok());
+        assert!(validate_voice_enroll(1, 1_000).is_ok());
+        assert!(validate_voice_enroll(20, 60_000).is_ok());
+        let err = validate_voice_enroll(0, 4_000).unwrap_err();
+        assert!(err.contains("--samples"), "{err}");
+        let err = validate_voice_enroll(21, 4_000).unwrap_err();
+        assert!(err.contains("--samples"), "{err}");
+        let err = validate_voice_enroll(3, 999).unwrap_err();
+        assert!(err.contains("--max-ms"), "{err}");
+        let err = validate_voice_enroll(3, 60_001).unwrap_err();
+        assert!(err.contains("--max-ms"), "{err}");
+    }
+
+    #[test]
     fn build_run_prompt_appends_files_with_delimiters() {
         let dir = tempfile::TempDir::new().unwrap();
         let ctx = dir.path().join("ctx.txt");
@@ -9167,11 +11342,7 @@ mod tests {
         assert!(checks.iter().any(|c| c.name == "sqlite"));
         assert!(checks.iter().any(|c| c.name == "memory"));
 
-        let goal = vikram_loop::goal::GoalState::new(
-            "goal-inspect",
-            "tests pass",
-            vikram_loop::goal::GoalBudget::new(4),
-        );
+        let goal = vikram_loop::goal::GoalState::new("goal-inspect", "tests pass");
         vikram_loop::goal::save_session_goal(&app.store, "ses-inspect", &goal)
             .await
             .expect("goal saved");
@@ -9512,8 +11683,9 @@ mod tests {
             usage: TokenUsage {
                 input_tokens: 10,
                 output_tokens: 5,
+                reasoning_tokens: 3,
                 cache_read_tokens: 2,
-                cache_write_tokens: 0,
+                cache_write_tokens: 1,
             },
             ..RunReport::default()
         };
@@ -9523,6 +11695,12 @@ mod tests {
         assert_eq!(json["text"], "answer");
         assert_eq!(json["usage"]["input_tokens"], 10);
         assert_eq!(json["usage"]["output_tokens"], 5);
+        assert_eq!(json["total_input_tokens"], 13);
+        assert_eq!(json["total_output_tokens"], 8);
+        assert_eq!(json["total_tokens"], 21);
+        assert!(json["cache_read_rate_pct"].is_number());
+        assert_eq!(json["pricing_model"], serde_json::Value::Null);
+        assert_eq!(json["estimated_cost_usd"], serde_json::Value::Null);
 
         let failed = RunReport {
             outcome: Some(TurnOutcome::Failed {
@@ -9531,6 +11709,57 @@ mod tests {
             ..RunReport::default()
         };
         assert_eq!(failed.to_json()["outcome"]["failed"]["error"], "boom");
+    }
+
+    #[test]
+    fn run_report_cost_estimate_is_additive_and_unpriced_when_model_missing() {
+        let mut prices = std::collections::HashMap::new();
+        prices.insert(
+            "claude-sonnet-4".to_owned(),
+            TokenPrice {
+                input_per_mtok: 3.0,
+                output_per_mtok: 15.0,
+                cache_read_per_mtok: Some(0.3),
+                cache_write_per_mtok: Some(3.75),
+            },
+        );
+        let mut report = RunReport {
+            session_id: "run-priced".into(),
+            outcome: Some(TurnOutcome::Completed),
+            text: "done".into(),
+            usage: TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                reasoning_tokens: 100,
+                cache_read_tokens: 2_000,
+                cache_write_tokens: 400,
+            },
+            ..RunReport::default()
+        };
+        report.apply_cost_estimate(Some("claude-sonnet-4".to_owned()), &prices);
+        // 1000 input @3 + 300 output @15 + 2000 cache_read @0.3 + 400 cache_write @3.75.
+        let expected =
+            1_000.0 / 1e6 * 3.0 + 300.0 / 1e6 * 15.0 + 2_000.0 / 1e6 * 0.3 + 400.0 / 1e6 * 3.75;
+        let cost = report.estimated_cost_usd.expect("priced cost");
+        assert!(
+            (cost - expected).abs() < 1e-12,
+            "cost={cost} expected={expected}"
+        );
+        let json = report.to_json();
+        assert_eq!(json["pricing_model"], "claude-sonnet-4");
+        assert_eq!(json["estimated_cost_usd"], cost);
+
+        // A configured model without a price entry stays unpriced instead of zero.
+        report.apply_cost_estimate(Some("unknown-model".to_owned()), &prices);
+        assert_eq!(report.estimated_cost_usd, None);
+        let json = report.to_json();
+        assert_eq!(json["pricing_model"], "unknown-model");
+        assert_eq!(json["estimated_cost_usd"], serde_json::Value::Null);
+
+        // No configured model at all also stays unpriced.
+        report.apply_cost_estimate(None, &prices);
+        assert_eq!(report.estimated_cost_usd, None);
+        assert_eq!(report.to_json()["pricing_model"], serde_json::Value::Null);
     }
 
     #[test]
@@ -9603,6 +11832,26 @@ mod tests {
         app.shutdown().await;
     }
 
+    fn test_custom_agent(name: &str, mode: AgentMode) -> CustomAgent {
+        CustomAgent {
+            name: name.to_owned(),
+            description: None,
+            mode,
+            model: None,
+            temperature: None,
+            top_p: None,
+            prompt: None,
+            tools: BTreeMap::new(),
+            permission: None,
+            hidden: false,
+            disabled: false,
+            steps: None,
+            color: None,
+            source: None,
+            options: BTreeMap::new(),
+        }
+    }
+
     #[test]
     fn expand_chat_custom_command_matches_name_and_expands_args() {
         let cmds = vec![crate::custom_commands::CustomSlashCommand {
@@ -9610,11 +11859,509 @@ mod tests {
             description: "Review code".to_owned(),
             template: "Review $ARGUMENTS carefully.".to_owned(),
             source: PathBuf::from("review.md"),
+            agent: Some("plan".to_owned()),
+            model: Some("openai/gpt-5#high".to_owned()),
+            subagent: Some(false),
         }];
-        let expanded = expand_chat_custom_command("/review src/main.rs", &cmds).unwrap();
-        assert_eq!(expanded, "Review src/main.rs carefully.");
-        assert!(expand_chat_custom_command("/unknown hi", &cmds).is_none());
-        assert!(expand_chat_custom_command("/reviewing hi", &cmds).is_none());
+        let agents = AgentRegistry::new();
+        let invocation = expand_chat_custom_command("/review src/main.rs", &cmds, &agents).unwrap();
+        assert_eq!(invocation.expanded, "Review src/main.rs carefully.");
+        // Raw arguments preserve leading/trailing whitespace like OpenCode's parseSlashHead.
+        let invocation =
+            expand_chat_custom_command("/review   src/main.rs  ", &cmds, &agents).unwrap();
+        assert_eq!(invocation.expanded, "Review   src/main.rs   carefully.");
+        assert_eq!(invocation.agent.as_deref(), Some("plan"));
+        assert!(!invocation.agent_found);
+        assert!(!invocation.dispatch_subagent);
+        assert_eq!(invocation.subagent, Some(false));
+        assert!(
+            invocation
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("custom agent `plan` not found")),
+            "missing unknown-agent warning: {:?}",
+            invocation.warnings
+        );
+        let model = invocation.model.expect("model selection");
+        assert_eq!(model.provider_id, "openai");
+        assert_eq!(model.model, "gpt-5");
+        assert_eq!(model.variant.as_deref(), Some("high"));
+        assert!(expand_chat_custom_command("/unknown hi", &cmds, &agents).is_none());
+        assert!(expand_chat_custom_command("/reviewing hi", &cmds, &agents).is_none());
+    }
+
+    #[test]
+    fn custom_agent_registry_helper_discovers_roots_and_overlays_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        let vikram_home = dir.path().join("vikram-home");
+        let opencode_home = dir.path().join("opencode-home");
+        std::fs::create_dir_all(workspace.join(".vikram/agents")).unwrap();
+        std::fs::create_dir_all(vikram_home.join("agents")).unwrap();
+        std::fs::create_dir_all(opencode_home.join("agent")).unwrap();
+        std::fs::write(
+            workspace.join(".vikram/agents/reviewer.md"),
+            "---\ndescription: Project reviewer\nmodel: openai/project-model\n---\nProject prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            vikram_home.join("agents/user-helper.md"),
+            "---\ndescription: User helper\nmode: all\n---\nUser prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            opencode_home.join("agent/opencode-helper.md"),
+            "---\ndescription: OpenCode helper\n---\nOpenCode prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            vikram_home.join("config.json"),
+            r#"{
+                "agents": {
+                    "reviewer": {
+                        "description": "Config reviewer",
+                        "mode": "subagent",
+                        "model": "anthropic/claude#high",
+                        "prompt": "Config reviewer prompt"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let registry = load_custom_agent_registry_with_roots(
+            &workspace,
+            Some(&vikram_home),
+            Some(&opencode_home),
+        )
+        .unwrap();
+        let reviewer = registry.get("reviewer").expect("reviewer");
+        assert_eq!(reviewer.description.as_deref(), Some("Config reviewer"));
+        assert_eq!(reviewer.mode, AgentMode::Subagent);
+        assert_eq!(
+            reviewer.model.as_ref().map(|m| m.as_short()).as_deref(),
+            Some("anthropic/claude#high")
+        );
+        assert_eq!(reviewer.prompt.as_deref(), Some("Config reviewer prompt"));
+        assert!(registry.get("user-helper").is_some());
+        assert!(registry.get("opencode-helper").is_some());
+    }
+
+    #[test]
+    fn custom_agent_registry_overlays_trusted_project_config_layers_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        let vikram_home = dir.path().join("vikram-home");
+        std::fs::create_dir_all(workspace.join(".vikram")).unwrap();
+        std::fs::create_dir_all(&vikram_home).unwrap();
+        std::fs::write(
+            workspace.join(".vikram/config.json"),
+            r#"{
+                "agents": {
+                    "project-only": {
+                        "description": "Project config agent",
+                        "mode": "subagent",
+                        "prompt": "Project prompt"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let untrusted =
+            load_custom_agent_registry_with_roots(&workspace, Some(&vikram_home), None).unwrap();
+        assert!(
+            untrusted.get("project-only").is_none(),
+            "untrusted project config must not define agents"
+        );
+
+        vikram_runtime::config_layers::set_project_config_trusted(&workspace, &vikram_home, true)
+            .unwrap();
+        let trusted =
+            load_custom_agent_registry_with_roots(&workspace, Some(&vikram_home), None).unwrap();
+        let agent = trusted
+            .get("project-only")
+            .expect("trusted project config agent");
+        assert_eq!(agent.mode, AgentMode::Subagent);
+        assert_eq!(agent.prompt.as_deref(), Some("Project prompt"));
+    }
+
+    #[test]
+    fn custom_command_agent_resolves_model_prompt_tools_and_subagent_mode() {
+        let mut agent = test_custom_agent("planner", AgentMode::Subagent);
+        agent.model = Some(crate::custom_agents::AgentModel {
+            provider: "anthropic".to_owned(),
+            model: "claude".to_owned(),
+            variant: Some("high".to_owned()),
+        });
+        agent.prompt = Some("You are the planning agent.".to_owned());
+        agent.steps = Some(7);
+        agent.tools = BTreeMap::from([("*".to_owned(), false), ("read".to_owned(), true)]);
+        agent.permission = Some(serde_json::json!({"edit": "deny"}));
+        agent.temperature = Some(0.2);
+        agent.options = BTreeMap::from([("request".to_owned(), serde_json::json!({}))]);
+        let agents = AgentRegistry::from_agents(vec![agent]);
+        let commands = vec![crate::custom_commands::CustomSlashCommand {
+            name: "plan".to_owned(),
+            description: "Plan".to_owned(),
+            template: "Plan $ARGUMENTS".to_owned(),
+            source: PathBuf::from("plan.md"),
+            agent: Some("planner".to_owned()),
+            model: None,
+            subagent: None,
+        }];
+
+        let invocation = expand_chat_custom_command("/plan auth", &commands, &agents).unwrap();
+        assert!(invocation.agent_found);
+        assert_eq!(invocation.agent_mode, Some(AgentMode::Subagent));
+        assert_eq!(invocation.template_expanded, "Plan auth");
+        assert!(
+            invocation.expanded.contains("You are the planning agent.")
+                && invocation.expanded.ends_with("Plan auth")
+        );
+        let model = invocation.model.clone().expect("agent model fallback");
+        assert_eq!(model.provider_id, "anthropic");
+        assert_eq!(model.model, "claude");
+        assert_eq!(model.variant.as_deref(), Some("high"));
+        assert!(invocation.dispatch_subagent);
+        assert_eq!(
+            invocation.allowed_tools,
+            Some(HashSet::from(["fs.read".to_owned()]))
+        );
+        assert!(
+            invocation
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("permissions"))
+        );
+        assert!(
+            invocation
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("sampling parameters"))
+        );
+        assert!(
+            !invocation
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("tool toggles"))
+        );
+
+        let workspace = PathBuf::from("/tmp/ws");
+        let spec = build_chat_subagent_spec(&invocation, &workspace, Some(99));
+        assert_eq!(spec.name, "planner");
+        assert_eq!(spec.objective, invocation.expanded);
+        assert_eq!(spec.model_hint.as_deref(), Some("anthropic/claude#high"));
+        assert_eq!(
+            spec.allowed_tools,
+            Some(HashSet::from(["fs.read".to_owned()]))
+        );
+        assert_eq!(spec.writable_roots, vec![workspace]);
+        assert!(!spec.use_worktree);
+        assert_eq!(spec.max_steps, Some(7));
+
+        // Command model overrides the agent model; explicit subagent: false overrides
+        // an agent whose mode is `subagent` (OpenCode `subagent ?? mode === "subagent"`).
+        let mut inline_cmd = commands[0].clone();
+        inline_cmd.model = Some("openai/gpt-5#low".to_owned());
+        inline_cmd.subagent = Some(false);
+        let inline = expand_chat_custom_command("/plan auth", &[inline_cmd], &agents).unwrap();
+        let model = inline.model.expect("command model wins");
+        assert_eq!(model.provider_id, "openai");
+        assert_eq!(model.model, "gpt-5");
+        assert_eq!(model.variant.as_deref(), Some("low"));
+        assert!(!inline.dispatch_subagent);
+        assert!(
+            inline
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("tool toggles"))
+        );
+        assert!(inline.expanded.contains("You are the planning agent."));
+    }
+
+    #[test]
+    fn custom_command_subagent_flag_and_all_mode_rules() {
+        let all_agent = test_custom_agent("helper", AgentMode::All);
+        let agents = AgentRegistry::from_agents(vec![all_agent]);
+        let base = crate::custom_commands::CustomSlashCommand {
+            name: "help".to_owned(),
+            description: "Help".to_owned(),
+            template: "Help $ARGUMENTS".to_owned(),
+            source: PathBuf::from("help.md"),
+            agent: Some("helper".to_owned()),
+            model: None,
+            subagent: None,
+        };
+        let invocation =
+            expand_chat_custom_command("/help", std::slice::from_ref(&base), &agents).unwrap();
+        assert!(!invocation.dispatch_subagent);
+        let mut forced = base.clone();
+        forced.subagent = Some(true);
+        let invocation = expand_chat_custom_command("/help", &[forced], &agents).unwrap();
+        assert!(invocation.dispatch_subagent);
+        let spec = build_chat_subagent_spec(&invocation, Path::new("/tmp/ws"), Some(12));
+        assert_eq!(spec.max_steps, Some(12));
+    }
+
+    #[test]
+    fn custom_agent_tools_map_conversion_handles_wildcards_and_deny_maps() {
+        let mut agent = test_custom_agent("tools", AgentMode::Subagent);
+        // Unknown/empty map leaves the parent tool access untouched.
+        assert_eq!(
+            derive_custom_agent_allowed_tools(Some(&agent)),
+            (None, vec![])
+        );
+
+        agent.tools = BTreeMap::from([("*".to_owned(), false)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::new()));
+        assert!(warnings.is_empty());
+
+        agent.tools = BTreeMap::from([
+            ("*".to_owned(), false),
+            ("read".to_owned(), true),
+            ("write".to_owned(), false),
+        ]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::from(["fs.read".to_owned()])));
+        assert!(warnings.is_empty());
+
+        agent.tools = BTreeMap::from([("*".to_owned(), true), ("write".to_owned(), false)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, None);
+        assert!(warnings.iter().any(|warning| warning.contains("write")));
+        assert!(warnings.iter().any(|warning| warning.contains("fs.write")));
+
+        agent.tools = BTreeMap::from([("read".to_owned(), true), ("write".to_owned(), false)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, None);
+        assert!(warnings.iter().any(|warning| warning.contains("write")));
+
+        agent.tools = BTreeMap::from([("*".to_owned(), true)]);
+        assert_eq!(
+            derive_custom_agent_allowed_tools(Some(&agent)),
+            (None, vec![])
+        );
+        assert_eq!(derive_custom_agent_allowed_tools(None), (None, vec![]));
+    }
+
+    #[test]
+    fn custom_agent_tools_map_opencode_keys_to_registered_vikram_names() {
+        let mut agent = test_custom_agent("mapper", AgentMode::Subagent);
+        agent.tools = BTreeMap::from([
+            ("*".to_owned(), false),
+            ("read".to_owned(), true),
+            ("edit".to_owned(), true),
+            ("write".to_owned(), true),
+            ("patch".to_owned(), true),
+            ("glob".to_owned(), true),
+            ("grep".to_owned(), true),
+            ("bash".to_owned(), true),
+            ("webfetch".to_owned(), true),
+            ("websearch".to_owned(), true),
+            ("task".to_owned(), true),
+            ("question".to_owned(), true),
+            ("skill".to_owned(), true),
+        ]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(
+            allowed,
+            Some(HashSet::from([
+                "fs.read".to_owned(),
+                "fs.edit".to_owned(),
+                "fs.write".to_owned(),
+                "fs.patch".to_owned(),
+                "search.glob".to_owned(),
+                "search.grep".to_owned(),
+                "shell.run".to_owned(),
+                "web.fetch".to_owned(),
+                "web.search".to_owned(),
+                "subagent.spawn".to_owned(),
+                "ask.user".to_owned(),
+                "skill".to_owned(),
+                "skills.list".to_owned(),
+                "skills.read".to_owned(),
+            ]))
+        );
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    }
+
+    #[test]
+    fn custom_agent_tools_map_reports_unsupported_unknown_approximate_and_denies() {
+        let mut agent = test_custom_agent("reporter", AgentMode::Subagent);
+
+        // Approximate OpenCode todo mapping is real (`plan.update`) but warned.
+        agent.tools = BTreeMap::from([("*".to_owned(), false), ("todowrite".to_owned(), true)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::from(["plan.update".to_owned()])));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("todowrite") && warning.contains("plan.update"))
+        );
+
+        // Known OpenCode keys with no registered Vikram counterpart warn and are omitted.
+        agent.tools = BTreeMap::from([("*".to_owned(), false), ("todoread".to_owned(), true)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::new()));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("todoread") && warning.contains("omitted"))
+        );
+
+        // Explicit registered names and dynamic MCP/plugin names pass through.
+        agent.tools = BTreeMap::from([
+            ("*".to_owned(), false),
+            ("fs.read".to_owned(), true),
+            ("plan_steps".to_owned(), true),
+            ("mcp.demo.ping".to_owned(), true),
+            ("plugin.custom.echo".to_owned(), true),
+        ]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(
+            allowed,
+            Some(HashSet::from([
+                "fs.read".to_owned(),
+                "plan_steps".to_owned(),
+                "mcp.demo.ping".to_owned(),
+                "plugin.custom.echo".to_owned(),
+            ]))
+        );
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // Unknown non-dotted keys still pass through (plugin tools can have any name)
+        // but are reported instead of silently accepted.
+        agent.tools = BTreeMap::from([("*".to_owned(), false), ("my_tool".to_owned(), true)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::from(["my_tool".to_owned()])));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("my_tool") && warning.contains("verbatim"))
+        );
+
+        // Unknown dotted names also pass through with a warning instead of being
+        // silently accepted as built-ins.
+        agent.tools = BTreeMap::from([("*".to_owned(), false), ("made.up".to_owned(), true)]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::from(["made.up".to_owned()])));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("made.up") && warning.contains("verbatim"))
+        );
+
+        // Explicit deny wins when an alias and its target conflict.
+        agent.tools = BTreeMap::from([
+            ("*".to_owned(), false),
+            ("read".to_owned(), true),
+            ("fs.read".to_owned(), false),
+        ]);
+        let (allowed, warnings) = derive_custom_agent_allowed_tools(Some(&agent));
+        assert_eq!(allowed, Some(HashSet::new()));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("fs.read") && warning.contains("deny wins"))
+        );
+    }
+
+    #[test]
+    fn opencode_agent_tool_map_targets_exist_in_core_registry() {
+        let registry = vikram_loop::ToolRegistry::new();
+        let _proc_mgr = vikram_tools::register_core_tools_with_handles(
+            &registry,
+            false,
+            SandboxProfile::Off,
+            None,
+        );
+        for (opencode_key, targets) in OPENCODE_AGENT_TOOL_MAP {
+            for target in *targets {
+                if matches!(
+                    *target,
+                    "ask.user" | "subagent.spawn" | "skill" | "skills.list" | "skills.read"
+                ) {
+                    continue;
+                }
+                assert!(
+                    registry.get(target).is_some(),
+                    "mapping {opencode_key} -> {target} must name a registered core tool"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_custom_subagent_tool_allowlist_warns_missing_and_constrains_to_parent_lease() {
+        let registry = vikram_loop::ToolRegistry::new();
+        let _proc_mgr = vikram_tools::register_core_tools_with_handles(
+            &registry,
+            false,
+            SandboxProfile::Off,
+            None,
+        );
+        let root_lease =
+            vikram_kernel::CapabilityLease::new_root(0, u64::MAX, None, Vec::new(), false, 2);
+        let invocation = |allowed: &[&str]| ChatCustomCommandInvocation {
+            name: "tools".to_owned(),
+            template_expanded: "inspect".to_owned(),
+            expanded: "inspect".to_owned(),
+            model: None,
+            agent: Some("tools".to_owned()),
+            agent_found: true,
+            agent_mode: Some(AgentMode::Subagent),
+            subagent: None,
+            dispatch_subagent: true,
+            agent_steps: None,
+            allowed_tools: Some(
+                allowed
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<HashSet<_>>(),
+            ),
+            warnings: Vec::new(),
+        };
+
+        let mut invocation_root = invocation(&["fs.read", "fs.missing"]);
+        prepare_custom_subagent_tool_allowlist(&mut invocation_root, &registry, &root_lease);
+        assert!(
+            invocation_root
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("fs.missing") && warning.contains("not registered"))
+        );
+        assert!(
+            invocation_root
+                .allowed_tools
+                .as_ref()
+                .is_some_and(
+                    |allowed| allowed.contains("fs.read") && allowed.contains("fs.missing")
+                )
+        );
+
+        let parent_lease = vikram_kernel::CapabilityLease::new_root(
+            0,
+            u64::MAX,
+            Some(HashSet::from(["fs.read".to_owned()])),
+            Vec::new(),
+            false,
+            2,
+        );
+        let mut invocation_child = invocation(&["fs.read", "fs.write"]);
+        prepare_custom_subagent_tool_allowlist(&mut invocation_child, &registry, &parent_lease);
+        assert_eq!(
+            invocation_child.allowed_tools,
+            Some(HashSet::from(["fs.read".to_owned()]))
+        );
+        assert!(
+            invocation_child
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("parent capability lease")
+                    && warning.contains("fs.write"))
+        );
     }
 
     #[test]
@@ -9786,13 +12533,362 @@ mod tests {
 
     #[test]
     fn run_snapshot_helpers_gate_on_tool_calls_and_format_label() {
-        assert!(!should_capture_turn_snapshot(0));
-        assert!(should_capture_turn_snapshot(1));
-        assert!(should_capture_turn_snapshot(5));
+        assert!(!should_capture_turn_snapshot(0, true));
+        assert!(should_capture_turn_snapshot(1, true));
+        assert!(should_capture_turn_snapshot(5, true));
+        assert!(!should_capture_turn_snapshot(0, false));
+        assert!(!should_capture_turn_snapshot(5, false));
 
         assert_eq!(format_run_snapshot_label("ses-123"), "run:ses-123");
         assert_eq!(format_run_snapshot_label("  ses-abc  "), "run:ses-abc");
         assert_eq!(format_run_snapshot_label("   "), "run");
+    }
+
+    static MCP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct VikramHomeGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl VikramHomeGuard {
+        fn new(home: &Path) -> Self {
+            let previous = std::env::var_os("VIKRAM_HOME");
+            unsafe { std::env::set_var("VIKRAM_HOME", home) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for VikramHomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("VIKRAM_HOME", value) },
+                None => unsafe { std::env::remove_var("VIKRAM_HOME") },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_add_writes_legacy_entries_and_overwrites_previous_fields() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app = VikramOsApp::open_kernel_only(
+            dir.path(),
+            dir.path().join(".vikram"),
+            SandboxProfile::Off,
+        )
+        .await
+        .unwrap();
+        let path = app.workspace_root.join(".vikram").join("mcp.json");
+
+        let local = McpAddOptions {
+            command: Some("  npx  ".to_owned()),
+            args: vec!["-y".to_owned(), "server".to_owned()],
+            env: vec![
+                "TOKEN=a=b".to_owned(),
+                "TOKEN=override".to_owned(),
+                "OTHER=1".to_owned(),
+            ],
+            cwd: Some("  subdir  ".to_owned()),
+            startup_timeout_ms: Some(100),
+            catalog_timeout_ms: Some(200),
+            execution_timeout_ms: Some(300),
+            protocol: Some("legacy".to_owned()),
+            no_codemode: true,
+            pool: true,
+            transport_type: Some("local".to_owned()),
+            ..Default::default()
+        };
+        mcp_add(&app, "local", &local).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &doc["mcpServers"]["local"];
+        assert_eq!(entry["command"], "npx");
+        assert_eq!(entry["args"], serde_json::json!(["-y", "server"]));
+        assert_eq!(entry["env"]["TOKEN"], "override");
+        assert_eq!(entry["env"]["OTHER"], "1");
+        assert_eq!(entry["cwd"], "subdir");
+        assert_eq!(
+            entry["timeout"],
+            serde_json::json!({"startup": 100, "catalog": 200, "execution": 300})
+        );
+        assert_eq!(entry["protocol"], "legacy");
+        assert_eq!(entry["codemode"], false);
+        assert_eq!(entry["pool"], true);
+        assert!(entry.get("type").is_none());
+        assert!(entry.get("disabled").is_none());
+
+        let remote = McpAddOptions {
+            url: Some(" https://example.test/mcp ".to_owned()),
+            headers: vec![
+                "Authorization=Bearer token".to_owned(),
+                "Authorization=Bearer replaced".to_owned(),
+            ],
+            timeout_ms: Some(2500),
+            protocol: Some("2026-07-28".to_owned()),
+            transport_type: Some("http".to_owned()),
+            ..Default::default()
+        };
+        mcp_add(&app, "remote", &remote).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &doc["mcpServers"]["remote"];
+        assert_eq!(entry["url"], "https://example.test/mcp");
+        assert_eq!(entry["headers"]["Authorization"], "Bearer replaced");
+        assert_eq!(entry["timeout"], 2500);
+        assert_eq!(entry["protocol"], "2026-07-28");
+        assert!(entry.get("codemode").is_none());
+        assert!(entry.get("pool").is_none());
+        assert!(entry.get("command").is_none());
+        assert!(entry.get("args").is_none());
+        assert!(entry.get("type").is_none());
+        assert!(entry.get("disabled").is_none());
+
+        let overwrite = McpAddOptions {
+            command: Some("bun".to_owned()),
+            ..Default::default()
+        };
+        mcp_add(&app, "local", &overwrite).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &doc["mcpServers"]["local"];
+        assert_eq!(entry["command"], "bun");
+        assert_eq!(entry["args"], serde_json::json!([]));
+        for stale in [
+            "env", "cwd", "timeout", "protocol", "codemode", "pool", "type", "disabled",
+        ] {
+            assert!(
+                entry.get(stale).is_none(),
+                "stale field `{stale}` remained after overwrite: {entry}"
+            );
+        }
+
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_add_validation_errors_leave_config_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app = VikramOsApp::open_kernel_only(
+            dir.path(),
+            dir.path().join(".vikram"),
+            SandboxProfile::Off,
+        )
+        .await
+        .unwrap();
+        let path = app.workspace_root.join(".vikram").join("mcp.json");
+
+        let cases: Vec<(&str, McpAddOptions, &str)> = vec![
+            (
+                "missing transport",
+                McpAddOptions::default(),
+                "specify either `--command`",
+            ),
+            (
+                "both transports",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    url: Some("https://example.test/mcp".to_owned()),
+                    ..Default::default()
+                },
+                "not both",
+            ),
+            (
+                "remote type with command",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    transport_type: Some("remote".to_owned()),
+                    ..Default::default()
+                },
+                "`--type remote` requires `--url`",
+            ),
+            (
+                "local type with url",
+                McpAddOptions {
+                    url: Some("https://example.test/mcp".to_owned()),
+                    transport_type: Some("local".to_owned()),
+                    ..Default::default()
+                },
+                "`--type local` requires `--command`",
+            ),
+            (
+                "invalid type",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    transport_type: Some("websocket".to_owned()),
+                    ..Default::default()
+                },
+                "invalid `--type`",
+            ),
+            (
+                "env without equals",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    env: vec!["NO_EQUALS".to_owned()],
+                    ..Default::default()
+                },
+                "expected KEY=VALUE",
+            ),
+            (
+                "env empty key",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    env: vec!["=value".to_owned()],
+                    ..Default::default()
+                },
+                "empty key",
+            ),
+            (
+                "header without equals",
+                McpAddOptions {
+                    url: Some("https://example.test/mcp".to_owned()),
+                    headers: vec!["BadHeader".to_owned()],
+                    ..Default::default()
+                },
+                "expected KEY=VALUE",
+            ),
+            (
+                "zero timeout",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    timeout_ms: Some(0),
+                    ..Default::default()
+                },
+                "`--timeout` must be a positive",
+            ),
+            (
+                "zero phase timeout",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    startup_timeout_ms: Some(0),
+                    ..Default::default()
+                },
+                "`--startup-timeout` must be a positive",
+            ),
+            (
+                "mixed timeout flags",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    timeout_ms: Some(100),
+                    execution_timeout_ms: Some(200),
+                    ..Default::default()
+                },
+                "cannot be combined with per-phase timeout flags",
+            ),
+            (
+                "invalid protocol",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    protocol: Some("v2".to_owned()),
+                    ..Default::default()
+                },
+                "invalid `--protocol`",
+            ),
+            (
+                "remote arg",
+                McpAddOptions {
+                    url: Some("https://example.test/mcp".to_owned()),
+                    args: vec!["--stdio".to_owned()],
+                    ..Default::default()
+                },
+                "`--arg` is not valid for a remote",
+            ),
+            (
+                "remote env",
+                McpAddOptions {
+                    url: Some("https://example.test/mcp".to_owned()),
+                    env: vec!["A=1".to_owned()],
+                    ..Default::default()
+                },
+                "`--env` is not valid for a remote",
+            ),
+            (
+                "remote cwd",
+                McpAddOptions {
+                    url: Some("https://example.test/mcp".to_owned()),
+                    cwd: Some("sub".to_owned()),
+                    ..Default::default()
+                },
+                "`--cwd` is not valid for a remote",
+            ),
+            (
+                "local header",
+                McpAddOptions {
+                    command: Some("node".to_owned()),
+                    headers: vec!["X-Test=1".to_owned()],
+                    ..Default::default()
+                },
+                "`--header` is not valid for a local",
+            ),
+        ];
+
+        for (label, opts, expected) in cases {
+            let err = mcp_add(&app, "server", &opts).expect_err(label);
+            let message = err.to_string();
+            assert!(message.contains(expected), "{label}: {message}");
+            assert!(
+                !path.exists(),
+                "{label}: validation failure must not create mcp.json"
+            );
+        }
+
+        let err = mcp_add(
+            &app,
+            "../escape",
+            &McpAddOptions {
+                command: Some("node".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect_err("unsafe name must fail");
+        assert!(err.to_string().contains("invalid MCP server name"), "{err}");
+        assert!(!path.exists());
+
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_trust_untrust_and_list_handle_markers_and_missing_paths() {
+        let _lock = MCP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _guard = VikramHomeGuard::new(&home);
+        let app = VikramOsApp::open_kernel_only(&ws, ws.join(".vikram"), SandboxProfile::Off)
+            .await
+            .unwrap();
+
+        assert!(!workspace_mcp_trusted(&ws, &home));
+        mcp_trust(&app, None).unwrap();
+        assert!(workspace_mcp_trusted(&ws, &home));
+
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        mcp_trust(&app, Some(other.to_str().unwrap())).unwrap();
+        assert!(workspace_mcp_trusted(&other, &home));
+        assert!(workspace_mcp_trusted(&ws, &home));
+
+        mcp_untrust(&app, None).unwrap();
+        assert!(!workspace_mcp_trusted(&ws, &home));
+        assert!(workspace_mcp_trusted(&other, &home));
+
+        let missing = dir.path().join("does-not-exist");
+        let err = mcp_trust(&app, Some(missing.to_str().unwrap()))
+            .expect_err("missing workspace path must fail");
+        assert!(
+            err.to_string().contains("cannot resolve workspace path"),
+            "{err}"
+        );
+        assert!(workspace_mcp_trusted(&other, &home));
+
+        mcp_untrust(&app, Some(other.to_str().unwrap())).unwrap();
+        assert!(!workspace_mcp_trusted(&other, &home));
+
+        // Empty configs still succeed without connecting to anything.
+        mcp_list(&app, true).await.unwrap();
+        mcp_list(&app, false).await.unwrap();
+
+        app.shutdown().await;
     }
 
     #[test]
@@ -9842,14 +12938,18 @@ mod tests {
             epoch: 0,
             seq: 1,
             ts_ms: 0,
-            msg: EventMsg::UserPrompt { text: text.to_owned() },
+            msg: EventMsg::UserPrompt {
+                text: text.to_owned(),
+            },
         };
         let delta = vikram_kernel::Event {
             session_id: "companion".to_owned(),
             epoch: 0,
             seq: 2,
             ts_ms: 0,
-            msg: EventMsg::TextDelta { text: "stale".to_owned() },
+            msg: EventMsg::TextDelta {
+                text: "stale".to_owned(),
+            },
         };
         let mut seen = false;
         assert!(!event_belongs_to_own_turn(
@@ -9858,11 +12958,28 @@ mod tests {
             "Hello",
             &mut seen
         ));
-        assert!(!event_belongs_to_own_turn(&delta, "companion", "Hello", &mut seen));
-        assert!(event_belongs_to_own_turn(&prompt(" Hello "), "companion", "Hello", &mut seen));
+        assert!(!event_belongs_to_own_turn(
+            &delta,
+            "companion",
+            "Hello",
+            &mut seen
+        ));
+        assert!(event_belongs_to_own_turn(
+            &prompt(" Hello "),
+            "companion",
+            "Hello",
+            &mut seen
+        ));
         assert!(seen);
-        assert!(event_belongs_to_own_turn(&delta, "companion", "Hello", &mut seen));
-        assert!(!event_belongs_to_own_turn(&delta, "other", "Hello", &mut seen));
+        assert!(event_belongs_to_own_turn(
+            &delta,
+            "companion",
+            "Hello",
+            &mut seen
+        ));
+        assert!(!event_belongs_to_own_turn(
+            &delta, "other", "Hello", &mut seen
+        ));
     }
 
     #[test]
@@ -9891,6 +13008,36 @@ mod tests {
     }
 
     #[test]
+    fn default_tinyasr_voice_installs_only_for_missing_tinyasr_files() {
+        use vikram_voice::{AsrEngineChoice, VoiceConfig};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = VoiceConfig {
+            asr_engine: AsrEngineChoice::TinyAsr,
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(should_install_default_tinyasr_voice(&config));
+
+        let wavo = VoiceConfig {
+            asr_engine: AsrEngineChoice::Wavo,
+            ..config.clone()
+        };
+        assert!(!should_install_default_tinyasr_voice(&wavo));
+        let cactus = VoiceConfig {
+            asr_engine: AsrEngineChoice::Cactus,
+            ..config.clone()
+        };
+        assert!(!should_install_default_tinyasr_voice(&cactus));
+
+        let tiny = dir.path().join("tinyasr");
+        std::fs::create_dir_all(&tiny).unwrap();
+        for spec in vikram_voice::TINYASR_FILES {
+            std::fs::write(tiny.join(spec.file_name), b"x").unwrap();
+        }
+        assert!(!should_install_default_tinyasr_voice(&config));
+    }
+
+    #[test]
     fn wake_word_strips_optional_greeting_and_requires_exact_word() {
         assert!(matches!(
             split_wake_word("Vikram", "vikram"),
@@ -9912,6 +13059,92 @@ mod tests {
             split_wake_word("hello there", "vikram"),
             WakeMatch::None
         ));
+        // Fuzzy variants produced by small acoustic models still address the companion, while a
+        // longer word that merely starts with the wake word is still ignored.
+        assert!(matches!(
+            split_wake_word("Hey vikramm, open the pod bay doors", "vikram"),
+            WakeMatch::Addressed(rest) if rest == "open the pod bay doors"
+        ));
+        assert!(matches!(
+            split_wake_word("vikrum reminder", "vikram"),
+            WakeMatch::Addressed(rest) if rest == "reminder"
+        ));
+        assert!(matches!(
+            split_wake_word("vi kram", "vikram"),
+            WakeMatch::Bare
+        ));
+        assert!(matches!(
+            split_wake_word("tell me about vikram", "vikram"),
+            WakeMatch::None
+        ));
+    }
+
+    #[test]
+    fn acoustic_wake_fallback_arms_or_seeds_pending_input() {
+        let eot = vikram_voice::EotPredictor::with_eagerness(
+            vikram_voice::EotEagerness::parse("balanced").unwrap_or_default(),
+        );
+        let hit = |rest: &str| vikram_voice::wake::BurstWake {
+            heard: format!("vikram {rest}"),
+            hit: vikram_voice::wake::WakeHit {
+                phrase: "vikram".into(),
+                rest: rest.into(),
+                score: 1.0,
+            },
+            peak_rms: 0.2,
+            duration_secs: 1.0,
+        };
+
+        let mut pending = String::new();
+        let mut armed = false;
+        let mut speech = 0u64;
+        let mut silence = 0u64;
+        assert!(apply_acoustic_wake(
+            vec![hit("")],
+            true,
+            &mut pending,
+            &mut armed,
+            &mut speech,
+            &mut silence,
+            &eot,
+        ));
+        assert!(armed, "a bare wake burst arms the gate");
+        assert!(pending.is_empty());
+        assert_eq!(speech, 0);
+
+        let mut pending = String::new();
+        let mut armed = false;
+        let mut speech = 0u64;
+        let mut silence = 0u64;
+        assert!(apply_acoustic_wake(
+            vec![hit("open the door")],
+            true,
+            &mut pending,
+            &mut armed,
+            &mut speech,
+            &mut silence,
+            &eot,
+        ));
+        assert!(armed);
+        assert_eq!(pending, "open the door");
+        assert_eq!(speech, eot.config().min_speech_ms);
+        assert_eq!(silence, eot.config().normal_silence_ms);
+
+        let mut pending = String::new();
+        let mut armed = false;
+        let mut speech = 0u64;
+        let mut silence = 0u64;
+        assert!(!apply_acoustic_wake(
+            vec![hit("open the door")],
+            false,
+            &mut pending,
+            &mut armed,
+            &mut speech,
+            &mut silence,
+            &eot,
+        ));
+        assert!(!armed);
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -9975,5 +13208,64 @@ mod tests {
         );
         assert!(!speaker.has_handle());
         speaker.finish_input();
+    }
+
+    #[test]
+    fn find_companion_ui_bin_resolves_exe_dir_then_path_without_legacy_fallback() {
+        let unique = format!(
+            "vikram-companion-ui-select-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(&unique);
+        let exe_dir = root.join("exe");
+        let path_dir = root.join("path");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        // Nothing installed -> None.
+        assert_eq!(
+            find_companion_ui_bin(Some(&exe_dir), Some(path_dir.as_os_str())),
+            None
+        );
+
+        // Legacy binaries never satisfy the lookup.
+        assert_eq!(
+            find_companion_ui_bin(Some(&exe_dir), Some(path_dir.as_os_str())),
+            None
+        );
+
+        // PATH hit when the exe dir has no companion UI binary.
+        let path_bin = path_dir.join("vikram-companion-ui");
+        std::fs::write(&path_bin, b"").unwrap();
+        assert_eq!(
+            find_companion_ui_bin(Some(&exe_dir), Some(path_dir.as_os_str())),
+            Some(path_bin.clone())
+        );
+        assert_eq!(
+            find_companion_ui_bin(None, Some(path_dir.as_os_str())),
+            Some(path_bin)
+        );
+
+        // Exe-dir hit wins over PATH.
+        let exe_bin = exe_dir.join("vikram-companion-ui");
+        std::fs::write(&exe_bin, b"").unwrap();
+        assert_eq!(
+            find_companion_ui_bin(Some(&exe_dir), Some(path_dir.as_os_str())),
+            Some(exe_bin.clone())
+        );
+
+        // Missing in both dirs -> None (no fallback).
+        std::fs::remove_file(&exe_bin).unwrap();
+        std::fs::remove_file(&path_dir.join("vikram-companion-ui")).unwrap();
+        assert_eq!(
+            find_companion_ui_bin(Some(&exe_dir), Some(path_dir.as_os_str())),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

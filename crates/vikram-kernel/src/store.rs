@@ -456,9 +456,9 @@ impl ReaderPool {
                 return f(&guard);
             }
         }
-        let guard = self.conns[start]
-            .lock()
-            .map_err(|_| KernelError::InvalidState("reader connection mutex poisoned".to_owned()))?;
+        let guard = self.conns[start].lock().map_err(|_| {
+            KernelError::InvalidState("reader connection mutex poisoned".to_owned())
+        })?;
         f(&guard)
     }
 }
@@ -1319,10 +1319,9 @@ impl KernelStore {
     }
 
     pub async fn list_suspended_sessions(&self) -> Result<Vec<(String, String, u64)>, KernelError> {
-        self.read_query(
-            db_list_suspended_sessions,
-            |reply| DbCommand::ListSuspendedSessions { reply },
-        )
+        self.read_query(db_list_suspended_sessions, |reply| {
+            DbCommand::ListSuspendedSessions { reply }
+        })
         .await
     }
 
@@ -2079,7 +2078,15 @@ fn handle_command(
                             now_ms as i64,
                             delivery_filter.map(|d| d.as_str())
                         ],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
                     )
                     .optional()?;
                 let Some((id, ses, delivery_raw, text, created_ms)) = candidate else {
@@ -2151,11 +2158,7 @@ fn handle_command(
             state,
             reply,
         } => {
-            let _ = reply.send(db_list_tasks(
-                conn,
-                session_id.as_deref(),
-                state.as_deref(),
-            ));
+            let _ = reply.send(db_list_tasks(conn, session_id.as_deref(), state.as_deref()));
         }
 
         DbCommand::GetAwakeable {
@@ -2921,10 +2924,7 @@ fn db_get_artifact(conn: &Connection, uri: &str) -> Result<Option<Vec<u8>>, Kern
     .map_err(KernelError::from)
 }
 
-fn db_get_lcm_node(
-    conn: &Connection,
-    node_id: &str,
-) -> Result<Option<LcmNodeRecord>, KernelError> {
+fn db_get_lcm_node(conn: &Connection, node_id: &str) -> Result<Option<LcmNodeRecord>, KernelError> {
     let row = conn
         .query_row(
             "SELECT node_id, session_id, depth, summary, child_ids_json, raw_artifact_uri, token_estimate, created_ms
@@ -3184,7 +3184,9 @@ fn db_read_transcript_path(
     read_transcript_path(conn, session_id, leaf.as_deref())
 }
 
-fn db_list_suspended_sessions(conn: &Connection) -> Result<Vec<SuspendedSessionClaim>, KernelError> {
+fn db_list_suspended_sessions(
+    conn: &Connection,
+) -> Result<Vec<SuspendedSessionClaim>, KernelError> {
     let mut stmt = conn.prepare(
         "SELECT session_id, run_id, claimed_ms
          FROM session_claims

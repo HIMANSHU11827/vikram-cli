@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["plugins/vikram-plugin-sample"]
 members = [
     "crates/vikram-bench",
     "crates/vikram-contracts",
@@ -26,17 +27,17 @@ members = [
     "crates/vikram-acp",
     "crates/vikram-terminals",
     "crates/vikram-gateway",
+    "crates/vikram-gateway-host",
     "crates/vikram-events",
     "crates/vikram-tasks",
     "crates/vikram-voice",
     "crates/vikram-link",
     "crates/vikram-companion",
-    "crates/vikram-companion-v2",
-    "crates/vikram-companion-v2-overlay",
-    "crates/vikram-overlay",
+    "crates/vikram-companion-ui",
     "crates/vikram-gpu",
     "crates/vikram-desktop",
     "crates/vikram-computer",
+    "crates/vikram-plugin-sdk",
 ]
 default-members = [
     "crates/vikram-bench",
@@ -64,14 +65,13 @@ default-members = [
     "crates/vikram-acp",
     "crates/vikram-terminals",
     "crates/vikram-gateway",
+    "crates/vikram-gateway-host",
     "crates/vikram-events",
     "crates/vikram-tasks",
     "crates/vikram-voice",
     "crates/vikram-link",
     "crates/vikram-companion",
-    "crates/vikram-companion-v2",
-    "crates/vikram-companion-v2-overlay",
-    "crates/vikram-overlay",
+    "crates/vikram-companion-ui",
     "crates/vikram-gpu",
 ]
 
@@ -105,6 +105,7 @@ vikram-sandbox = { path = "crates/vikram-sandbox" }
 vikram-codeindex = { path = "crates/vikram-codeindex" }
 vikram-terminals = { path = "crates/vikram-terminals" }
 vikram-gateway = { path = "crates/vikram-gateway" }
+vikram-gateway-host = { path = "crates/vikram-gateway-host" }
 vikram-events = { path = "crates/vikram-events" }
 vikram-tasks = { path = "crates/vikram-tasks" }
 vikram-voice = { path = "crates/vikram-voice" }

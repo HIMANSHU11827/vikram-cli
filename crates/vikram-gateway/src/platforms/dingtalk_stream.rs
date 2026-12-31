@@ -104,8 +104,9 @@
 //! - `ChatbotHandler.reply_text` / `reply_markdown` (chatbot.py:618-676): their `at.atUserIds`
 //!   block is not sent, because the adapter's `send()` path does not send it either
 //!   (`adapter.py:529`).
-//! - Group gating (`require_mention`, `allowed_chats`, mention patterns — `adapter.py:383-427`):
-//!   access decisions belong to the host.
+//! - Group gating (`require_mention`, `allowed_chats`, `free_response_chats`, mention patterns —
+//!   `adapter.py:383-447`): applied in [`DingTalkAdmissionPolicy`] using the structural
+//!   `isInAtList` flag Hermes receives from the SDK. DM traffic always passes.
 //!
 //! The HTTP half goes through [`crate::transport::Transport`] and the frames through
 //! [`crate::socket::LineSocket`], so both halves are testable against scripted doubles.
@@ -119,6 +120,12 @@ use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_
 use crate::platform::SendResult;
 use crate::socket::{SharedLineSocket, SocketError, WsSocket};
 use crate::transport::{HttpRequest, SharedTransport};
+
+// AI Card / emotion / token OpenAPI helper. Loaded through a path attribute so the platforms
+// module list does not need another entry; its public names are re-exported from this module.
+#[path = "dingtalk_openapi.rs"]
+mod dingtalk_openapi;
+pub use dingtalk_openapi::*;
 
 // ---------------------------------------------------------------------------------------------
 // Constants — every one cites the reference line that defines it.
@@ -135,6 +142,11 @@ pub const SDK_VERSION: &str = "0.24.3";
 /// The chatbot callback topic `ChatbotMessage.TOPIC` (`chatbot.py:159`) — the one topic hermes
 /// registers (`adapter.py:247`).
 pub const CHATBOT_TOPIC: &str = "/v1.0/im/bot/messages/get";
+
+/// Bounded backlog for card callbacks received while a caller uses `next_event` instead of
+/// `next_item`; the oldest callback is dropped first so a stream of actions cannot grow memory
+/// without bound.
+const PENDING_CARD_CALLBACKS_CAP: usize = 64;
 
 /// `ChatbotMessage.DELEGATE_TOPIC` (`chatbot.py:160`). Declared because it is part of the wire
 /// vocabulary; this port registers no handler for it.
@@ -186,6 +198,8 @@ pub const DEDUP_CAPACITY: usize = 1000;
 
 /// Metadata key: the callback's `sessionWebhook`, needed to answer in this conversation.
 pub const META_SESSION_WEBHOOK: &str = "session_webhook";
+/// Metadata key: `sessionWebhookExpiredTime`, epoch milliseconds.
+pub const META_SESSION_WEBHOOK_EXPIRED_TIME: &str = "session_webhook_expired_time";
 /// Metadata key: the bot's `robotCode`.
 pub const META_ROBOT_CODE: &str = "robot_code";
 /// Metadata key: the callback's `createAt` in epoch milliseconds.
@@ -196,6 +210,105 @@ pub const META_CONVERSATION_TYPE: &str = "conversation_type";
 pub const META_IS_IN_AT_LIST: &str = "is_in_at_list";
 /// Metadata key: `senderStaffId`, the id the robot APIs address.
 pub const META_SENDER_STAFF_ID: &str = "sender_staff_id";
+
+/// Hermes' DingTalk group admission policy (`adapter.py:403-447`).
+#[derive(Debug, Clone, Default)]
+pub struct DingTalkAdmissionPolicy {
+    pub require_mention: bool,
+    pub allowed_chats: HashSet<String>,
+    pub free_response_chats: HashSet<String>,
+    pub mention_patterns: Vec<regex::Regex>,
+}
+
+impl DingTalkAdmissionPolicy {
+    /// Resolve the policy from `DINGTALK_*` environment variables. Hermes' default is
+    /// `require_mention = false` unless configured otherwise.
+    pub fn from_env() -> Self {
+        let patterns = std::env::var("DINGTALK_MENTION_PATTERNS")
+            .ok()
+            .map(|raw| parse_mention_patterns(&raw))
+            .unwrap_or_default();
+        Self {
+            require_mention: env_flag("DINGTALK_REQUIRE_MENTION", false),
+            allowed_chats: env_csv_set("DINGTALK_ALLOWED_CHATS"),
+            free_response_chats: env_csv_set("DINGTALK_FREE_RESPONSE_CHATS"),
+            mention_patterns: patterns,
+        }
+    }
+
+    /// `adapter.py:434-447`: `allowed_chats` is a hard group gate; otherwise a group passes when
+    /// it is free-response, mention is not required, the bot was structurally @mentioned, or a
+    /// wake-word pattern matches the text. DMs bypass this check.
+    pub fn admits_group(&self, chat_id: &str, is_in_at_list: bool, text: &str) -> bool {
+        if !self.allowed_chats.is_empty()
+            && !chat_id.is_empty()
+            && !self.allowed_chats.contains(chat_id)
+        {
+            return false;
+        }
+        if !chat_id.is_empty() && self.free_response_chats.contains(chat_id) {
+            return true;
+        }
+        !self.require_mention
+            || is_in_at_list
+            || self
+                .mention_patterns
+                .iter()
+                .any(|pattern| pattern.is_match(text))
+    }
+}
+
+fn parse_mention_patterns(raw: &str) -> Vec<regex::Regex> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut sources: Vec<String> = Vec::new();
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Array(items)) => {
+            for item in items {
+                if let Some(pattern) = item.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                    sources.push(pattern.to_string());
+                }
+            }
+        }
+        Ok(Value::String(pattern)) if !pattern.trim().is_empty() => {
+            sources.push(pattern.trim().to_string());
+        }
+        _ => {
+            let lines: Vec<String> = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+            if lines.len() > 1 {
+                sources = lines;
+            } else {
+                sources = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+    }
+    sources
+        .into_iter()
+        .filter_map(|pattern| regex::Regex::new(&pattern).ok())
+        .collect()
+}
+
+fn env_csv_set(name: &str) -> HashSet<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 // ---------------------------------------------------------------------------------------------
 // Credentials and the open-connection request.
@@ -875,6 +988,11 @@ impl ChatbotMessage {
     /// `chat_id`; this port drops the same messages and, additionally, a message with neither a
     /// conversation nor a sender (nowhere to answer).
     pub fn to_event(&self) -> Option<MessageEvent> {
+        self.to_event_with_policy(&DingTalkAdmissionPolicy::from_env())
+    }
+
+    /// Build the gateway event using an explicit admission policy.
+    pub fn to_event_with_policy(&self, policy: &DingTalkAdmissionPolicy) -> Option<MessageEvent> {
         let text = self.text();
         if text.trim().is_empty() {
             return None;
@@ -889,6 +1007,11 @@ impl ChatbotMessage {
         } else {
             chat_id
         };
+        if self.is_group()
+            && !policy.admits_group(&chat_id, self.is_in_at_list == Some(true), &text)
+        {
+            return None;
+        }
         // `sender_nick = sender_nick or sender_id` (adapter.py:466).
         let sender_nick = self
             .sender_nick
@@ -913,6 +1036,12 @@ impl ChatbotMessage {
             event
                 .metadata
                 .insert(META_SESSION_WEBHOOK.to_string(), json!(webhook));
+        }
+        if let Some(expired) = self.session_webhook_expired_time {
+            event.metadata.insert(
+                META_SESSION_WEBHOOK_EXPIRED_TIME.to_string(),
+                json!(expired),
+            );
         }
         if let Some(robot_code) = &self.robot_code {
             event
@@ -1150,10 +1279,26 @@ pub fn ws_socket_factory() -> SocketFactory {
 enum FrameStep {
     /// A message for the host.
     Event(Box<MessageEvent>),
+    /// A parsed AI Card callback frame, already ACKed.
+    CardCallback(Box<CardCallback>),
     /// Acked, ignored, or nothing this port understands — read the next frame.
     Continue,
     /// The server asked for a disconnect (`stream.py:117-119`); reopen after the outcome's wait.
     Reconnect(CloseOutcome),
+}
+
+/// One item surfaced by [`DingTalkStreamClient::next_item`] / [`DingTalkStream::next_item`].
+///
+/// Stream Mode carries two independent callback kinds on the same socket: chatbot messages and
+/// AI Card action callbacks (`CARD_CALLBACK_TOPIC`). [`Self::Message`] is the historical event
+/// shape; [`Self::CardCallback`] is a parsed `/v1.0/card/instances/callback` payload after its
+/// ACK has been written.
+#[derive(Debug, Clone)]
+pub enum DingTalkStreamItem {
+    /// A chatbot message event (`ChatbotMessage.from_dict` -> `MessageEvent`).
+    Message(MessageEvent),
+    /// An AI Card action callback (`CardCallbackMessage.from_dict`).
+    CardCallback(CardCallback),
 }
 
 /// The Stream Mode protocol client: open-connection request, frame routing, ACKs, reconnect.
@@ -1172,6 +1317,10 @@ pub struct DingTalkStreamClient {
     socket: Mutex<Option<SharedLineSocket>>,
     dedup: Mutex<MessageDeduplicator>,
     endpoint: Mutex<Option<String>>,
+    /// AI Card / emotion lifecycle over the OpenAPI origin (`adapter.py`).
+    cards: DingTalkCards,
+    /// Card callbacks received while a caller drained `next_event` instead of `next_item`.
+    pending_card_callbacks: Mutex<VecDeque<CardCallback>>,
 }
 
 impl DingTalkStreamClient {
@@ -1181,6 +1330,7 @@ impl DingTalkStreamClient {
     /// [`detect_local_ip`] runs here, once; use [`Self::with_local_ip`] to state the address
     /// explicitly (a host behind NAT, a test).
     pub fn new(credential: Credential, transport: SharedTransport) -> Self {
+        let openapi = DingTalkOpenApi::new(transport.clone(), credential.clone());
         Self {
             credential,
             transport,
@@ -1191,6 +1341,8 @@ impl DingTalkStreamClient {
             socket: Mutex::new(None),
             dedup: Mutex::new(MessageDeduplicator::new(DEDUP_CAPACITY)),
             endpoint: Mutex::new(None),
+            cards: DingTalkCards::new(openapi),
+            pending_card_callbacks: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1217,6 +1369,59 @@ impl DingTalkStreamClient {
     pub fn with_subscriptions(mut self, subscriptions: Vec<Subscription>) -> Self {
         self.subscriptions = subscriptions;
         self
+    }
+
+    /// Enable AI Cards for `card_template_id` (empty leaves them disabled).
+    pub fn with_card_template_id(mut self, card_template_id: impl Into<String>) -> Self {
+        self.cards.set_card_template_id(card_template_id);
+        self
+    }
+
+    /// Enable automatic Thinking reaction on inbound messages (default off so a host that only
+    /// wants message relay does not pay an extra OpenAPI call per turn).
+    pub fn with_auto_reactions(mut self, enabled: bool) -> Self {
+        self.cards.set_auto_reactions(enabled);
+        self
+    }
+
+    /// Point the card/emotion OpenAPI client at a mirror or test double.
+    pub fn with_openapi_base(mut self, base: impl Into<String>) -> Self {
+        self.cards.openapi_mut().set_api_base(base);
+        self
+    }
+
+    /// Set the robot code used for card delivery and emotions (defaults to `client_id`).
+    pub fn with_robot_code(mut self, robot_code: impl Into<String>) -> Self {
+        self.cards.openapi_mut().set_robot_code(robot_code);
+        self
+    }
+
+    /// Override the per-request OpenAPI deadline.
+    pub fn with_openapi_timeout(mut self, timeout: Duration) -> Self {
+        self.cards.openapi_mut().set_timeout(timeout);
+        self
+    }
+
+    /// Subscribe to AI Card action callbacks (`CARD_CALLBACK_TOPIC`, `card_callback.py:5`).
+    /// Without this subscription card callback frames stay ignored and unacked, matching the
+    /// SDK's unregistered-topic behavior (`stream.py:130-132`).
+    pub fn subscribe_card_callbacks(&mut self) {
+        self.subscribe(CARD_CALLBACK_TOPIC);
+    }
+
+    /// The AI Card / emotion lifecycle over this client's OpenAPI token cache.
+    pub fn cards(&self) -> &DingTalkCards {
+        &self.cards
+    }
+
+    /// The raw OpenAPI client (token cache, card create/deliver/stream, emotions, media codes).
+    pub fn openapi(&self) -> &DingTalkOpenApi {
+        self.cards.openapi()
+    }
+
+    /// A card callback received while `next_event` skipped it, if any.
+    pub fn take_card_callback(&self) -> Option<CardCallback> {
+        lock(&self.pending_card_callbacks).pop_front()
     }
 
     /// Add a callback topic. The reference keys its handlers by topic (`callback_handler_map`,
@@ -1300,19 +1505,23 @@ impl DingTalkStreamClient {
         Ok(info)
     }
 
-    /// Read until a message event is available.
+    /// Read until the next item (chatbot message or AI Card callback) is available.
     ///
-    /// Returns `Err(NotConnected)` when [`Self::open_connection`] has not run, and the reopen
-    /// error when a closed socket could not be replaced (the reference would retry silently; the
-    /// host owns the cadence here — see the module docs).
-    pub async fn next_event(&self) -> Result<Option<MessageEvent>, DingTalkStreamError> {
+    /// Card callbacks are only routed when `CARD_CALLBACK_TOPIC` was subscribed; otherwise their
+    /// frames are still ignored without ACK (`stream.py:130-132`).
+    pub async fn next_item(&self) -> Result<Option<DingTalkStreamItem>, DingTalkStreamError> {
         loop {
             let socket = lock(&self.socket)
                 .clone()
                 .ok_or(DingTalkStreamError::NotConnected)?;
             match socket.next_line().await {
                 Ok(Some(raw)) => match self.handle_frame(&raw, &socket).await? {
-                    FrameStep::Event(event) => return Ok(Some(*event)),
+                    FrameStep::Event(event) => {
+                        return Ok(Some(DingTalkStreamItem::Message(*event)));
+                    }
+                    FrameStep::CardCallback(callback) => {
+                        return Ok(Some(DingTalkStreamItem::CardCallback(*callback)));
+                    }
                     FrameStep::Continue => {}
                     FrameStep::Reconnect(outcome) => {
                         self.close();
@@ -1330,6 +1539,37 @@ impl DingTalkStreamClient {
                 }
             }
         }
+    }
+
+    /// Read until a message event is available.
+    ///
+    /// Returns `Err(NotConnected)` when [`Self::open_connection`] has not run, and the reopen
+    /// error when a closed socket could not be replaced (the reference would retry silently; the
+    /// host owns the cadence here — see the module docs).
+    ///
+    /// AI Card callbacks encountered on the way are ACKed and queued for [`Self::take_card_callback`];
+    /// use [`Self::next_item`] to receive them directly.
+    pub async fn next_event(&self) -> Result<Option<MessageEvent>, DingTalkStreamError> {
+        loop {
+            match self.next_item().await? {
+                Some(DingTalkStreamItem::Message(event)) => return Ok(Some(event)),
+                Some(DingTalkStreamItem::CardCallback(callback)) => {
+                    let mut pending = lock(&self.pending_card_callbacks);
+                    if pending.len() >= PENDING_CARD_CALLBACKS_CAP {
+                        pending.pop_front();
+                    }
+                    pending.push_back(callback);
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Whether `topic` is registered as a `CALLBACK` subscription (`stream.py:160-161`).
+    fn is_callback_subscribed(&self, topic: &str) -> bool {
+        self.subscriptions.iter().any(|subscription| {
+            subscription.kind == SubscriptionKind::Callback && subscription.topic == topic
+        })
     }
 
     /// Route one frame (`stream.py:110-137`): ACK it as its handler would, then say what the loop
@@ -1369,6 +1609,24 @@ impl DingTalkStreamClient {
         frame: &Frame,
         socket: &SharedLineSocket,
     ) -> Result<FrameStep, DingTalkStreamError> {
+        if frame.headers.topic.as_deref() == Some(CARD_CALLBACK_TOPIC)
+            && self.is_callback_subscribed(CARD_CALLBACK_TOPIC)
+        {
+            return match CardCallback::from_dict(&frame.data) {
+                Ok(callback) => {
+                    send_ack(socket, &AckMessage::for_callback(frame, ACK_CODE_OK, "OK")).await?;
+                    Ok(FrameStep::CardCallback(Box::new(callback)))
+                }
+                Err(_) => {
+                    send_ack(
+                        socket,
+                        &AckMessage::for_callback(frame, ACK_CODE_SYSTEM_EXCEPTION, "error"),
+                    )
+                    .await?;
+                    Ok(FrameStep::Continue)
+                }
+            };
+        }
         if frame.headers.topic.as_deref() != Some(CHATBOT_TOPIC) {
             // `unknown callback message topic` — logged and NOT acked (stream.py:130-132).
             return Ok(FrameStep::Continue);
@@ -1395,6 +1653,9 @@ impl DingTalkStreamClient {
             Some(mut event) => {
                 // Keep the payload the fields came from, for adapter-specific handling.
                 event.raw_message = Some(frame.data.clone());
+                // Remember the per-chat inbound context and reset the Done-reaction marker
+                // (`adapter.py:493-495`); with auto-reactions enabled this also fires Thinking.
+                let _ = self.cards.on_inbound_event(&event).await;
                 Ok(FrameStep::Event(Box::new(event)))
             }
             None => Ok(FrameStep::Continue),
@@ -1438,11 +1699,47 @@ impl DingTalkStreamClient {
             )));
         }
         match message.to_event() {
-            Some(event) => Ok((event, AckMessage::for_callback(&frame, ACK_CODE_OK, "OK"))),
+            Some(mut event) => {
+                event.raw_message = Some(body.clone());
+                let _ = self.cards.remember_event(&event);
+                Ok((event, AckMessage::for_callback(&frame, ACK_CODE_OK, "OK")))
+            }
             None => Err(Box::new(AckMessage::for_callback(
                 &frame,
                 ACK_CODE_OK,
                 "OK",
+            ))),
+        }
+    }
+
+    /// Turn an already-parsed card callback body into a [`CardCallback`] plus the ACK to write.
+    ///
+    /// Mirrors the SDK's `CallbackHandler.raw_process` for a registered card handler: `200`/`OK`
+    /// when [`CardCallback::from_dict`] succeeds, `500`/`error` when the body is not an object or
+    /// its JSON-string fields do not parse (`card_callback.py:22-36`, `handlers.py:21-33`).
+    pub fn parse_card_callback_body(
+        &self,
+        body: &Value,
+    ) -> Result<(CardCallback, AckMessage), Box<AckMessage>> {
+        let frame = Frame {
+            kind: FRAME_TYPE_CALLBACK.to_string(),
+            headers: FrameHeaders {
+                topic: Some(CARD_CALLBACK_TOPIC.to_string()),
+                message_id: body.get("messageId").and_then(string_of),
+                ..FrameHeaders::default()
+            },
+            data: body.clone(),
+            ..Frame::default()
+        };
+        match CardCallback::from_dict(body) {
+            Ok(callback) => Ok((
+                callback,
+                AckMessage::for_callback(&frame, ACK_CODE_OK, "OK"),
+            )),
+            Err(_) => Err(Box::new(AckMessage::for_callback(
+                &frame,
+                ACK_CODE_SYSTEM_EXCEPTION,
+                "error",
             ))),
         }
     }
@@ -1522,6 +1819,107 @@ impl DingTalkStreamClient {
             result = result.retryable(None);
         }
         result
+    }
+
+    /// The adapter's `send()` (`adapter.py:525-563`): prefer an AI Card when configured and an
+    /// inbound message context exists for `chat_id`, otherwise (or on card failure) fall back to
+    /// the session-webhook markdown reply. A non-`None` `reply_to` marks the final reply, which
+    /// finalizes the card (or fires Done after webhook success) instead of leaving it open for
+    /// `edit_message` (`adapter.py:537-547`).
+    pub async fn send_message(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        session_webhook: Option<&str>,
+    ) -> SendResult {
+        let webhook = session_webhook.unwrap_or("").trim();
+        if webhook.is_empty() {
+            return SendResult::failed(
+                "No valid session_webhook available. Reply must follow an incoming message.",
+                Some("bad_format"),
+            );
+        }
+        let is_final = reply_to.is_some();
+        if self.cards.supports_message_editing() && self.cards.context(chat_id).is_some() {
+            // Reference closes lingering tool-progress cards at the start of every send and falls
+            // back to the webhook when card creation fails (`adapter.py:541-549`).
+            match self.cards.send_card(chat_id, content, is_final).await {
+                Ok(out_track_id) => return SendResult::ok(out_track_id),
+                Err(_) => {}
+            }
+        }
+        let result = self.reply(webhook, content).await;
+        if result.success && is_final {
+            self.cards.fire_done_reaction(chat_id).await;
+        }
+        result
+    }
+
+    /// `edit_message` (`adapter.py:624-647`): stream updated card content and track/finalize it.
+    /// Refuses before any token request when AI Cards are not configured.
+    pub async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
+    ) -> SendResult {
+        match self
+            .cards
+            .edit_card(chat_id, message_id, content, finalize)
+            .await
+        {
+            Ok(()) => SendResult::ok(message_id.to_string()),
+            Err(err) => err.into_send_result(),
+        }
+    }
+
+    /// Add a text emotion (`POST /v1.0/robot/emotion/reply`, `adapter.py:672-685`).
+    pub async fn add_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> SendResult {
+        match self
+            .cards
+            .add_reaction(conversation_id, message_id, emoji)
+            .await
+        {
+            Ok(()) => SendResult::ok(String::new()),
+            Err(err) => err.into_send_result(),
+        }
+    }
+
+    /// Recall a text emotion (`POST /v1.0/robot/emotion/recall`, `adapter.py:672-685`).
+    pub async fn remove_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> SendResult {
+        match self
+            .cards
+            .remove_reaction(conversation_id, message_id, emoji)
+            .await
+        {
+            Ok(()) => SendResult::ok(String::new()),
+            Err(err) => err.into_send_result(),
+        }
+    }
+
+    /// Finalize every open streaming card and return failures (the disconnect sweep,
+    /// `adapter.py:390-392`).
+    pub async fn finalize_open_cards(&self) -> Vec<(String, String, DingTalkOpenApiError)> {
+        self.cards.finalize_all_open_cards().await
+    }
+
+    /// Reference `disconnect` (`adapter.py:367-393`): close the websocket, then finalize every
+    /// open streaming card. Returns finalize failures so the caller can log them.
+    pub async fn disconnect(&self) -> Vec<(String, String, DingTalkOpenApiError)> {
+        self.close();
+        self.finalize_open_cards().await
     }
 }
 
@@ -1694,6 +2092,56 @@ impl DingTalkStream {
         self.client.subscribe_events();
     }
 
+    /// Register the AI Card action-callback topic (`CARD_CALLBACK_TOPIC`).
+    pub fn subscribe_card_callbacks(&mut self) {
+        self.client.subscribe_card_callbacks();
+    }
+
+    /// Enable AI Cards for `card_template_id` (consuming builder, matching the other `with_*`).
+    pub fn with_card_template_id(mut self, card_template_id: impl Into<String>) -> Self {
+        self.client = self.client.with_card_template_id(card_template_id);
+        self
+    }
+
+    /// Enable automatic Thinking reactions on inbound messages.
+    pub fn with_auto_reactions(mut self, enabled: bool) -> Self {
+        self.client = self.client.with_auto_reactions(enabled);
+        self
+    }
+
+    /// Point the card/emotion OpenAPI calls at a mirror or test double.
+    pub fn with_openapi_base(mut self, base: impl Into<String>) -> Self {
+        self.client = self.client.with_openapi_base(base);
+        self
+    }
+
+    /// Override the robot code used for card delivery and emotions.
+    pub fn with_robot_code(mut self, robot_code: impl Into<String>) -> Self {
+        self.client = self.client.with_robot_code(robot_code);
+        self
+    }
+
+    /// Override the per-request OpenAPI deadline.
+    pub fn with_openapi_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.with_openapi_timeout(timeout);
+        self
+    }
+
+    /// The AI Card / emotion lifecycle over this stream's OpenAPI token cache.
+    pub fn cards(&self) -> &DingTalkCards {
+        self.client.cards()
+    }
+
+    /// The raw OpenAPI client.
+    pub fn openapi(&self) -> &DingTalkOpenApi {
+        self.client.openapi()
+    }
+
+    /// A card callback received while `next_event` skipped it, if any.
+    pub fn take_card_callback(&self) -> Option<CardCallback> {
+        self.client.take_card_callback()
+    }
+
     /// The protocol client, for a host that wants the raw open-connection request or endpoint.
     pub fn client(&self) -> &DingTalkStreamClient {
         &self.client
@@ -1705,9 +2153,76 @@ impl DingTalkStream {
     }
 
     /// Block until the next chatbot message arrives, answering every frame on the way
-    /// (`stream.py:60-137`).
+    /// (`stream.py:60-137`). Card callbacks encountered are ACKed and queued for
+    /// [`Self::take_card_callback`]; use [`Self::next_item`] to receive them directly.
     pub async fn next_event(&self) -> Result<Option<MessageEvent>, DingTalkStreamError> {
         self.client.next_event().await
+    }
+
+    /// Block until the next chatbot message or AI Card callback arrives.
+    pub async fn next_item(&self) -> Result<Option<DingTalkStreamItem>, DingTalkStreamError> {
+        self.client.next_item().await
+    }
+
+    /// Send one reply with the reference `send()` card-first/webhook-fallback behavior
+    /// (`adapter.py:525-563`).
+    pub async fn send_message(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        session_webhook: Option<&str>,
+    ) -> SendResult {
+        self.client
+            .send_message(chat_id, content, reply_to, session_webhook)
+            .await
+    }
+
+    /// Stream or finalize an AI Card message (`adapter.py:624-647`).
+    pub async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
+    ) -> SendResult {
+        self.client
+            .edit_message(chat_id, message_id, content, finalize)
+            .await
+    }
+
+    /// Add a text emotion to a message.
+    pub async fn add_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> SendResult {
+        self.client
+            .add_reaction(conversation_id, message_id, emoji)
+            .await
+    }
+
+    /// Recall a text emotion from a message.
+    pub async fn remove_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> SendResult {
+        self.client
+            .remove_reaction(conversation_id, message_id, emoji)
+            .await
+    }
+
+    /// Finalize every open streaming card.
+    pub async fn finalize_open_cards(&self) -> Vec<(String, String, DingTalkOpenApiError)> {
+        self.client.finalize_open_cards().await
+    }
+
+    /// Close the websocket and finalize every open streaming card (`adapter.py:367-393`).
+    pub async fn disconnect(&self) -> Vec<(String, String, DingTalkOpenApiError)> {
+        self.client.disconnect().await
     }
 
     /// Answer the message behind `session_webhook` with markdown (`adapter.py:529-537`).
@@ -1734,6 +2249,18 @@ impl DingTalkStream {
 // ---------------------------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------------------------
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }
+        _ => default,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2490,6 +3017,50 @@ mod tests {
     }
 
     #[test]
+    fn group_policy_matches_hermes_gates() {
+        let mut policy = DingTalkAdmissionPolicy {
+            require_mention: true,
+            ..DingTalkAdmissionPolicy::default()
+        };
+        assert!(!policy.admits_group("grp-1", false, "hello"));
+        assert!(policy.admits_group("grp-1", true, "hello"));
+        policy.free_response_chats.insert("grp-free".to_string());
+        assert!(policy.admits_group("grp-free", false, "hello"));
+        assert!(!policy.admits_group("grp-2", false, "hello"));
+        policy.allowed_chats.insert("grp-allowed".to_string());
+        assert!(!policy.admits_group("grp-other", true, "hello"));
+        assert!(policy.admits_group("grp-allowed", true, "hello"));
+        assert!(!policy.admits_group("grp-allowed", false, "hello"));
+        policy.allowed_chats.clear();
+        policy
+            .mention_patterns
+            .push(regex::Regex::new("^bot").unwrap());
+        assert!(policy.admits_group("grp-3", false, "bot ping"));
+        assert!(!policy.admits_group("grp-3", false, "please ping bot"));
+
+        let message = ChatbotMessage::from_dict(&json!({
+            "conversationId": "grp-1",
+            "conversationType": "2",
+            "msgId": "m-gate",
+            "senderId": "u-g",
+            "isInAtList": false,
+            "msgtype": "text",
+            "text": { "content": "hello" },
+        }));
+        assert!(message.to_event_with_policy(&policy).is_none());
+        let mentioned = ChatbotMessage::from_dict(&json!({
+            "conversationId": "grp-1",
+            "conversationType": "2",
+            "msgId": "m-gate-2",
+            "senderId": "u-g",
+            "isInAtList": true,
+            "msgtype": "text",
+            "text": { "content": "hello" },
+        }));
+        assert!(mentioned.to_event_with_policy(&policy).is_some());
+    }
+
+    #[test]
     fn non_object_bodies_parse_to_empty_messages() {
         for body in [json!(null), json!([]), json!("text"), json!(3)] {
             let message = ChatbotMessage::from_dict(&body);
@@ -2893,5 +3464,669 @@ mod tests {
         assert_eq!(id.len(), 12);
         assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(id, new_message_id());
+    }
+    // ----- OpenAPI: tokens, cards, callbacks, emotions ------------------------------------
+
+    fn ok_json(body: Value) -> Result<HttpResponse, TransportError> {
+        http(200, &body.to_string())
+    }
+
+    fn openapi_client(
+        mock: &Arc<MockTransport>,
+        card_template_id: Option<&str>,
+    ) -> DingTalkStreamClient {
+        let (factory, _) = factory(Vec::new());
+        let client = DingTalkStreamClient::new(
+            Credential::new(CLIENT_ID, CLIENT_SECRET),
+            Arc::clone(mock) as SharedTransport,
+        )
+        .with_local_ip(None)
+        .with_socket_factory(factory)
+        .with_openapi_base("https://openapi.test");
+        match card_template_id {
+            Some(template) => client.with_card_template_id(template),
+            None => client,
+        }
+    }
+
+    fn header_of(request: &HttpRequest, name: &str) -> Option<String> {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn callback_event_body(conversation_id: &str, message_id: &str) -> Value {
+        json!({
+            "conversationId": conversation_id,
+            "conversationType": "1",
+            "msgId": message_id,
+            "senderId": "sender-1",
+            "senderStaffId": "staff-1",
+            "senderNick": "Ann",
+            "msgtype": "text",
+            "text": { "content": "hello" },
+        })
+    }
+
+    #[tokio::test]
+    async fn openapi_token_and_streaming_request_shapes_and_cache() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-1", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let client = openapi_client(&mock, None);
+        let openapi = client.openapi();
+        openapi
+            .streaming_update("track-1", "hello", false)
+            .await
+            .unwrap();
+        openapi
+            .streaming_update("track-1", "hello again", false)
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "one token request + two cached updates");
+        assert_eq!(requests[0].method, HttpMethod::Post);
+        assert_eq!(
+            requests[0].url,
+            "https://openapi.test/v1.0/oauth2/accessToken"
+        );
+        assert_eq!(
+            body_of(&requests[0]),
+            json!({ "appKey": CLIENT_ID, "appSecret": CLIENT_SECRET })
+        );
+        let first = body_of(&requests[1]);
+        let second = body_of(&requests[2]);
+        assert_eq!(requests[1].method, HttpMethod::Put);
+        assert_eq!(requests[1].url, "https://openapi.test/v1.0/card/streaming");
+        assert_eq!(
+            header_of(&requests[1], "x-acs-dingtalk-access-token").as_deref(),
+            Some("tok-1")
+        );
+        assert_eq!(
+            header_of(&requests[1], "content-type").as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(first["outTrackId"], json!("track-1"));
+        assert_eq!(first["key"], json!("content"));
+        assert_eq!(first["content"], json!("hello"));
+        assert_eq!(first["isFull"], json!(true));
+        assert_eq!(first["isFinalize"], json!(false));
+        assert_eq!(first["isError"], json!(false));
+        let guid = first["guid"].as_str().unwrap();
+        assert_eq!(guid.len(), 36);
+        assert_eq!(guid.as_bytes()[14], b'4', "uuid v4 version nibble");
+        assert!(matches!(guid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        assert_ne!(guid, second["guid"].as_str().unwrap());
+    }
+
+    #[tokio::test]
+    async fn openapi_token_is_invalidated_on_401_and_refetched() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-1", "expireIn": 7200 })),
+            http(
+                401,
+                &json!({ "code": "InvalidAuthentication", "message": "access_token=tok-secret-123 bad" })
+                    .to_string(),
+            ),
+            ok_json(json!({ "accessToken": "tok-2", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let client = openapi_client(&mock, None);
+        let first = client
+            .openapi()
+            .streaming_update("track-1", "hi", false)
+            .await
+            .unwrap_err();
+        assert_eq!(first.error_kind(), "forbidden");
+        assert!(first.to_string().contains("access_token=***"));
+        assert!(!first.to_string().contains("tok-secret-123"));
+        assert!(!first.to_string().contains(CLIENT_SECRET));
+        assert!(client.openapi().cached_access_token().is_none());
+        client
+            .openapi()
+            .streaming_update("track-1", "hi", false)
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            header_of(&requests[3], "x-acs-dingtalk-access-token").as_deref(),
+            Some("tok-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn openapi_token_within_five_minute_margin_is_not_cached() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-short", "expireIn": 300 })),
+            ok_json(json!({ "accessToken": "tok-long", "expireIn": 3600 })),
+        ]);
+        let client = openapi_client(&mock, None);
+        assert_eq!(client.openapi().access_token().await.unwrap(), "tok-short");
+        assert_eq!(client.openapi().access_token().await.unwrap(), "tok-long");
+        // The long-lived token is now cached: no third token request.
+        assert_eq!(client.openapi().access_token().await.unwrap(), "tok-long");
+        assert_eq!(mock.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn openapi_create_deliver_stream_request_shapes_for_group_and_dm() {
+        let group_mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-g", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let group = openapi_client(&group_mock, None);
+        group
+            .openapi()
+            .create_and_stream_card(
+                "tmpl-1",
+                "hermes_group",
+                "cid-1",
+                "2",
+                "staff-1",
+                "hello group",
+                false,
+            )
+            .await
+            .unwrap();
+        let requests = group_mock.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].method, HttpMethod::Post);
+        assert_eq!(requests[1].url, "https://openapi.test/v1.0/card/instances");
+        assert_eq!(requests[2].method, HttpMethod::Post);
+        assert_eq!(
+            requests[2].url,
+            "https://openapi.test/v1.0/card/instances/deliver"
+        );
+        assert_eq!(requests[3].method, HttpMethod::Put);
+        assert_eq!(requests[3].url, "https://openapi.test/v1.0/card/streaming");
+        for request in &requests[1..] {
+            assert_eq!(
+                header_of(request, "x-acs-dingtalk-access-token").as_deref(),
+                Some("tok-g")
+            );
+        }
+        assert_eq!(
+            body_of(&requests[1]),
+            json!({
+                "cardTemplateId": "tmpl-1",
+                "outTrackId": "hermes_group",
+                "cardData": { "cardParamMap": { "content": "" } },
+                "callbackType": "STREAM",
+                "imGroupOpenSpaceModel": { "supportForward": true },
+                "imRobotOpenSpaceModel": { "supportForward": true },
+            })
+        );
+        assert_eq!(
+            body_of(&requests[2]),
+            json!({
+                "outTrackId": "hermes_group",
+                "userIdType": 1,
+                "openSpaceId": "dtv1.card//IM_GROUP.cid-1",
+                "imGroupOpenDeliverModel": { "robotCode": CLIENT_ID },
+            })
+        );
+        let stream = body_of(&requests[3]);
+        assert_eq!(stream["content"], json!("hello group"));
+        assert_eq!(stream["isFinalize"], json!(false));
+
+        let dm_mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-d", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let dm = openapi_client(&dm_mock, None).with_robot_code("robot-custom");
+        dm.openapi()
+            .create_and_stream_card(
+                "tmpl-1",
+                "hermes_dm",
+                "cid-2",
+                "1",
+                "staff-2",
+                "hello dm",
+                true,
+            )
+            .await
+            .unwrap();
+        let dm_requests = dm_mock.requests();
+        assert_eq!(
+            body_of(&dm_requests[2]),
+            json!({
+                "outTrackId": "hermes_dm",
+                "userIdType": 1,
+                "openSpaceId": "dtv1.card//IM_ROBOT.staff-2",
+                "imRobotOpenDeliverModel": { "spaceType": "IM_ROBOT" },
+            })
+        );
+        assert_eq!(body_of(&dm_requests[3])["isFinalize"], json!(true));
+        assert_eq!(dm.openapi().robot_code(), "robot-custom");
+
+        // DM without sender_staff_id is refused (adapter.py:615-626).
+        let missing_mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-m", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let missing = openapi_client(&missing_mock, None);
+        let err = missing
+            .openapi()
+            .create_and_stream_card("tmpl-1", "hermes_m", "cid-3", "1", "", "hi", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_kind(), "bad_format");
+        assert!(err.to_string().contains("sender_staff_id"));
+    }
+
+    #[tokio::test]
+    async fn openapi_emotion_reply_and_recall_request_shapes() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-e", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let client = openapi_client(&mock, None);
+        client
+            .openapi()
+            .reply_emotion("msg-1", "conv-1", "🤔Thinking")
+            .await
+            .unwrap();
+        client
+            .openapi()
+            .recall_emotion("msg-1", "conv-1", "🤔Thinking")
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        assert_eq!(
+            requests[1].url,
+            "https://openapi.test/v1.0/robot/emotion/reply"
+        );
+        assert_eq!(
+            requests[2].url,
+            "https://openapi.test/v1.0/robot/emotion/recall"
+        );
+        let expected = json!({
+            "robotCode": CLIENT_ID,
+            "openMsgId": "msg-1",
+            "openConversationId": "conv-1",
+            "emotionType": 2,
+            "emotionName": "🤔Thinking",
+            "textEmotion": {
+                "emotionId": "2659900",
+                "emotionName": "🤔Thinking",
+                "text": "🤔Thinking",
+                "backgroundId": "im_bg_1",
+            },
+        });
+        assert_eq!(body_of(&requests[1]), expected);
+        assert_eq!(body_of(&requests[2]), expected);
+    }
+
+    #[tokio::test]
+    async fn openapi_error_mapping_and_redaction() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-err", "expireIn": 7200 })),
+            Ok(HttpResponse {
+                status: 429,
+                body: json!({ "code": "Throttling", "message": format!("too fast secret={CLIENT_SECRET}") })
+                    .to_string(),
+                retry_after: Some(2.5),
+            }),
+        ]);
+        let client = openapi_client(&mock, None);
+        let err = client
+            .openapi()
+            .streaming_update("track-1", "hi", false)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains(CLIENT_SECRET));
+        assert!(text.contains("***"));
+        let result = err.into_send_result();
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("rate_limited"));
+        assert!(result.retryable);
+        assert_eq!(result.retry_after, Some(2.5));
+
+        for (status, code, kind, retryable) in [
+            (400, "InvalidParameter", "bad_format", false),
+            (403, "Forbidden", "forbidden", false),
+            (404, "CardNotFound", "not_found", false),
+            (500, "InternalError", "transient", true),
+        ] {
+            let mock = MockTransport::new(vec![
+                ok_json(json!({ "accessToken": "tok-x", "expireIn": 7200 })),
+                http(
+                    status,
+                    &json!({ "code": code, "message": "nope" }).to_string(),
+                ),
+            ]);
+            let client = openapi_client(&mock, None);
+            let err = client
+                .openapi()
+                .streaming_update("track-1", "hi", false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.error_kind(), kind, "status {status}");
+            assert_eq!(err.retryable(), retryable, "status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn card_send_lifecycle_tracks_siblings_and_fires_done_once() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-card", "expireIn": 7200 })),
+            // first open card: create, deliver, stream
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            // second final send: close sibling, create, deliver, stream final, recall, reply
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let client = openapi_client(&mock, Some("tmpl-1"));
+        let body = callback_event_body("chat-1", "user-msg-1");
+        client.parse_callback_body(&body).unwrap();
+        let open_id = client
+            .cards()
+            .send_card("chat-1", "draft", false)
+            .await
+            .unwrap();
+        assert!(open_id.starts_with("hermes_"));
+        assert_eq!(open_id.len(), "hermes_".len() + 12);
+        assert_eq!(
+            client.cards().open_cards("chat-1"),
+            BTreeMap::from([(open_id.clone(), "draft".to_string())])
+        );
+        assert_eq!(body_of(&mock.requests()[3])["isFinalize"], json!(false));
+
+        let final_id = client
+            .cards()
+            .send_card("chat-1", "final", true)
+            .await
+            .unwrap();
+        assert_ne!(open_id, final_id);
+        assert!(client.cards().open_cards("chat-1").is_empty());
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 10);
+        let sibling = body_of(&requests[4]);
+        assert_eq!(sibling["outTrackId"], json!(open_id));
+        assert_eq!(sibling["content"], json!("draft"));
+        assert_eq!(sibling["isFinalize"], json!(true));
+        let final_stream = body_of(&requests[7]);
+        assert_eq!(final_stream["outTrackId"], json!(final_id));
+        assert_eq!(final_stream["isFinalize"], json!(true));
+        assert_eq!(
+            requests[8].url,
+            "https://openapi.test/v1.0/robot/emotion/recall"
+        );
+        assert_eq!(body_of(&requests[8])["emotionName"], json!("🤔Thinking"));
+        assert_eq!(
+            requests[9].url,
+            "https://openapi.test/v1.0/robot/emotion/reply"
+        );
+        assert_eq!(body_of(&requests[9])["emotionName"], json!("🥳Done"));
+
+        // Idempotent per chat until the next inbound event resets it.
+        client.cards().fire_done_reaction("chat-1").await;
+        assert_eq!(mock.requests().len(), 10);
+    }
+
+    #[tokio::test]
+    async fn card_edit_refuses_without_template_and_tracks_or_finalizes_with_one() {
+        let unconfigured = openapi_client(&MockTransport::new(Vec::new()), None);
+        let refused = unconfigured
+            .edit_message("chat-1", "track-1", "heartbeat", false)
+            .await;
+        assert!(!refused.success);
+        assert_eq!(refused.error_kind.as_deref(), Some("bad_format"));
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("AI Cards are not configured")
+        );
+        // No token request was made before refusing.
+        let empty_mock = MockTransport::new(Vec::new());
+        let refused = openapi_client(&empty_mock, None)
+            .edit_message("chat-1", "track-1", "heartbeat", false)
+            .await;
+        assert!(!refused.success);
+        assert!(empty_mock.requests().is_empty());
+
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-edit", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let client = openapi_client(&mock, Some("tmpl-1"));
+        let _ = client.parse_callback_body(&callback_event_body("chat-1", "user-msg-1"));
+        let opened = client
+            .edit_message("chat-1", "track-X", "streaming...", false)
+            .await;
+        assert!(opened.success);
+        assert_eq!(opened.message_id.as_deref(), Some("track-X"));
+        assert_eq!(
+            client.cards().open_cards("chat-1"),
+            BTreeMap::from([("track-X".to_string(), "streaming...".to_string())])
+        );
+        let closed = client
+            .edit_message("chat-1", "track-X", "final", true)
+            .await;
+        assert!(closed.success);
+        assert!(client.cards().open_cards("chat-1").is_empty());
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(body_of(&requests[1])["isFinalize"], json!(false));
+        assert_eq!(body_of(&requests[2])["isFinalize"], json!(true));
+        assert_eq!(
+            requests[3].url,
+            "https://openapi.test/v1.0/robot/emotion/recall"
+        );
+        assert_eq!(
+            requests[4].url,
+            "https://openapi.test/v1.0/robot/emotion/reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_finalizes_open_streaming_cards() {
+        let mock = MockTransport::new(vec![
+            ok_json(json!({ "accessToken": "tok-disc", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let client = openapi_client(&mock, Some("tmpl-1"));
+        let _ = client.parse_callback_body(&callback_event_body("chat-1", "user-msg-1"));
+        let id = client
+            .cards()
+            .send_card("chat-1", "in progress", false)
+            .await
+            .unwrap();
+        let failed = client.disconnect().await;
+        assert!(failed.is_empty());
+        assert!(client.cards().open_cards("chat-1").is_empty());
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[4].url, "https://openapi.test/v1.0/card/streaming");
+        let body = body_of(&requests[4]);
+        assert_eq!(body["outTrackId"], json!(id));
+        assert_eq!(body["content"], json!("in progress"));
+        assert_eq!(body["isFinalize"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn auto_reactions_fires_thinking_on_inbound_callback() {
+        let socket = MockSocket::new(vec![Ok(Some(text_callback("m-auto", "hi")))]);
+        let mock = MockTransport::new(vec![
+            open_ok("wss://host/connect", "t-1"),
+            ok_json(json!({ "accessToken": "tok-auto", "expireIn": 7200 })),
+            ok_json(json!({ "success": true })),
+        ]);
+        let (factory, _) = factory(vec![Arc::clone(&socket)]);
+        let client = DingTalkStreamClient::new(
+            Credential::new(CLIENT_ID, CLIENT_SECRET),
+            Arc::clone(&mock) as SharedTransport,
+        )
+        .with_local_ip(None)
+        .with_socket_factory(factory)
+        .with_openapi_base("https://openapi.test")
+        .with_auto_reactions(true);
+        client.open_connection().await.unwrap();
+        let event = client.next_event().await.unwrap().unwrap();
+        assert_eq!(event.text, "hi");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].url, OPEN_CONNECTION_URL);
+        assert_eq!(
+            requests[1].url,
+            "https://openapi.test/v1.0/oauth2/accessToken"
+        );
+        assert_eq!(
+            requests[2].url,
+            "https://openapi.test/v1.0/robot/emotion/reply"
+        );
+        let body = body_of(&requests[2]);
+        assert_eq!(body["openMsgId"], json!("m-auto"));
+        assert_eq!(body["openConversationId"], json!("cid-1"));
+        assert_eq!(body["emotionName"], json!("🤔Thinking"));
+        let context = client.cards().context("cid-1").unwrap();
+        assert_eq!(context.message_id, "m-auto");
+        assert_eq!(context.conversation_type, "1");
+        assert_eq!(context.sender_staff_id, "staff-1");
+    }
+
+    #[tokio::test]
+    async fn card_callback_frames_are_acked_and_parsed_when_subscribed() {
+        let payload = json!({
+            "extension": "{\"a\":1}",
+            "corpId": "corp-1",
+            "type": "actionCallback",
+            "userId": "user-1",
+            "outTrackId": "hermes_card",
+            "content": "{\"cardPrivateData\":{\"actionIds\":[\"accept\"]}}",
+        });
+        let frame = callback_frame("/v1.0/card/instances/callback", "m-card", payload.clone());
+        let socket = MockSocket::new(vec![Ok(Some(frame))]);
+        let mock = MockTransport::new(vec![open_ok("wss://host/connect", "t-1")]);
+        let (factory, _) = factory(vec![Arc::clone(&socket)]);
+        let mut client = DingTalkStreamClient::new(
+            Credential::new(CLIENT_ID, CLIENT_SECRET),
+            Arc::clone(&mock) as SharedTransport,
+        )
+        .with_local_ip(None)
+        .with_socket_factory(factory);
+        client.subscribe_card_callbacks();
+        assert!(
+            client
+                .subscriptions
+                .contains(&Subscription::callback(CARD_CALLBACK_TOPIC))
+        );
+        client.open_connection().await.unwrap();
+        let item = client.next_item().await.unwrap().unwrap();
+        let callback = match item {
+            DingTalkStreamItem::CardCallback(callback) => callback,
+            DingTalkStreamItem::Message(_) => panic!("expected a card callback"),
+        };
+        assert_eq!(callback.extension, json!({ "a": 1 }));
+        assert_eq!(
+            callback.content,
+            json!({ "cardPrivateData": { "actionIds": ["accept"] } })
+        );
+        assert_eq!(callback.corp_id, "corp-1");
+        assert_eq!(callback.callback_type, "actionCallback");
+        assert_eq!(callback.user_id, "user-1");
+        assert_eq!(callback.out_track_id, "hermes_card");
+        let acks = socket.sent_json();
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0]["code"], json!(200));
+        assert_eq!(acks[0]["headers"]["messageId"], json!("m-card"));
+        assert_eq!(acks[0]["data"], json!("{\"response\":\"OK\"}"));
+    }
+
+    #[tokio::test]
+    async fn card_callback_malformed_body_gets_500_and_next_event_queues_valid_callbacks() {
+        let bad = callback_frame(
+            "/v1.0/card/instances/callback",
+            "m-bad",
+            json!({ "extension": "not-json", "content": "{}" }),
+        );
+        let good = callback_frame(
+            "/v1.0/card/instances/callback",
+            "m-good",
+            json!({ "outTrackId": "track-ok", "content": "{}" }),
+        );
+        let socket = MockSocket::new(vec![
+            Ok(Some(bad)),
+            Ok(Some(good)),
+            Ok(Some(text_callback("m-msg", "chat"))),
+        ]);
+        let mock = MockTransport::new(vec![open_ok("wss://host/connect", "t-1")]);
+        let (factory, _) = factory(vec![Arc::clone(&socket)]);
+        let mut client = DingTalkStreamClient::new(
+            Credential::new(CLIENT_ID, CLIENT_SECRET),
+            Arc::clone(&mock) as SharedTransport,
+        )
+        .with_local_ip(None)
+        .with_socket_factory(factory);
+        client.subscribe_card_callbacks();
+        client.open_connection().await.unwrap();
+        let event = client.next_event().await.unwrap().unwrap();
+        assert_eq!(event.text, "chat");
+        let queued = client.take_card_callback().expect("valid callback queued");
+        assert_eq!(queued.out_track_id, "track-ok");
+        assert_eq!(queued.extension, json!({}));
+        assert_eq!(queued.content, json!({}));
+        assert_eq!(queued.callback_type, "actionCallback");
+        assert!(client.take_card_callback().is_none());
+        let acks = socket.sent_json();
+        assert_eq!(acks.len(), 3);
+        assert_eq!(acks[0]["code"], json!(500));
+        assert_eq!(acks[0]["data"], json!("{\"response\":\"error\"}"));
+        assert_eq!(acks[1]["code"], json!(200));
+        assert_eq!(acks[2]["headers"]["messageId"], json!("m-msg"));
+    }
+
+    #[test]
+    fn parse_card_callback_body_validates_and_defaults() {
+        let client = openapi_client(&MockTransport::new(Vec::new()), None);
+        let (callback, ack) = client.parse_card_callback_body(&json!({})).unwrap();
+        assert_eq!(callback.extension, json!({}));
+        assert_eq!(callback.content, json!({}));
+        assert_eq!(callback.callback_type, "actionCallback");
+        assert_eq!(callback.corp_id, "");
+        assert_eq!(callback.user_id, "");
+        assert_eq!(callback.out_track_id, "");
+        assert_eq!(ack.code, ACK_CODE_OK);
+        let refused = client.parse_card_callback_body(&json!("not an object"));
+        assert!(matches!(refused, Err(ack) if ack.code == ACK_CODE_SYSTEM_EXCEPTION));
+        let refused =
+            client.parse_card_callback_body(&json!({ "extension": "[]", "content": "{bad" }));
+        assert!(matches!(refused, Err(ack) if ack.code == ACK_CODE_SYSTEM_EXCEPTION));
+    }
+
+    #[tokio::test]
+    async fn send_message_requires_session_webhook() {
+        let mock = MockTransport::new(Vec::new());
+        let client = openapi_client(&mock, None);
+        let result = client.send_message("chat-1", "hi", None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+        assert!(result.error.unwrap().contains("session_webhook"));
+        assert!(mock.requests().is_empty());
     }
 }

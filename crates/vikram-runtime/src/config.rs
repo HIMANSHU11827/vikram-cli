@@ -5,10 +5,14 @@
 //! `$VIKRAM_HOME/.env` and is never written to disk by us.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use vikram_contracts::PermissionMode;
 
 use crate::error::RuntimeError;
+
+pub use crate::config_schema::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -185,6 +189,53 @@ pub struct Config {
     /// still appears whenever the turn's model is priced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_cost_warn_usd: Option<f64>,
+    /// OpenCode-compatible ordered permission rules. Loads merge legacy
+    /// `permission` rules with native `permissions` rules in that order.
+    /// Vikram's permission posture lives in the `permission_posture` top-level
+    /// settings key (preserved in [`Self::extra`]) and its per-tool overrides
+    /// stay in `tool_permissions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission: Vec<PermissionRule>,
+    /// Named agent definitions/overrides, keyed by agent name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentConfig>,
+    /// Named custom commands from the top-level `commands` map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<String, CommandConfig>,
+    /// Additional ambient instruction paths or URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Additional paths or URLs to discover skills from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Built-in formatter enablement or per-formatter overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<FormatterConfig>,
+    /// Built-in language server enablement or per-server overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp: Option<LspConfig>,
+    /// Whether snapshots for undo/revert are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<bool>,
+    /// Filesystem watcher configuration.
+    #[serde(default, skip_serializing_if = "WatcherConfig::is_empty")]
+    pub watcher: WatcherConfig,
+    /// Defaults for local worktree creation.
+    #[serde(default, skip_serializing_if = "WorktreeConfig::is_empty")]
+    pub worktree: WorktreeConfig,
+    /// Web search provider selection (`false` or `{ "provider": ... }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websearch: Option<WebSearchSelection>,
+    /// Conversation compaction compatibility knobs (`auto`, `background`,
+    /// `keep.tokens`, `buffer`). Vikram's native context compaction settings
+    /// remain under [`Config::context`].
+    #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
+    pub compaction: CompactionConfig,
+    /// Unknown top-level keys tolerated and preserved across load/save so newer
+    /// keys, other tools' settings, and native settings keys such as
+    /// `confinement`/`permissions` are never rejected or clobbered.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// Who the browser surface is for. The mode is the single switch: it decides which roles may
@@ -1225,25 +1276,407 @@ impl Default for Config {
             web: WebConfig::default(),
             pricing: std::collections::HashMap::new(),
             session_cost_warn_usd: None,
+            permission: Vec::new(),
+            agents: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            instructions: Vec::new(),
+            skills: Vec::new(),
+            formatter: None,
+            lsp: None,
+            snapshots: None,
+            watcher: WatcherConfig::default(),
+            worktree: WorktreeConfig::default(),
+            websearch: None,
+            compaction: CompactionConfig::default(),
+            extra: BTreeMap::new(),
         }
     }
 }
 
+/// Reserved top-level key carrying per-provider OpenCode overlay fields
+/// (`settings`, `headers`, `body`, `models`, `package`, `env`, ...) between
+/// deserialization and [`Config::save_to_path`]. It is stripped from the
+/// serialized provider array on save and rebuilt on load, so it never appears
+/// in the written config file.
+const PROVIDER_OVERLAYS_KEY: &str = "__vikram_provider_overlays";
+
+const CONFIGURED_PROVIDER_FIELDS: &[&str] = &[
+    "name",
+    "provider",
+    "base_url",
+    "api_key_env",
+    "model",
+    "context_window",
+];
+
+/// Normalize OpenCode-compatible top-level config shapes into Vikram's
+/// canonical typed fields before deserialization.
+///
+/// - `permissions` rules array + legacy `permission` array are combined into
+///   `permission` with legacy rules first and native rules last (so last-match-
+///   wins keeps the native rules on top) and `permissions` is removed.
+/// - A legacy `permissions` posture string is migrated to `permission_posture`
+///   when that key is absent/null, then removed. An existing
+///   `permission_posture` wins over the legacy string.
+/// - `model` object `{providerID, model, variant?}` becomes the short
+///   `providerID/model[#variant]` string, and `provider_id` is filled in when
+///   absent.
+/// - An OpenCode `providers` map is converted to the native provider array.
+///   Provider overlays/unknown fields are preserved across load/save via a
+///   reserved side map.
+///
+/// Already-canonical documents pass through unchanged.
+pub fn normalize_config_document(map: &mut Map<String, Value>) {
+    normalize_model_selection(map);
+    normalize_permission_fields(map);
+    normalize_providers_map(map);
+}
+
+fn normalize_model_selection(map: &mut Map<String, Value>) {
+    let Some(Value::Object(model)) = map.get("model") else {
+        return;
+    };
+    let Some(provider_id) = model
+        .get("providerID")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let Some(model_id) = model
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let variant = model
+        .get("variant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let selection = match variant {
+        Some(variant) => format!("{provider_id}/{model_id}#{variant}"),
+        None => format!("{provider_id}/{model_id}"),
+    };
+    map.insert("model".to_owned(), Value::String(selection));
+    if !map.contains_key("provider_id") {
+        map.insert("provider_id".to_owned(), Value::String(provider_id));
+    }
+}
+
+fn normalize_permission_fields(map: &mut Map<String, Value>) {
+    let Some(permissions) = map.remove("permissions") else {
+        return;
+    };
+    match permissions {
+        Value::Array(native_rules) => {
+            let mut combined = match map.remove("permission") {
+                Some(Value::Array(legacy_rules)) => legacy_rules,
+                Some(other) => {
+                    map.insert("permission".to_owned(), other);
+                    return;
+                }
+                None => Vec::new(),
+            };
+            combined.extend(native_rules);
+            map.insert("permission".to_owned(), Value::Array(combined));
+        }
+        Value::String(posture) => {
+            if matches!(map.get("permission_posture"), None | Some(Value::Null)) {
+                map.insert("permission_posture".to_owned(), Value::String(posture));
+            }
+        }
+        other => {
+            map.insert("permissions".to_owned(), other);
+        }
+    }
+}
+
+/// Extract `(provider_id, model_id)` from either OpenCode model shape.
+fn model_selection_parts(value: &Value) -> Option<(String, String)> {
+    match value {
+        Value::String(raw) => {
+            let (provider, rest) = raw.trim().split_once('/')?;
+            let model = rest.split_once('#').map_or(rest, |(model, _)| model);
+            let provider = provider.trim();
+            let model = model.trim();
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            Some((provider.to_owned(), model.to_owned()))
+        }
+        Value::Object(object) => {
+            let provider = object.get("providerID").and_then(Value::as_str)?.trim();
+            let model = object.get("model").and_then(Value::as_str)?.trim();
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            Some((provider.to_owned(), model.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn nested_string<'a>(entry: &'a Map<String, Value>, path: &[&str]) -> Option<&'a str> {
+    let mut current = entry.get(*path.first()?)?;
+    for key in &path[1..] {
+        current = current.get(*key)?;
+    }
+    current
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn collect_provider_overlay(entry: &Map<String, Value>) -> Map<String, Value> {
+    entry
+        .iter()
+        .filter(|(key, _)| !CONFIGURED_PROVIDER_FIELDS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn normalize_providers_map(map: &mut Map<String, Value>) {
+    let Some(providers) = map.remove("providers") else {
+        return;
+    };
+    let selection = map.get("model").and_then(model_selection_parts);
+    let mut overlays = Map::new();
+    match providers {
+        Value::Object(entries) => {
+            if entries.values().any(|entry| !entry.is_object()) {
+                map.insert("providers".to_owned(), Value::Object(entries));
+                return;
+            }
+            let mut converted = Vec::with_capacity(entries.len());
+            for (provider_id, entry_value) in &entries {
+                let Some(entry) = entry_value.as_object() else {
+                    continue;
+                };
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| provider_id.clone());
+                let base_url = [
+                    &["settings", "baseURL"][..],
+                    &["settings", "base_url"][..],
+                    &["baseURL"][..],
+                    &["base_url"][..],
+                    &["options", "baseURL"][..],
+                    &["options", "base_url"][..],
+                ]
+                .into_iter()
+                .find_map(|path| nested_string(entry, path))
+                .unwrap_or("")
+                .to_owned();
+                let package = entry.get("package").and_then(Value::as_str).unwrap_or("");
+                let signal = format!("{provider_id} {package} {base_url}").to_ascii_lowercase();
+                let kind = if signal.contains("anthropic") {
+                    "anthropic"
+                } else {
+                    "openai"
+                };
+                let api_key_env = entry
+                    .get("env")
+                    .and_then(Value::as_array)
+                    .and_then(|items| {
+                        items.iter().find_map(|item| {
+                            item.as_str()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                        })
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if kind == "anthropic" {
+                            "ANTHROPIC_API_KEY".to_owned()
+                        } else {
+                            "OPENAI_API_KEY".to_owned()
+                        }
+                    });
+                let selected_model = selection
+                    .as_ref()
+                    .filter(|(selected_provider, _)| selected_provider == provider_id)
+                    .map(|(_, model)| model.clone());
+                let models = entry.get("models").and_then(Value::as_object);
+                let model = selected_model
+                    .or_else(|| models.and_then(|models| models.keys().next().cloned()))
+                    .unwrap_or_default();
+                let context_window = models
+                    .and_then(|models| models.get(&model))
+                    .and_then(|model| model.get("limit"))
+                    .and_then(|limit| limit.get("context"))
+                    .and_then(Value::as_u64);
+
+                let mut provider = Map::new();
+                provider.insert("name".to_owned(), Value::String(name.clone()));
+                provider.insert("provider".to_owned(), Value::String(kind.to_owned()));
+                provider.insert("base_url".to_owned(), Value::String(base_url));
+                provider.insert("api_key_env".to_owned(), Value::String(api_key_env));
+                provider.insert("model".to_owned(), Value::String(model));
+                if let Some(context_window) = context_window {
+                    provider.insert("context_window".to_owned(), Value::from(context_window));
+                }
+                converted.push(Value::Object(provider));
+
+                let overlay = collect_provider_overlay(entry);
+                if !overlay.is_empty() {
+                    overlays.insert(name, Value::Object(overlay));
+                }
+            }
+            map.insert("providers".to_owned(), Value::Array(converted));
+        }
+        Value::Array(entries) => {
+            for entry in &entries {
+                let Some(object) = entry.as_object() else {
+                    continue;
+                };
+                let Some(name) = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                let overlay = collect_provider_overlay(object);
+                if !overlay.is_empty() {
+                    overlays.insert(name.to_owned(), Value::Object(overlay));
+                }
+            }
+            map.insert("providers".to_owned(), Value::Array(entries));
+        }
+        other => {
+            map.insert("providers".to_owned(), other);
+            return;
+        }
+    }
+    if !overlays.is_empty() {
+        map.insert(PROVIDER_OVERLAYS_KEY.to_owned(), Value::Object(overlays));
+    }
+}
+
+/// Top-level keys owned by [`Config`]. Used when saving so unrelated keys
+/// (settings the runtime does not own, future keys, foreign tool keys) survive.
+const KNOWN_CONFIG_KEYS: &[&str] = &[
+    "base_url",
+    "provider",
+    "fallback_model",
+    "fallback_endpoints",
+    "providers",
+    "memory_provider",
+    "model",
+    "api_key_env",
+    "search",
+    "context_window",
+    "context",
+    "workspace_root",
+    "max_steps",
+    "max_output_tokens",
+    "stream_silence_secs",
+    "learning_review_every",
+    "memory_nudge_interval",
+    "verification_nudge_limit",
+    "verify_repair_limit",
+    "turn_deadline_secs",
+    "title_model",
+    "ascii_fallback",
+    "thinking",
+    "thinking_budget_tokens",
+    "thinking_effort",
+    "mode",
+    "security",
+    "theme",
+    "layout",
+    "connection",
+    "tool_permissions",
+    "skill_proposal_gate",
+    "evolution",
+    "companion",
+    "companion_form",
+    "companion_small",
+    "presence",
+    "usage_mode",
+    "web",
+    "pricing",
+    "session_cost_warn_usd",
+    "permission",
+    "permissions",
+    "permission_posture",
+    "agents",
+    "commands",
+    "instructions",
+    "skills",
+    "formatter",
+    "lsp",
+    "snapshots",
+    "watcher",
+    "worktree",
+    "websearch",
+    "compaction",
+];
+
 impl Config {
-    /// `$VIKRAM_HOME/config.json`, falling back to `~/.vikram/config.json`.
+    /// Load the layered config for the current workspace:
+    /// system → global `$VIKRAM_HOME/config.json[c]` → explicit `VIKRAM_CONFIG`
+    /// → project `.vikram/config.json[c]` ancestors (closer wins).
+    ///
+    /// A single-file `$VIKRAM_HOME/config.json` loads exactly as before, with
+    /// JSONC comments/trailing commas and `{env:}`/`{file:}` substitution added.
     pub fn load() -> Result<Self, RuntimeError> {
-        let path = config_path();
-        if !path.exists() {
+        let options = crate::config_layers::DiscoveryOptions::from_env();
+        let sources = crate::config_layers::discover_sources(&options);
+        Self::load_from_layers(&sources)
+    }
+
+    /// Load the layered config with `workspace` supplying project ancestors and
+    /// the process `VIKRAM_HOME` supplying the global layer (no system or
+    /// OpenCode compatibility layers).
+    pub fn load_in_workspace(workspace: &Path) -> Result<Self, RuntimeError> {
+        let options =
+            crate::config_layers::DiscoveryOptions::for_workspace(workspace, vikram_home());
+        let sources = crate::config_layers::discover_sources(&options);
+        Self::load_from_layers(&sources)
+    }
+
+    /// Read, substitute, validate, and merge explicit sources in priority order
+    /// (lowest first), then deserialize into `Config`.
+    pub fn load_from_layers(
+        sources: &[crate::config_layers::ConfigSource],
+    ) -> Result<Self, RuntimeError> {
+        if sources.is_empty() {
             return Ok(Self::default());
         }
-        let raw = std::fs::read_to_string(&path).map_err(|e| RuntimeError::Config {
-            path: path.clone(),
-            reason: e.to_string(),
-        })?;
-        serde_json::from_str(&raw).map_err(|e| RuntimeError::Config {
-            path,
-            reason: e.to_string(),
+        let mut document = crate::config_layers::load_merged_document(sources)?;
+        if let Value::Object(map) = &mut document {
+            normalize_config_document(map);
+        }
+        let error_path = sources
+            .last()
+            .map(|source| source.path.clone())
+            .unwrap_or_else(config_path);
+        serde_json::from_value(document).map_err(|err| RuntimeError::Config {
+            path: error_path,
+            reason: err.to_string(),
         })
+    }
+
+    /// Load explicit files in priority order (lowest first), useful for tests
+    /// and programmatic layering.
+    pub fn load_from_files<P: AsRef<Path>>(paths: &[P]) -> Result<Self, RuntimeError> {
+        let sources: Vec<crate::config_layers::ConfigSource> = paths
+            .iter()
+            .map(|path| crate::config_layers::ConfigSource::explicit(path.as_ref().to_path_buf()))
+            .collect();
+        Self::load_from_layers(&sources)
     }
 
     pub fn save(&self) -> Result<(), RuntimeError> {
@@ -1261,15 +1694,68 @@ impl Config {
                     .into(),
             });
         }
+        self.save_to_path(&path)
+    }
+
+    /// Write this config to `path`, replacing keys `Config` owns while keeping
+    /// unrelated keys from an existing document. Comments in the existing file
+    /// are not preserved (the rewritten file is plain pretty JSON).
+    pub fn save_to_path(&self, path: &Path) -> Result<(), RuntimeError> {
+        let serialized = serde_json::to_value(self).map_err(|e| RuntimeError::Config {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        let Value::Object(mut serialized) = serialized else {
+            return Err(RuntimeError::Config {
+                path: path.to_path_buf(),
+                reason: "config did not serialize to a JSON object".into(),
+            });
+        };
+        if let Some(Value::Object(overlays)) = serialized.remove(PROVIDER_OVERLAYS_KEY)
+            && let Some(Value::Array(providers)) = serialized.get_mut("providers")
+        {
+            for provider in providers.iter_mut() {
+                let Some(object) = provider.as_object_mut() else {
+                    continue;
+                };
+                let Some(name) = object.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(Value::Object(overlay)) = overlays.get(name) else {
+                    continue;
+                };
+                for (key, value) in overlay {
+                    if !object.contains_key(key) {
+                        object.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        let mut document = Map::new();
+        if let Ok(existing_raw) = std::fs::read_to_string(path)
+            && let Ok(Value::Object(existing)) = crate::config_jsonc::parse_jsonc(&existing_raw)
+        {
+            document = existing;
+        }
+        // Drop every key Config owns (including skipped-when-default fields),
+        // then write this config's own fields plus its preserved extra keys.
+        document.remove(PROVIDER_OVERLAYS_KEY);
+        for key in KNOWN_CONFIG_KEYS {
+            document.remove(*key);
+        }
+        for (key, value) in serialized {
+            document.insert(key, value);
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| RuntimeError::Config {
                 path: parent.to_path_buf(),
                 reason: e.to_string(),
             })?;
         }
-        let body = serde_json::to_string_pretty(self).expect("config is serializable");
-        std::fs::write(&path, body).map_err(|e| RuntimeError::Config {
-            path,
+        let body =
+            serde_json::to_string_pretty(&Value::Object(document)).expect("config is serializable");
+        std::fs::write(path, body).map_err(|e| RuntimeError::Config {
+            path: path.to_path_buf(),
             reason: e.to_string(),
         })
     }
@@ -2717,5 +3203,364 @@ mod tests {
             refused.is_err(),
             "an unknown profile must not be guessed at"
         );
+    }
+
+    #[test]
+    fn existing_native_fields_load_and_save_through_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.jsonc");
+        std::fs::write(
+            &path,
+            r#"{
+                // native fields keep their existing names and defaults
+                "base_url": "https://example.test/v1",
+                "model": "gpt-test",
+                "api_key_env": "TEST_KEY",
+                "max_steps": 12,
+                "thinking": true,
+                "search": {"backend": "brave", "api_key_env": "SEARCH_KEY"},
+                "context": {"tool_timeout_secs": 0},
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert_eq!(config.base_url, "https://example.test/v1");
+        assert_eq!(config.model, "gpt-test");
+        assert_eq!(config.api_key_env, "TEST_KEY");
+        assert_eq!(config.max_steps, 12);
+        assert!(config.thinking);
+        assert_eq!(config.search.backend, SearchBackend::Brave);
+        assert_eq!(config.context.tool_timeout_secs, 0);
+
+        let out = dir.path().join("out.json");
+        config.save_to_path(&out).unwrap();
+        let raw = std::fs::read_to_string(&out).unwrap();
+        let reparsed = Config::load_from_files(&[&out]).unwrap();
+        assert_eq!(reparsed, config);
+        assert!(raw.contains("\"model\": \"gpt-test\""), "{raw}");
+    }
+
+    #[test]
+    fn layer_precedence_project_overrides_user_and_arrays_are_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.json");
+        let project = dir.path().join("project.jsonc");
+        std::fs::write(
+            &user,
+            r#"{
+                "model": "user-model",
+                "instructions": ["user-a", "user-b"],
+                "search": {"backend": "bing", "api_key_env": "USER_KEY"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            r#"{
+                "model": "project-model",
+                "instructions": ["project-only",],
+                "search": {"api_key_env": "PROJECT_KEY"}
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&user, &project]).unwrap();
+        assert_eq!(config.model, "project-model");
+        assert_eq!(config.instructions, vec!["project-only"]);
+        assert_eq!(
+            config.search.backend,
+            SearchBackend::Bing,
+            "objects deep-merge"
+        );
+        assert_eq!(config.search.api_key_env, "PROJECT_KEY");
+    }
+
+    #[test]
+    fn unknown_keys_are_tolerated_and_preserved_across_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "model": "m",
+                "confinement": "sandbox",
+                "permissions": "accept edit",
+                "future_tool_option": {"nested": [1, 2, 3]}
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert_eq!(config.model, "m");
+        assert_eq!(config.extra["confinement"], serde_json::json!("sandbox"));
+        assert_eq!(
+            config.extra["permission_posture"],
+            serde_json::json!("accept edit")
+        );
+        assert!(!config.extra.contains_key("permissions"));
+        assert_eq!(
+            config.extra["future_tool_option"],
+            serde_json::json!({"nested": [1, 2, 3]})
+        );
+
+        config.save_to_path(&path).unwrap();
+        let doc: Value =
+            crate::config_jsonc::parse_jsonc(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["confinement"], serde_json::json!("sandbox"));
+        assert_eq!(doc["permission_posture"], serde_json::json!("accept edit"));
+        assert!(doc.get("permissions").is_none());
+        assert_eq!(
+            doc["future_tool_option"],
+            serde_json::json!({"nested": [1, 2, 3]})
+        );
+        assert_eq!(Config::load_from_files(&[&path]).unwrap(), config);
+    }
+
+    #[test]
+    fn new_typed_fields_parse_from_config_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.jsonc");
+        std::fs::write(
+            &path,
+            r#"{
+                "model": "m",
+                "permission": [
+                    {"action": "bash", "resource": "*", "effect": "ask"},
+                    {"action": "edit", "resource": "src/**", "effect": "allow"},
+                ],
+                "agents": {
+                    "build": {"model": "anthropic/claude-sonnet", "mode": "primary"},
+                    "review": {"mode": "subagent", "hidden": true},
+                },
+                "instructions": ["CONTRIBUTING.md"],
+                "skills": ["./skills"],
+                "formatter": {"prettier": {"command": ["prettier", "--write"]}},
+                "lsp": {"rust": {"command": ["rust-analyzer"]}},
+                "snapshots": false,
+                "watcher": {"ignore": ["target/"]},
+                "worktree": {"directory": "../worktrees"},
+                "websearch": {"provider": "exa"},
+                "compaction": {"auto": true, "keep": {"tokens": 4000}, "buffer": "20%"},
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert_eq!(config.permission.len(), 2);
+        assert_eq!(config.permission[0].effect, PermissionEffect::Ask);
+        assert!(matches!(
+            config.agents["build"].model,
+            Some(ModelSelection::Short(_))
+        ));
+        assert_eq!(config.agents["review"].mode, Some(AgentMode::Subagent));
+        assert_eq!(config.instructions, vec!["CONTRIBUTING.md"]);
+        assert_eq!(config.skills, vec!["./skills"]);
+        assert!(config.formatter.is_some());
+        assert!(config.lsp.is_some());
+        assert_eq!(config.snapshots, Some(false));
+        assert_eq!(config.watcher.ignore, vec!["target/"]);
+        assert_eq!(config.worktree.directory.as_deref(), Some("../worktrees"));
+        assert!(matches!(
+            config.websearch,
+            Some(WebSearchSelection::Provider(_))
+        ));
+        assert_eq!(config.compaction.auto, Some(true));
+    }
+
+    #[test]
+    fn invalid_known_field_type_is_a_clear_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"model": "m", "max_steps": "many"}"#).unwrap();
+        let err = Config::load_from_files(&[&path]).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("max_steps"), "{text}");
+        assert!(text.contains("number"), "{text}");
+        assert!(text.contains("config.json"), "{text}");
+    }
+
+    #[test]
+    fn opencode_permissions_array_loads_merges_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.jsonc");
+        std::fs::write(
+            &path,
+            r#"{
+                "model": "gpt-test",
+                "permission": [
+                    {"action": "bash", "resource": "git *", "effect": "allow"}
+                ],
+                "permissions": [
+                    {"action": "bash", "resource": "git *", "effect": "deny"},
+                    {"action": "bash", "resource": "cargo *", "effect": "ask", "note": "kept"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert_eq!(config.permission.len(), 3);
+        assert_eq!(config.permission[0].effect, PermissionEffect::Allow);
+        assert_eq!(config.permission[1].effect, PermissionEffect::Deny);
+        assert_eq!(config.permission[2].effect, PermissionEffect::Ask);
+        assert_eq!(
+            config.permission[2].extra["note"],
+            serde_json::json!("kept")
+        );
+        assert!(
+            !config.extra.contains_key("permissions"),
+            "array is folded into canonical permission"
+        );
+
+        let out = dir.path().join("out.json");
+        config.save_to_path(&out).unwrap();
+        let raw = std::fs::read_to_string(&out).unwrap();
+        assert!(raw.contains("\"permission\""), "{raw}");
+        assert!(!raw.contains("\"permissions\""), "{raw}");
+        let reparsed = Config::load_from_files(&[&out]).unwrap();
+        assert_eq!(reparsed, config);
+    }
+
+    #[test]
+    fn legacy_permissions_string_migrates_to_permission_posture_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"model": "m", "permissions": "auto"}"#).unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert!(config.permission.is_empty());
+        assert_eq!(
+            config.extra.get("permission_posture"),
+            Some(&serde_json::json!("auto"))
+        );
+        assert!(!config.extra.contains_key("permissions"));
+
+        let out = dir.path().join("out.json");
+        config.save_to_path(&out).unwrap();
+        let raw = std::fs::read_to_string(&out).unwrap();
+        assert!(raw.contains("\"permission_posture\""), "{raw}");
+        assert!(!raw.contains("\"permissions\""), "{raw}");
+        let reparsed = Config::load_from_files(&[&out]).unwrap();
+        assert_eq!(reparsed, config);
+
+        let both = dir.path().join("both.json");
+        std::fs::write(
+            &both,
+            r#"{"model": "m", "permission_posture": "plan", "permissions": "auto"}"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&both]).unwrap();
+        assert_eq!(
+            config.extra.get("permission_posture"),
+            Some(&serde_json::json!("plan")),
+            "canonical posture wins over legacy string"
+        );
+        assert!(!config.extra.contains_key("permissions"));
+    }
+
+    #[test]
+    fn opencode_model_object_and_providers_map_normalize_and_preserve_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "model": {"providerID": "anthropic", "model": "claude-sonnet", "variant": "high"},
+                "providers": {
+                    "anthropic": {
+                        "name": "Anthropic Proxy",
+                        "env": ["MY_ANTHROPIC_KEY", "FALLBACK"],
+                        "package": "@ai-sdk/anthropic",
+                        "settings": {"baseURL": "https://proxy.example/v1"},
+                        "headers": {"x-test": "1"},
+                        "body": {"temperature": 0.2},
+                        "models": {
+                            "claude-sonnet": {"limit": {"context": 200000}},
+                            "other": {"limit": {"context": 1000}}
+                        }
+                    },
+                    "openrouter": {
+                        "baseURL": "https://openrouter.example/v1",
+                        "models": {"qwen/qwen3": {"limit": {"context": 32768}}}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert_eq!(config.model, "anthropic/claude-sonnet#high");
+        assert_eq!(
+            config.extra.get("provider_id"),
+            Some(&serde_json::json!("anthropic"))
+        );
+        assert_eq!(config.providers.len(), 2);
+        let first = &config.providers[0];
+        assert_eq!(first.name, "Anthropic Proxy");
+        assert_eq!(first.provider, "anthropic");
+        assert_eq!(first.base_url, "https://proxy.example/v1");
+        assert_eq!(first.api_key_env, "MY_ANTHROPIC_KEY");
+        assert_eq!(first.model, "claude-sonnet");
+        assert_eq!(first.context_window, Some(200000));
+        let second = &config.providers[1];
+        assert_eq!(second.name, "openrouter");
+        assert_eq!(second.provider, "openai");
+        assert_eq!(second.base_url, "https://openrouter.example/v1");
+        assert_eq!(second.api_key_env, "OPENAI_API_KEY");
+        assert_eq!(second.model, "qwen/qwen3");
+        assert_eq!(second.context_window, Some(32768));
+
+        let out = dir.path().join("out.json");
+        config.save_to_path(&out).unwrap();
+        let raw = std::fs::read_to_string(&out).unwrap();
+        assert!(!raw.contains("__vikram_provider_overlays"), "{raw}");
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        let saved_providers = saved["providers"].as_array().unwrap();
+        assert_eq!(saved_providers[0]["headers"]["x-test"], "1");
+        assert_eq!(
+            saved_providers[0]["settings"]["baseURL"],
+            "https://proxy.example/v1"
+        );
+        assert_eq!(saved_providers[0]["package"], "@ai-sdk/anthropic");
+        assert_eq!(
+            saved_providers[0]["models"]["claude-sonnet"]["limit"]["context"],
+            200000
+        );
+        assert_eq!(
+            saved_providers[1]["baseURL"],
+            "https://openrouter.example/v1"
+        );
+
+        let reparsed = Config::load_from_files(&[&out]).unwrap();
+        assert_eq!(reparsed, config, "overlays survive load/save round-trip");
+    }
+
+    #[test]
+    fn native_model_string_and_providers_array_round_trip_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "model": "openai/gpt-4o",
+                "providers": [
+                    {
+                        "name": "NVIDIA NIM",
+                        "provider": "openai",
+                        "base_url": "https://integrate.api.nvidia.com/v1",
+                        "api_key_env": "NVIDIA_API_KEY",
+                        "model": "z-ai/glm-5.3-flash",
+                        "context_window": 128000
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load_from_files(&[&path]).unwrap();
+        assert_eq!(config.model, "openai/gpt-4o");
+        assert!(config.extra.get("provider_id").is_none());
+        assert_eq!(config.providers.len(), 1);
+        assert_eq!(config.providers[0].name, "NVIDIA NIM");
+        assert_eq!(config.providers[0].context_window, Some(128000));
+        assert!(!config.extra.contains_key("__vikram_provider_overlays"));
+
+        let out = dir.path().join("out.json");
+        config.save_to_path(&out).unwrap();
+        let reparsed = Config::load_from_files(&[&out]).unwrap();
+        assert_eq!(reparsed, config);
     }
 }

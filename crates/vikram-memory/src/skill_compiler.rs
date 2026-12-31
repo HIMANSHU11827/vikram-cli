@@ -926,10 +926,9 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("description:"))
             .expect("frontmatter must include description:");
-        let desc_val: String = serde_json::from_str(
-            desc_line.trim_start_matches("description:").trim(),
-        )
-        .expect("description must be valid YAML/JSON string");
+        let desc_val: String =
+            serde_json::from_str(desc_line.trim_start_matches("description:").trim())
+                .expect("description must be valid YAML/JSON string");
         assert!(!desc_val.trim().is_empty());
         assert_eq!(desc_val, "Rust Clippy Fix");
 

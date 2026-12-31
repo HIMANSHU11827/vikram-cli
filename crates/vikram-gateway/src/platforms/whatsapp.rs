@@ -9,10 +9,11 @@
 //! (`_send_media_to_bridge`, `adapter.py:939-944`; the gateway has no rich sent store).
 //!
 //! Outbound media **is** ported: `/send-media` takes a *local file path* (`adapter.py:932-945`), so
-//! [`PlatformAdapter::send_media`] stages caller bytes in one uniquely named temp file per call —
-//! removed by RAII on every exit path — and posts the reference's payload. URL media is refused:
-//! the reference downloads a URL to a local file first (`cache_image_from_url`, `adapter.py:974-981`)
-//! and this adapter owns no binary fetcher.
+//! [`PlatformAdapter::send_media`] stages caller bytes (or bytes downloaded from a URL) in one
+//! uniquely named temp file per call — removed by RAII on every exit path — and posts the
+//! reference's payload. URL media follows Hermes `send_image`: the guarded fetch runs under the
+//! per-kind WhatsApp cap, image URLs must contain image magic bytes, and a refused/failed download
+//! falls back to posting the link as text (with caption and reply), never silently dropping it.
 //!
 //! Outbound polls **are** ported: `POST send-poll` with `{chatId, question, options,
 //! selectableCount}` (`send_poll`, `adapter.py:948-951`). See [`PlatformAdapter::send_poll`].
@@ -22,12 +23,13 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::event::{MessageEvent, MessageType, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::event::{MessageEvent, MessageType, Platform, SessionSource, clean_attachment_filename};
+use crate::helpers::{codepoint_len, truncate_message, url_path_basename};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes, sniff_image};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
-use crate::transport::{HttpRequest, SharedTransport};
+use crate::transport::{HttpRequest, SharedTransport, TransportError};
 
 pub const WHATSAPP_MAX_MESSAGE_LENGTH: usize = 4096;
 
@@ -178,6 +180,21 @@ impl WhatsAppAdapter {
 
     /// One `POST /send-media` and the bridge's answer, read the way the reference reads it
     /// (see [`Self::post_bridge_message`]).
+    /// Hermes base `send_image` fallback: an unsafe or undownloadable URL is sent as text.
+    async fn send_url_text_fallback(
+        &self,
+        chat_id: &str,
+        caption: Option<&str>,
+        url: &str,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let content = match caption.filter(|value| !value.is_empty()) {
+            Some(caption) => format!("{caption}\n{url}"),
+            None => url.to_string(),
+        };
+        self.send(chat_id, &content, reply_to, None).await
+    }
+
     async fn post_media(&self, payload: &Value) -> SendResult {
         self.post_bridge_message("send-media", payload, "media send")
             .await
@@ -256,13 +273,26 @@ impl WhatsAppAdapter {
             event.user_name = event.source.user_name.clone();
             event.raw_message = Some(data.clone());
             event.message_type = classify_message(data);
+            let bridge_mime = data.get("mime").and_then(Value::as_str).unwrap_or_default();
+            let bridge_file_name = data.get("fileName").and_then(Value::as_str);
+            let mut media_index = 0usize;
             for url in media {
-                if let Some(url) = url.as_str() {
-                    event.media_urls.push(url.to_string());
-                }
-            }
-            if let Some(mime) = data.get("mime").and_then(Value::as_str) {
-                event.media_types.push(mime.to_string());
+                let Some(url) = url.as_str() else {
+                    continue;
+                };
+                event.media_urls.push(url.to_string());
+                event
+                    .media_types
+                    .push(inbound_media_mime(bridge_mime, event.message_type, url));
+                event.media_filenames.push(media_display_filename(
+                    if media_index == 0 {
+                        bridge_file_name
+                    } else {
+                        None
+                    },
+                    url,
+                ));
+                media_index += 1;
             }
             if data.get("hasQuotedMessage").and_then(Value::as_bool) == Some(true) {
                 event.reply_to_message_id = data
@@ -277,6 +307,140 @@ impl WhatsAppAdapter {
             events.push(event);
         }
         Ok(events)
+    }
+
+    /// Replace every inbound bridge `mediaUrls` entry with a locally cached temp file.
+    ///
+    /// The gateway's generic media fetcher refuses loopback/private URLs, and the WhatsApp bridge is
+    /// normally local; Hermes instead downloads inbound image/audio attachments in the adapter
+    /// (`_collect_bridge_media`, `adapter.py:1503-1526`). This mirrors that at the event boundary:
+    ///
+    /// - `http(s)` URLs are fetched through this adapter's `Transport::execute_bytes` with the
+    ///   WhatsApp per-kind byte cap ([`WHATSAPP_MAX_IMAGE_BYTES`] and friends) and written to a
+    ///   unique `vikram-whatsapp-` temp file the host can read.
+    /// - Bridge-provided local paths are accepted only when their resolved path stays inside the
+    ///   bridge's Hermes-style cache directories (`_is_allowed_bridge_path`, `adapter.py:388-398`)
+    ///   and are copied into an owned temp file too, never handed through verbatim.
+    /// - `media_types` and `media_filenames` stay index-parallel to `media_urls` for every
+    ///   successful attachment. One failed attachment is recorded in
+    ///   `metadata["whatsapp_media_error"]` and dropped without costing the event text or its other
+    ///   attachments.
+    pub async fn resolve_inbound_media(&self, events: &mut [MessageEvent]) {
+        for event in events {
+            if event.media_urls.is_empty() {
+                continue;
+            }
+            let urls = std::mem::take(&mut event.media_urls);
+            let types = std::mem::take(&mut event.media_types);
+            let names = std::mem::take(&mut event.media_filenames);
+            let bridge_file_name = event
+                .raw_message
+                .as_ref()
+                .and_then(|raw| raw.get("fileName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+            for (index, source) in urls.into_iter().enumerate() {
+                let declared_type = types.get(index).cloned().unwrap_or_default();
+                let declared_name = names.get(index).cloned().unwrap_or_default();
+                let display_name = if declared_name.trim().is_empty() {
+                    media_display_filename(
+                        if index == 0 {
+                            bridge_file_name.as_deref()
+                        } else {
+                            None
+                        },
+                        &source,
+                    )
+                } else {
+                    clean_attachment_filename(&declared_name)
+                };
+                match self
+                    .resolve_inbound_attachment(
+                        &source,
+                        event.message_type,
+                        &declared_type,
+                        &display_name,
+                    )
+                    .await
+                {
+                    Ok((path, mime)) => {
+                        event.media_urls.push(path.to_string_lossy().into_owned());
+                        event.media_types.push(if mime.trim().is_empty() {
+                            declared_type
+                        } else {
+                            mime
+                        });
+                        event.media_filenames.push(display_name);
+                    }
+                    Err(reason) => {
+                        append_media_error(event, format!("attachment {}: {reason}", index + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn resolve_inbound_attachment(
+        &self,
+        source: &str,
+        message_type: MessageType,
+        declared_type: &str,
+        display_name: &str,
+    ) -> Result<(PathBuf, String), String> {
+        let source = source.trim();
+        if source.is_empty() {
+            return Err("empty media URL".to_string());
+        }
+        let mime = if declared_type.trim().is_empty() {
+            inbound_media_mime("", message_type, source)
+        } else {
+            declared_type.trim().to_string()
+        };
+        let kind = inbound_media_kind(message_type, &mime);
+        let cap = media_size_cap(kind);
+        let bytes = if is_http_media_url(source) {
+            self.download_inbound_http(source, cap).await?
+        } else if Path::new(source).is_absolute() {
+            read_bridge_cache_file(source, cap)?
+        } else {
+            return Err(
+                "media URL is neither http(s) nor an absolute bridge cache path".to_string(),
+            );
+        };
+        let basename = inbound_temp_basename(display_name, &mime, source);
+        let path = write_inbound_media_file(basename.as_deref(), &bytes)
+            .map_err(|err| format!("cache write failed: {err}"))?;
+        Ok((path, mime))
+    }
+
+    async fn download_inbound_http(&self, url: &str, cap: usize) -> Result<Vec<u8>, String> {
+        let bytes = self
+            .transport
+            .execute_bytes(HttpRequest::get(url), cap)
+            .await
+            .map_err(|err| match err {
+                TransportError::TooLarge(_) => format!("download exceeds the {cap} byte cap"),
+                other => format!("download failed: {other}"),
+            })?;
+        if bytes.is_empty() {
+            return Err("download returned no bytes".to_string());
+        }
+        if bytes.len() > cap {
+            return Err(format!("download exceeds the {cap} byte cap"));
+        }
+        if bytes.len() < 4096
+            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(error) = body.get("error")
+        {
+            let detail = error
+                .as_str()
+                .or_else(|| error.get("message").and_then(Value::as_str))
+                .unwrap_or("bridge returned an error");
+            return Err(format!("download failed: {detail}"));
+        }
+        Ok(bytes)
     }
 }
 
@@ -300,6 +464,301 @@ fn classify_message(data: &Value) -> MessageType {
     } else {
         MessageType::Document
     }
+}
+
+fn is_http_media_url(source: &str) -> bool {
+    let Some((scheme, rest)) = source.split_once("://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+}
+
+fn source_file_name(source: &str) -> Option<&str> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let name = path_part.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn source_extension(source: &str) -> Option<String> {
+    let name = source_file_name(source)?;
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    Some(extension.to_ascii_lowercase())
+}
+
+/// Display filename for an inbound attachment: the bridge's `fileName`, else the URL/path basename.
+fn media_display_filename(explicit: Option<&str>, source: &str) -> String {
+    if let Some(name) = explicit.map(str::trim).filter(|name| !name.is_empty()) {
+        return clean_attachment_filename(name);
+    }
+    source_file_name(source)
+        .map(clean_attachment_filename)
+        .unwrap_or_default()
+}
+
+/// Per-attachment MIME following Hermes' `_collect_bridge_media` fallback table
+/// (`adapter.py:1494-1501`): the bridge's `mime`, else the message-kind default, else the
+/// document-extension table, else `application/octet-stream`.
+fn inbound_media_mime(bridge_mime: &str, message_type: MessageType, source: &str) -> String {
+    let bridge_mime = bridge_mime.trim();
+    if !bridge_mime.is_empty() {
+        return bridge_mime.to_string();
+    }
+    match message_type {
+        MessageType::Photo => "image/jpeg".to_string(),
+        MessageType::Video => "video/mp4".to_string(),
+        MessageType::Voice => "audio/ogg".to_string(),
+        MessageType::Audio => "audio/mpeg".to_string(),
+        MessageType::Document | MessageType::Sticker => source_extension(source)
+            .and_then(|extension| document_mime_for_extension(&extension))
+            .map(str::to_string)
+            .unwrap_or_else(|| "application/octet-stream".to_string()),
+        _ => "application/octet-stream".to_string(),
+    }
+}
+
+fn document_mime_for_extension(extension: &str) -> Option<&'static str> {
+    match extension {
+        "pdf" => Some("application/pdf"),
+        "md" => Some("text/markdown"),
+        "txt" | "log" | "ini" | "cfg" | "ts" | "py" | "sh" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "json" => Some("application/json"),
+        "xml" => Some("application/xml"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "toml" => Some("application/toml"),
+        "zip" => Some("application/zip"),
+        "doc" => Some("application/msword"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        _ => None,
+    }
+}
+
+fn inbound_media_kind(message_type: MessageType, mime: &str) -> MediaKind {
+    match message_type {
+        MessageType::Photo => MediaKind::Image,
+        MessageType::Video => MediaKind::Video,
+        MessageType::Audio | MessageType::Voice => MediaKind::Audio,
+        MessageType::Document | MessageType::Sticker => MediaKind::Document,
+        _ => {
+            let mime = mime.to_ascii_lowercase();
+            if mime.starts_with("image/") {
+                MediaKind::Image
+            } else if mime.starts_with("video/") {
+                MediaKind::Video
+            } else if mime.starts_with("audio/") {
+                MediaKind::Audio
+            } else {
+                MediaKind::Document
+            }
+        }
+    }
+}
+
+fn mime_extension(mime: &str) -> Option<&'static str> {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
+        "video/webm" => Some("webm"),
+        "video/x-matroska" => Some("mkv"),
+        "video/3gpp" => Some("3gp"),
+        "audio/ogg" | "audio/opus" => Some("ogg"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/mp4" | "audio/m4a" => Some("m4a"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/flac" => Some("flac"),
+        "application/pdf" => Some("pdf"),
+        "text/plain" => Some("txt"),
+        "text/markdown" => Some("md"),
+        "text/csv" => Some("csv"),
+        "application/json" => Some("json"),
+        "application/xml" => Some("xml"),
+        "application/yaml" => Some("yaml"),
+        "application/toml" => Some("toml"),
+        "application/zip" => Some("zip"),
+        "application/octet-stream" => Some("bin"),
+        _ => None,
+    }
+}
+
+/// A safe basename for the temp file: the display name (or source basename), with a MIME-derived
+/// extension appended when the name has none so the host still sees what kind of file it is.
+fn inbound_temp_basename(display_name: &str, mime: &str, source: &str) -> Option<String> {
+    let raw = if !display_name.trim().is_empty() {
+        display_name
+    } else {
+        source_file_name(source).unwrap_or("")
+    };
+    match sanitize_media_file_name(raw) {
+        Some(name) if Path::new(&name).extension().is_some() => Some(name),
+        Some(name) => match mime_extension(mime) {
+            Some(extension) => Some(truncate_media_name(&format!("{name}.{extension}"))),
+            None => Some(name),
+        },
+        None => mime_extension(mime).map(|extension| format!("media.{extension}")),
+    }
+}
+
+/// Write inbound bytes to a fresh `vikram-whatsapp-` temp file that outlives this call.
+fn write_inbound_media_file(base: Option<&str>, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    let mut last_collision: Option<std::io::Error> = None;
+    for _ in 0..8 {
+        let path = unique_media_path(base);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_collision
+        .unwrap_or_else(|| std::io::Error::other("could not create a unique media file")))
+}
+
+fn append_media_error(event: &mut MessageEvent, note: String) {
+    const KEY: &str = "whatsapp_media_error";
+    match event
+        .metadata
+        .get(KEY)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        Some(existing) if !existing.is_empty() => {
+            event
+                .metadata
+                .insert(KEY.to_string(), json!(format!("{existing}; {note}")));
+        }
+        _ => {
+            event.metadata.insert(KEY.to_string(), json!(note));
+        }
+    }
+}
+
+/// Hermes-style bridge cache roots: the bridge writes inbound files under profile cache dirs and
+/// hands back absolute paths (`HERMES_*_CACHE_DIR`, or the default `$HERMES_HOME/cache/<kind>` and
+/// legacy `*_cache` dirs). An adapter-owned temp cache root is accepted too.
+fn bridge_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in [
+        "VIKRAM_WHATSAPP_CACHE_DIR",
+        "HERMES_IMAGE_CACHE_DIR",
+        "HERMES_AUDIO_CACHE_DIR",
+        "HERMES_VIDEO_CACHE_DIR",
+        "HERMES_DOCUMENT_CACHE_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(variable)
+            && !value.is_empty()
+        {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    let hermes_home = std::env::var_os("HERMES_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".hermes"))
+        });
+    if let Some(home) = hermes_home {
+        for subpath in [
+            "cache/images",
+            "cache/audio",
+            "cache/videos",
+            "cache/documents",
+            "image_cache",
+            "audio_cache",
+            "video_cache",
+            "document_cache",
+        ] {
+            roots.push(home.join(subpath));
+        }
+    }
+    roots.push(std::env::temp_dir().join("vikram-whatsapp-cache"));
+    roots
+}
+
+/// Whether `path` resolves (symlinks included) to a file inside a bridge cache root.
+fn is_allowed_bridge_cache_path(path: &Path) -> bool {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    bridge_cache_roots().iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|root| resolved != root && resolved.starts_with(&root))
+            .unwrap_or(false)
+    })
+}
+
+fn read_bridge_cache_file(source: &str, cap: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let path = Path::new(source);
+    if !is_allowed_bridge_cache_path(path) {
+        return Err("bridge media path is outside the allowed cache directories".to_string());
+    }
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|_| "bridge media path could not be resolved".to_string())?;
+    let metadata = std::fs::metadata(&resolved)
+        .map_err(|_| "bridge media path could not be inspected".to_string())?;
+    if !metadata.is_file() {
+        return Err("bridge media path is not a regular file".to_string());
+    }
+    if metadata.len() > cap as u64 {
+        return Err(format!("bridge media file exceeds the {cap} byte cap"));
+    }
+    let file = std::fs::File::open(&resolved)
+        .map_err(|_| "bridge media file could not be opened".to_string())?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "bridge media file could not be read".to_string())?;
+    if bytes.len() > cap {
+        return Err(format!("bridge media file exceeds the {cap} byte cap"));
+    }
+    if bytes.is_empty() {
+        return Err("bridge media file is empty".to_string());
+    }
+    Ok(bytes)
 }
 
 /// The device suffix of a WhatsApp `@lid` sender, when it carries one.
@@ -669,9 +1128,12 @@ impl PlatformAdapter for WhatsAppAdapter {
     /// - [`MediaSource::Bytes`]: written to a uniquely named temp file (the caller's basename
     ///   sanitised to `[A-Za-z0-9._-]`) and sent as `filePath`; [`TempMediaFile`] removes it once the
     ///   request has returned, on success and on every failure path alike.
-    /// - [`MediaSource::Url`]: refused with zero requests. The reference downloads URL media to a
-    ///   local file before sending it (`cache_image_from_url`, `adapter.py:974-981`, then the
-    ///   path-taking helper) and this adapter has no binary fetcher, so there is nothing to post.
+    /// - [`MediaSource::Url`]: downloaded through [`fetch_media_bytes`] under the kind's WhatsApp
+    ///   byte cap (`media_size_cap`), with image magic-byte validation for [`MediaKind::Image`].
+    ///   Hermes `send_image` catches download errors and falls back to base `send_image` (caption
+    ///   plus URL as text, preserving the reply), so refused/unsafe URLs, empty/oversize bodies and
+    ///   download failures fall back to text; a bridge upload failure after the download remains a
+    ///   typed failure. The URL basename supplies `fileName` when the caller gave none.
     ///
     /// Refusals all happen before the wire is touched: empty bytes are `bad_format`, bytes above the
     /// kind's WhatsApp cap ([`WHATSAPP_MAX_IMAGE_BYTES`] and friends) are `too_long`, and a missing
@@ -682,7 +1144,7 @@ impl PlatformAdapter for WhatsAppAdapter {
         &self,
         chat_id: &str,
         media: &OutboundMedia,
-        _reply_to: Option<&str>,
+        reply_to: Option<&str>,
     ) -> SendResult {
         if chat_id.trim().is_empty() {
             return SendResult::failed(
@@ -691,19 +1153,45 @@ impl PlatformAdapter for WhatsAppAdapter {
             );
         }
         let media_type = media_type_label(media.kind);
+        let cap = media_size_cap(media.kind);
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
+            MediaSource::Url(url) => {
+                let limits = MediaFetchLimits {
+                    max_bytes: cap,
+                    ..MediaFetchLimits::default()
+                };
+                let bytes = match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes)
+                        if media.kind != MediaKind::Image || sniff_image(&bytes).is_some() =>
+                    {
+                        bytes
+                    }
+                    Ok(_) | Err(_) => {
+                        return self
+                            .send_url_text_fallback(
+                                chat_id,
+                                media.caption.as_deref(),
+                                url,
+                                reply_to,
+                            )
+                            .await;
+                    }
+                };
+                resolved_media = media.clone();
+                resolved_media.source = MediaSource::Bytes(bytes);
+                if resolved_media.filename.is_none()
+                    && let Some(name) = url_path_basename(url)
+                {
+                    resolved_media.filename = Some(name);
+                }
+                &resolved_media
+            }
+        };
         let bytes = match &media.source {
             MediaSource::Bytes(bytes) => bytes,
-            MediaSource::Url(url) => {
-                return SendResult::failed(
-                    format!(
-                        "whatsapp media send needs bytes: refusing MediaSource::Url({url}) because the \
-                         reference downloads URL media into a local file before sending it \
-                         (`cache_image_from_url`, adapter.py:974-981) and this adapter has no binary \
-                         fetcher — pass MediaSource::Bytes"
-                    ),
-                    Some("bad_format"),
-                );
-            }
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         if bytes.is_empty() {
             // The bridge would have a zero-byte file path to hand Baileys: nothing to attach.
@@ -712,7 +1200,6 @@ impl PlatformAdapter for WhatsAppAdapter {
                 Some("bad_format"),
             );
         }
-        let cap = media_size_cap(media.kind);
         if bytes.len() > cap {
             return SendResult::failed(
                 format!(
@@ -786,7 +1273,16 @@ impl PlatformAdapter for WhatsAppAdapter {
         }
     }
 
-    async fn send_typing(&self, _chat_id: &str, _metadata: Option<Value>) {}
+    /// Best-effort typing indicator through the bridge's `/typing` route (hermes
+    /// `send_typing`: `POST /typing {"chatId": jid}` with failures swallowed).
+    async fn send_typing(&self, chat_id: &str, _metadata: Option<Value>) {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() {
+            return;
+        }
+        let payload = json!({ "chatId": to_jid(chat_id) });
+        let _ = self.post_json("typing", &payload).await;
+    }
 }
 
 /// Failure classification for the media route: the shared text taxonomy plus `413`, which a bridge
@@ -828,6 +1324,8 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         responses: Mutex<VecDeque<HttpResponse>>,
+        byte_responses: Mutex<VecDeque<Result<Vec<u8>, TransportError>>>,
+        byte_caps: Mutex<Vec<usize>>,
         /// Every `filePath` a `/send-media` body named, with whether the file was on disk at the
         /// moment the bridge would have read it.
         media_paths: Mutex<Vec<(String, bool)>>,
@@ -835,14 +1333,25 @@ mod tests {
 
     impl MockTransport {
         fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Self::with_bytes(responses, Vec::new())
+        }
+        fn with_bytes(
+            responses: Vec<HttpResponse>,
+            byte_responses: Vec<Result<Vec<u8>, TransportError>>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 requests: Mutex::new(Vec::new()),
                 responses: Mutex::new(responses.into()),
+                byte_responses: Mutex::new(byte_responses.into()),
+                byte_caps: Mutex::new(Vec::new()),
                 media_paths: Mutex::new(Vec::new()),
             })
         }
         fn requests(&self) -> Vec<HttpRequest> {
             self.requests.lock().unwrap().clone()
+        }
+        fn byte_caps(&self) -> Vec<usize> {
+            self.byte_caps.lock().unwrap().clone()
         }
         fn media_paths(&self) -> Vec<(String, bool)> {
             self.media_paths.lock().unwrap().clone()
@@ -877,10 +1386,38 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| TransportError::Request("no scripted response".into()))
         }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            self.requests.lock().unwrap().push(request);
+            self.byte_caps.lock().unwrap().push(max_bytes);
+            let next = self
+                .byte_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| TransportError::Request("no scripted byte response".into()))?;
+            match next {
+                Ok(bytes) if bytes.len() > max_bytes => Err(TransportError::TooLarge(max_bytes)),
+                other => other,
+            }
+        }
     }
 
     fn build(responses: Vec<HttpResponse>) -> (WhatsAppAdapter, Arc<MockTransport>) {
         let mock = MockTransport::new(responses);
+        let adapter = WhatsAppAdapter::new(Arc::clone(&mock) as SharedTransport, "");
+        (adapter, mock)
+    }
+
+    fn build_with_bytes(
+        responses: Vec<HttpResponse>,
+        byte_responses: Vec<Result<Vec<u8>, TransportError>>,
+    ) -> (WhatsAppAdapter, Arc<MockTransport>) {
+        let mock = MockTransport::with_bytes(responses, byte_responses);
         let adapter = WhatsAppAdapter::new(Arc::clone(&mock) as SharedTransport, "");
         (adapter, mock)
     }
@@ -902,6 +1439,28 @@ mod tests {
         let (mut adapter, mock) = build(vec![json_response(200, json!({"status": "connected"}))]);
         assert!(adapter.connect(false).await);
         assert_eq!(mock.requests()[0].url, "http://127.0.0.1:3000/health");
+    }
+
+    #[tokio::test]
+    async fn send_typing_posts_the_jid_and_swallows_bridge_failures() {
+        let (adapter, mock) = build(vec![
+            json_response(200, json!({})),
+            json_response(500, json!("boom")),
+        ]);
+        adapter.send_typing("+15551234567", None).await;
+        adapter.send_typing("12345@g.us", None).await;
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.method, crate::transport::HttpMethod::Post);
+            assert_eq!(request.url, "http://127.0.0.1:3000/typing");
+        }
+        let first: Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(first["chatId"], "+15551234567@s.whatsapp.net");
+        let second: Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(second["chatId"], "12345@g.us");
     }
 
     #[tokio::test]
@@ -1181,20 +1740,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url_media_is_refused_with_zero_requests_and_names_bytes() {
-        let (adapter, mock) = build(vec![]);
-        let media = OutboundMedia::image_url("https://example.test/cat.png");
-        let result = adapter.send_media("1", &media, None).await;
-        assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        assert!(result.message_id.is_none());
-        let error = result.error.unwrap_or_default();
-        assert!(error.contains("MediaSource::Bytes"), "{error}");
-        assert!(error.contains("https://example.test/cat.png"), "{error}");
+    async fn url_image_downloads_stages_a_temp_file_and_posts_media() {
+        let png = b"\x89PNG\r\n\x1a\nWHATSAPPPNG";
+        let (adapter, mock) = build_with_bytes(vec![sent("wamid-url")], vec![Ok(png.to_vec())]);
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
+        let media = OutboundMedia::image_url(url).with_caption("look");
+        let result = adapter.send_media("15551234567", &media, Some("q1")).await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("wamid-url"));
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "download then send-media");
+        assert_eq!(requests[0].method, crate::transport::HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert_eq!(mock.byte_caps(), vec![WHATSAPP_MAX_IMAGE_BYTES]);
+        assert_eq!(requests[1].url, "http://127.0.0.1:3000/send-media");
+        let body = media_body(&requests[1]);
+        assert_eq!(body["chatId"], "15551234567@s.whatsapp.net");
+        assert_eq!(body["mediaType"], "image");
+        assert_eq!(body["caption"], "look");
+        assert_eq!(body["fileName"], "cat.png");
+        assert!(body.get("replyTo").is_none());
+        let paths = mock.media_paths();
+        assert_eq!(paths.len(), 1);
         assert!(
-            mock.requests().is_empty(),
-            "a refusal must not touch the wire"
+            paths[0].1,
+            "staged file must exist while the bridge reads it"
         );
+        assert!(paths[0].0.ends_with("cat.png"), "{}", paths[0].0);
+        assert!(!Path::new(&paths[0].0).exists(), "staged file leaked");
+    }
+
+    #[tokio::test]
+    async fn url_fetch_failures_and_unsafe_targets_fall_back_to_text() {
+        for (url, scripted) in [
+            ("http://127.0.0.1/secret.png", None),
+            ("file:///etc/passwd", None),
+            (
+                "https://cdn.example.test/missing.png?token=secret",
+                Some(Err(TransportError::Request("reset".to_string()))),
+            ),
+            (
+                "https://cdn.example.test/not-image.png",
+                Some(Ok(b"<html>nope</html>".to_vec())),
+            ),
+        ] {
+            let bytes = scripted.into_iter().collect::<Vec<_>>();
+            let (adapter, mock) = build_with_bytes(vec![sent("fallback-1")], bytes);
+            let media = OutboundMedia::image_url(url).with_caption("look");
+            let result = adapter.send_media("1", &media, Some("q1")).await;
+            assert!(result.success, "{url}: {:?}", result.error);
+            let requests = mock.requests();
+            let expected_fetch = !url.starts_with("http://127.0.0.1") && !url.starts_with("file:");
+            assert_eq!(requests.len(), if expected_fetch { 2 } else { 1 }, "{url}");
+            if expected_fetch {
+                assert_eq!(
+                    requests[0].method,
+                    crate::transport::HttpMethod::Get,
+                    "{url}"
+                );
+            }
+            let text_request = requests.last().expect("text fallback");
+            assert_eq!(text_request.url, "http://127.0.0.1:3000/send", "{url}");
+            let body = media_body(text_request);
+            assert_eq!(body["message"], format!("look\n{url}"));
+            assert_eq!(body["replyTo"], "q1");
+        }
+    }
+
+    #[tokio::test]
+    async fn url_download_bridge_failure_stays_a_failure_without_text_fallback() {
+        let png = b"\x89PNG\r\n\x1a\nWHATSAPPPNG";
+        let (adapter, mock) = build_with_bytes(
+            vec![json_response(500, json!({"error": "boom"}))],
+            vec![Ok(png.to_vec())],
+        );
+        let result = adapter
+            .send_media(
+                "1",
+                &OutboundMedia::image_url("https://cdn.example.test/cat.png"),
+                None,
+            )
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("transient"));
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "GET then failed send-media; no text fallback"
+        );
+        assert_eq!(requests[0].method, crate::transport::HttpMethod::Get);
+        assert_eq!(requests[1].url, "http://127.0.0.1:3000/send-media");
+        for (path, _) in mock.media_paths() {
+            assert!(!Path::new(&path).exists(), "leaked temp media: {path}");
+        }
     }
 
     #[tokio::test]
@@ -1689,5 +2329,261 @@ mod tests {
         assert_eq!(WHATSAPP_MAX_POLL_OPTION_CHARS, 100);
         // `selectable_count: int = 1` (adapter.py:948).
         assert_eq!(WHATSAPP_POLL_SELECTABLE_COUNT, 1);
+    }
+
+    // ----- inbound media -----
+
+    #[test]
+    fn inbound_media_arrays_stay_index_parallel_with_bridge_defaults() {
+        let (adapter, _) = build(vec![]);
+        let body = json!([
+            {"chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "", "hasMedia": true,
+             "mediaType": "image",
+             "mediaUrls": ["http://127.0.0.1:3000/media/a.png?x=1", "http://127.0.0.1:3000/media/b.png"]},
+            {"chatId": "1@s.whatsapp.net", "messageId": "m2", "body": "", "hasMedia": true,
+             "mediaType": "document", "mime": "application/pdf", "fileName": "Report Final.pdf",
+             "mediaUrls": ["http://127.0.0.1:3000/media/123"]},
+            {"chatId": "1@s.whatsapp.net", "messageId": "m3", "body": "", "hasMedia": true,
+             "mediaType": "document",
+             "mediaUrls": ["http://127.0.0.1:3000/media/notes.md"]}
+        ])
+        .to_string();
+        let events = adapter.parse_messages(&body).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].media_urls.len(), 2);
+        assert_eq!(events[0].media_types, vec!["image/jpeg", "image/jpeg"]);
+        assert_eq!(events[0].media_filenames, vec!["a.png", "b.png"]);
+        assert_eq!(events[1].media_types, vec!["application/pdf"]);
+        assert_eq!(events[1].media_filenames, vec!["Report Final.pdf"]);
+        assert_eq!(events[2].media_types, vec!["text/markdown"]);
+        assert_eq!(events[2].media_filenames, vec!["notes.md"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_downloads_http_attachments_to_vikram_temp_files() {
+        let png = b"\x89PNG\r\n\x1a\nbody".to_vec();
+        let jpg = b"\xff\xd8\xff\xe0body".to_vec();
+        let (adapter, mock) = build_with_bytes(vec![], vec![Ok(png.clone()), Ok(jpg.clone())]);
+        let body = json!([{
+            "chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "",
+            "hasMedia": true, "mediaType": "image",
+            "mediaUrls": ["http://127.0.0.1:3000/media/a.png", "http://127.0.0.1:3000/media/b.jpg"]
+        }])
+        .to_string();
+        let mut events = adapter.parse_messages(&body).unwrap();
+        assert_eq!(events[0].message_type, MessageType::Photo);
+        adapter.resolve_inbound_media(&mut events).await;
+        let event = &events[0];
+        assert_eq!(event.media_urls.len(), 2);
+        for path in &event.media_urls {
+            let path = Path::new(path);
+            assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            assert!(name.starts_with("vikram-whatsapp-"), "{name}");
+            assert!(path.exists(), "cached temp file missing: {name}");
+        }
+        assert_eq!(std::fs::read(&event.media_urls[0]).unwrap(), png);
+        assert_eq!(std::fs::read(&event.media_urls[1]).unwrap(), jpg);
+        assert_eq!(event.media_types, vec!["image/jpeg", "image/jpeg"]);
+        assert_eq!(event.media_filenames, vec!["a.png", "b.jpg"]);
+        let urls: Vec<String> = mock
+            .requests()
+            .into_iter()
+            .map(|request| request.url)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://127.0.0.1:3000/media/a.png",
+                "http://127.0.0.1:3000/media/b.jpg"
+            ]
+        );
+        assert_eq!(
+            mock.byte_caps(),
+            vec![WHATSAPP_MAX_IMAGE_BYTES, WHATSAPP_MAX_IMAGE_BYTES]
+        );
+        assert!(!event.metadata.contains_key("whatsapp_media_error"));
+        for path in &event.media_urls {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_records_per_attachment_failures_and_keeps_text() {
+        let good = b"\x89PNG\r\n\x1a\nok".to_vec();
+        let (adapter, _) = build_with_bytes(
+            vec![],
+            vec![
+                Ok(good),
+                Err(TransportError::Request("bridge offline".into())),
+                Err(TransportError::Request("second failure".into())),
+            ],
+        );
+        let body = json!([{
+            "chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "caption survives",
+            "hasMedia": true, "mediaType": "image", "mime": "image/png",
+            "mediaUrls": [
+                "http://127.0.0.1:3000/media/one.png",
+                "http://127.0.0.1:3000/media/two.png",
+                "http://127.0.0.1:3000/media/three.png"
+            ]
+        }])
+        .to_string();
+        let mut events = adapter.parse_messages(&body).unwrap();
+        adapter.resolve_inbound_media(&mut events).await;
+        let event = &events[0];
+        assert_eq!(event.text, "caption survives");
+        assert_eq!(event.media_urls.len(), 1);
+        assert_eq!(event.media_types, vec!["image/png"]);
+        assert_eq!(event.media_filenames, vec!["one.png"]);
+        let error = event.metadata["whatsapp_media_error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(error.contains("attachment 2"), "{error}");
+        assert!(error.contains("attachment 3"), "{error}");
+        assert!(error.contains("bridge offline"), "{error}");
+        assert!(error.contains("second failure"), "{error}");
+        for path in &event.media_urls {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_enforces_the_kind_byte_cap() {
+        let (adapter, mock) =
+            build_with_bytes(vec![], vec![Ok(vec![0u8; WHATSAPP_MAX_IMAGE_BYTES + 1])]);
+        let body = json!([{
+            "chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "still here",
+            "hasMedia": true, "mediaType": "image",
+            "mediaUrls": ["http://127.0.0.1:3000/media/huge.png"]
+        }])
+        .to_string();
+        let mut events = adapter.parse_messages(&body).unwrap();
+        adapter.resolve_inbound_media(&mut events).await;
+        let event = &events[0];
+        assert_eq!(event.text, "still here");
+        assert!(event.media_urls.is_empty());
+        assert!(event.media_types.is_empty());
+        assert!(event.media_filenames.is_empty());
+        assert_eq!(mock.byte_caps(), vec![WHATSAPP_MAX_IMAGE_BYTES]);
+        let error = event.metadata["whatsapp_media_error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            error.contains(&WHATSAPP_MAX_IMAGE_BYTES.to_string()),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_rejects_bridge_local_paths_outside_cache() {
+        let (adapter, mock) = build(vec![]);
+        let body = json!([{
+            "chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "text kept",
+            "hasMedia": true, "mediaType": "document", "mime": "text/plain",
+            "mediaUrls": ["/etc/passwd", "relative/file.txt"]
+        }])
+        .to_string();
+        let mut events = adapter.parse_messages(&body).unwrap();
+        adapter.resolve_inbound_media(&mut events).await;
+        let event = &events[0];
+        assert_eq!(event.text, "text kept");
+        assert!(event.media_urls.is_empty());
+        assert!(event.media_types.is_empty());
+        assert!(event.media_filenames.is_empty());
+        let error = event.metadata["whatsapp_media_error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(error.contains("attachment 1"), "{error}");
+        assert!(error.contains("attachment 2"), "{error}");
+        assert!(error.contains("cache"), "{error}");
+        assert!(mock.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_copies_allowed_bridge_cache_files_into_owned_temp_files() {
+        let cache_dir = std::env::temp_dir().join("vikram-whatsapp-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let source = cache_dir.join(format!("img_{}_{nanos}.png", std::process::id()));
+        let bytes = b"\x89PNG\r\n\x1a\nbridge".to_vec();
+        std::fs::write(&source, &bytes).unwrap();
+        let source_name = source.file_name().unwrap().to_string_lossy().into_owned();
+        let (adapter, mock) = build(vec![]);
+        let body = json!([{
+            "chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "caption",
+            "hasMedia": true, "mediaType": "image", "mime": "image/png",
+            "mediaUrls": [source.to_string_lossy()]
+        }])
+        .to_string();
+        let mut events = adapter.parse_messages(&body).unwrap();
+        adapter.resolve_inbound_media(&mut events).await;
+        let event = &events[0];
+        assert_eq!(event.media_urls.len(), 1);
+        let owned = Path::new(&event.media_urls[0]);
+        assert_ne!(owned, source.as_path());
+        assert!(
+            owned
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("vikram-whatsapp-")),
+            "{}",
+            owned.display()
+        );
+        assert_eq!(std::fs::read(owned).unwrap(), bytes);
+        assert!(
+            source.exists(),
+            "bridge-owned cache file must not be removed"
+        );
+        assert_eq!(event.media_types, vec!["image/png"]);
+        assert_eq!(event.media_filenames, vec![source_name]);
+        assert!(mock.requests().is_empty());
+        let _ = std::fs::remove_file(owned);
+        let _ = std::fs::remove_file(&source);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_inbound_media_rejects_symlinks_escaping_the_bridge_cache() {
+        let cache_dir = std::env::temp_dir().join("vikram-whatsapp-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let outside_dir = std::env::temp_dir().join(format!(
+            "vikram-whatsapp-outside-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let target = outside_dir.join("secret.txt");
+        std::fs::write(&target, b"top secret").unwrap();
+        let link = cache_dir.join(format!("link_{}_{nanos}.txt", std::process::id()));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (adapter, _) = build(vec![]);
+        let body = json!([{
+            "chatId": "1@s.whatsapp.net", "messageId": "m1", "body": "keep me",
+            "hasMedia": true, "mediaType": "document", "mime": "text/plain",
+            "mediaUrls": [link.to_string_lossy()]
+        }])
+        .to_string();
+        let mut events = adapter.parse_messages(&body).unwrap();
+        adapter.resolve_inbound_media(&mut events).await;
+        let event = &events[0];
+        assert_eq!(event.text, "keep me");
+        assert!(event.media_urls.is_empty());
+        let error = event.metadata["whatsapp_media_error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(error.contains("outside the allowed cache"), "{error}");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir(&outside_dir);
     }
 }

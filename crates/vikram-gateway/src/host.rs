@@ -21,7 +21,9 @@ use crate::platform::{OutboundMedia, OutboundVerb, PlatformAdapter, SendResult};
 use crate::platforms::{
     a2a::A2aEngine,
     buzz::BuzzAdapter,
-    dingtalk_stream::DingTalkStream,
+    dingtalk_stream::{
+        CardCallback, DingTalkCards, DingTalkOpenApi, DingTalkOpenApiError, DingTalkStream,
+    },
     discord::{DiscordAdapter, DiscordGateway},
     email::EmailAdapter,
     irc::IrcAdapter,
@@ -68,6 +70,35 @@ pub trait GatewayPlatform: Send + Sync {
         None
     }
 
+    /// Whether this platform can display a typing indicator. Platforms wrapping an adapter
+    /// report support by default; wrappers without an adapter can override this to delegate
+    /// to their current inner platform.
+    fn supports_typing(&self) -> bool {
+        self.adapter().is_some()
+    }
+
+    /// Show a typing indicator in `chat_id`. The default delegates to the wrapped adapter when
+    /// present and is a no-op otherwise; wrappers such as [`ReconnectablePlatform`] override it
+    /// so the current inner platform receives the call.
+    async fn send_typing(&self, chat_id: &str, metadata: Option<serde_json::Value>) {
+        if let Some(adapter) = self.adapter() {
+            adapter.send_typing(chat_id, metadata).await;
+        }
+    }
+
+    /// Clear the typing indicator in `chat_id`. The default delegates to the wrapped adapter
+    /// when present and is a no-op otherwise.
+    async fn stop_typing(&self, chat_id: &str) {
+        if let Some(adapter) = self.adapter() {
+            adapter.stop_typing(chat_id).await;
+        }
+    }
+
+    /// Release any long-lived transport the platform owns at gateway shutdown (close a socket,
+    /// finalize pending cards, …). The default is a no-op; wrappers such as
+    /// [`ReconnectablePlatform`] delegate to their current inner platform.
+    async fn shutdown(&self) {}
+
     /// Re-establish the inbound transport after `next_events` failed repeatedly.
     ///
     /// `Ok(())` means polling may resume; `Err(reason)` means the platform could not heal —
@@ -76,6 +107,12 @@ pub trait GatewayPlatform: Send + Sync {
     /// platforms wrap themselves in [`ReconnectablePlatform`] to get a real one.
     async fn reconnect(&self) -> Result<(), String> {
         Err("this platform has no reconnect path".to_string())
+    }
+
+    /// A fatal platform condition that must suppress reconnects (for example WeCom's
+    /// `disconnected_event` when another connection took over). `None` means ordinary failures.
+    fn fatal_error(&self) -> Option<String> {
+        None
     }
 
     /// The platform's inbound cursor as `(scope, value)`, when the adapter exposes one.
@@ -106,7 +143,7 @@ pub trait GatewayPlatform: Send + Sync {
         reply_to: Option<&str>,
     ) -> SendResult {
         if let Some(adapter) = self.adapter() {
-            return send_verb_on_adapter(adapter, chat_id, verb, reply_to).await;
+            return send_verb_on_adapter_with(adapter, chat_id, verb, reply_to, 0, None).await;
         }
         match verb {
             OutboundVerb::Text { body } => self.send(chat_id, body).await,
@@ -116,6 +153,52 @@ pub trait GatewayPlatform: Send + Sync {
                 Some("bad_format"),
             ),
         }
+    }
+
+    /// Send one outbound verb while preserving the inbound event's adapter metadata (thread id,
+    /// chat type, reply token, …). The default dispatches through [`adapter`](Self::adapter) when
+    /// present; platforms without an adapter fall back to [`send_verb`](Self::send_verb).
+    async fn send_verb_with_metadata(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+    ) -> SendResult {
+        if let Some(adapter) = self.adapter() {
+            return send_verb_on_adapter_with(adapter, chat_id, verb, reply_to, 0, metadata).await;
+        }
+        let _ = metadata;
+        self.send_verb(chat_id, verb, reply_to).await
+    }
+
+    /// [`send_verb_from`](Self::send_verb_from) with the event metadata preserved across retries.
+    async fn send_verb_from_with_metadata(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        skip_chunks: u32,
+        metadata: Option<&serde_json::Value>,
+    ) -> SendResult {
+        if skip_chunks == 0 {
+            return self
+                .send_verb_with_metadata(chat_id, verb, reply_to, metadata)
+                .await;
+        }
+        if let Some(adapter) = self.adapter() {
+            return send_verb_on_adapter_with(
+                adapter,
+                chat_id,
+                verb,
+                reply_to,
+                skip_chunks,
+                metadata,
+            )
+            .await;
+        }
+        self.send_verb_from(chat_id, verb, reply_to, skip_chunks)
+            .await
     }
 
     /// Send one outbound verb, resuming from `skip_chunks` when a previous attempt already
@@ -151,7 +234,7 @@ async fn send_verb_on_adapter(
     verb: &OutboundVerb,
     reply_to: Option<&str>,
 ) -> SendResult {
-    send_verb_on_adapter_from(adapter, chat_id, verb, reply_to, 0).await
+    send_verb_on_adapter_with(adapter, chat_id, verb, reply_to, 0, None).await
 }
 
 async fn send_verb_on_adapter_from(
@@ -161,15 +244,42 @@ async fn send_verb_on_adapter_from(
     reply_to: Option<&str>,
     skip_chunks: u32,
 ) -> SendResult {
+    send_verb_on_adapter_with(adapter, chat_id, verb, reply_to, skip_chunks, None).await
+}
+
+async fn send_verb_on_adapter_with(
+    adapter: &dyn PlatformAdapter,
+    chat_id: &str,
+    verb: &OutboundVerb,
+    reply_to: Option<&str>,
+    skip_chunks: u32,
+    metadata: Option<&serde_json::Value>,
+) -> SendResult {
     match verb {
         OutboundVerb::Text { body } => {
-            let (reply_to, metadata) = if skip_chunks > 0 {
-                (
-                    None,
-                    Some(serde_json::json!({ "skip_chunks": skip_chunks })),
-                )
+            let mut merged = serde_json::Map::new();
+            match metadata {
+                Some(serde_json::Value::Object(map)) => {
+                    merged.extend(map.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                Some(other) => {
+                    merged.insert("context".to_string(), other.clone());
+                }
+                None => {}
+            }
+            let reply_to = if skip_chunks > 0 {
+                merged.insert(
+                    "skip_chunks".to_string(),
+                    serde_json::Value::from(skip_chunks),
+                );
+                None
             } else {
-                (reply_to, None)
+                reply_to
+            };
+            let metadata = if merged.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Object(merged))
             };
             adapter.send(chat_id, body, reply_to, metadata).await
         }
@@ -335,6 +445,13 @@ pub async fn serve_with_ledger(
                 stats.errors += 1;
                 read_failures = read_failures.saturating_add(1);
                 eprintln!("[gateway:{}] read failed: {err}", platform.name());
+                if let Some(fatal) = platform.fatal_error() {
+                    eprintln!(
+                        "[gateway:{}] fatal platform condition, stopping without reconnect: {fatal}",
+                        platform.name()
+                    );
+                    break;
+                }
                 if read_failures >= RECONNECT_AFTER_FAILURES {
                     // Flush cursor progress first so a rebuilt transport resumes at the last
                     // handled update, not the last persisted batch.
@@ -386,6 +503,8 @@ pub async fn serve_with_ledger(
                     format!("{}:{chat_id}:{}:{reply_seq}", platform.name(), now_unix())
                 });
             stats.events += 1;
+            let reply_to = reply_anchor_for_event(&event);
+            let send_metadata = send_metadata_for_event(&event);
             let reply = (handler)(event).await;
             if let Some(text) = reply {
                 if text.trim().is_empty() {
@@ -397,6 +516,8 @@ pub async fn serve_with_ledger(
                     &ledger_id,
                     &chat_id,
                     &text,
+                    reply_to.as_deref(),
+                    send_metadata.as_ref(),
                     &mut stats,
                 )
                 .await;
@@ -425,14 +546,86 @@ async fn deliver_text(
     ledger_id: &str,
     chat_id: &str,
     text: &str,
+    reply_to: Option<&str>,
+    metadata: Option<&serde_json::Value>,
     stats: &mut HostStats,
 ) {
     let verb = OutboundVerb::text(text);
     // `None` means the ledger already owns the row; the sweep delivers it.
-    if let Some(result) =
-        deliver_verb_inner(platform, ledger, ledger_id, chat_id, &verb, None).await
+    if let Some(result) = deliver_verb_inner(
+        platform, ledger, ledger_id, chat_id, &verb, reply_to, metadata,
+    )
+    .await
     {
         record_send_stats(stats, platform.name(), chat_id, &result);
+    }
+}
+
+/// Hermes `_reply_anchor_for_event`: the override wins; synthetic/internal events have none;
+/// Telegram forum topics route by topic metadata rather than replying to the topic seed.
+fn reply_anchor_for_event(event: &MessageEvent) -> Option<String> {
+    if let Some(override_id) = &event.reply_anchor_override {
+        return Some(override_id.clone());
+    }
+    if event.internal {
+        return None;
+    }
+    let platform = event.source.platform.as_str();
+    if platform == "telegram" && event.source.thread_id.is_some() {
+        if event.source.chat_type != "dm" {
+            return None;
+        }
+        return event
+            .message_id
+            .clone()
+            .or_else(|| event.reply_to_message_id.clone());
+    }
+    event
+        .message_id
+        .clone()
+        .or_else(|| event.reply_to_message_id.clone())
+}
+
+/// Hermes `_thread_metadata_for_event` plus the event's own platform metadata (QQBot
+/// `chat_type`, WeCom `req_id`, …), so replies keep routing/threading context.
+pub fn send_metadata_for_event(event: &MessageEvent) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for (key, value) in &event.metadata {
+        map.insert(key.clone(), value.clone());
+    }
+    let platform = event.source.platform.as_str();
+    if let Some(thread_id) = &event.source.thread_id {
+        map.entry("thread_id".to_string())
+            .or_insert_with(|| serde_json::Value::String(thread_id.clone()));
+        if platform == "telegram" && event.source.chat_type == "dm" {
+            map.insert(
+                "telegram_dm_topic_reply_fallback".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            if !thread_id.is_empty() && thread_id != "1" {
+                map.insert(
+                    "direct_messages_topic_id".to_string(),
+                    serde_json::Value::String(thread_id.clone()),
+                );
+            }
+            if let Some(anchor) = reply_anchor_for_event(event) {
+                map.insert(
+                    "telegram_reply_to_message_id".to_string(),
+                    serde_json::Value::String(anchor),
+                );
+            }
+        }
+    }
+    if platform == "slack"
+        && let Some(scope_id) = &event.source.scope_id
+    {
+        map.entry("slack_team_id".to_string())
+            .or_insert_with(|| serde_json::Value::String(scope_id.clone()));
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map))
     }
 }
 
@@ -450,7 +643,7 @@ pub async fn deliver_verb(
     verb: &OutboundVerb,
     reply_to: Option<&str>,
 ) -> SendResult {
-    match deliver_verb_inner(platform, ledger, ledger_id, chat_id, verb, reply_to).await {
+    match deliver_verb_inner(platform, ledger, ledger_id, chat_id, verb, reply_to, None).await {
         Some(result) => result,
         None => SendResult::ok(ledger_id),
     }
@@ -465,24 +658,40 @@ async fn deliver_verb_inner(
     chat_id: &str,
     verb: &OutboundVerb,
     reply_to: Option<&str>,
+    metadata: Option<&serde_json::Value>,
 ) -> Option<SendResult> {
     let Some(ledger) = ledger else {
-        return Some(platform.send_verb(chat_id, verb, reply_to).await);
+        return Some(
+            platform
+                .send_verb_with_metadata(chat_id, verb, reply_to, metadata)
+                .await,
+        );
     };
     let now = now_unix();
     let delivery = NewDelivery::for_verb(ledger_id, platform.name(), chat_id, verb.clone())
-        .reply_to_opt(reply_to);
+        .reply_to_opt(reply_to)
+        .with_metadata(metadata);
     if let Err(err) = ledger.enqueue(delivery, now) {
         eprintln!(
             "[gateway:{}] delivery ledger enqueue failed: {err}; sending directly",
             platform.name()
         );
-        return Some(platform.send_verb(chat_id, verb, reply_to).await);
+        return Some(
+            platform
+                .send_verb_with_metadata(chat_id, verb, reply_to, metadata)
+                .await,
+        );
     }
     match ledger.claim(ledger_id, now) {
         Ok(Some(entry)) => {
             let result = platform
-                .send_verb_from(chat_id, verb, reply_to, entry.delivered_chunks)
+                .send_verb_from_with_metadata(
+                    chat_id,
+                    verb,
+                    reply_to,
+                    entry.delivered_chunks,
+                    metadata,
+                )
                 .await;
             if let Err(err) = ledger.record_send_result(ledger_id, &result, now_unix()) {
                 eprintln!(
@@ -500,7 +709,11 @@ async fn deliver_verb_inner(
                 "[gateway:{}] delivery ledger claim failed for {ledger_id}: {err}; sending directly",
                 platform.name()
             );
-            Some(platform.send_verb(chat_id, verb, reply_to).await)
+            Some(
+                platform
+                    .send_verb_with_metadata(chat_id, verb, reply_to, metadata)
+                    .await,
+            )
         }
     }
 }
@@ -570,11 +783,12 @@ async fn sweep_once(platform: &Arc<dyn GatewayPlatform>, ledger: &DeliveryLedger
     };
     for entry in claimed {
         let result = platform
-            .send_verb_from(
+            .send_verb_from_with_metadata(
                 &entry.chat_id,
                 &entry.verb,
                 entry.reply_to.as_deref(),
                 entry.delivered_chunks,
+                entry.metadata.as_ref(),
             )
             .await;
         if let Err(err) = ledger.record_send_result(&entry.ledger_id, &result, now_unix()) {
@@ -678,6 +892,18 @@ impl GatewayPlatform for ReconnectablePlatform {
         self.current().send_verb(chat_id, verb, reply_to).await
     }
 
+    async fn send_verb_with_metadata(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+    ) -> SendResult {
+        self.current()
+            .send_verb_with_metadata(chat_id, verb, reply_to, metadata)
+            .await
+    }
+
     async fn send_verb_from(
         &self,
         chat_id: &str,
@@ -690,7 +916,43 @@ impl GatewayPlatform for ReconnectablePlatform {
             .await
     }
 
+    async fn send_verb_from_with_metadata(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        skip_chunks: u32,
+        metadata: Option<&serde_json::Value>,
+    ) -> SendResult {
+        self.current()
+            .send_verb_from_with_metadata(chat_id, verb, reply_to, skip_chunks, metadata)
+            .await
+    }
+
+    fn supports_typing(&self) -> bool {
+        self.current().supports_typing()
+    }
+
+    async fn send_typing(&self, chat_id: &str, metadata: Option<serde_json::Value>) {
+        self.current().send_typing(chat_id, metadata).await;
+    }
+
+    async fn stop_typing(&self, chat_id: &str) {
+        self.current().stop_typing(chat_id).await;
+    }
+
+    async fn shutdown(&self) {
+        self.current().shutdown().await;
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        self.current().fatal_error()
+    }
+
     async fn reconnect(&self) -> Result<(), String> {
+        if let Some(fatal) = self.current().fatal_error() {
+            return Err(fatal);
+        }
         let previous = self.current();
         let cursor = previous.cursor();
         let rebuilt = (self.rebuild)().await?;
@@ -801,7 +1063,9 @@ impl GatewayPlatform for SignalPlatform {
     }
 
     async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
-        self.adapter.poll_once(20).await
+        let mut events = self.adapter.poll_once(20).await?;
+        self.adapter.resolve_inbound_media(&mut events).await;
+        Ok(events)
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
@@ -1134,9 +1398,15 @@ impl GatewayPlatform for BuzzPlatform {
 /// DingTalk replies go to the per-message `sessionWebhook` carried by the inbound callback, so the
 /// host remembers the newest webhook per conversation. An expired or unknown webhook fails the
 /// send truthfully; nothing is reported delivered.
+#[derive(Debug, Clone)]
+struct CachedDingTalkWebhook {
+    url: String,
+    expires_at_ms: Option<i64>,
+}
+
 pub struct DingTalkStreamPlatform {
     stream: DingTalkStream,
-    webhooks: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    webhooks: std::sync::Mutex<std::collections::BTreeMap<String, CachedDingTalkWebhook>>,
 }
 
 impl DingTalkStreamPlatform {
@@ -1144,6 +1414,154 @@ impl DingTalkStreamPlatform {
         Self {
             stream,
             webhooks: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// The AI Card / emotion lifecycle over this stream's OpenAPI token cache.
+    pub fn cards(&self) -> &DingTalkCards {
+        self.stream.cards()
+    }
+
+    /// The raw OpenAPI client backing cards and reactions.
+    pub fn openapi(&self) -> &DingTalkOpenApi {
+        self.stream.openapi()
+    }
+
+    /// A card action callback received while polling events, if any.
+    pub fn take_card_callback(&self) -> Option<CardCallback> {
+        self.stream.take_card_callback()
+    }
+
+    /// Whether the underlying stream currently holds a socket.
+    pub fn is_connected(&self) -> bool {
+        self.stream.is_connected()
+    }
+
+    /// Send one message through the stream's card-first/webhook-fallback path.
+    pub async fn send_message(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        session_webhook: Option<&str>,
+    ) -> SendResult {
+        self.stream
+            .send_message(chat_id, content, reply_to, session_webhook)
+            .await
+    }
+
+    /// Stream or finalize an AI Card message.
+    pub async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
+    ) -> SendResult {
+        self.stream
+            .edit_message(chat_id, message_id, content, finalize)
+            .await
+    }
+
+    /// Add a text emotion to a message.
+    pub async fn add_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> SendResult {
+        self.stream
+            .add_reaction(conversation_id, message_id, emoji)
+            .await
+    }
+
+    /// Recall a text emotion from a message.
+    pub async fn remove_reaction(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> SendResult {
+        self.stream
+            .remove_reaction(conversation_id, message_id, emoji)
+            .await
+    }
+
+    /// Finalize every open streaming card, returning per-card failures.
+    pub async fn finalize_open_cards(&self) -> Vec<(String, String, DingTalkOpenApiError)> {
+        self.stream.finalize_open_cards().await
+    }
+
+    /// Close the websocket and finalize every open streaming card.
+    pub async fn disconnect(&self) -> Vec<(String, String, DingTalkOpenApiError)> {
+        self.stream.disconnect().await
+    }
+
+    fn webhook_expired(entry: &CachedDingTalkWebhook) -> bool {
+        const SAFETY_MARGIN_MS: i64 = 5 * 60 * 1000;
+        let Some(expires) = entry.expires_at_ms else {
+            return false;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0);
+        now_ms.saturating_add(SAFETY_MARGIN_MS) >= expires
+    }
+
+    async fn reply_via_metadata_or_cache(
+        &self,
+        chat_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+    ) -> SendResult {
+        if let Some(metadata) = metadata {
+            if let Some(url) = metadata
+                .get("session_webhook")
+                .and_then(|value| value.as_str())
+            {
+                let entry = CachedDingTalkWebhook {
+                    url: url.to_string(),
+                    expires_at_ms: metadata
+                        .get("session_webhook_expired_time")
+                        .and_then(|value| value.as_i64()),
+                };
+                if !Self::webhook_expired(&entry) {
+                    // Prefer an AI Card when configured and the inbound message context is
+                    // cached; the stream falls back to the markdown webhook and fires the Done
+                    // reaction for a final reply (`reply_to.is_some()`).
+                    return self
+                        .stream
+                        .send_message(chat_id, content, reply_to, Some(&entry.url))
+                        .await;
+                }
+            }
+        }
+        let entry = self
+            .webhooks
+            .lock()
+            .ok()
+            .and_then(|webhooks| webhooks.get(chat_id).cloned());
+        match entry {
+            Some(entry) if !Self::webhook_expired(&entry) => {
+                self.stream
+                    .send_message(chat_id, content, reply_to, Some(&entry.url))
+                    .await
+            }
+            Some(_) => {
+                if let Ok(mut webhooks) = self.webhooks.lock() {
+                    webhooks.remove(chat_id);
+                }
+                SendResult::failed(
+                    format!("DingTalk session webhook for {chat_id} expired"),
+                    Some("unknown"),
+                )
+            }
+            None => SendResult::failed(
+                format!("no DingTalk session webhook for {chat_id}"),
+                Some("unknown"),
+            ),
         }
     }
 }
@@ -1176,23 +1594,45 @@ impl GatewayPlatform for DingTalkStreamPlatform {
             if webhooks.len() >= MAX_WEBHOOKS {
                 webhooks.pop_first();
             }
-            webhooks.insert(event.source.chat_id.clone(), webhook.to_string());
+            webhooks.insert(
+                event.source.chat_id.clone(),
+                CachedDingTalkWebhook {
+                    url: webhook.to_string(),
+                    expires_at_ms: event
+                        .metadata
+                        .get("session_webhook_expired_time")
+                        .and_then(|value| value.as_i64()),
+                },
+            );
         }
         Ok(vec![event])
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
-        let webhook = self
-            .webhooks
-            .lock()
-            .ok()
-            .and_then(|webhooks| webhooks.get(chat_id).cloned());
-        match webhook {
-            Some(webhook) => self.stream.reply(&webhook, content).await,
-            None => SendResult::failed(
-                format!("no DingTalk session webhook for {chat_id}"),
-                Some("unknown"),
-            ),
+        self.reply_via_metadata_or_cache(chat_id, content, None, None)
+            .await
+    }
+
+    async fn send_verb_with_metadata(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        metadata: Option<&serde_json::Value>,
+    ) -> SendResult {
+        if let OutboundVerb::Text { body } = verb {
+            return self
+                .reply_via_metadata_or_cache(chat_id, body, reply_to, metadata)
+                .await;
+        }
+        self.send_verb(chat_id, verb, reply_to).await
+    }
+
+    async fn shutdown(&self) {
+        for (chat_id, card_id, err) in self.stream.disconnect().await {
+            eprintln!(
+                "[gateway:dingtalk] card finalize failed at shutdown for chat {chat_id} card {card_id}: {err}"
+            );
         }
     }
 }
@@ -1502,10 +1942,13 @@ impl GatewayPlatform for MatrixPlatform {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone();
-        let (events, next) = self.adapter.poll_once(since.as_deref(), 25_000).await?;
+        let (mut events, next) = self.adapter.poll_once(since.as_deref(), 25_000).await?;
         if let Some(next) = next {
             *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(next);
         }
+        // Matrix authenticated media requires the bearer token; the generic host fetcher has no
+        // credentials. Download with the adapter and hand the turn an allowlisted cache file.
+        self.adapter.resolve_inbound_media(&mut events).await;
         Ok(events)
     }
 
@@ -1559,7 +2002,9 @@ impl GatewayPlatform for WhatsAppPlatform {
     }
 
     async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
-        self.adapter.poll_once().await
+        let mut events = self.adapter.poll_once().await?;
+        self.adapter.resolve_inbound_media(&mut events).await;
+        Ok(events)
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
@@ -1590,6 +2035,13 @@ impl WeComPlatform {
 impl GatewayPlatform for WeComPlatform {
     fn name(&self) -> &str {
         "wecom"
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        self.adapter.is_kicked().then(|| {
+            "wecom disconnected_event: another connection took over; reconnect suppressed"
+                .to_string()
+        })
     }
 
     fn adapter(&self) -> Option<&dyn PlatformAdapter> {
@@ -2326,6 +2778,254 @@ mod tests {
         );
         // The inner platform is untouched, so polling resumes on the old transport.
         assert_eq!(supervised.name(), "fake");
+    }
+
+    struct TypingRecorder {
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for TypingRecorder {
+        async fn connect(&mut self, _is_reconnect: bool) -> bool {
+            true
+        }
+        async fn disconnect(&mut self) {}
+        async fn send(
+            &self,
+            _chat_id: &str,
+            _content: &str,
+            _reply_to: Option<&str>,
+            _metadata: Option<serde_json::Value>,
+        ) -> SendResult {
+            SendResult::ok("unused")
+        }
+        async fn get_chat_info(&self, chat_id: &str) -> crate::platform::ChatInfo {
+            crate::platform::ChatInfo {
+                name: chat_id.to_string(),
+                chat_type: "dm".to_string(),
+            }
+        }
+        async fn send_typing(&self, chat_id: &str, metadata: Option<serde_json::Value>) {
+            let metadata = metadata.map(|value| value.to_string()).unwrap_or_default();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("typing:{chat_id}:{metadata}"));
+        }
+        async fn stop_typing(&self, chat_id: &str) {
+            self.calls.lock().unwrap().push(format!("stop:{chat_id}"));
+        }
+    }
+
+    struct TypingPlatform {
+        adapter: TypingRecorder,
+    }
+
+    impl TypingPlatform {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                adapter: TypingRecorder {
+                    calls: Mutex::new(Vec::new()),
+                },
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GatewayPlatform for TypingPlatform {
+        fn name(&self) -> &str {
+            "typing"
+        }
+
+        fn adapter(&self) -> Option<&dyn PlatformAdapter> {
+            Some(&self.adapter)
+        }
+
+        async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn send(&self, _chat_id: &str, _content: &str) -> SendResult {
+            SendResult::failed("TypingPlatform::send is unused", None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_platform_with_an_adapter_supports_and_delegates_typing() {
+        let platform = TypingPlatform::new();
+        let trait_platform: Arc<dyn GatewayPlatform> = platform.clone();
+        assert!(trait_platform.supports_typing());
+        trait_platform
+            .send_typing("chat-1", Some(serde_json::json!({ "thread": "t-1" })))
+            .await;
+        trait_platform.stop_typing("chat-1").await;
+        assert_eq!(
+            platform.adapter.calls.lock().unwrap().as_slice(),
+            &[
+                "typing:chat-1:{\"thread\":\"t-1\"}".to_string(),
+                "stop:chat-1".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnectable_platform_delegates_typing_to_the_current_inner_platform() {
+        let inner = TypingPlatform::new();
+        let rebuild: PlatformRebuild = Arc::new(|| {
+            Box::pin(async { Err::<Arc<dyn GatewayPlatform>, String>("unused".to_string()) })
+        });
+        let supervised: Arc<dyn GatewayPlatform> =
+            ReconnectablePlatform::new(inner.clone(), rebuild);
+        assert!(supervised.supports_typing());
+        supervised
+            .send_typing("chat-1", Some(serde_json::json!({ "n": 1 })))
+            .await;
+        supervised.stop_typing("chat-1").await;
+        assert_eq!(
+            inner.adapter.calls.lock().unwrap().as_slice(),
+            &[
+                "typing:chat-1:{\"n\":1}".to_string(),
+                "stop:chat-1".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnectable_platform_typing_follows_a_rebuilt_inner_platform() {
+        let first = TypingPlatform::new();
+        let second = TypingPlatform::new();
+        let replacement: Arc<dyn GatewayPlatform> = second.clone();
+        let rebuild: PlatformRebuild = Arc::new(move || {
+            let replacement = Arc::clone(&replacement);
+            Box::pin(async move { Ok::<_, String>(replacement) })
+        });
+        let supervised = ReconnectablePlatform::new(first.clone(), rebuild);
+        assert!(supervised.supports_typing());
+        supervised.send_typing("chat-old", None).await;
+        supervised.stop_typing("chat-old").await;
+        assert_eq!(first.adapter.calls.lock().unwrap().len(), 2);
+        assert!(second.adapter.calls.lock().unwrap().is_empty());
+
+        supervised.reconnect().await.unwrap();
+        assert!(supervised.supports_typing());
+        supervised
+            .send_typing("chat-new", Some(serde_json::json!({ "n": 2 })))
+            .await;
+        supervised.stop_typing("chat-new").await;
+        assert_eq!(
+            first.adapter.calls.lock().unwrap().len(),
+            2,
+            "stale inner platform must not receive typing after reconnect"
+        );
+        assert_eq!(
+            second.adapter.calls.lock().unwrap().as_slice(),
+            &[
+                "typing:chat-new:{\"n\":2}".to_string(),
+                "stop:chat-new".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_platform_without_an_adapter_has_no_typing_support() {
+        let plain: Arc<dyn GatewayPlatform> = FakePlatform::new(vec![]);
+        assert!(!plain.supports_typing());
+        plain
+            .send_typing("chat-1", Some(serde_json::json!({ "n": 1 })))
+            .await;
+        plain.stop_typing("chat-1").await;
+
+        let rebuild: PlatformRebuild = Arc::new(|| {
+            Box::pin(async { Err::<Arc<dyn GatewayPlatform>, String>("unused".to_string()) })
+        });
+        let wrapped: Arc<dyn GatewayPlatform> =
+            ReconnectablePlatform::new(Arc::clone(&plain), rebuild);
+        assert!(!wrapped.supports_typing());
+        wrapped.send_typing("chat-1", None).await;
+        wrapped.stop_typing("chat-1").await;
+    }
+
+    struct ShutdownRecorder {
+        name: &'static str,
+        shutdowns: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl GatewayPlatform for ShutdownRecorder {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn send(&self, _chat_id: &str, _content: &str) -> SendResult {
+            SendResult::failed("ShutdownRecorder::send is unused", None)
+        }
+
+        async fn shutdown(&self) {
+            self.shutdowns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnectable_platform_delegates_shutdown_to_the_current_inner_platform() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The trait default is a no-op for platforms that own no long-lived transport.
+        FakePlatform::new(vec![]).shutdown().await;
+
+        let first_shutdowns = Arc::new(AtomicUsize::new(0));
+        let second_shutdowns = Arc::new(AtomicUsize::new(0));
+        let first: Arc<dyn GatewayPlatform> = Arc::new(ShutdownRecorder {
+            name: "shutdown-a",
+            shutdowns: Arc::clone(&first_shutdowns),
+        });
+        let second: Arc<dyn GatewayPlatform> = Arc::new(ShutdownRecorder {
+            name: "shutdown-b",
+            shutdowns: Arc::clone(&second_shutdowns),
+        });
+        let replacement = Arc::clone(&second);
+        let rebuild: PlatformRebuild = Arc::new(move || {
+            let replacement = Arc::clone(&replacement);
+            Box::pin(async move { Ok::<_, String>(replacement) })
+        });
+        let supervised = ReconnectablePlatform::new(first, rebuild);
+        supervised.shutdown().await;
+        assert_eq!(first_shutdowns.load(Ordering::SeqCst), 1);
+        assert_eq!(second_shutdowns.load(Ordering::SeqCst), 0);
+
+        supervised.reconnect().await.unwrap();
+        supervised.shutdown().await;
+        assert_eq!(
+            first_shutdowns.load(Ordering::SeqCst),
+            1,
+            "the replaced platform must not be shut down again"
+        );
+        assert_eq!(second_shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dingtalk_stream_platform_exposes_cards_and_shuts_down_cleanly() {
+        let stream = DingTalkStream::new(
+            crate::platforms::dingtalk_stream::Credential::new("app", "secret"),
+            crate::transport::ReqwestTransport::new()
+                .expect("transport")
+                .into_shared(),
+        );
+        let platform = DingTalkStreamPlatform::new(stream);
+        assert_eq!(platform.name(), "dingtalk");
+        assert!(platform.adapter().is_none());
+        assert!(!platform.supports_typing());
+        assert!(platform.take_card_callback().is_none());
+        assert!(platform.cards().context("chat-1").is_none());
+        assert!(!platform.cards().supports_message_editing());
+        assert!(platform.finalize_open_cards().await.is_empty());
+        assert!(platform.disconnect().await.is_empty());
+        platform.shutdown().await;
+        assert!(!platform.is_connected());
     }
 
     /// A transport that replays queued responses — enough for a one-shot adapter poll.

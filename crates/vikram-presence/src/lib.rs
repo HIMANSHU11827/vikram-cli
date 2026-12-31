@@ -540,7 +540,11 @@ mod tests {
     fn pet_points_and_waits_until_user_confirms() {
         let belief = BeliefSnapshot::default();
         let mut fsm = PetStateMachine::new();
-        let target = PointTarget { label: "Save button".into(), x: 42, y: 17 };
+        let target = PointTarget {
+            label: "Save button".into(),
+            x: 42,
+            y: 17,
+        };
         let frame = fsm.point_and_wait(target.clone(), &belief);
         assert_eq!(frame.point_target.as_ref(), Some(&target));
         // A later event frame keeps pointing until the user confirms.
@@ -557,9 +561,15 @@ mod tests {
         let belief = BeliefSnapshot::default();
         let mut fsm = PetStateMachine::new();
         let frame = fsm.show_answer_card("Done: 12 files moved to Trash.", &belief);
-        assert_eq!(frame.answer_card.as_deref(), Some("Done: 12 files moved to Trash."));
+        assert_eq!(
+            frame.answer_card.as_deref(),
+            Some("Done: 12 files moved to Trash.")
+        );
         let next = fsm.on_event(&EventMsg::TurnStarted, &belief);
-        assert_eq!(next.answer_card.as_deref(), Some("Done: 12 files moved to Trash."));
+        assert_eq!(
+            next.answer_card.as_deref(),
+            Some("Done: 12 files moved to Trash.")
+        );
         fsm.clear_answer_card();
         let cleared = fsm.on_event(&EventMsg::TurnStarted, &belief);
         assert_eq!(cleared.answer_card, None);
@@ -632,6 +642,9 @@ mod tests {
         assert_eq!(frame.animation, "greeting");
 
         let quiet = fsm.startup_greeting("   ", &belief);
-        assert!(quiet.speech_bubble.is_none(), "empty greeting shows nothing");
+        assert!(
+            quiet.speech_bubble.is_none(),
+            "empty greeting shows nothing"
+        );
     }
 }

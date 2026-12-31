@@ -33,10 +33,10 @@
 //!   flow (`research/hermes-platforms/mattermost/adapter.py:195-229`): `POST /api/v4/files` with
 //!   the `channel_id` and `files` multipart fields, `file_infos[].id` read off the answer, then
 //!   `POST /api/v4/posts` with `{"channel_id", "message", "file_ids"}` plus `root_id` for a reply.
-//!   Not ported, and refused rather than faked: the URL path (`_send_url_as_file`,
-//!   `adapter.py:328-357`) downloads a URL and uploads the bytes — this transport returns text
-//!   bodies only, so a fetch-through would corrupt binary content; the multi-image batch
-//!   (`send_multiple_images`, `adapter.py:399-434`) and inbound attachment download/cache
+//!   URL media (`_send_url_as_file`, `adapter.py:328-357`) is downloaded through the guarded
+//!   byte transport and uploaded; a refused or failed download/upload falls back to posting the
+//!   URL as text, matching the reference's `link_fallback` path. Not ported: the multi-image
+//!   batch (`send_multiple_images`, `adapter.py:399-434`) and inbound attachment download/cache
 //!   (`_download_attachments`, `adapter.py:518-549`) need a receive-side pipeline this REST
 //!   adapter does not own. `_resolve_root_id` (`adapter.py:266-271`) is not ported either: it
 //!   costs one `GET /posts/{id}` per reply, and `reply_to` is sent as the thread root verbatim,
@@ -47,10 +47,18 @@
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::event::{MessageEvent, Platform, SessionSource, platform_names};
-use crate::helpers::{body_excerpt, codepoint_len, sanitize_part_token, truncate_message};
+use crate::helpers::{
+    body_excerpt, codepoint_len, guess_mime_for_filename, sanitize_part_token, truncate_message,
+    url_path_basename,
+};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -87,6 +95,43 @@ pub struct MattermostAdapter {
     transport: SharedTransport,
     base_url: String,
     token: String,
+    bot_user_id: Mutex<Option<String>>,
+    seen: Mutex<MattermostDedup>,
+}
+
+const MATTERMOST_DEDUP_TTL: Duration = Duration::from_secs(600);
+const MATTERMOST_DEDUP_CAPACITY: usize = 2048;
+
+struct MattermostDedup {
+    seen: HashMap<String, Instant>,
+}
+
+impl MattermostDedup {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+        }
+    }
+
+    fn first_seen(&mut self, id: &str) -> bool {
+        let now = Instant::now();
+        self.seen
+            .retain(|_, at| now.duration_since(*at) < MATTERMOST_DEDUP_TTL);
+        if self.seen.contains_key(id) {
+            return false;
+        }
+        if self.seen.len() >= MATTERMOST_DEDUP_CAPACITY
+            && let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(id.to_string(), now);
+        true
+    }
 }
 
 impl MattermostAdapter {
@@ -104,6 +149,8 @@ impl MattermostAdapter {
             transport,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
+            bot_user_id: Mutex::new(None),
+            seen: Mutex::new(MattermostDedup::new()),
         }
     }
 
@@ -259,12 +306,42 @@ impl MattermostAdapter {
         let Some(posts) = body.get("posts").and_then(Value::as_object) else {
             return Ok(Vec::new());
         };
+        let bot_user_id = self
+            .bot_user_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let mut events: Vec<(i64, MessageEvent)> = posts
             .values()
-            .filter_map(|post| post_to_event(post, channel_id))
+            .filter_map(|post| post_to_event(post, channel_id, bot_user_id.as_deref()))
             .collect();
+        {
+            let mut seen = self
+                .seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            events.retain(|(_, event)| {
+                event
+                    .message_id
+                    .as_deref()
+                    .is_none_or(|id| seen.first_seen(id))
+            });
+        }
         events.sort_by_key(|(create_at, _)| *create_at);
         Ok(events.into_iter().map(|(_, event)| event).collect())
+    }
+
+    /// The reference's `_send_url_as_file` fallback: post `caption + "\n" + url` as text,
+    /// trimmed, through the normal chunking/reply path.
+    async fn send_url_text_fallback(
+        &self,
+        chat_id: &str,
+        caption: Option<&str>,
+        url: &str,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let text = format!("{}\n{}", caption.unwrap_or_default(), url);
+        self.send(chat_id, text.trim(), reply_to, None).await
     }
 }
 
@@ -277,19 +354,37 @@ fn mattermost_platform() -> Platform {
 }
 
 /// Turn one REST post object into an event plus its `create_at` sort key.
-fn post_to_event(post: &Value, channel_id: &str) -> Option<(i64, MessageEvent)> {
+fn post_to_event(
+    post: &Value,
+    channel_id: &str,
+    bot_user_id: Option<&str>,
+) -> Option<(i64, MessageEvent)> {
     let id = post
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())?;
-    let text = post
-        .get("message")
+    // System posts (`system_join`, `system_header_change`, …) are not user turns.
+    if post
+        .get("type")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .is_some_and(|kind| !kind.trim().is_empty())
+    {
+        return None;
+    }
     let user_id = post
         .get("user_id")
         .and_then(Value::as_str)
         .filter(|user| !user.trim().is_empty());
+    // Never ingest the bot's own posts: with allow-all authorization that is a self-reply loop.
+    if let (Some(bot), Some(author)) = (bot_user_id, user_id)
+        && bot == author
+    {
+        return None;
+    }
+    let text = post
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let root_id = post
         .get("root_id")
         .and_then(Value::as_str)
@@ -424,6 +519,46 @@ fn default_media_file(kind: MediaKind) -> (&'static str, &'static str) {
     }
 }
 
+/// Filename for an upload: explicit `media.filename` first, then the URL basename for URL media,
+/// then the per-kind default. Sanitised like the explicit-filename path.
+fn upload_filename(media: &OutboundMedia) -> String {
+    let (default_name, _) = default_media_file(media.kind);
+    if let Some(name) = media
+        .filename
+        .as_deref()
+        .map(sanitize_part_token)
+        .filter(|name| !name.is_empty())
+    {
+        return name;
+    }
+    let candidate = match &media.source {
+        MediaSource::Url(url) => url_path_basename(url).unwrap_or_else(|| default_name.to_string()),
+        MediaSource::Bytes(_) => default_name.to_string(),
+    };
+    let sanitized = sanitize_part_token(&candidate);
+    if sanitized.is_empty() {
+        default_name.to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Content type for an upload: explicit `media.mime` first, else guessed from the filename
+/// (`mimetypes.guess_type` equivalent), else the kind default.
+fn upload_mime(media: &OutboundMedia, filename: &str) -> String {
+    if let Some(mime) = media
+        .mime
+        .as_deref()
+        .map(sanitize_part_token)
+        .filter(|mime| mime.contains('/'))
+    {
+        return mime;
+    }
+    guess_mime_for_filename(filename)
+        .unwrap_or_else(|| default_media_file(media.kind).1)
+        .to_string()
+}
+
 /// A fresh `multipart/form-data` boundary for one upload.
 ///
 /// The delimiter must not occur inside the parts, so it mixes the clock with a process counter
@@ -476,13 +611,23 @@ impl PlatformAdapter for MattermostAdapter {
     async fn connect(&mut self, _is_reconnect: bool) -> bool {
         let request = self.get("/users/me");
         match self.transport.execute(request).await {
-            Ok(response) if response.status == 200 => response
-                .json()
-                .ok()
-                .as_ref()
-                .and_then(|body| body.get("id"))
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty()),
+            Ok(response) if response.status == 200 => {
+                let id = response.json().ok().and_then(|body| {
+                    body.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string)
+                });
+                if let Some(id) = id {
+                    *self
+                        .bot_user_id
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -616,38 +761,44 @@ impl PlatformAdapter for MattermostAdapter {
     /// (`_resolve_root_id`, `adapter.py:266-271`); that extra `GET /posts/{id}` is not spent here,
     /// matching `send`'s existing behaviour — see the module fidelity notes.
     ///
-    /// Refusals happen before the network is touched: empty bytes are `bad_format`, bytes over
-    /// [`MAX_UPLOAD_BYTES`] are `too_long`. A failed upload stops at the upload — the post is
-    /// never attempted, so nothing half-attached is ever created — and a failed post is surfaced
-    /// with its own classification. Only a post `id` counts as delivered, mirroring `_post_result`
-    /// (`adapter.py:65-68`) and `_POST_WITH_FILE_ERROR` (`adapter.py:47`).
+    /// Refusals happen before the network is touched for byte media: empty bytes are
+    /// `bad_format`, bytes over [`MAX_UPLOAD_BYTES`] are `too_long`. A failed upload stops at the
+    /// upload — the post is never attempted, so nothing half-attached is ever created — and a
+    /// failed post is surfaced with its own classification. Only a post `id` counts as delivered,
+    /// mirroring `_post_result` (`adapter.py:65-68`) and `_POST_WITH_FILE_ERROR`
+    /// (`adapter.py:47`).
     ///
-    /// [`MediaSource::Url`] is a typed refusal, not a silent downgrade: the reference downloads
-    /// the URL and uploads the bytes (`_send_url_as_file`, `adapter.py:328-357`) and only posts
-    /// the bare URL as a *text fallback* when that download or upload fails
-    /// (`adapter.py:333-334`). This transport surfaces text bodies only
-    /// ([`ReqwestTransport`](crate::transport::ReqwestTransport) reads `response.text()`), so a
-    /// fetch-through would corrupt binary content; callers pass [`MediaSource::Bytes`], or call
-    /// [`send`](PlatformAdapter::send) themselves for the link fallback.
+    /// [`MediaSource::Url`] downloads the URL through [`fetch_media_bytes`] (same SSRF, scheme,
+    /// redirect and byte-cap rules as inbound attachments) and uploads those bytes, as the
+    /// reference's `_send_url_as_file` (`adapter.py:328-357`) does. A refused, failed, empty or
+    /// oversized download, or a failed upload, degrades to the reference's text fallback: posting
+    /// the caption and URL with `send` so the link is not lost.
     async fn send_media(
         &self,
         chat_id: &str,
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> SendResult {
-        let bytes = match &media.source {
-            MediaSource::Bytes(bytes) => bytes,
+        let bytes: Cow<'_, [u8]> = match &media.source {
+            MediaSource::Bytes(bytes) => Cow::Borrowed(bytes.as_slice()),
             MediaSource::Url(url) => {
-                return SendResult::failed(
-                    format!(
-                        "mattermost media upload needs bytes: refusing MediaSource::Url({url}) \
-                         because hermes downloads URL media and uploads the bytes \
-                         (adapter.py:328-357 `_send_url_as_file`), and this transport only returns \
-                         text bodies, so a fetch-through would corrupt binary content — pass \
-                         MediaSource::Bytes, or send the URL as text for the reference's fallback"
-                    ),
-                    Some("bad_format"),
-                );
+                let limits = MediaFetchLimits {
+                    max_bytes: MAX_UPLOAD_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes) => Cow::Owned(bytes),
+                    Err(_) => {
+                        return self
+                            .send_url_text_fallback(
+                                chat_id,
+                                media.caption.as_deref(),
+                                url,
+                                reply_to,
+                            )
+                            .await;
+                    }
+                }
             }
         };
         if bytes.is_empty() {
@@ -664,24 +815,21 @@ impl PlatformAdapter for MattermostAdapter {
             );
         }
 
-        let (default_name, default_mime) = default_media_file(media.kind);
-        let filename = media
-            .filename
-            .as_deref()
-            .map(sanitize_part_token)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| default_name.to_string());
-        let mime = media
-            .mime
-            .as_deref()
-            .map(sanitize_part_token)
-            .filter(|mime| mime.contains('/'))
-            .unwrap_or_else(|| default_mime.to_string());
+        let filename = upload_filename(media);
+        let mime = upload_mime(media, &filename);
 
-        // Step 1 + 2: the upload is a hard prerequisite. Its failure ends the send here.
-        let file_id = match self.upload_file(chat_id, &filename, &mime, bytes).await {
+        // Step 1 + 2: the upload is a hard prerequisite. Its failure ends the send here (or
+        // falls back to text for URL media, as the reference does when file_id is None).
+        let file_id = match self.upload_file(chat_id, &filename, &mime, &bytes).await {
             Ok(file_id) => file_id,
-            Err(failure) => return *failure,
+            Err(failure) => {
+                if let MediaSource::Url(url) = &media.source {
+                    return self
+                        .send_url_text_fallback(chat_id, media.caption.as_deref(), url, reply_to)
+                        .await;
+                }
+                return *failure;
+            }
         };
 
         // Step 3: the post that carries the attachment.
@@ -803,6 +951,7 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         responses: Mutex<VecDeque<Result<HttpResponse, TransportError>>>,
+        byte_bodies: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     }
 
     impl MockTransport {
@@ -810,6 +959,18 @@ mod tests {
             let mock = MockTransport::default();
             lock(&mock.responses).extend(responses.into_iter().map(Ok));
             Arc::new(mock)
+        }
+
+        /// Script raw bodies for `execute_bytes` URL downloads alongside the JSON responses.
+        fn with_bytes(responses: Vec<HttpResponse>, pairs: &[(&str, Vec<u8>)]) -> Arc<Self> {
+            let mock = Self::with(responses);
+            {
+                let mut bodies = lock(&mock.byte_bodies);
+                for (url, body) in pairs {
+                    bodies.insert((*url).to_string(), body.clone());
+                }
+            }
+            mock
         }
 
         /// Queue a mixed sequence of answers and transport errors, in call order.
@@ -841,6 +1002,22 @@ mod tests {
             match lock(&self.responses).pop_front() {
                 Some(result) => result,
                 None => Ok(json_response(200, json!({ "id": "default" }))),
+            }
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            let url = request.url.clone();
+            lock(&self.requests).push(request);
+            match lock(&self.byte_bodies).get(&url).cloned() {
+                Some(body) if body.len() > max_bytes => Err(TransportError::TooLarge(max_bytes)),
+                Some(body) => Ok(body),
+                None => Err(TransportError::Request(
+                    "mock has no scripted bytes for this URL".to_string(),
+                )),
             }
         }
     }
@@ -1900,25 +2077,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_url_sources_are_refused_truthfully() {
-        let mock = MockTransport::with(vec![upload_response("file1"), post_response("post1")]);
-        let media = OutboundMedia::image_url("https://example.test/a.png").with_caption("a chart");
+    async fn media_url_downloads_uploads_and_posts_the_bytes() {
+        let url = "https://cdn.example.test/pics/chart.jpg?token=secret";
+        let raw = b"\xff\xd8\xff\xe0jpeg-bytes";
+        let mock = MockTransport::with_bytes(
+            vec![upload_response("file1"), post_response("post1")],
+            &[(url, raw.to_vec())],
+        );
+        let media = OutboundMedia::new(MediaKind::Image, MediaSource::Url(url.to_string()))
+            .with_caption("a chart");
         let result = adapter(&mock)
             .send_media("chan1", &media, Some("root1"))
             .await;
-        assert!(!result.success, "a URL fetch-through is not ported");
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        assert!(!result.retryable);
-        assert_eq!(result.message_id, None);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.contains("https://example.test/a.png"), "{error}");
-        assert!(error.contains("MediaSource::Bytes"), "{error}");
-        assert!(error.contains("adapter.py:328-357"), "{error}");
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("post1"));
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "download, upload, then post");
+        // 1. Unauthenticated GET of the external URL, with the auth header absent so the
+        //    Mattermost token never leaks to the media host.
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert_eq!(header(&requests[0], "Authorization"), None);
+        // 2. The upload uses the URL basename (query stripped) and guessed extension MIME.
+        assert_eq!(requests[1].url, "https://mm.example.test/api/v4/files");
+        assert_authorized(&requests[1]);
+        let body = body_text(&requests[1]);
+        assert!(body.contains("filename=\"chart.jpg\"\r\n"), "{body}");
+        assert!(body.contains("Content-Type: image/jpeg\r\n\r\n"), "{body}");
+        assert!(body_contains(&requests[1], raw));
+        // 3. The attachment post carries the caption and reply anchor.
+        assert_eq!(requests[2].url, "https://mm.example.test/api/v4/posts");
+        let post = body_json(&requests[2]);
+        assert_eq!(post["channel_id"], "chan1");
+        assert_eq!(post["message"], "a chart");
+        assert_eq!(post["file_ids"], json!(["file1"]));
+        assert_eq!(post["root_id"], "root1");
+    }
+
+    #[tokio::test]
+    async fn media_url_refuses_ssrf_targets_without_fetching_and_falls_back_to_text() {
+        let mock = MockTransport::with(vec![post_response("post1")]);
+        let url = "http://127.0.0.1/secret.png";
+        let media = OutboundMedia::image_url(url).with_caption("a chart");
+        let result = adapter(&mock)
+            .send_media("chan1", &media, Some("root1"))
+            .await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("post1"));
+        let requests = mock.requests();
         assert_eq!(
-            mock.request_count(),
-            0,
-            "a refused URL must not touch the network"
+            requests.len(),
+            1,
+            "only the text fallback may use the network"
         );
+        assert_eq!(requests[0].method, HttpMethod::Post);
+        assert_eq!(requests[0].url, "https://mm.example.test/api/v4/posts");
+        let body = body_json(&requests[0]);
+        assert_eq!(body["channel_id"], "chan1");
+        assert_eq!(body["message"], format!("a chart\n{url}"));
+        assert_eq!(body["root_id"], "root1");
+        assert!(body.get("file_ids").is_none());
+    }
+
+    #[tokio::test]
+    async fn media_url_falls_back_to_text_when_download_or_upload_fails() {
+        let url = "https://cdn.example.test/missing.png";
+        let media = OutboundMedia::image_url(url);
+
+        // Download transport failure: the GET happened, then the URL was posted as text.
+        let mock = MockTransport::with(vec![post_response("post1")]);
+        let result = adapter(&mock).send_media("chan1", &media, None).await;
+        assert!(result.success, "{:?}", result.error);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert_eq!(requests[1].url, "https://mm.example.test/api/v4/posts");
+        assert_eq!(body_json(&requests[1])["message"], url);
+
+        // Upload failure after a successful download also falls back to the URL as text.
+        let mock = MockTransport::with_bytes(
+            vec![
+                api_error(413, "api.context.file.too_large", "File is too large"),
+                post_response("post2"),
+            ],
+            &[(url, b"png-bytes".to_vec())],
+        );
+        let result = adapter(&mock)
+            .send_media("chan1", &media, Some("root1"))
+            .await;
+        assert!(result.success, "{:?}", result.error);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[1].url, "https://mm.example.test/api/v4/files");
+        let fallback = body_json(&requests[2]);
+        assert_eq!(fallback["message"], url);
+        assert_eq!(fallback["root_id"], "root1");
+        assert!(fallback.get("file_ids").is_none());
     }
 
     #[tokio::test]
@@ -1929,5 +2186,33 @@ mod tests {
         assert_eq!(MAX_UPLOAD_BYTES, 50 * 1024 * 1024);
         // Declaring media support must not disturb the text path.
         assert_eq!(mattermost.max_message_length(), MAX_MESSAGE_LENGTH);
+    }
+
+    #[tokio::test]
+    async fn poll_filters_own_system_and_duplicate_posts() {
+        let mock = MockTransport::with(vec![
+            json_response(200, json!({"id": "bot-user"})),
+            json_response(
+                200,
+                json!({
+                    "posts": {
+                        "self": {"id": "self", "user_id": "bot-user", "message": "echo", "create_at": 1},
+                        "sys": {"id": "sys", "user_id": "u1", "type": "system_join", "message": "", "create_at": 2},
+                        "human": {"id": "human", "user_id": "u1", "message": "hi", "create_at": 3}
+                    }
+                }),
+            ),
+            json_response(
+                200,
+                json!({"posts": {"human": {"id": "human", "user_id": "u1", "message": "hi", "create_at": 3}}}),
+            ),
+        ]);
+        let mut mattermost = adapter(&mock);
+        assert!(mattermost.connect(false).await);
+        let first = mattermost.poll_once("chan1", 0).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].message_id.as_deref(), Some("human"));
+        let second = mattermost.poll_once("chan1", 0).await.unwrap();
+        assert!(second.is_empty());
     }
 }

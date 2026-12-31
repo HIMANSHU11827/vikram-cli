@@ -145,3 +145,26 @@ When the sandbox refuses a command it names the grant that would clear it, and `
 `escalate` (`network`, `read:<path>`, `write:<path>`) to retry once with exactly that capability.
 An escalated call always prompts — a saved allow rule covers the command, never the grant — and
 the grant applies to that one command only.
+
+
+## Tool registry parity (v2)
+
+- `vikram_loop::ToolSource` tags every tool as `Builtin`, `Plugin`, `Mcp` or
+  `Skill`. `ToolRegistry::transform(ToolRegistryEdit)` adds/removes/renames/
+  namespaces/updates tools and bumps the registry revision; `remove_source`
+  and `remove_prefix` support live reloads. Registration order remains
+  deterministic.
+- `ToolSnapshotPolicy::for_posture(posture)` + `ToolRegistry::snapshot`
+  produce a per-request snapshot: hidden and permission-denied tools are
+  filtered, and direct tools are separated from deferred tools reachable only
+  via `tools.search` / `code.execute`. The loop sends only direct tools.
+- `Tool` keeps default methods for `output_schema`, `idempotent_hint`,
+  `validate_input` and `validate_output` (backward compatible for builtins).
+  `StreamingToolExecutor` validates tool input after pre-tool hooks and output
+  after execution against JSON Schema (`vikram_loop::validate_json_schema`).
+  Validation failures become tool errors.
+- MCP bridged tools (`mcp.<server>.<tool>`) derive effect class and
+  idempotency from MCP tool annotations (`readOnlyHint`, `destroyHint` —
+  `destructiveHint`, `idempotentHint`), fall back to `Mutating`, normalize
+  results (`structuredContent` with optional `outputSchema` check, then text
+  parts, then JSON), and reload live on `notifications/tools/list_changed`.

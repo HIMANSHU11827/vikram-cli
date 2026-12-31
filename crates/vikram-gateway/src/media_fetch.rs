@@ -9,7 +9,9 @@
 //! Everything here treats the URL and the response as hostile input:
 //!
 //! - **Scheme.** Only `http` and `https`. A `file:`, `ftp:` or `mailto:` URL is refused before any
-//!   transport is asked for it.
+//!   transport is asked for it. A bare local path is read only when it is a direct child of the
+//!   process temp dir inside an adapter's own media cache (for example `vikram-line-*` or
+//!   `vikram-email-media/*`), never a symlink and never an arbitrary path from a payload.
 //! - **Server-side request forgery.** The gateway runs next to the runtime, so a peer that can
 //!   make it fetch `http://169.254.169.254/…` or `http://10.0.0.5:6379/` turns the assistant into
 //!   a proxy for the local network. [`MediaFetchLimits::allow_private`] is off by default and the
@@ -40,7 +42,7 @@
 
 use vikram_contracts::ImageSource;
 
-use crate::transport::{HttpRequest, Transport, TransportError};
+use crate::transport::{BytesResponse, HttpRequest, Transport, TransportError};
 
 /// How much of an event's media one turn is allowed to inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,17 +167,36 @@ fn declared_non_image(declared: &str) -> Option<String> {
     Some(mime)
 }
 
+/// Raw bytes fetched under the guarded URL policy, plus the server's response metadata.
+pub(crate) struct FetchedMediaBytes {
+    pub(crate) body: Vec<u8>,
+    pub(crate) content_type: Option<String>,
+}
+
 /// Fetch the raw bytes of one attachment URL through the same guarded path inbound images
 /// use: scheme and private-target checks first, then the byte-capped, DNS-pinned transport.
 /// No content sniffing — the caller decides what the bytes are for, which is what an outbound
 /// `MediaSource::Url` needs when the platform requires held bytes rather than a remote reference.
 ///
 /// The reasons never contain the URL or any part of a payload; they are safe to log.
-async fn fetch_media_bytes(
+pub(crate) async fn fetch_media_bytes(
     transport: &dyn Transport,
     url: &str,
     limits: &MediaFetchLimits,
 ) -> Result<Vec<u8>, String> {
+    Ok(fetch_media_bytes_with_content_type(transport, url, limits)
+        .await?
+        .body)
+}
+
+/// Like [`fetch_media_bytes`], but also returns the server's `Content-Type` when the transport
+/// exposes it. The value is returned raw; callers that put it on the wire must validate/normalize
+/// it first.
+pub(crate) async fn fetch_media_bytes_with_content_type(
+    transport: &dyn Transport,
+    url: &str,
+    limits: &MediaFetchLimits,
+) -> Result<FetchedMediaBytes, String> {
     let host = host_of(url)?;
     if !limits.allow_private
         && let Some(reason) = private_target(&host)
@@ -184,8 +205,8 @@ async fn fetch_media_bytes(
     }
     // The transport's error text can quote the URL (query string included), so it is replaced
     // rather than forwarded.
-    let body = transport
-        .execute_bytes(HttpRequest::get(url), limits.max_bytes)
+    let BytesResponse { body, content_type } = transport
+        .execute_bytes_response(HttpRequest::get(url), limits.max_bytes)
         .await
         .map_err(|err| match err {
             TransportError::TooLarge(_) => format!(
@@ -203,7 +224,118 @@ async fn fetch_media_bytes(
             limits.max_bytes
         ));
     }
+    Ok(FetchedMediaBytes { body, content_type })
+}
+
+/// Decode a `data:<mime>;base64,<payload>` image URL produced by an adapter for platform
+/// payloads that arrive inline instead of at a fetchable http(s) URL. The bytes get the same
+/// magic-byte sniff and size cap as a downloaded attachment.
+fn decode_data_url(url: &str, limits: &MediaFetchLimits) -> Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("data:")
+        .ok_or_else(|| "the attachment URL is not a data URL".to_string())?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| "the inline attachment is malformed".to_string())?;
+    let base64 = meta
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    if !base64 {
+        return Err("only base64 inline attachments are supported".to_string());
+    }
+    let body = base64_decode(payload.trim())
+        .map_err(|_| "the inline attachment is not valid base64".to_string())?;
+    if body.is_empty() {
+        return Err("the attachment was empty".to_string());
+    }
+    if body.len() > limits.max_bytes {
+        return Err(format!(
+            "the attachment is larger than the {} byte limit",
+            limits.max_bytes
+        ));
+    }
     Ok(body)
+}
+
+/// Whether `path` is one of the adapter-owned cached media files the host is willing to read.
+///
+/// This is deliberately narrower than "any local file": adapters (LINE, Email, Buzz) download
+/// hostile inbound attachments into the process temp dir. Any other local path — including a
+/// symlink placed inside the cache, or a path supplied verbatim by a platform payload — is
+/// refused so a chat peer can never turn the gateway into a local file reader.
+fn is_adapter_cache_file(path: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let temp = std::env::temp_dir();
+    if parent == temp {
+        return [
+            "vikram-line-",
+            "vikram-buzz-",
+            "vikram-matrix-",
+            "vikram-whatsapp-cloud-",
+            "vikram-whatsapp-",
+            "vikram-signal-",
+            "vikram-bluebubbles-",
+            "vikram-simplex-",
+            "vikram-wecom-",
+            "vikram-weixin-",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    }
+    parent == temp.join("vikram-email-media") && !name.is_empty() && name != "." && name != ".."
+}
+
+/// Read one adapter-cached attachment with the same size cap as a downloaded image.
+fn read_cached_media(path: &str, limits: &MediaFetchLimits) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let path = std::path::Path::new(path);
+    if !is_adapter_cache_file(path) {
+        return Err("the attachment URL is not a data URL or an adapter cache file".to_string());
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| "the cached attachment could not be read".to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("the cached attachment is not a regular file".to_string());
+    }
+    if metadata.len() > limits.max_bytes as u64 {
+        return Err(format!(
+            "the attachment is larger than the {} byte limit",
+            limits.max_bytes
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|_| "the cached attachment could not be opened".to_string())?;
+    let mut body = Vec::with_capacity(metadata.len() as usize);
+    file.take(limits.max_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "the cached attachment could not be read".to_string())?;
+    if body.len() > limits.max_bytes {
+        return Err(format!(
+            "the attachment is larger than the {} byte limit",
+            limits.max_bytes
+        ));
+    }
+    if body.is_empty() {
+        return Err("the attachment was empty".to_string());
+    }
+    Ok(body)
+}
+
+/// True when `url` is an absolute http(s) URL whose literal host is safe to fetch without
+/// operator opt-in. Mirrors Hermes `is_safe_url` for the lexical half; the transport still
+/// re-checks every resolved address and refuses redirects.
+pub(crate) fn is_safe_public_url(url: &str) -> bool {
+    host_of(url)
+        .map(|host| private_target(&host).is_none())
+        .unwrap_or(false)
 }
 
 /// Fetch one URL and vouch for the result. `Err` carries a reason safe to log.
@@ -212,7 +344,13 @@ async fn fetch_one(
     url: &str,
     limits: &MediaFetchLimits,
 ) -> Result<FetchedImage, String> {
-    let body = fetch_media_bytes(transport, url, limits).await?;
+    let body = if url.starts_with("data:") {
+        decode_data_url(url, limits)?
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        fetch_media_bytes(transport, url, limits).await?
+    } else {
+        read_cached_media(url, limits)?
+    };
     let mime = sniff_image(&body)
         .ok_or_else(|| "the attachment is not a png, jpeg, gif or webp image".to_string())?;
     Ok(FetchedImage {
@@ -333,7 +471,7 @@ pub(crate) fn private_address(address: std::net::IpAddr) -> bool {
 }
 
 /// The MIME type of an image payload, from its magic bytes only.
-fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if bytes.starts_with(&PNG) {
         return Some("image/png");
@@ -506,6 +644,28 @@ mod tests {
         }
     }
 
+    struct ContentTypeTransport;
+
+    #[async_trait]
+    impl Transport for ContentTypeTransport {
+        async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::Request(
+                "the mock only speaks bytes".to_string(),
+            ))
+        }
+
+        async fn execute_bytes_response(
+            &self,
+            _request: HttpRequest,
+            _max_bytes: usize,
+        ) -> Result<BytesResponse, TransportError> {
+            Ok(BytesResponse {
+                body: b"raw-bytes".to_vec(),
+                content_type: Some("image/png; charset=binary".to_string()),
+            })
+        }
+    }
+
     fn urls(list: &[&str]) -> Vec<String> {
         list.iter().map(|url| (*url).to_string()).collect()
     }
@@ -612,7 +772,6 @@ mod tests {
             "ftp://example.test/a.png",
             "mailto:someone@example.test",
             "gopher://example.test/a.png",
-            "data:image/png;base64,iVBORw0KGgo=",
         ];
         // A public host is registered so the guard cannot pass by accident: if a "private" URL
         // slipped through it would be fetched, fail the lookup and show up as a skip anyway. The
@@ -978,6 +1137,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_cache_files_are_inlined_with_the_same_sniff_and_size_guards() {
+        let temp = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cached = temp.join(format!("vikram-line-{}-{nanos}.png", std::process::id()));
+        std::fs::write(&cached, png()).unwrap();
+        let limits = MediaFetchLimits::default();
+        let mock = MockTransport::with(&[]);
+        let (fetched, skipped) = fetch_images_with_skips(
+            &mock,
+            &urls(&[&cached.to_string_lossy()]),
+            &types(&["image/png"]),
+            &limits,
+        )
+        .await;
+        assert_eq!(fetched.len(), 1, "{skipped:?}");
+        assert_eq!(fetched[0].mime, "image/png");
+        assert_eq!(skipped, Vec::<String>::new());
+        assert_eq!(mock.calls(), 0, "a cache file is read, never fetched");
+        let _ = std::fs::remove_file(&cached);
+
+        // A same-named file outside the adapter cache is refused.
+        let tempdir = tempfile::tempdir().unwrap();
+        let outside = tempdir.path().join("secret.png");
+        std::fs::write(&outside, png()).unwrap();
+        let (fetched, skipped) = fetch_images_with_skips(
+            &mock,
+            &urls(&[&outside.to_string_lossy()]),
+            &types(&["image/png"]),
+            &limits,
+        )
+        .await;
+        assert!(fetched.is_empty());
+        assert_eq!(skipped.len(), 1);
+
+        // A dated/non-image cache file is still skipped by the magic-byte sniff.
+        let text = temp.join(format!("vikram-buzz-{}-{nanos}.bin", std::process::id()));
+        std::fs::write(&text, b"not an image").unwrap();
+        let (fetched, skipped) = fetch_images_with_skips(
+            &mock,
+            &urls(&[&text.to_string_lossy()]),
+            &types(&[]),
+            &limits,
+        )
+        .await;
+        assert!(fetched.is_empty());
+        assert_eq!(skipped.len(), 1);
+        let _ = std::fs::remove_file(&text);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adapter_cache_symlinks_are_refused() {
+        let temp = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let link = temp.join(format!("vikram-line-{}-{nanos}.png", std::process::id()));
+        let target = format!("/etc/hosts");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let mock = MockTransport::with(&[]);
+        let (fetched, skipped) = fetch_images_with_skips(
+            &mock,
+            &urls(&[&link.to_string_lossy()]),
+            &types(&["image/png"]),
+            &MediaFetchLimits::default(),
+        )
+        .await;
+        assert!(fetched.is_empty());
+        assert_eq!(skipped.len(), 1);
+        let _ = std::fs::remove_file(&link);
+    }
+
+    #[tokio::test]
     async fn no_urls_means_no_requests() {
         let transport = MockTransport::with(&[]);
         let (images, skipped) =
@@ -1035,6 +1271,22 @@ mod tests {
         .expect("fetched");
         assert_eq!(fetched, payload);
         assert_eq!(transport.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_media_bytes_with_content_type_returns_server_metadata() {
+        let fetched = fetch_media_bytes_with_content_type(
+            &ContentTypeTransport,
+            "https://example.test/a.bin",
+            &MediaFetchLimits::default(),
+        )
+        .await
+        .expect("fetched");
+        assert_eq!(fetched.body, b"raw-bytes");
+        assert_eq!(
+            fetched.content_type.as_deref(),
+            Some("image/png; charset=binary")
+        );
     }
 
     #[tokio::test]

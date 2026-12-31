@@ -373,7 +373,8 @@ async fn test_1_streaming_tool_execution_overlap_and_mutating_serialization() {
         reasoning: Default::default(),
         hooks: &[],
         cancel: &cancel,
-        deadline: None,
+        disable_tools: false,
+        wrap_up_prompt: None,
         stream_silence_timeout: Duration::from_secs(60),
         max_output_tokens: 512,
         max_concurrency: 8,
@@ -825,7 +826,7 @@ async fn test_3_prompt_cache_prefix_invariance_under_volatile_suffix_and_tool_se
     let stamps = Arc::new(vikram_loop::FileStampTracker::new());
     let lease = permissive_lease(dir.path().to_path_buf());
 
-    // Step 1: mutate file (creates unverified edit) + tools.search (appends deferred schema)
+    // Step 1: mutate file (creates unverified edit) + tools.search (schema lookup)
     // Step 2: premature completion -> StopChain vetoes (UnverifiedEdits -> volatile_suffix)
     // Step 3: run verify.tests (clears unverified_edits)
     // Step 4: final EndTurn completion
@@ -912,7 +913,11 @@ async fn test_3_prompt_cache_prefix_invariance_under_volatile_suffix_and_tool_se
             stamps,
             lease,
             cancel: CancellationToken::new(),
-            config: TurnPolicyConfig::default(),
+            config: TurnPolicyConfig {
+                max_vetoes: 4,
+                strict_completion: true,
+                ..Default::default()
+            },
             verify_runner: None,
             auto_compact_override: None,
         },
@@ -956,16 +961,24 @@ async fn test_3_prompt_cache_prefix_invariance_under_volatile_suffix_and_tool_se
         .join("\n");
     assert!(step3_suffix.contains("[Completion Veto]"));
 
-    // Deferred tool appended at the end of tools list in Step 2..4 without reshuffling core tools.
-    assert!(!reqs[0].tools.iter().any(|t| t.name == "weather.lookup"));
-    assert_eq!(reqs[1].tools.last().unwrap().name, "weather.lookup");
-    assert_eq!(
-        reqs[0].tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
-        reqs[1].tools[..reqs[0].tools.len()]
-            .iter()
-            .map(|t| &t.name)
-            .collect::<Vec<_>>()
+    // Deferred tools are reachable through tools.search/code.execute and are
+    // not advertised as direct schemas; the direct tool list stays identical
+    // across steps, including after tools.search.
+    assert!(
+        !reqs[0].tools.iter().any(|t| t.name == "weather.lookup"),
+        "deferred tool must not be sent as a direct schema"
     );
+    assert!(reqs[0].tools.iter().any(|t| t.name == "fs.write"));
+    let first_tool_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+    for req in &reqs[1..] {
+        assert_eq!(
+            req.tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            first_tool_names
+        );
+    }
 
     store.shutdown().await.unwrap();
 }
@@ -1315,7 +1328,11 @@ async fn test_6_stop_chain_vetoes_unverified_edits_and_stuck_detector_guides() {
             stamps: Arc::new(vikram_loop::FileStampTracker::new()),
             lease: permissive_lease(dir.path().to_path_buf()),
             cancel: CancellationToken::new(),
-            config: TurnPolicyConfig::default(),
+            config: TurnPolicyConfig {
+                max_vetoes: 4,
+                strict_completion: true,
+                ..Default::default()
+            },
             verify_runner: None,
             auto_compact_override: None,
         },
@@ -1404,30 +1421,8 @@ async fn run_stalled_turn(config: TurnPolicyConfig) -> (TurnOutcome, Duration) {
 }
 
 #[tokio::test]
-async fn test_stalled_provider_stream_hits_turn_deadline_during_step() {
-    let (outcome, elapsed) = run_stalled_turn(TurnPolicyConfig {
-        turn_timeout: Duration::from_millis(80),
-        stream_silence_timeout: Duration::from_secs(10),
-        ..Default::default()
-    })
-    .await;
-
-    assert_eq!(
-        outcome,
-        TurnOutcome::BudgetExhausted {
-            reason: "turn deadline exceeded".to_owned(),
-        }
-    );
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "turn deadline must fire mid-stream, elapsed={elapsed:?}"
-    );
-}
-
-#[tokio::test]
 async fn test_stream_silence_timeout_aborts_stalled_provider_stream() {
     let (outcome, elapsed) = run_stalled_turn(TurnPolicyConfig {
-        turn_timeout: Duration::from_secs(5),
         stream_silence_timeout: Duration::from_millis(70),
         ..Default::default()
     })
@@ -1446,6 +1441,148 @@ async fn test_stream_silence_timeout_aborts_stalled_provider_stream() {
         elapsed < Duration::from_secs(1),
         "stream silence timeout must fire promptly, elapsed={elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn max_steps_runs_one_text_only_wrap_up_step_with_tools_disabled() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(SerializedMutateTool {
+        name: "fs.write".into(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_concurrent_observed: Arc::new(AtomicUsize::new(0)),
+        exec_count: exec_count.clone(),
+        order_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }));
+
+    let provider = ScriptedProvider::new(vec![
+        // Step 1 (the configured limit): executes a tool and continues.
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c1".into(),
+                name: "fs.write".into(),
+                arguments: serde_json::json!({"path": "a.rs", "tag": "edit"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    reasoning_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            },
+        ]),
+        // Step 2: wrap-up step. Tools stay advertised but are disabled, so this
+        // emitted tool call must be rejected without executing.
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c2".into(),
+                name: "fs.write".into(),
+                arguments: serde_json::json!({"path": "b.rs", "tag": "late-edit"}),
+            }),
+            ProviderEvent::TextDelta("Wrap-up summary".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 20,
+                    output_tokens: 7,
+                    reasoning_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            },
+        ]),
+    ]);
+
+    let config = TurnPolicyConfig {
+        max_steps: Some(1),
+        proactive_compact_tokens: None,
+        ..Default::default()
+    };
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("edit files")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-max-steps".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(res.steps_taken, 2, "configured limit plus one wrap-up step");
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        1,
+        "wrap-up tool call must not execute"
+    );
+    assert_eq!(res.final_text, "Wrap-up summary");
+    assert_eq!(
+        res.usage.input_tokens + res.usage.output_tokens,
+        10 + 5 + 20 + 7,
+        "wrap-up usage must be accumulated"
+    );
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[1].tools.is_empty(),
+        "wrap-up keeps tool specs on the request"
+    );
+    assert!(
+        requests[1]
+            .transcript
+            .iter()
+            .any(|m| m.role == Role::Assistant
+                && m.content.contains("CRITICAL - MAXIMUM STEPS REACHED")),
+        "wrap-up prompt must be appended to the request transcript"
+    );
+    assert!(
+        !res.transcript
+            .iter()
+            .any(|m| m.content.contains("CRITICAL - MAXIMUM STEPS REACHED")),
+        "wrap-up prompt must never be persisted in the transcript"
+    );
+    let opts = provider.recorded_options();
+    assert_eq!(opts[1].tool_choice, Some(vikram_loop::ToolChoice::None));
+
+    assert!(
+        res.transcript.iter().any(|m| m.role == Role::Tool
+            && m.tool_call_id.as_deref() == Some("c2")
+            && m.content == "Tools are disabled after the maximum agent steps"),
+        "rejected wrap-up tool result must be recorded in the transcript"
+    );
+
+    store.shutdown().await.unwrap();
 }
 
 struct SkippedPassVerifyRunner;
@@ -1471,7 +1608,11 @@ impl VerifyRunner for SkippedPassVerifyRunner {
 #[tokio::test]
 async fn test_6b_skipped_verification_vetoes_unverified_edits_and_is_not_a_verified_pass() {
     let dir = TempDir::new().unwrap();
-    let config = TurnPolicyConfig::default();
+    let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
+        ..Default::default()
+    };
     let mut state = TurnPolicyState::from_config(&config);
     let edited = dir.path().join("README.md");
     state.unverified_edits.insert(edited.clone());
@@ -1530,7 +1671,11 @@ async fn test_6b_skipped_verification_vetoes_unverified_edits_and_is_not_a_verif
 #[tokio::test]
 async fn test_6c_skipped_verification_config_refusal_does_not_burn_vetoes() {
     let dir = TempDir::new().unwrap();
-    let config = TurnPolicyConfig::default();
+    let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
+        ..Default::default()
+    };
     let mut state = TurnPolicyState::from_config(&config);
     state.unverified_edits.insert(dir.path().join("README.md"));
 
@@ -2631,6 +2776,8 @@ async fn test_stop_hook_blocks_are_capped_and_report_active_flag() {
     };
     let provider = ScriptedProvider::new(vec![end_turn(), end_turn(), end_turn()]);
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         max_stop_hook_blocks: 2,
         hooks: vec![hook.clone()],
         ..Default::default()
@@ -2960,6 +3107,7 @@ async fn tier2_auto_compact_triggers_on_real_usage_and_falls_back_keep_recent() 
                 usage: TokenUsage {
                     input_tokens: 9_000,
                     output_tokens: 50,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 2_000,
                     cache_write_tokens: 0,
                 },
@@ -2972,6 +3120,7 @@ async fn tier2_auto_compact_triggers_on_real_usage_and_falls_back_keep_recent() 
                 usage: TokenUsage {
                     input_tokens: 500,
                     output_tokens: 20,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                 },
@@ -3064,6 +3213,7 @@ async fn set_auto_compact_toggles_threshold_dynamically() {
                 usage: TokenUsage {
                     input_tokens: 100_000,
                     output_tokens: 20,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                 },
@@ -3477,7 +3627,10 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
             .unwrap();
         assert_eq!(executions.load(Ordering::SeqCst), 1);
 
-        let events = store.list_events("ses-aa-1", phase1_last_seq).await.unwrap();
+        let events = store
+            .list_events("ses-aa-1", phase1_last_seq)
+            .await
+            .unwrap();
         assert!(
             !events
                 .iter()
@@ -3708,7 +3861,8 @@ async fn test_malformed_tool_call_rejection_preserves_sibling_calls_and_round() 
         reasoning: Default::default(),
         hooks: &[],
         cancel: &cancel,
-        deadline: None,
+        disable_tools: false,
+        wrap_up_prompt: None,
         stream_silence_timeout: Duration::from_secs(60),
         max_output_tokens: 512,
         max_concurrency: 8,
@@ -4201,8 +4355,7 @@ async fn goal_with_check_requires_harness_attestation_before_satisfied() {
                 name: "goal.set".into(),
                 arguments: serde_json::json!({
                     "condition": "tests pass",
-                    "check": "cargo test",
-                    "max_steps": 5
+                    "check": "cargo test"
                 }),
             }),
             ProviderEvent::Finished {
@@ -4252,6 +4405,8 @@ async fn goal_with_check_requires_harness_attestation_before_satisfied() {
         observed: observed.clone(),
     });
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         goal_check_runner: Some(runner),
         proactive_compact_tokens: None,
         ..Default::default()
@@ -4320,7 +4475,7 @@ async fn goal_contract_gates_final_reply_until_verified_satisfied() {
             ProviderEvent::ToolCallComplete(ToolCall {
                 id: "g-set".into(),
                 name: "goal.set".into(),
-                arguments: serde_json::json!({"condition": "tests pass", "max_steps": 5}),
+                arguments: serde_json::json!({"condition": "tests pass"}),
             }),
             ProviderEvent::Finished {
                 stop_reason: StopReason::ToolUse,
@@ -4355,6 +4510,8 @@ async fn goal_contract_gates_final_reply_until_verified_satisfied() {
     ]);
 
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         proactive_compact_tokens: None,
         ..Default::default()
     };
@@ -4417,7 +4574,6 @@ async fn goal_contract_gates_final_reply_until_verified_satisfied() {
         goal.verification(),
         Some(vikram_loop::goal::GoalVerification::Passed)
     );
-    assert_eq!(goal.budget().steps_used(), 2);
 }
 
 struct CapturingCritic {
@@ -4506,6 +4662,8 @@ async fn critic_receives_edited_paths_without_compaction_even_for_question_turns
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let critic = Arc::new(CapturingCritic { seen: seen.clone() });
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         critic: Some(critic),
         proactive_compact_tokens: None,
         ..Default::default()
@@ -4612,6 +4770,8 @@ async fn queued_steer_updates_task_class_for_the_next_request() {
             lease: permissive_lease(dir.path().to_path_buf()),
             cancel: CancellationToken::new(),
             config: TurnPolicyConfig {
+                max_vetoes: 4,
+                strict_completion: true,
                 proactive_compact_tokens: None,
                 ..Default::default()
             },
@@ -4703,6 +4863,8 @@ async fn completion_critic_veto_reasks_agent_and_allows_after_approval() {
         calls: Arc::new(AtomicUsize::new(0)),
     });
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         critic: Some(critic.clone()),
         proactive_compact_tokens: None,
         ..Default::default()
@@ -4768,6 +4930,8 @@ async fn question_turn_skips_completion_critic_and_renders_task_class() {
         calls: Arc::new(AtomicUsize::new(0)),
     });
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         critic: Some(critic.clone()),
         proactive_compact_tokens: None,
         ..Default::default()
@@ -4845,6 +5009,8 @@ async fn complex_turn_renders_plan_guidance_and_runs_critic() {
         calls: Arc::new(AtomicUsize::new(0)),
     });
     let config = TurnPolicyConfig {
+        max_vetoes: 4,
+        strict_completion: true,
         critic: Some(critic.clone()),
         proactive_compact_tokens: None,
         ..Default::default()
@@ -4981,6 +5147,8 @@ async fn complex_turn_without_a_plan_is_vetoed_until_plan_update_records_steps()
             lease: permissive_lease(dir.path().to_path_buf()),
             cancel: CancellationToken::new(),
             config: TurnPolicyConfig {
+                max_vetoes: 4,
+                strict_completion: true,
                 proactive_compact_tokens: None,
                 ..Default::default()
             },
@@ -5181,7 +5349,10 @@ async fn turn_claim_guard_reprompts_with_tool_choice_required_and_tracks_acted()
     assert!(!opts[0].failover_locked);
     assert_eq!(opts[1].tool_choice, Some(vikram_loop::ToolChoice::Required));
     assert!(!opts[1].failover_locked);
-    assert!(opts[2].failover_locked, "failover must lock once acted == true");
+    assert!(
+        opts[2].failover_locked,
+        "failover must lock once acted == true"
+    );
 }
 
 struct EchoMutatingTool;

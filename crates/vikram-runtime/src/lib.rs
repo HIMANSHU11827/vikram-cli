@@ -27,7 +27,11 @@ pub(crate) mod claims;
 pub mod compaction;
 pub mod computer;
 pub mod config;
+pub mod config_jsonc;
+pub mod config_layers;
+pub mod config_schema;
 pub(crate) mod config_surface;
+pub mod config_variable;
 pub mod consolidation;
 pub mod context;
 pub mod context_engine;
@@ -57,6 +61,7 @@ pub mod runtime;
 pub use vikram_sandbox as sandbox;
 pub mod hive_roster;
 pub mod hooks;
+pub mod instructions;
 pub mod search;
 pub mod session;
 pub mod skills;
@@ -79,7 +84,7 @@ pub use compaction::{
 };
 pub use config::{
     Config, FallbackEndpoint, McpConfig, McpServerConfig, SearchBackend, SearchConfig,
-    database_path, vikram_home,
+    WebSearchConfig, WebSearchSelection, database_path, vikram_home,
 };
 pub use context::{ContextBundle, ContextLoader};
 pub use context_engine::*;
@@ -88,6 +93,9 @@ pub use error::{Result, RuntimeError};
 pub use hive_chat::HiveManager;
 pub use hive_roster::{HiveRoster, HiveRosterManager};
 pub use hooks::{Hook, HookContext, HookEffect, HookOutcome, HookPoint, HookRegistry, HookRule};
+pub use instructions::{
+    ConfiguredInstruction, load_configured_instructions, load_configured_instructions_for,
+};
 pub use learning::{LearningAuditEntry, LearningManager, LearningPolicy, LearningProposal};
 pub use lsp::{LspClient, LspError, LspPool, ServerCommand};
 pub use mcp::McpRegistry;

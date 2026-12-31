@@ -11,9 +11,9 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 use vikram_voice::{
-    AecConfig, AecProcessor, AudioSource, BargeGate, BargeMonitorState, Captioner, DuplexController,
-    EotEagerness, EotPredictor, NoiseEscapeConfig, NoiseEscapeVad, Player, Recognizer, ReplyStream,
-    SpeechSplitter, Synthesizer, TtsChunker, VoiceConfig, VoiceSession, CancelToken,
+    AecConfig, AecProcessor, AudioSource, BargeGate, BargeMonitorState, CancelToken, Captioner,
+    DuplexController, EotEagerness, EotPredictor, NoiseEscapeConfig, NoiseEscapeVad, Player,
+    Recognizer, ReplyStream, SpeechSplitter, Synthesizer, TtsChunker, VoiceConfig, VoiceSession,
     condition_for_stt, is_tts_echo_default,
 };
 
@@ -225,9 +225,9 @@ fn main() {
     let _ = token;
 
     // BargeMonitorState pure gate path.
-    let controller = std::sync::Arc::new(std::sync::Mutex::new(
-        DuplexController::new(BargeGate::new(0.1, Duration::from_millis(150))),
-    ));
+    let controller = std::sync::Arc::new(std::sync::Mutex::new(DuplexController::new(
+        BargeGate::new(0.1, Duration::from_millis(150)),
+    )));
     let _spk = controller.lock().unwrap().start_speaking();
     let mut state = BargeMonitorState::new(controller, CancelToken::new(), || {});
     let mut mtick = 0u64;
@@ -243,17 +243,12 @@ fn main() {
     ));
 
     // Echo guard on a transcript vs the spoken reply.
-    workloads.push(bench(
-        "tts echo guard",
-        "1 transcript check",
-        iters,
-        || {
-            black_box(is_tts_echo_default(
-                black_box("tell me about the weather tomorrow"),
-                black_box("Tell me about the weather tomorrow morning."),
-            ));
-        },
-    ));
+    workloads.push(bench("tts echo guard", "1 transcript check", iters, || {
+        black_box(is_tts_echo_default(
+            black_box("tell me about the weather tomorrow"),
+            black_box("Tell me about the weather tomorrow morning."),
+        ));
+    }));
 
     // Streaming text splitters.
     let tokens = [
@@ -286,24 +281,17 @@ fn main() {
             black_box(splitter.flush());
         },
     ));
-    workloads.push(bench(
-        "TTS chunker",
-        "4 tokens",
-        iters / 4,
-        || {
-            let mut chunker = TtsChunker::new();
-            for part in tokens {
-                black_box(chunker.push_delta(black_box(part)));
-            }
-            black_box(chunker.flush());
-        },
-    ));
+    workloads.push(bench("TTS chunker", "4 tokens", iters / 4, || {
+        let mut chunker = TtsChunker::new();
+        for part in tokens {
+            black_box(chunker.push_delta(black_box(part)));
+        }
+        black_box(chunker.flush());
+    }));
 
     // Sonora AEC3 capture+render 10 ms frame (16 kHz mono), with echo cancellation enabled.
     if let Ok(mut aec) = AecProcessor::with_config(16_000, 16_000, AecConfig::default()) {
-        let frame: Vec<f32> = (0..160)
-            .map(|i| (i as f32 * 0.08).sin() * 0.25)
-            .collect();
+        let frame: Vec<f32> = (0..160).map(|i| (i as f32 * 0.08).sin() * 0.25).collect();
         workloads.push(bench(
             "sonora AEC3 frame (render+capture)",
             "10 ms @ 16 kHz",

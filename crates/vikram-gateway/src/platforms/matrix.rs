@@ -19,12 +19,28 @@
 //!   markdown to Matrix HTML needs a markdown engine this dependency-free port does not have, so
 //!   only the plain `m.text` body is sent; Matrix renders the plain body everywhere.
 //! - hermes' E2EE stack (olm/mautrix, key verification, cross-signing), encrypted-attachment
-//!   uploads (`encrypt_attachment`, `file` instead of `url` in the content), inbound media download
-//!   (the mxc body is reported as a MIME type only), invite handling, `m.direct` DM detection,
-//!   threads, and inbound reaction handling (approval/model/choice pickers, reactions arriving
-//!   through `/sync`) are not ported. Rooms are reported as `"group"` ([`ChatInfo`] documents
-//!   deducing a DM from member counts or the `m.direct` account data, neither of which is available
-//!   here).
+//!   uploads (`encrypt_attachment`, `file` instead of `url` in the content), invite handling,
+//!   `m.direct` DM detection, threads, and inbound reaction handling (approval/model/choice
+//!   pickers, reactions arriving through `/sync`) are not ported. Rooms are reported as `"group"`
+//!   ([`ChatInfo`] documents deducing a DM from member counts or the `m.direct` account data,
+//!   neither of which is available here).
+//! - **E2EE modes are parsed like hermes, but there is no Olm/Megolm decryptor.** `MATRIX_E2EE_MODE`
+//!   resolves `off | optional | required` (`MATRIX_ENCRYPTION=true` is the legacy `required` alias,
+//!   invalid values resolve `off`). `required` makes `connect()` fail closed before any request;
+//!   `optional` and `off` connect, but `m.room.encrypted` timeline events are dropped with a
+//!   clear once-per-room warning naming the room and cause.
+//! - **Inbound media is validated and downloaded with adapter credentials.** A valid `mxc://`
+//!   video/image/audio/file becomes a `/_matrix/client/v1/media/download/{server}/{id}` HTTP URL
+//!   in `media_urls` (with parallel `media_types` / `media_filenames`), matching hermes'
+//!   `_mxc_to_http`. Non-`mxc://` URLs, declared sizes over the configured `MATRIX_MAX_MEDIA_BYTES`
+//!   cap, and encrypted `file` attachments are refused; `m.room.encrypted` is never converted to a
+//!   download URL. The host's `MatrixPlatform` calls [`MatrixAdapter::resolve_inbound_media`],
+//!   which downloads each URL only when it matches the configured homeserver's media-download
+//!   prefix, puts the access token in the `Authorization` header (never the URL), refuses
+//!   redirects, enforces `MATRIX_MAX_MEDIA_BYTES` at the transport and body boundary, and caches
+//!   the bytes under the host-allowlisted `vikram-matrix-` temp prefix with private permissions.
+//!   Matrix v1.11 authenticated media therefore works here; E2EE attachments remain refused
+//!   because there is no Olm/Megolm decryptor.
 //! - **A reaction is an annotation event, and removing one is a redaction.** hermes sends
 //!   `m.reaction` with `m.relates_to: {rel_type: "m.annotation", event_id, key}` and keeps the
 //!   returned reaction event id, because Matrix has no "unreact" call: the reaction is withdrawn by
@@ -36,11 +52,13 @@
 //!   `POST /_matrix/media/v3/upload?filename=…` (Content-Type from the MIME), takes the returned
 //!   `content_uri`, and only then sends the `m.room.message` that carries it. An upload failure
 //!   returns before any send is attempted, and a send failure is never reported as a delivery.
-//!   `MediaSource::Url` is refused: hermes downloads an external http(s) URL itself under an SSRF
-//!   guard and a `MATRIX_MAX_MEDIA_BYTES` cap (`send_image` → `_download_external_media_with_cap`),
-//!   and its inbound path refuses any `url` that is not `mxc://`
-//!   (`_handle_media_message`) — this port has no fetcher, so it tells the caller to supply bytes
-//!   instead of pretending a URL went out.
+//!   External `MediaSource::Url` images follow Hermes `send_image`: an unsafe URL falls back to
+//!   posting caption + URL as text, a safe URL is downloaded through the guarded
+//!   [`fetch_media_bytes`] path under `MATRIX_MAX_MEDIA_BYTES` with image magic-byte validation, and
+//!   a failed or non-image download posts the same redacted media warning Hermes uses (never the
+//!   signed URL). `mxc://` and other non-http(s) URLs take the text fallback. Inbound media still
+//!   validates `mxc://` before the adapter-authenticated download path; external URLs are never
+//!   fetched with the Matrix bearer token.
 //! - hermes measures the budget in UTF-8 bytes (`MATRIX_MAX_MESSAGE_LENGTH`, default 15000) because
 //!   homeservers cap event *bytes*. This port measures code points against
 //!   [`MAX_MESSAGE_LENGTH`], the budget this adapter's trait surface advertises.
@@ -49,15 +67,22 @@
 //!   hermes additionally drops *every* event when its own user id is unresolved; this port only
 //!   skips on a proven match, so `connect` should still run before the first `poll_once`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{body_excerpt, codepoint_len, truncate_message};
+use crate::helpers::{
+    body_excerpt, codepoint_len, guess_mime_for_filename, truncate_message, url_path_basename,
+};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes, is_safe_public_url, sniff_image};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -70,12 +95,116 @@ pub const MATRIX_API_PREFIX: &str = "/_matrix/client/v3";
 /// hermes' `client.upload_media(...)` reaches `/_matrix/media/v3/upload` (mautrix `HTTPAPI`).
 const MATRIX_MEDIA_API_PREFIX: &str = "/_matrix/media/v3";
 
+/// Matrix v1.11 authenticated media download prefix (hermes `_mxc_to_http`).
+const MATRIX_AUTHENTICATED_MEDIA_DOWNLOAD_PREFIX: &str = "/_matrix/client/v1/media/download";
+
 /// Largest attachment this adapter uploads, hermes' `MATRIX_MAX_MEDIA_BYTES` default (100 MiB).
 ///
 /// hermes checks the size before uploading (`_upload_and_send` → `_media_too_large`, "Media file
 /// exceeds Matrix limit (N > max bytes)"); the homeserver caps the same number, so a request that
 /// big would only come back as `M_TOO_LARGE`. Refusing locally keeps the bytes off the wire.
 pub const MAX_MEDIA_BYTES: usize = 100 * 1024 * 1024;
+
+/// E2EE handling mode, matching hermes' `MATRIX_E2EE_MODE` resolution.
+///
+/// This port has no Olm/Megolm decryptor: `Required` fails [`PlatformAdapter::connect`] closed,
+/// while `Off` and `Optional` connect and drop encrypted timeline events with a one-time warning
+/// per room (see [`MatrixAdapter::encrypted_drop_warning_count`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum E2eeMode {
+    /// `MATRIX_E2EE_MODE=off` (and the default when unset/invalid).
+    #[default]
+    Off,
+    /// `MATRIX_E2EE_MODE=optional` (aliases `prefer`, `preferred`).
+    Optional,
+    /// `MATRIX_E2EE_MODE=required` (aliases `require`, `true`, `1`, `yes`, `on`), or legacy
+    /// `MATRIX_ENCRYPTION=true|1|yes`.
+    Required,
+}
+
+impl E2eeMode {
+    /// Normalize one explicit `MATRIX_E2EE_MODE` value exactly like hermes'
+    /// `_normalize_e2ee_mode`: invalid values resolve to [`E2eeMode::Off`].
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "required" | "require" | "true" | "1" | "yes" | "on" => Self::Required,
+            "optional" | "prefer" | "preferred" => Self::Optional,
+            _ => Self::Off,
+        }
+    }
+
+    /// Resolve the explicit mode with hermes' legacy `MATRIX_ENCRYPTION` fallback.
+    ///
+    /// A non-blank explicit value always wins (even when invalid → `Off`); only an absent/blank
+    /// explicit value consults the legacy flag. Legacy truthiness is `true`/`1`/`yes`
+    /// (hermes `_env_truthy`).
+    pub fn resolve(e2ee_mode: Option<&str>, legacy_encryption: Option<&str>) -> Self {
+        if let Some(explicit) = e2ee_mode.filter(|value| !value.trim().is_empty()) {
+            return Self::parse(explicit);
+        }
+        match legacy_encryption
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("true" | "1" | "yes") => Self::Required,
+            _ => Self::Off,
+        }
+    }
+
+    /// Read `MATRIX_E2EE_MODE` and legacy `MATRIX_ENCRYPTION` from the process environment.
+    pub fn from_env() -> Self {
+        let explicit = std::env::var("MATRIX_E2EE_MODE").ok();
+        let legacy = std::env::var("MATRIX_ENCRYPTION").ok();
+        Self::resolve(explicit.as_deref(), legacy.as_deref())
+    }
+
+    /// Lowercase config/status spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+
+    /// Whether the mode expects encrypted room traffic (`optional` or `required`).
+    pub fn encryption_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl std::fmt::Display for E2eeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for E2eeMode {
+    type Err = std::convert::Infallible;
+
+    /// Normalize like `E2eeMode::parse`: invalid values resolve to [`E2eeMode::Off`].
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::parse(s))
+    }
+}
+
+/// Read the E2EE mode from the process environment (alias for [`E2eeMode::from_env`]).
+pub fn e2ee_mode_from_env() -> E2eeMode {
+    E2eeMode::from_env()
+}
+
+/// Resolve `MATRIX_MAX_MEDIA_BYTES` like hermes' `_env_number(..., 100 MiB, int)`, with validation:
+/// unset, unparseable, zero, or negative values fall back to [`MAX_MEDIA_BYTES`].
+pub fn resolve_max_media_bytes(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|bytes| *bytes > 0)
+        .unwrap_or(MAX_MEDIA_BYTES)
+}
+
+/// Read `MATRIX_MAX_MEDIA_BYTES` from the process environment.
+pub fn max_media_bytes_from_env() -> usize {
+    resolve_max_media_bytes(std::env::var("MATRIX_MAX_MEDIA_BYTES").ok().as_deref())
+}
 
 /// This adapter's per-event text budget, in Unicode scalar values. `send` splits to it with
 /// [`truncate_message`] and [`PlatformAdapter::max_message_length`] reports it.
@@ -90,6 +219,9 @@ const MSGTYPE_TEXT: &str = "m.text";
 /// Per-process instance sequence, so two adapters in one process never mint the same transaction
 /// id (Matrix deduplicates `PUT …/send/…/{txn_id}` per access token, which would drop a chunk).
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide sequence for cached inbound attachment filenames.
+static MEDIA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Matrix adapter speaking the client-server API with an access token.
 ///
@@ -114,6 +246,20 @@ pub struct MatrixAdapter {
     /// `_pending_reactions` / `bot_reaction_events` (`dict[str, str]` of emoji → event id,
     /// adapter.py:355 / 874) and then calls `redact_message` on it (adapter.py:2456-2457).
     reaction_events: Mutex<HashMap<(String, String, String), String>>,
+    /// E2EE mode resolved at construction (override with [`with_e2ee_mode`](Self::with_e2ee_mode)).
+    e2ee_mode: E2eeMode,
+    /// Configured `MATRIX_MAX_MEDIA_BYTES` cap (inbound validation and outbound upload gate).
+    max_media_bytes: usize,
+    /// Rooms already warned about dropped `m.room.encrypted` events (once per room per adapter).
+    warned_encrypted_rooms: Mutex<HashSet<String>>,
+    /// Number of one-time per-room encrypted-drop warnings emitted.
+    encrypted_drop_warnings: AtomicU64,
+    /// Number of encrypted timeline events dropped (including repeated syncs).
+    encrypted_events_dropped: AtomicU64,
+    /// Number of encrypted media attachments refused fail-closed.
+    encrypted_media_rejected: AtomicU64,
+    /// Last `connect()` refusal reason, when connect failed before/at the probe.
+    last_connect_error: Mutex<Option<String>>,
 }
 
 impl MatrixAdapter {
@@ -121,6 +267,9 @@ impl MatrixAdapter {
     /// access token.
     ///
     /// A trailing `/` on `homeserver` is trimmed; nothing is sent anywhere until a method runs.
+    /// E2EE mode and media cap resolve from the environment (`MATRIX_E2EE_MODE` /
+    /// `MATRIX_ENCRYPTION` and `MATRIX_MAX_MEDIA_BYTES`); override them with
+    /// [`with_e2ee_mode`](Self::with_e2ee_mode) and [`with_max_media_bytes`](Self::with_max_media_bytes).
     pub fn new(
         transport: SharedTransport,
         homeserver: impl Into<String>,
@@ -141,7 +290,120 @@ impl MatrixAdapter {
                 INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed)
             ),
             reaction_events: Mutex::new(HashMap::new()),
+            e2ee_mode: E2eeMode::from_env(),
+            max_media_bytes: max_media_bytes_from_env(),
+            warned_encrypted_rooms: Mutex::new(HashSet::new()),
+            encrypted_drop_warnings: AtomicU64::new(0),
+            encrypted_events_dropped: AtomicU64::new(0),
+            encrypted_media_rejected: AtomicU64::new(0),
+            last_connect_error: Mutex::new(None),
         }
+    }
+
+    /// Build an adapter with E2EE mode and media cap resolved explicitly from the environment.
+    ///
+    /// Equivalent to [`new`](Self::new), named for host wiring that wants the env resolution to be
+    /// obvious at the call site.
+    pub fn from_env(
+        transport: SharedTransport,
+        homeserver: impl Into<String>,
+        access_token: impl Into<String>,
+    ) -> Self {
+        Self::new(transport, homeserver, access_token)
+    }
+
+    /// Override the resolved E2EE mode (and avoid process-env mutation in tests).
+    pub fn with_e2ee_mode(mut self, mode: E2eeMode) -> Self {
+        self.e2ee_mode = mode;
+        self
+    }
+
+    /// Override the media size cap; a zero cap is invalid and keeps the default.
+    pub fn with_max_media_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_media_bytes = if max_bytes == 0 {
+            MAX_MEDIA_BYTES
+        } else {
+            max_bytes
+        };
+        self
+    }
+
+    /// The configured E2EE mode.
+    pub fn e2ee_mode(&self) -> E2eeMode {
+        self.e2ee_mode
+    }
+
+    /// Whether this port has a Matrix Olm/Megolm decryptor (always false).
+    pub fn decryptor_available(&self) -> bool {
+        false
+    }
+
+    /// Human-readable E2EE status for startup/doctor surfaces.
+    pub fn e2ee_status(&self) -> String {
+        let detail = match self.e2ee_mode {
+            E2eeMode::Off => {
+                "no Olm/Megolm decryptor; encrypted events are dropped with a one-time per-room warning"
+            }
+            E2eeMode::Optional => {
+                "no Olm/Megolm decryptor (unsupported in this port); encrypted events are dropped with a one-time per-room warning"
+            }
+            E2eeMode::Required => {
+                "no Olm/Megolm decryptor; connect fails closed until MATRIX_E2EE_MODE is lowered"
+            }
+        };
+        format!("e2ee {}: {detail}", self.e2ee_mode.as_str())
+    }
+
+    /// The configured inbound/outbound media size cap, in bytes.
+    pub fn max_media_bytes(&self) -> usize {
+        self.max_media_bytes
+    }
+
+    /// Rooms that already emitted a one-time encrypted-event drop warning (sorted).
+    pub fn warned_encrypted_rooms(&self) -> Vec<String> {
+        let mut rooms: Vec<String> = self
+            .warned_encrypted_rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        rooms.sort();
+        rooms
+    }
+
+    /// Number of one-time per-room encrypted-drop warnings emitted.
+    pub fn encrypted_drop_warning_count(&self) -> u64 {
+        self.encrypted_drop_warnings.load(Ordering::Relaxed)
+    }
+
+    /// Alias for [`encrypted_drop_warning_count`](Self::encrypted_drop_warning_count).
+    pub fn encrypted_drop_warnings(&self) -> u64 {
+        self.encrypted_drop_warning_count()
+    }
+
+    /// Total encrypted timeline events dropped so far (repeated events in the same room count).
+    pub fn encrypted_events_dropped(&self) -> u64 {
+        self.encrypted_events_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Encrypted media attachments refused fail-closed (`m.room.encrypted` with file metadata or
+    /// an `m.room.message` carrying an encrypted `file` object).
+    pub fn encrypted_media_rejected(&self) -> u64 {
+        self.encrypted_media_rejected.load(Ordering::Relaxed)
+    }
+
+    /// Last `connect()` refusal reason, if any.
+    pub fn last_connect_error(&self) -> Option<String> {
+        self.last_connect_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Alias for [`last_connect_error`](Self::last_connect_error).
+    pub fn connect_error(&self) -> Option<String> {
+        self.last_connect_error()
     }
 
     /// Point the adapter at an absolute API base instead of `{homeserver}/_matrix/client/v3`.
@@ -346,6 +608,105 @@ impl MatrixAdapter {
         }
     }
 
+    /// Base of the Matrix v1.11 authenticated media download endpoint.
+    ///
+    /// Defaults to `{homeserver}/_matrix/client/v1/media/download` (hermes `_mxc_to_http`); an
+    /// API-base override reuses its origin so mock/path-prefixed homeservers stay consistent.
+    fn media_download_base(&self) -> String {
+        match self.api_base.strip_suffix(MATRIX_API_PREFIX) {
+            Some(prefix) => format!("{prefix}{MATRIX_AUTHENTICATED_MEDIA_DOWNLOAD_PREFIX}"),
+            None => format!(
+                "{}{MATRIX_AUTHENTICATED_MEDIA_DOWNLOAD_PREFIX}",
+                self.homeserver
+            ),
+        }
+    }
+
+    /// Convert an `mxc://server/media_id` content URI into a fetchable HTTP(S) download URL.
+    ///
+    /// Matches hermes' `_mxc_to_http`: the Matrix v1.11 authenticated download endpoint
+    /// (`{base}/_matrix/client/v1/media/download/{server}/{id}`), with path segments
+    /// percent-encoded. Returns `None` for anything that is not a well-formed `mxc://` URI; a raw
+    /// access token is never embedded in the URL. The URL alone carries no credentials: the host
+    /// downloads it through [`Self::resolve_inbound_media`] / [`Self::download_inbound_media`],
+    /// which validates it against this adapter's configured origin and attaches the bearer token
+    /// in the `Authorization` header.
+    pub fn mxc_to_http(&self, mxc: &str) -> Option<String> {
+        mxc_to_http_with_base(&self.media_download_base(), mxc)
+    }
+
+    /// Download one validated Matrix authenticated-media URL and cache it for the host turn.
+    ///
+    /// Matrix v1.11 requires the access token on the download endpoint. The token rides only in
+    /// the `Authorization` header; the URL and returned filename never contain it. The URL must
+    /// be exactly `{download base}/{server}/{media_id}` on the adapter's configured homeserver
+    /// (no alternative origin/host, query, fragment, or traversal segments), so the bearer token
+    /// cannot be sent anywhere else. Transport errors, redirect refusals, the size cap, empty
+    /// bodies, Graph-style JSON error bodies, and cache-write failures map to distinct
+    /// [`MatrixMediaDownloadError`] variants. The file is named with the host's `vikram-matrix-`
+    /// cache prefix (and mode `0600` on Unix) so [`crate::media_fetch`] will read it and nothing
+    /// else from disk.
+    pub async fn download_inbound_media(
+        &self,
+        url: &str,
+    ) -> Result<PathBuf, MatrixMediaDownloadError> {
+        let base = self.media_download_base();
+        validate_media_download_url(&base, url)?;
+        let request = self.authorized(HttpRequest::get(url));
+        // The URL was validated against the operator-configured homeserver above, which is often
+        // self-hosted on localhost/LAN; trusted_origin bytes bypass the public-only SSRF filter
+        // while still refusing redirects and enforcing the size cap.
+        let bytes = self
+            .transport
+            .execute_bytes_trusted(request, self.max_media_bytes)
+            .await
+            .map_err(map_media_transport_error)?;
+        // Defense in depth for transports that do not honor the streaming cap.
+        if bytes.len() > self.max_media_bytes {
+            return Err(MatrixMediaDownloadError::TooLarge(self.max_media_bytes));
+        }
+        if bytes.is_empty() {
+            return Err(MatrixMediaDownloadError::Empty);
+        }
+        if let Some(detail) = matrix_media_error_body(&bytes) {
+            return Err(MatrixMediaDownloadError::ServerRefused(detail));
+        }
+        write_media_temp_file(&bytes)
+    }
+
+    /// Replace each validated inbound media URL on `events` with a locally cached file path,
+    /// recording per-attachment failures in `metadata["matrix_media_error"]`. One broken
+    /// attachment never costs the event's text or its other attachments. Successful cache paths
+    /// use the host-allowlisted `vikram-matrix-` prefix.
+    pub async fn resolve_inbound_media(&self, events: &mut [MessageEvent]) {
+        for event in events {
+            if event.media_urls.is_empty() {
+                continue;
+            }
+            let urls = std::mem::take(&mut event.media_urls);
+            let types = std::mem::take(&mut event.media_types);
+            let names = std::mem::take(&mut event.media_filenames);
+            for (index, url) in urls.into_iter().enumerate() {
+                match self.download_inbound_media(&url).await {
+                    Ok(path) => {
+                        event.media_urls.push(path.to_string_lossy().into_owned());
+                        event
+                            .media_types
+                            .push(types.get(index).cloned().unwrap_or_default());
+                        event
+                            .media_filenames
+                            .push(names.get(index).cloned().unwrap_or_default());
+                    }
+                    Err(error) => {
+                        event
+                            .metadata
+                            .insert("matrix_media_error".to_string(), json!(error.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
     /// Upload `data` as `filename` and return the `content_uri` the homeserver minted.
     ///
     /// `POST {media}/upload?filename=…` with the MIME as `Content-Type` and the raw bytes as the
@@ -392,6 +753,37 @@ impl MatrixAdapter {
             ))),
             Some(content_uri) => Ok(content_uri),
         }
+    }
+
+    /// Hermes base `send_image` fallback for an unsafe URL: caption + URL as text, or bare URL.
+    async fn send_url_text_fallback(
+        &self,
+        chat_id: &str,
+        caption: Option<&str>,
+        url: &str,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let content = match caption.filter(|value| !value.is_empty()) {
+            Some(caption) => format!("{caption}\n{url}"),
+            None => url.to_string(),
+        };
+        self.send(chat_id, &content, reply_to, None).await
+    }
+
+    /// Hermes `emit_media_warning` presentation for a failed external image download: caption and
+    /// redacted notice together, preserving the reply relation. Warning suppression is not a
+    /// configuration surface in this gateway port, so the warning is always shown.
+    async fn send_media_warning(
+        &self,
+        chat_id: &str,
+        caption: Option<&str>,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let content = match caption.filter(|value| !value.is_empty()) {
+            Some(caption) => format!("{caption}\n{MATRIX_IMAGE_DOWNLOAD_FAILED_NOTICE}"),
+            None => MATRIX_IMAGE_DOWNLOAD_FAILED_NOTICE.to_string(),
+        };
+        self.send(chat_id, &content, reply_to, None).await
     }
 
     /// Upload `media`'s bytes and send the `m.room.message` that carries them.
@@ -507,12 +899,53 @@ impl MatrixAdapter {
                 .and_then(|timeline| timeline.get("events"))
                 .and_then(Value::as_array);
             for event in timeline.into_iter().flatten() {
+                if event.get("type").and_then(Value::as_str) == Some("m.room.encrypted") {
+                    let has_file = event
+                        .get("content")
+                        .and_then(|content| content.get("file"))
+                        .is_some();
+                    self.note_encrypted_drop(room_id, has_file);
+                    continue;
+                }
                 if let Some(message) = self.parse_event(room_id, event) {
                     events.push(message);
                 }
             }
         }
         Ok((events, next_batch))
+    }
+
+    /// Record one dropped `m.room.encrypted` event, warning once per room per adapter lifetime.
+    ///
+    /// Mirrors hermes `_warn_encrypted_drops`: a room that looks connected but has no decryptor
+    /// must not silently discard encrypted traffic. The warning names the room and the cause;
+    /// repeated syncs in the same room only bump the dropped-event counter.
+    fn note_encrypted_drop(&self, room_id: &str, has_file_metadata: bool) {
+        self.encrypted_events_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        if has_file_metadata {
+            self.encrypted_media_rejected
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let cause = match self.e2ee_mode {
+            E2eeMode::Off => "MATRIX_E2EE_MODE=off and this adapter has no Olm/Megolm decryptor",
+            E2eeMode::Optional => {
+                "MATRIX_E2EE_MODE=optional but this adapter has no Olm/Megolm decryptor (E2EE is not implemented in this port)"
+            }
+            E2eeMode::Required => {
+                "MATRIX_E2EE_MODE=required but this adapter has no Olm/Megolm decryptor"
+            }
+        };
+        let mut warned = self
+            .warned_encrypted_rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if warned.insert(room_id.to_string()) {
+            self.encrypted_drop_warnings.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "Matrix: dropping encrypted messages in {room_id} — this process has no E2EE decryptor. {cause}. Without it, messages in encrypted rooms never reach the agent."
+            );
+        }
     }
 
     /// Normalize one `timeline` event into a [`MessageEvent`], or `None` when it is not a message
@@ -526,7 +959,11 @@ impl MatrixAdapter {
             .get("msgtype")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let message_type = message_type_for(msgtype)?;
+        let message_type = if msgtype == "m.audio" && has_voice_marker(content) {
+            MessageType::Voice
+        } else {
+            message_type_for(msgtype)?
+        };
 
         let relates_to = content.get("m.relates_to");
         // An edit replaces an earlier event whose text already went through the pipeline.
@@ -553,13 +990,16 @@ impl MatrixAdapter {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let mime_type = content
-            .get("info")
-            .and_then(|info| info.get("mimetype"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|mime| !mime.is_empty())
-            .map(str::to_string);
+
+        let inbound_media = if matches!(msgtype, "m.image" | "m.audio" | "m.video" | "m.file") {
+            match self.inbound_media(content, msgtype, &text) {
+                InboundMedia::Valid(media) => Some(media),
+                InboundMedia::None => None,
+                InboundMedia::Reject => return None,
+            }
+        } else {
+            None
+        };
 
         let mut source = SessionSource::new(matrix_platform(), room_id.to_string());
         source.chat_type = "group".to_string();
@@ -578,13 +1018,82 @@ impl MatrixAdapter {
             .and_then(|in_reply_to| in_reply_to.get("event_id"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        // The mxc:// content itself is not downloaded (no media fetcher in this port), so the MIME
-        // type travels alone and `media_urls` stays empty.
-        if let Some(mime_type) = mime_type {
-            message.media_types = vec![mime_type];
+        // Only a validated, unencrypted mxc:// attachment produces media metadata; the host's
+        // guarded media fetcher receives an http(s) URL, never an external or encrypted file URL.
+        if let Some(media) = inbound_media {
+            message.media_urls = vec![media.url];
+            message.media_types = vec![media.mime];
+            message.media_filenames = vec![media.filename];
         }
         message.raw_message = Some(event.clone());
         Some(message)
+    }
+
+    /// Validate one inbound media event the way hermes `_handle_media_message` does.
+    ///
+    /// - non-`mxc://` external URLs (including `file.url`) are rejected and drop the event;
+    /// - declared `info.size` over [`Self::max_media_bytes`] is rejected and drops the event;
+    /// - encrypted `file` attachments are refused fail-closed (event kept without media URLs);
+    /// - a valid `mxc://` attachment becomes a percent-encoded authenticated download URL.
+    fn inbound_media(&self, content: &Value, msgtype: &str, body: &str) -> InboundMedia {
+        let mut url = content
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !url.is_empty() && !url.starts_with("mxc://") {
+            eprintln!("[Matrix] Rejecting inbound media with non-MXC URL");
+            return InboundMedia::Reject;
+        }
+
+        let declared_size = declared_media_size(content);
+        if declared_size > self.max_media_bytes as u64 {
+            eprintln!(
+                "[Matrix] Rejecting oversized inbound media ({declared_size} > {} bytes)",
+                self.max_media_bytes
+            );
+            return InboundMedia::Reject;
+        }
+
+        let file_content = content.get("file").filter(|file| file.is_object());
+        let file_url = file_content
+            .and_then(|file| file.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut is_encrypted_media = false;
+        if url.is_empty() && !file_url.is_empty() {
+            if !file_url.starts_with("mxc://") {
+                eprintln!("[Matrix] Rejecting inbound encrypted media with non-MXC URL");
+                return InboundMedia::Reject;
+            }
+            url = file_url;
+        }
+        if file_content.is_some() && !file_url.is_empty() {
+            is_encrypted_media = true;
+        }
+
+        if url.is_empty() {
+            return InboundMedia::None;
+        }
+        if is_encrypted_media {
+            self.encrypted_media_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "[Matrix] Refusing encrypted inbound media without a decryptor (fail closed)"
+            );
+            return InboundMedia::None;
+        }
+
+        let Some(http_url) = self.mxc_to_http(url) else {
+            eprintln!("[Matrix] Rejecting malformed mxc:// inbound media URL");
+            return InboundMedia::Reject;
+        };
+        let mime = inbound_media_mime(content, msgtype);
+        let filename = inbound_media_filename(msgtype, body, has_voice_marker(content));
+        InboundMedia::Valid(InboundMediaValid {
+            url: http_url,
+            mime,
+            filename,
+        })
     }
 
     /// Is `sender` our own account? Homeservers vary the localpart case across API surfaces, so the
@@ -619,6 +1128,340 @@ fn percent_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Percent-encode one `mxc://` path segment (server name or media id).
+///
+/// Unreserved characters and `:` stay literal (`:port` in server names is legal in a path segment);
+/// everything else, including `/`, whitespace and `?`/`#`, is `%XX`-encoded so the result can never
+/// escape its path segment.
+fn percent_encode_mxc_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                out.push(char::from(byte));
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Split a well-formed `mxc://server/media_id` URI into its two path parts.
+fn parse_mxc_uri(mxc: &str) -> Option<(&str, &str)> {
+    let rest = mxc.strip_prefix("mxc://")?;
+    let (server, media_id) = rest.split_once('/')?;
+    if server.is_empty() || media_id.is_empty() {
+        return None;
+    }
+    if server == "." || server == ".." || media_id == "." || media_id == ".." {
+        return None;
+    }
+    Some((server, media_id))
+}
+
+/// A usable HTTP(S) base URL with a non-empty authority and no query/fragment/userinfo.
+fn is_valid_media_base(base: &str) -> bool {
+    let base = base.trim().trim_end_matches('/');
+    let Some(after_scheme) = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if base
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\'))
+    {
+        return false;
+    }
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    !authority.is_empty() && !authority.contains('@')
+}
+
+/// Decode `%XX` escapes in one path segment; malformed escapes return `None`.
+fn percent_decode_path_segment(segment: &str) -> Option<Vec<u8>> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[index + 1])?;
+            let low = hex_value(bytes[index + 2])?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(decoded)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// One non-empty media path segment that cannot escape its directory after percent-decoding.
+fn is_valid_media_path_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let Some(decoded) = percent_decode_path_segment(segment) else {
+        return false;
+    };
+    if decoded.is_empty() || decoded.as_slice() == b"." || decoded.as_slice() == b".." {
+        return false;
+    }
+    !decoded
+        .iter()
+        .any(|byte| matches!(*byte, b'/' | b'\\' | b'?' | b'#' | 0 | 0x7f) || *byte < 0x20)
+}
+
+/// Validate `(server, media_id)` and append the encoded path to `base` (a download prefix).
+fn mxc_to_http_with_base(base: &str, mxc: &str) -> Option<String> {
+    let base = base.trim().trim_end_matches('/');
+    if !is_valid_media_base(base) {
+        return None;
+    }
+    let (server, media_id) = parse_mxc_uri(mxc)?;
+    Some(format!(
+        "{base}/{}/{}",
+        percent_encode_mxc_segment(server),
+        percent_encode_mxc_segment(media_id)
+    ))
+}
+
+/// Convert an `mxc://server/media_id` URI to a Matrix v1.11 authenticated media download URL.
+///
+/// Matches hermes' `_mxc_to_http`: `{homeserver}/_matrix/client/v1/media/download/{server}/{id}`,
+/// with each path segment percent-encoded. Returns `None` for malformed/external URIs. The URL
+/// never carries an access token; the adapter attaches the bearer header only in
+/// [`MatrixAdapter::download_inbound_media`].
+pub fn mxc_to_http(homeserver: &str, mxc: &str) -> Option<String> {
+    let base = format!(
+        "{}{MATRIX_AUTHENTICATED_MEDIA_DOWNLOAD_PREFIX}",
+        homeserver.trim().trim_end_matches('/')
+    );
+    mxc_to_http_with_base(&base, mxc)
+}
+
+/// Why an inbound Matrix media download or cache write failed.
+///
+/// Distinct variants let callers and event metadata tell an untrusted URL (never sent on the
+/// wire), a transport/redirect/size failure, an empty or error body, and a local cache write
+/// failure apart without parsing strings.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixMediaDownloadError {
+    /// The adapter's configured homeserver is not a usable HTTP(S) base.
+    #[error("matrix homeserver URL is not a valid http(s) origin")]
+    InvalidHomeserver,
+    /// The URL is not exactly a download path on the configured homeserver origin.
+    #[error("matrix media URL is not on the configured homeserver media download endpoint")]
+    UntrustedUrl,
+    /// The transport failed (including a refused redirect).
+    #[error("matrix media download failed: {0}")]
+    Transport(#[from] TransportError),
+    /// The download exceeded the configured byte cap.
+    #[error("matrix media download exceeds the {0} byte limit")]
+    TooLarge(usize),
+    /// The homeserver returned no bytes.
+    #[error("matrix media download returned no bytes")]
+    Empty,
+    /// The homeserver sent a Matrix JSON error body instead of media bytes.
+    #[error("matrix media download refused by homeserver: {0}")]
+    ServerRefused(String),
+    /// The downloaded bytes could not be cached in the host-allowlisted temp location.
+    #[error("matrix media cache write failed: {0}")]
+    CacheWrite(String),
+}
+
+fn map_media_transport_error(error: TransportError) -> MatrixMediaDownloadError {
+    match error {
+        TransportError::TooLarge(limit) => MatrixMediaDownloadError::TooLarge(limit),
+        other => MatrixMediaDownloadError::Transport(other),
+    }
+}
+
+/// Recognize a small Graph-style Matrix error body, since the byte transport returns bodies
+/// without exposing the HTTP status.
+fn matrix_media_error_body(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 4096 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let decoded: Value = serde_json::from_str(text).ok()?;
+    if !decoded.is_object() || (decoded.get("errcode").is_none() && decoded.get("error").is_none())
+    {
+        return None;
+    }
+    let error = MatrixError::from_body(text);
+    let detail = match (error.errcode, error.detail) {
+        (Some(code), Some(detail)) => format!("{code}: {detail}"),
+        (Some(code), None) => code,
+        (None, Some(detail)) => detail,
+        (None, None) => "homeserver refused the media download".to_string(),
+    };
+    Some(body_excerpt(&detail))
+}
+
+/// Validate that `url` is exactly `{base}/{server}/{media_id}` on the configured origin.
+///
+/// Textual validation avoids adding a URL-parser dependency and rejects origin lookalikes
+/// (`https://host.evil/...`), userinfo (`https://host@evil/...`), queries/fragments (Matrix
+/// `allow_redirect=true` or cache-busters), backslashes, whitespace/control characters, extra or
+/// missing segments, traversal dots, and percent-encoded separators/dots.
+fn validate_media_download_url(base: &str, url: &str) -> Result<(), MatrixMediaDownloadError> {
+    let base = base.trim().trim_end_matches('/');
+    if !is_valid_media_base(base) {
+        return Err(MatrixMediaDownloadError::InvalidHomeserver);
+    }
+    let prefix = format!("{base}/");
+    let Some(rest) = url.strip_prefix(&prefix) else {
+        return Err(MatrixMediaDownloadError::UntrustedUrl);
+    };
+    if rest
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\'))
+    {
+        return Err(MatrixMediaDownloadError::UntrustedUrl);
+    }
+    let mut segments = rest.split('/');
+    let (Some(server), Some(media_id), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return Err(MatrixMediaDownloadError::UntrustedUrl);
+    };
+    if !is_valid_media_path_segment(server) || !is_valid_media_path_segment(media_id) {
+        return Err(MatrixMediaDownloadError::UntrustedUrl);
+    }
+    Ok(())
+}
+
+/// Write downloaded Matrix media to a unique private temp file the host media fetcher allowlists.
+fn write_media_temp_file(bytes: &[u8]) -> Result<PathBuf, MatrixMediaDownloadError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    for _ in 0..3 {
+        let sequence = MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "vikram-matrix-{}-{nanos}-{sequence}.bin",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(MatrixMediaDownloadError::CacheWrite(error.to_string()));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(MatrixMediaDownloadError::CacheWrite(error.to_string())),
+        }
+    }
+    Err(MatrixMediaDownloadError::CacheWrite(
+        "could not pick an unused matrix media temp name".to_string(),
+    ))
+}
+
+/// Validated inbound media ready to hand to the host fetcher.
+struct InboundMediaValid {
+    url: String,
+    mime: String,
+    filename: String,
+}
+
+/// Outcome of inbound media validation.
+enum InboundMedia {
+    /// Keep the event but carry no attachment (for example an encrypted `file` we cannot decrypt).
+    None,
+    /// Keep the event and attach the validated download URL.
+    Valid(InboundMediaValid),
+    /// Drop the event entirely (external/malformed URL or declared size over the cap).
+    Reject,
+}
+
+/// Hermes `has_voice_marker`: presence of a non-null `org.matrix.msc3245.voice` marker.
+fn has_voice_marker(content: &Value) -> bool {
+    matches!(content.get("org.matrix.msc3245.voice"), Some(value) if !value.is_null())
+}
+
+/// Declared `info.size` in bytes (`int(content_info.get("size") or 0)` in hermes); 0 when absent
+/// or unparseable.
+fn declared_media_size(content: &Value) -> u64 {
+    let Some(size) = content.get("info").and_then(|info| info.get("size")) else {
+        return 0;
+    };
+    match size {
+        Value::Number(number) => {
+            if let Some(value) = number.as_u64() {
+                value
+            } else if let Some(value) = number.as_f64() {
+                if value > 0.0 { value.ceil() as u64 } else { 0 }
+            } else {
+                0
+            }
+        }
+        Value::String(text) => text.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Hermes `_classify_inbound_media` default MIME, preferring `info.mimetype`.
+fn inbound_media_mime(content: &Value, msgtype: &str) -> String {
+    let explicit = content
+        .get("info")
+        .and_then(|info| info.get("mimetype"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty());
+    if let Some(mime) = explicit {
+        return mime.to_string();
+    }
+    match msgtype {
+        "m.image" => "image/png",
+        "m.audio" => "audio/ogg",
+        "m.video" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// Filename accompanying an inbound media attachment: the event body, else a per-msgtype default.
+fn inbound_media_filename(msgtype: &str, body: &str, is_voice: bool) -> String {
+    let body = body.trim();
+    if !body.is_empty() {
+        return body.to_string();
+    }
+    match msgtype {
+        "m.image" => "image.png",
+        "m.video" => "video.mp4",
+        "m.audio" if is_voice => "voice.ogg",
+        "m.audio" => "audio.ogg",
+        _ => "document",
+    }
+    .to_string()
 }
 
 /// `event_id` of a send/sync payload when it is a non-blank string.
@@ -841,39 +1684,28 @@ fn content_uri_from(value: &Value) -> Option<String> {
 
 /// The local size gate hermes runs before uploading (`_media_too_large`).
 ///
-/// `None` when the attachment fits; otherwise the typed refusal, with hermes' wording.
+/// `None` when the attachment fits; otherwise the typed refusal, with hermes' wording. Uses the
+/// default [`MAX_MEDIA_BYTES`]; the adapter applies its configured cap via [`size_failure_for`].
+#[cfg(test)]
 fn size_failure(size: usize) -> Option<SendResult> {
-    if size <= MAX_MEDIA_BYTES {
+    size_failure_for(size, MAX_MEDIA_BYTES)
+}
+
+fn size_failure_for(size: usize, max_bytes: usize) -> Option<SendResult> {
+    if size <= max_bytes {
         return None;
     }
     Some(SendResult::failed(
-        format!("Media file exceeds Matrix limit ({size} > {MAX_MEDIA_BYTES} bytes)"),
+        format!("Media file exceeds Matrix limit ({size} > {max_bytes} bytes)"),
         Some("too_long"),
     ))
 }
 
-/// Why URL-sourced media cannot be sent, and what to do instead.
-///
-/// hermes never forwards a URL: `send_image` downloads an http(s) URL through
-/// `_download_external_media_with_cap` (SSRF check, size cap, `image/*` only) and uploads the bytes,
-/// while the inbound path refuses any `url` that is not `mxc://`. This port has no fetcher, so both
-/// cases are refused with the reason rather than a silent no-op or a fabricated upload.
-fn url_refusal(url: &str) -> SendResult {
-    let scheme = url.split_once(':').map(|(scheme, _)| scheme).unwrap_or("");
-    let reason = if scheme.eq_ignore_ascii_case("mxc") {
-        "an mxc:// URL is a content URI this port cannot resolve into bytes, and hermes uploads \
-         downloaded bytes rather than forwarding a URI"
-    } else {
-        "hermes downloads external media itself (SSRF-guarded, size-capped) before uploading; \
-         this port has no URL fetcher, and a non-mxc:// URL is refused on the inbound path too"
-    };
-    SendResult::failed(
-        format!(
-            "matrix media from a URL is not supported: {reason}. Pass MediaSource::Bytes instead."
-        ),
-        Some("bad_format"),
-    )
-}
+/// Hermes `platform.matrix.media.image_download_failed` (English locale): the redacted notice
+/// posted when a safe external image cannot be downloaded or is not an image. The URL is never
+/// included because it may carry private tokens.
+const MATRIX_IMAGE_DOWNLOAD_FAILED_NOTICE: &str = "I couldn't download and upload the image \
+    to Matrix. The source URL was not shown because it may contain private tokens.";
 
 /// The Matrix error fields a failure carries: `errcode` (`M_...`), the human `error` text, and the
 /// optional `retry_after_ms` a rate-limit body includes.
@@ -997,6 +1829,20 @@ impl PlatformAdapter for MatrixAdapter {
     /// The resolved id is remembered (own-message filtering and the typing endpoint need it) and
     /// dropped again on failure, so a stale identity never outlives the token that proved it.
     async fn connect(&mut self, _is_reconnect: bool) -> bool {
+        if self.e2ee_mode == E2eeMode::Required {
+            let reason =
+                "Matrix connect refused: MATRIX_E2EE_MODE=required but this adapter has no \
+                 Olm/Megolm decryptor; encrypted rooms cannot be read. Set MATRIX_E2EE_MODE=off \
+                 or optional, or use a Matrix client with E2EE support."
+                    .to_string();
+            eprintln!("{reason}");
+            *self
+                .last_connect_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
+            self.user_id = None;
+            return false;
+        }
         let request = self.authorized(HttpRequest::get(self.endpoint("/account/whoami")));
         let resolved = match self.transport.execute(request).await {
             Ok(response) if response.ok() => response
@@ -1011,6 +1857,12 @@ impl PlatformAdapter for MatrixAdapter {
             _ => None,
         };
         self.user_id = resolved;
+        if self.user_id.is_some() {
+            *self
+                .last_connect_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
         self.user_id.is_some()
     }
 
@@ -1138,25 +1990,73 @@ impl PlatformAdapter for MatrixAdapter {
     /// `{msgtype, body, info{mimetype, size}}`. `body` is the caption when there is one, else the
     /// filename, and `reply_to` adds the `m.in_reply_to` relation.
     ///
-    /// Failures are never reported as deliveries: an upload failure returns that failure with no
-    /// send attempted, a send failure returns that failure (the media is uploaded but not delivered),
-    /// and local refusals (empty bytes, over [`MAX_MEDIA_BYTES`], `MediaSource::Url`) make no request
-    /// at all.
+    /// External [`MediaSource::Url`] follows Hermes `send_image`: unsafe/non-http(s) URLs fall back
+    /// to posting caption + URL as text; a safe URL is fetched with [`fetch_media_bytes`] under
+    /// `self.max_media_bytes` and image bytes validated for [`MediaKind::Image`]. Download failure,
+    /// empty/oversize bodies, or non-image bytes post the redacted warning notice (with caption),
+    /// returning that notice's send result as Hermes does. A URL-derived upload failure still
+    /// returns the upload failure. Local refusals (empty bytes, over [`MAX_MEDIA_BYTES`]) make no
+    /// request at all.
     async fn send_media(
         &self,
         chat_id: &str,
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> SendResult {
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
+            MediaSource::Url(url) => {
+                if !is_safe_public_url(url) {
+                    return self
+                        .send_url_text_fallback(chat_id, media.caption.as_deref(), url, reply_to)
+                        .await;
+                }
+                let limits = MediaFetchLimits {
+                    max_bytes: self.max_media_bytes,
+                    ..MediaFetchLimits::default()
+                };
+                let bytes = match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return self
+                            .send_media_warning(chat_id, media.caption.as_deref(), reply_to)
+                            .await;
+                    }
+                };
+                if media.kind == MediaKind::Image && sniff_image(&bytes).is_none() {
+                    return self
+                        .send_media_warning(chat_id, media.caption.as_deref(), reply_to)
+                        .await;
+                }
+                resolved_media = media.clone();
+                resolved_media.source = MediaSource::Bytes(bytes);
+                if resolved_media.filename.is_none()
+                    && let Some(name) = url_path_basename(url)
+                {
+                    resolved_media.filename = Some(name);
+                }
+                if resolved_media.mime.is_none() {
+                    let filename = resolved_media
+                        .filename
+                        .clone()
+                        .unwrap_or_else(|| media_filename(media));
+                    if let Some(mime) = guess_mime_for_filename(&filename) {
+                        resolved_media.mime = Some(mime.to_string());
+                    }
+                }
+                &resolved_media
+            }
+        };
         let data = match &media.source {
             MediaSource::Bytes(bytes) => bytes,
-            MediaSource::Url(url) => return url_refusal(url),
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         if data.is_empty() {
             // Nothing to upload: a 0-byte file is a caller bug, not a platform problem.
             return SendResult::failed("Refusing to upload empty media", Some("bad_format"));
         }
-        if let Some(failure) = size_failure(data.len()) {
+        if let Some(failure) = size_failure_for(data.len(), self.max_media_bytes) {
             return failure;
         }
         self.send_media_event(chat_id, media, data, reply_to).await
@@ -1262,6 +2162,7 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         responses: Mutex<VecDeque<Result<HttpResponse, TransportError>>>,
+        byte_responses: Mutex<VecDeque<Result<Vec<u8>, TransportError>>>,
     }
 
     impl MockTransport {
@@ -1274,6 +2175,12 @@ mod tests {
         fn failing(err: TransportError) -> Arc<Self> {
             let mock = MockTransport::default();
             lock(&mock.responses).push_back(Err(err));
+            Arc::new(mock)
+        }
+
+        fn with_bytes(bytes: Vec<u8>) -> Arc<Self> {
+            let mock = MockTransport::default();
+            lock(&mock.byte_responses).push_back(Ok(bytes));
             Arc::new(mock)
         }
 
@@ -1302,6 +2209,17 @@ mod tests {
                 None => Ok(json_response(200, json!({"event_id": "$fallback"}))),
             }
         }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            _max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            lock(&self.requests).push(request);
+            lock(&self.byte_responses)
+                .pop_front()
+                .unwrap_or_else(|| Err(TransportError::Request("no scripted bytes".to_string())))
+        }
     }
 
     fn json_response(status: u16, body: Value) -> HttpResponse {
@@ -1316,6 +2234,8 @@ mod tests {
 
     fn adapter(mock: &Arc<MockTransport>) -> MatrixAdapter {
         MatrixAdapter::new(mock.clone(), HOMESERVER, "test-token")
+            .with_e2ee_mode(E2eeMode::Off)
+            .with_max_media_bytes(MAX_MEDIA_BYTES)
     }
 
     /// A `whoami` response, queued when a test needs `connect` to succeed first.
@@ -1855,7 +2775,14 @@ mod tests {
         assert_eq!(image.message_type, MessageType::Photo);
         assert_eq!(image.text, "cat.png");
         assert_eq!(image.media_types, vec!["image/png".to_string()]);
-        assert!(image.media_urls.is_empty());
+        assert_eq!(
+            image.media_urls,
+            vec![
+                "https://matrix.example.org/_matrix/client/v1/media/download/example.org/abc"
+                    .to_string()
+            ]
+        );
+        assert_eq!(image.media_filenames, vec!["cat.png".to_string()]);
         assert_eq!(image.reply_to_message_id, None);
     }
 
@@ -1958,7 +2885,8 @@ mod tests {
     async fn api_base_override_and_capability_flags() {
         let mock = MockTransport::with(vec![json_response(200, json!({"event_id": "$e"}))]);
         let mut matrix = MatrixAdapter::new(mock.clone(), "https://ignored.example.org", "t")
-            .with_api_base("http://localhost:8008/_matrix/client/v3/");
+            .with_api_base("http://localhost:8008/_matrix/client/v3/")
+            .with_e2ee_mode(E2eeMode::Off);
         assert!(
             matrix
                 .send("!room:example.org", "hi", None, None)
@@ -2659,40 +3587,125 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url_media_is_refused_with_a_reason_like_the_reference() {
-        // hermes downloads http(s) media itself and refuses a non-mxc `url` on the inbound path;
-        // this port has no fetcher, so both URL shapes are refused before any request.
-        for url in ["https://example.test/cat.png", "mxc://example.org/abc"] {
-            let mock = MockTransport::with(Vec::new());
-            let media = OutboundMedia::new(MediaKind::Image, MediaSource::Url(url.to_string()));
+    async fn url_image_downloads_then_uploads_with_derived_name_and_mime() {
+        let png = b"\x89PNG\r\n\x1a\nMATRIXPNG";
+        let mock = MockTransport::with(delivered_media("mxc://example.org/abc", "$urlmedia"));
+        lock(&mock.byte_responses).push_back(Ok(png.to_vec()));
+        let matrix = adapter(&mock);
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
+        let media = OutboundMedia::image_url(url).with_caption("look");
+        let result = matrix
+            .send_media("!room:example.org", &media, Some("$orig"))
+            .await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("$urlmedia"));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "download, upload, send");
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert!(
+            !requests[0]
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("authorization")),
+            "the Matrix token must not leak to the media host"
+        );
+        assert_eq!(requests[1].method, HttpMethod::Post);
+        assert_eq!(requests[1].url, format!("{UPLOAD_URL}cat.png"));
+        assert_eq!(header(&requests[1], "Content-Type"), Some("image/png"));
+        assert_eq!(requests[1].body.as_deref(), Some(png.as_slice()));
+        let body = body_json(&requests[2]);
+        assert_eq!(body["msgtype"], "m.image");
+        assert_eq!(body["body"], "look");
+        assert_eq!(body["url"], "mxc://example.org/abc");
+        assert_eq!(body["m.relates_to"]["m.in_reply_to"]["event_id"], "$orig");
+    }
+
+    #[tokio::test]
+    async fn unsafe_url_falls_back_to_link_text_without_fetching() {
+        for url in [
+            "http://127.0.0.1/secret.png",
+            "file:///etc/passwd",
+            "mxc://example.org/abc",
+        ] {
+            let mock = MockTransport::with(vec![json_response(200, json!({"event_id": "$text"}))]);
+            let media = OutboundMedia::image_url(url).with_caption("look");
             let result = adapter(&mock)
                 .send_media("!room:example.org", &media, None)
                 .await;
-            assert!(!result.success, "{url}");
-            assert_eq!(result.error_kind.as_deref(), Some("bad_format"), "{url}");
-            let error = result.error.as_deref().unwrap_or_default();
-            assert!(error.contains("not supported"), "{url}: {error}");
-            assert!(error.contains("MediaSource::Bytes"), "{url}: {error}");
-            assert_eq!(mock.request_count(), 0, "{url}");
+            assert!(result.success, "{url}: {:?}", result.error);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 1, "{url}: no fetch and one text send");
+            assert_eq!(requests[0].method, HttpMethod::Put, "{url}");
+            assert_eq!(body_json(&requests[0])["body"], format!("look\n{url}"));
         }
+    }
 
-        // The two shapes explain themselves differently.
-        let http = url_refusal("https://example.test/cat.png");
-        assert!(
-            http.error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("no URL fetcher")
+    #[tokio::test]
+    async fn url_download_failure_and_non_image_post_redacted_warning() {
+        let url = "https://cdn.example.test/cat.png?signature=secret-token#frag";
+        for (bytes, expect_fetch) in [
+            (Err(TransportError::Request("reset".to_string())), true),
+            (Ok(b"<html>nope</html>".to_vec()), true),
+        ] {
+            let mock = MockTransport::with(vec![json_response(200, json!({"event_id": "$warn"}))]);
+            lock(&mock.byte_responses).push_back(bytes);
+            let media = OutboundMedia::image_url(url).with_caption("Here is the image");
+            let result = adapter(&mock)
+                .send_media("!room:example.org", &media, Some("$orig"))
+                .await;
+            assert!(result.success, "{:?}", result.error);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 2, "fetch then warning send");
+            assert_eq!(expect_fetch, requests[0].method == HttpMethod::Get);
+            let text_request = &requests[1];
+            assert_eq!(text_request.method, HttpMethod::Put);
+            let body = body_json(text_request);
+            let text = body["body"].as_str().unwrap_or_default();
+            assert!(text.contains("Here is the image"), "{text}");
+            assert!(
+                text.contains("I couldn't download and upload the image to Matrix."),
+                "{text}"
+            );
+            assert!(!text.contains("secret-token"), "{text}");
+            assert!(!text.contains(url), "{text}");
+            assert_eq!(body["m.relates_to"]["m.in_reply_to"]["event_id"], "$orig");
+        }
+    }
+
+    #[tokio::test]
+    async fn url_download_upload_failure_stays_a_failure_without_text_fallback() {
+        let png = b"\x89PNG\r\n\x1a\nMATRIXPNG";
+        let mock = MockTransport::with(vec![json_response(
+            413,
+            json!({"errcode": "M_TOO_LARGE", "error": "too big"}),
+        )]);
+        lock(&mock.byte_responses).push_back(Ok(png.to_vec()));
+        let result = adapter(&mock)
+            .send_media(
+                "!room:example.org",
+                &OutboundMedia::image_url("https://cdn.example.test/cat.png"),
+                None,
+            )
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("too_long"));
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "GET then failed upload; no text fallback"
         );
-        let mxc = url_refusal("mxc://example.org/abc");
-        assert!(mxc.error.as_deref().unwrap_or_default().contains("mxc://"));
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[1].method, HttpMethod::Post);
     }
 
     #[tokio::test]
     async fn uploads_follow_the_api_base_override() {
         let mock = MockTransport::with(delivered_media("mxc://example.org/abc", "$e"));
         let matrix = MatrixAdapter::new(mock.clone(), "https://ignored.example.org", "t")
-            .with_api_base("http://localhost:8008/_matrix/client/v3/");
+            .with_api_base("http://localhost:8008/_matrix/client/v3/")
+            .with_e2ee_mode(E2eeMode::Off);
         assert!(
             matrix
                 .send_media("!room:example.org", &media_bytes(MediaKind::Image), None)
@@ -2828,5 +3841,632 @@ mod tests {
                 .as_deref(),
             Some("bad_format")
         );
+    }
+
+    // ----- E2EE mode resolution / fail-closed / encrypted drops -----
+
+    #[test]
+    fn e2ee_mode_resolution_matches_hermes() {
+        for (raw, expected) in [
+            ("off", E2eeMode::Off),
+            ("OFF", E2eeMode::Off),
+            (" optional ", E2eeMode::Optional),
+            ("prefer", E2eeMode::Optional),
+            ("preferred", E2eeMode::Optional),
+            ("required", E2eeMode::Required),
+            ("require", E2eeMode::Required),
+            ("true", E2eeMode::Required),
+            ("1", E2eeMode::Required),
+            ("yes", E2eeMode::Required),
+            ("on", E2eeMode::Required),
+            ("bogus", E2eeMode::Off),
+            ("", E2eeMode::Off),
+        ] {
+            assert_eq!(E2eeMode::parse(raw), expected, "parse({raw:?})");
+        }
+
+        assert_eq!(E2eeMode::resolve(None, None), E2eeMode::Off);
+        assert_eq!(
+            E2eeMode::resolve(Some("optional"), None),
+            E2eeMode::Optional
+        );
+        assert_eq!(
+            E2eeMode::resolve(Some("required"), Some("false")),
+            E2eeMode::Required
+        );
+        assert_eq!(E2eeMode::resolve(None, Some("true")), E2eeMode::Required);
+        assert_eq!(E2eeMode::resolve(None, Some("1")), E2eeMode::Required);
+        assert_eq!(E2eeMode::resolve(None, Some("YES")), E2eeMode::Required);
+        assert_eq!(E2eeMode::resolve(None, Some("false")), E2eeMode::Off);
+        assert_eq!(E2eeMode::resolve(None, Some("maybe")), E2eeMode::Off);
+        // An explicit non-blank value wins over legacy, including an invalid one => off.
+        assert_eq!(
+            E2eeMode::resolve(Some("optional"), Some("true")),
+            E2eeMode::Optional
+        );
+        assert_eq!(
+            E2eeMode::resolve(Some("garbage"), Some("true")),
+            E2eeMode::Off
+        );
+        // A blank explicit value falls back to legacy, like hermes' falsy check.
+        assert_eq!(
+            E2eeMode::resolve(Some("   "), Some("true")),
+            E2eeMode::Required
+        );
+        assert_eq!(E2eeMode::default(), E2eeMode::Off);
+        assert_eq!(E2eeMode::Required.as_str(), "required");
+    }
+
+    #[test]
+    fn max_media_bytes_env_parsing_and_validation() {
+        assert_eq!(resolve_max_media_bytes(None), MAX_MEDIA_BYTES);
+        assert_eq!(resolve_max_media_bytes(Some("")), MAX_MEDIA_BYTES);
+        assert_eq!(resolve_max_media_bytes(Some("1024")), 1024);
+        assert_eq!(resolve_max_media_bytes(Some(" 2048 ")), 2048);
+        assert_eq!(resolve_max_media_bytes(Some("0")), MAX_MEDIA_BYTES);
+        assert_eq!(resolve_max_media_bytes(Some("-1")), MAX_MEDIA_BYTES);
+        assert_eq!(resolve_max_media_bytes(Some("nope")), MAX_MEDIA_BYTES);
+    }
+
+    #[tokio::test]
+    async fn required_e2ee_mode_fails_connect_before_any_request() {
+        let mock = MockTransport::with(vec![whoami_response()]);
+        let mut matrix = MatrixAdapter::new(mock.clone(), HOMESERVER, "test-token")
+            .with_e2ee_mode(E2eeMode::Required);
+        assert_eq!(matrix.e2ee_mode(), E2eeMode::Required);
+        assert!(!matrix.decryptor_available());
+        assert!(matrix.e2ee_status().contains("required"));
+
+        assert!(!matrix.connect(false).await);
+        assert!(!matrix.connect(true).await);
+        assert_eq!(
+            mock.request_count(),
+            0,
+            "required mode must fail before whoami"
+        );
+        assert_eq!(matrix.user_id(), None);
+        let error = matrix
+            .last_connect_error()
+            .expect("required mode records a clear connect error");
+        assert!(error.contains("required"), "{error}");
+        assert!(error.contains("decryptor"), "{error}");
+        assert_eq!(matrix.connect_error().as_deref(), Some(error.as_str()));
+    }
+
+    #[tokio::test]
+    async fn optional_and_off_modes_connect_without_a_decryptor() {
+        for mode in [E2eeMode::Off, E2eeMode::Optional] {
+            let mock = MockTransport::with(vec![whoami_response()]);
+            let mut matrix =
+                MatrixAdapter::new(mock.clone(), HOMESERVER, "test-token").with_e2ee_mode(mode);
+            assert!(matrix.connect(false).await, "{mode}");
+            assert_eq!(matrix.e2ee_mode(), mode);
+            assert_eq!(matrix.user_id(), Some("@bot:example.org"));
+            assert_eq!(mock.request_count(), 1);
+            assert!(matrix.last_connect_error().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_events_warn_once_per_room_across_repeated_syncs() {
+        let encrypted = json!({
+            "type": "m.room.encrypted",
+            "event_id": "$enc1",
+            "sender": "@alice:example.org",
+            "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AAAA"}
+        });
+        let encrypted_with_file = json!({
+            "type": "m.room.encrypted",
+            "event_id": "$enc2",
+            "sender": "@alice:example.org",
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "file": {"url": "mxc://example.org/encrypted-file", "iv": "iv", "key": {"k": "k"}}
+            }
+        });
+        let other_room_sync = json!({
+            "next_batch": "b3",
+            "rooms": {"join": {"!other:example.org": {"timeline": {"events": [encrypted.clone()]}}}}
+        });
+
+        for mode in [E2eeMode::Off, E2eeMode::Optional] {
+            let mock = MockTransport::with(vec![
+                whoami_response(),
+                json_response(
+                    200,
+                    sync_body(
+                        json!([encrypted.clone(), encrypted_with_file.clone()]),
+                        "b1",
+                    ),
+                ),
+                json_response(200, sync_body(json!([encrypted.clone()]), "b2")),
+                json_response(200, other_room_sync.clone()),
+            ]);
+            let mut matrix =
+                MatrixAdapter::new(mock.clone(), HOMESERVER, "test-token").with_e2ee_mode(mode);
+            assert!(matrix.connect(false).await, "{mode}");
+
+            let (first, _) = matrix.poll_once(None, 0).await.expect("first sync");
+            assert!(first.is_empty(), "encrypted events are never delivered");
+            assert_eq!(matrix.encrypted_drop_warning_count(), 1, "{mode}");
+            assert_eq!(matrix.warned_encrypted_rooms(), vec!["!room:example.org"]);
+            assert_eq!(matrix.encrypted_events_dropped(), 2, "{mode}");
+            assert_eq!(
+                matrix.encrypted_media_rejected(),
+                1,
+                "m.room.encrypted with file metadata is counted fail-closed"
+            );
+
+            let (second, _) = matrix.poll_once(Some("b1"), 0).await.expect("second sync");
+            assert!(second.is_empty());
+            assert_eq!(
+                matrix.encrypted_drop_warning_count(),
+                1,
+                "same room is warned only once"
+            );
+            assert_eq!(matrix.encrypted_events_dropped(), 3);
+
+            let (third, _) = matrix.poll_once(Some("b2"), 0).await.expect("third sync");
+            assert!(third.is_empty());
+            assert_eq!(matrix.encrypted_drop_warning_count(), 2, "{mode}");
+            assert_eq!(
+                matrix.warned_encrypted_rooms(),
+                vec!["!other:example.org", "!room:example.org"]
+            );
+            assert_eq!(matrix.encrypted_events_dropped(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_mxc_media_yields_encoded_download_url_and_voice_type() {
+        let events = json!([
+            {
+                "type": "m.room.message",
+                "event_id": "$img",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "cat.png",
+                    "url": "mxc://example.org/abc",
+                    "info": {"mimetype": "image/png", "size": 1024}
+                }
+            },
+            {
+                "type": "m.room.message",
+                "event_id": "$voice",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.audio",
+                    "body": "voice.ogg",
+                    "url": "mxc://example.org/voice",
+                    "org.matrix.msc3245.voice": {}
+                }
+            }
+        ]);
+        let mock = MockTransport::with(vec![
+            whoami_response(),
+            json_response(200, sync_body(events, "s1")),
+        ]);
+        let mut matrix = adapter(&mock);
+        assert!(matrix.connect(false).await);
+        let (messages, _) = matrix.poll_once(None, 0).await.expect("sync");
+        assert_eq!(messages.len(), 2);
+
+        let image = &messages[0];
+        assert_eq!(image.message_type, MessageType::Photo);
+        assert_eq!(
+            image.media_urls,
+            vec![
+                "https://matrix.example.org/_matrix/client/v1/media/download/example.org/abc"
+                    .to_string()
+            ]
+        );
+        assert_eq!(image.media_types, vec!["image/png".to_string()]);
+        assert_eq!(image.media_filenames, vec!["cat.png".to_string()]);
+        assert!(
+            !image.media_urls[0].contains("test-token"),
+            "access tokens never go in media URLs"
+        );
+
+        let voice = &messages[1];
+        assert_eq!(voice.message_type, MessageType::Voice);
+        assert_eq!(
+            voice.media_urls,
+            vec![
+                "https://matrix.example.org/_matrix/client/v1/media/download/example.org/voice"
+                    .to_string()
+            ]
+        );
+        assert_eq!(voice.media_types, vec!["audio/ogg".to_string()]);
+        assert_eq!(voice.media_filenames, vec!["voice.ogg".to_string()]);
+
+        // Hermes-compatible helper: authenticated endpoint, percent-encoded segments, rejects junk.
+        assert_eq!(
+            mxc_to_http(HOMESERVER, "mxc://example.org/abc").as_deref(),
+            Some("https://matrix.example.org/_matrix/client/v1/media/download/example.org/abc")
+        );
+        assert_eq!(
+            matrix.mxc_to_http("mxc://example.org/a b+c").as_deref(),
+            Some(
+                "https://matrix.example.org/_matrix/client/v1/media/download/example.org/a%20b%2Bc"
+            )
+        );
+        assert_eq!(
+            matrix.mxc_to_http("mxc://example.org:8448/id").as_deref(),
+            Some("https://matrix.example.org/_matrix/client/v1/media/download/example.org:8448/id")
+        );
+        assert_eq!(matrix.mxc_to_http("https://example.test/cat.png"), None);
+        assert_eq!(matrix.mxc_to_http("mxc://example.org/"), None);
+        assert_eq!(matrix.mxc_to_http("mxc:///abc"), None);
+        assert_eq!(matrix.mxc_to_http("mxc://example.org/.."), None);
+        assert_eq!(mxc_to_http("file:///tmp", "mxc://example.org/abc"), None);
+    }
+
+    #[tokio::test]
+    async fn inbound_external_and_malformed_media_urls_are_rejected() {
+        let events = json!([
+            {
+                "type": "m.room.message",
+                "event_id": "$http",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "cat.png",
+                    "url": "https://evil.example/cat.png",
+                    "info": {"mimetype": "image/png"}
+                }
+            },
+            {
+                "type": "m.room.message",
+                "event_id": "$httpfile",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "cat.png",
+                    "file": {"url": "https://evil.example/enc.png"}
+                }
+            },
+            {
+                "type": "m.room.message",
+                "event_id": "$badmxc",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.file",
+                    "body": "doc.pdf",
+                    "url": "mxc://example.org/",
+                    "info": {"mimetype": "application/pdf"}
+                }
+            }
+        ]);
+        let mock = MockTransport::with(vec![json_response(200, sync_body(events, "s1"))]);
+        let (messages, _) = adapter(&mock).poll_once(None, 0).await.expect("sync");
+        assert!(
+            messages.is_empty(),
+            "external/malformed media must never reach the host: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_encrypted_file_media_is_fail_closed() {
+        let events = json!([
+            {
+                "type": "m.room.message",
+                "event_id": "$encfile",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "secret.png",
+                    "file": {
+                        "url": "mxc://example.org/encrypted",
+                        "key": {"k": "secret"},
+                        "iv": "iv",
+                        "hashes": {"sha256": "hash"}
+                    },
+                    "info": {"mimetype": "image/png", "size": 128}
+                }
+            }
+        ]);
+        let mock = MockTransport::with(vec![json_response(200, sync_body(events, "s1"))]);
+        let matrix = adapter(&mock);
+        let (messages, _) = matrix.poll_once(None, 0).await.expect("sync");
+        assert_eq!(messages.len(), 1, "caption-bearing event is preserved");
+        assert!(
+            messages[0].media_urls.is_empty(),
+            "encrypted file must not produce a download URL"
+        );
+        assert!(messages[0].media_types.is_empty());
+        assert!(messages[0].media_filenames.is_empty());
+        assert_eq!(matrix.encrypted_media_rejected(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_oversized_media_is_rejected_against_the_configured_cap() {
+        let events = json!([
+            {
+                "type": "m.room.message",
+                "event_id": "$too-big",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "big.png",
+                    "url": "mxc://example.org/big",
+                    "info": {"mimetype": "image/png", "size": 1025}
+                }
+            },
+            {
+                "type": "m.room.message",
+                "event_id": "$string-size",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "big2.png",
+                    "url": "mxc://example.org/big2",
+                    "info": {"mimetype": "image/png", "size": "2048"}
+                }
+            },
+            {
+                "type": "m.room.message",
+                "event_id": "$fits",
+                "sender": "@alice:example.org",
+                "content": {
+                    "msgtype": "m.image",
+                    "body": "ok.png",
+                    "url": "mxc://example.org/ok",
+                    "info": {"mimetype": "image/png", "size": 1024}
+                }
+            }
+        ]);
+        let mock = MockTransport::with(vec![json_response(200, sync_body(events, "s1"))]);
+        let matrix = adapter(&mock).with_max_media_bytes(1024);
+        assert_eq!(matrix.max_media_bytes(), 1024);
+        let (messages, _) = matrix.poll_once(None, 0).await.expect("sync");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id.as_deref(), Some("$fits"));
+        assert_eq!(
+            messages[0].media_urls,
+            vec![
+                "https://matrix.example.org/_matrix/client/v1/media/download/example.org/ok"
+                    .to_string()
+            ]
+        );
+        // A zero cap is normalized back to the default.
+        assert_eq!(
+            adapter(&mock).with_max_media_bytes(0).max_media_bytes(),
+            MAX_MEDIA_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn download_inbound_media_authenticates_and_caches_allowlisted_path() {
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let mock = MockTransport::with_bytes(png.clone());
+        let matrix = adapter(&mock);
+        let url = matrix
+            .mxc_to_http("mxc://example.org/abc")
+            .expect("download url");
+        let path = matrix.download_inbound_media(&url).await.expect("download");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("vikram-matrix-"), "{name}");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url, url);
+        assert_eq!(
+            requests[0]
+                .headers
+                .iter()
+                .find(|(key, _)| key == "Authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("Bearer test-token")
+        );
+        assert!(!url.contains("test-token"));
+        assert!(
+            !path.to_string_lossy().contains("test-token"),
+            "cache path must not leak the token"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn download_inbound_media_refuses_spoofed_urls_before_the_wire() {
+        let mock = Arc::new(MockTransport::default());
+        let matrix = adapter(&mock);
+        for url in [
+            "https://evil.example/_matrix/client/v1/media/download/a/b",
+            "https://matrix.example.org.evil/_matrix/client/v1/media/download/a/b",
+            "https://matrix.example.org@evil.example/_matrix/client/v1/media/download/a/b",
+            "http://matrix.example.org/_matrix/client/v1/media/download/a/b",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a/b?allow_redirect=true",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a/b#frag",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a/b/c",
+            "https://matrix.example.org/_matrix/client/v1/media/download/../secret",
+            "https://matrix.example.org/_matrix/client/v1/media/download/%2e%2e/secret",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a/..%2fsecret",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a/b%5c..",
+            "https://matrix.example.org/_matrix/client/v1/media/download/a/%",
+        ] {
+            let error = matrix.download_inbound_media(url).await.expect_err(url);
+            assert!(
+                matches!(error, MatrixMediaDownloadError::UntrustedUrl),
+                "{url}: {error:?}"
+            );
+            assert!(!error.to_string().contains("test-token"), "{url}");
+        }
+        assert_eq!(mock.request_count(), 0);
+
+        let bad = MatrixAdapter::new(mock.clone(), "file:///tmp", "test-token");
+        let error = bad
+            .download_inbound_media("file:///tmp/_matrix/client/v1/media/download/a/b")
+            .await
+            .expect_err("invalid homeserver");
+        assert!(matches!(error, MatrixMediaDownloadError::InvalidHomeserver));
+        assert_eq!(mock.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn download_inbound_media_follows_api_base_path_prefix() {
+        let png = vec![1, 2, 3, 4];
+        let mock = MockTransport::with_bytes(png.clone());
+        let matrix = MatrixAdapter::new(mock.clone(), "https://ignored.example.org", "test-token")
+            .with_api_base("http://localhost:8008/matrix/_matrix/client/v3/")
+            .with_e2ee_mode(E2eeMode::Off)
+            .with_max_media_bytes(MAX_MEDIA_BYTES);
+        let url = matrix
+            .mxc_to_http("mxc://example.org/abc")
+            .expect("download url");
+        assert_eq!(
+            url,
+            "http://localhost:8008/matrix/_matrix/client/v1/media/download/example.org/abc"
+        );
+        let path = matrix.download_inbound_media(&url).await.expect("download");
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let _ = std::fs::remove_file(&path);
+
+        let error = matrix
+            .download_inbound_media(
+                "http://localhost:8008/_matrix/client/v1/media/download/example.org/abc",
+            )
+            .await
+            .expect_err("wrong path prefix");
+        assert!(matches!(error, MatrixMediaDownloadError::UntrustedUrl));
+        assert_eq!(mock.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn download_inbound_media_maps_transport_limits_empty_and_redirect_failures() {
+        let base_mock = Arc::new(MockTransport::default());
+        let matrix = adapter(&base_mock);
+        let url = matrix.mxc_to_http("mxc://example.org/abc").expect("url");
+
+        let redirect = Arc::new(MockTransport::default());
+        lock(&redirect.byte_responses).push_back(Err(TransportError::Request(
+            "the server answered with a redirect, which is not followed".to_string(),
+        )));
+        let error = adapter(&redirect)
+            .download_inbound_media(&url)
+            .await
+            .expect_err("redirect");
+        assert!(matches!(
+            error,
+            MatrixMediaDownloadError::Transport(TransportError::Request(_))
+        ));
+        assert!(error.to_string().contains("redirect"), "{error}");
+
+        let too_large = Arc::new(MockTransport::default());
+        lock(&too_large.byte_responses).push_back(Err(TransportError::TooLarge(7)));
+        let error = adapter(&too_large)
+            .download_inbound_media(&url)
+            .await
+            .expect_err("transport cap");
+        assert!(matches!(error, MatrixMediaDownloadError::TooLarge(7)));
+
+        let empty = MockTransport::with_bytes(Vec::new());
+        let error = adapter(&empty)
+            .download_inbound_media(&url)
+            .await
+            .expect_err("empty body");
+        assert!(matches!(error, MatrixMediaDownloadError::Empty));
+
+        // A transport double that ignores max_bytes is still capped before caching.
+        let oversized = MockTransport::with_bytes(vec![1, 2, 3, 4, 5]);
+        let error = adapter(&oversized)
+            .with_max_media_bytes(4)
+            .download_inbound_media(&url)
+            .await
+            .expect_err("oversized body");
+        assert!(matches!(error, MatrixMediaDownloadError::TooLarge(4)));
+    }
+
+    #[tokio::test]
+    async fn download_inbound_media_refuses_matrix_error_body_without_caching() {
+        let mock = MockTransport::with_bytes(
+            br#"{"errcode":"M_UNKNOWN_TOKEN","error":"Invalid access token"}"#.to_vec(),
+        );
+        let matrix = adapter(&mock);
+        let url = matrix.mxc_to_http("mxc://example.org/abc").expect("url");
+        let error = matrix
+            .download_inbound_media(&url)
+            .await
+            .expect_err("error body");
+        assert!(matches!(error, MatrixMediaDownloadError::ServerRefused(_)));
+        let message = error.to_string();
+        assert!(message.contains("M_UNKNOWN_TOKEN"), "{message}");
+        assert!(message.contains("Invalid access token"), "{message}");
+        assert!(!message.contains("test-token"), "{message}");
+
+        // A non-error JSON media body (for example a small JSON attachment) is cached as media.
+        let json_media = MockTransport::with_bytes(br#"{"hello":"world"}"#.to_vec());
+        let matrix = adapter(&json_media);
+        let path = matrix
+            .download_inbound_media(&url)
+            .await
+            .expect("json media");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            br#"{"hello":"world"}"#.to_vec()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_replaces_successes_and_records_per_attachment_failure() {
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 9];
+        let events = json!([{
+            "type": "m.room.message",
+            "event_id": "$img",
+            "sender": "@alice:example.org",
+            "content": {
+                "msgtype": "m.image",
+                "body": "ok.png",
+                "url": "mxc://example.org/ok",
+                "info": {"mimetype": "image/png", "size": png.len()}
+            }
+        }]);
+        let mock = MockTransport::with(vec![json_response(200, sync_body(events, "s1"))]);
+        lock(&mock.byte_responses).push_back(Ok(png.clone()));
+        lock(&mock.byte_responses).push_back(Err(TransportError::TooLarge(4)));
+        let matrix = adapter(&mock);
+        let (mut events, _) = matrix.poll_once(None, 0).await.expect("sync");
+        assert_eq!(events.len(), 1);
+        events[0].media_urls.push(
+            "https://matrix.example.org/_matrix/client/v1/media/download/example.org/bad"
+                .to_string(),
+        );
+        events[0].media_types.push("image/png".to_string());
+        events[0].media_filenames.push("bad.png".to_string());
+
+        matrix.resolve_inbound_media(&mut events).await;
+
+        assert_eq!(events[0].media_urls.len(), 1);
+        assert_eq!(events[0].media_types, vec!["image/png".to_string()]);
+        assert_eq!(events[0].media_filenames, vec!["ok.png".to_string()]);
+        let path = std::path::PathBuf::from(&events[0].media_urls[0]);
+        assert!(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("vikram-matrix-"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let error = events[0]
+            .metadata
+            .get("matrix_media_error")
+            .and_then(Value::as_str)
+            .expect("media error metadata");
+        assert!(error.contains("4 byte limit"), "{error}");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "sync plus two downloads");
+        for request in &requests[1..] {
+            assert_eq!(header(request, "Authorization"), Some("Bearer test-token"));
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

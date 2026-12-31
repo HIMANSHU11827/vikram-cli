@@ -41,7 +41,7 @@ use vikram_loop::{
     FileStampTracker, PathLockTable, PermissionPosture, ToolContext, ToolEffectClass, ToolError,
     ToolRegistry,
 };
-use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape};
+use vikram_tools::{ComputerControlMode, ComputerController, GuideOverlayShape, PilotStatus};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORKSPACE_SHELL_COMMAND_BYTES: usize = 16 * 1024;
@@ -465,21 +465,23 @@ async fn handle_http_request(
     );
     let principal = request_principal(&req, &ctx.state.config.auth, peer_addr);
     let is_owner = principal == Some(Principal::Owner);
-    if !is_public && !is_webhook {
-        if principal.is_none() {
-            return Ok(json_response(
-                StatusCode::UNAUTHORIZED,
-                &json!({ "error": "unauthorized" }),
-            ));
-        }
-        if let Some(rejection) = shape_rejection(&req, &method, principal, peer_addr) {
-            return Ok(rejection);
-        }
+    if !is_public && !is_webhook && principal.is_none() {
+        return Ok(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        ));
+    }
+    // Public static/health routes still need the Host/Origin shape checks:
+    // otherwise a DNS-rebinding page could read loopback responses, including
+    // the web UI bootstrap document. Webhooks are signature-authenticated and
+    // intentionally receive foreign Host headers.
+    if !is_webhook && let Some(rejection) = shape_rejection(&req, &method, principal, peer_addr) {
+        return Ok(rejection);
     }
 
     let resp = match (method, path.as_str()) {
         (Method::GET, "/") | (Method::GET, "/web") | (Method::GET, "/web/") => {
-            handle_web_ui(&ctx, peer_addr).await
+            handle_web_ui(&ctx).await
         }
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
@@ -492,9 +494,7 @@ async fn handle_http_request(
         (Method::GET, "/v2/hives") => {
             handle_tuple_space(&ctx, is_owner, "hives", "hives", false).await
         }
-        (Method::GET, "/v2/cron") => {
-            handle_tuple_space(&ctx, is_owner, "cron_jobs", "jobs", true).await
-        }
+        (Method::GET, "/v2/cron") => handle_cron_list(&ctx, is_owner).await,
         (Method::GET, "/v2/approvals") => {
             handle_tuple_space(&ctx, is_owner, "approval_rules", "rules", false).await
         }
@@ -565,9 +565,7 @@ async fn handle_http_request(
         (Method::POST, "/v2/mcp/config/save") => handle_mcp_config_save(req, is_owner).await,
         (Method::POST, "/v2/mcp/config/toggle") => handle_mcp_config_toggle(req, is_owner).await,
         (Method::POST, "/v2/mcp/config/remove") => handle_mcp_config_remove(req, is_owner).await,
-        (Method::GET, "/v2/skills/detail") => {
-            handle_skill_detail(query.as_deref(), is_owner)
-        }
+        (Method::GET, "/v2/skills/detail") => handle_skill_detail(query.as_deref(), is_owner),
         (Method::POST, "/v2/skills/create") => handle_skill_create(req, is_owner).await,
         (Method::POST, "/v2/skills/rename") => handle_skill_rename(req, is_owner).await,
         (Method::POST, "/v2/skills/delete") => handle_skill_delete(req, is_owner).await,
@@ -589,7 +587,9 @@ async fn handle_http_request(
         (Method::GET, "/v2/imports") => handle_imports_list(is_owner),
         (Method::GET, "/v2/platforms") => handle_platforms_list(is_owner),
         (Method::POST, "/v2/platforms/toggle") => handle_platform_toggle(req, is_owner).await,
-        (Method::POST, "/v2/platforms/credential") => handle_platform_credential(req, is_owner).await,
+        (Method::POST, "/v2/platforms/credential") => {
+            handle_platform_credential(req, is_owner).await
+        }
         (Method::GET, "/v2/voice/status") => handle_voice_status(&ctx, is_owner),
         (Method::POST, "/v2/voice/toggle") => handle_voice_toggle(req, &ctx, is_owner).await,
         (Method::POST, "/v2/audio/speak") => handle_audio_speak(req, is_owner).await,
@@ -728,7 +728,11 @@ fn shape_rejection<B>(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if loopback_mode && !is_loopback_host_name(host_name_of(host_header)) {
+    // A loopback TCP connection must carry a loopback Host for every request
+    // shape, including unauthenticated public GETs and bearer-authenticated
+    // calls. Otherwise DNS rebinding (attacker.example:4096 -> 127.0.0.1)
+    // could read local responses as same-origin from the attacker's page.
+    if peer_addr.ip().is_loopback() && !is_loopback_host_name(host_name_of(host_header)) {
         return Some(json_response(
             StatusCode::FORBIDDEN,
             &json!({ "error": "host header is not loopback" }),
@@ -863,12 +867,7 @@ fn not_found_response(path: &str) -> Response<GatewayBody> {
     )
 }
 
-async fn handle_web_ui(ctx: &ServerContext, peer_addr: SocketAddr) -> Response<GatewayBody> {
-    let token = if peer_addr.ip().is_loopback() {
-        ctx.state.config.auth.bearer_token.as_deref()
-    } else {
-        None
-    };
+async fn handle_web_ui(_ctx: &ServerContext) -> Response<GatewayBody> {
     let html = match resolve_ui_root() {
         Some(ui_root) => match tokio::fs::read_to_string(ui_root.join("index.html")).await {
             Ok(html) => html,
@@ -876,22 +875,15 @@ async fn handle_web_ui(ctx: &ServerContext, peer_addr: SocketAddr) -> Response<G
         },
         None => web_ui::INDEX_HTML.to_owned(),
     };
-    let html = match token {
-        Some(token) => inject_web_token(&html, token),
-        None => html,
-    };
-    bytes_response(StatusCode::OK, "text/html; charset=utf-8", "no-store", html.into_bytes())
-}
-
-fn inject_web_token(html: &str, token: &str) -> String {
-    let script = format!(
-        "<script>try{{localStorage.setItem('vikram.gateway.token',{})}}catch(e){{}}</script>",
-        serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_owned())
-    );
-    match html.find("</head>") {
-        Some(idx) => format!("{}{}{}", &html[..idx], script, &html[idx..]),
-        None => format!("{script}{html}"),
-    }
+    // Never embed the bearer token in an unauthenticated bootstrap response.
+    // The CLI opens the UI with the token in the URL fragment and the page moves
+    // it into sessionStorage after load.
+    bytes_response(
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        "no-store",
+        html.into_bytes(),
+    )
 }
 
 async fn handle_web_asset(request_path: &str) -> Response<GatewayBody> {
@@ -951,12 +943,50 @@ async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<Gatewa
         );
     }
     match ctx.state.store.list_sessions(50).await {
-        Ok(sessions) => json_response(StatusCode::OK, &json!({ "sessions": sessions })),
+        Ok(sessions) => {
+            let meta = session_meta_by_id(&ctx.state.store).await;
+            let merged: Vec<Value> = sessions
+                .into_iter()
+                .map(|session| {
+                    let sid = session.session_id.clone();
+                    let mut value = serde_json::to_value(&session).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = value.as_object_mut() {
+                        if let Some(m) = meta.get(&sid).and_then(Value::as_object) {
+                            for key in ["title", "archived", "pinned", "unread", "hidden"] {
+                                if let Some(v) = m.get(key) {
+                                    obj.insert(key.to_owned(), v.clone());
+                                }
+                            }
+                            if let Some(title) = m.get("title").and_then(Value::as_str) {
+                                obj.insert("title".to_owned(), json!(title));
+                            }
+                        }
+                    }
+                    value
+                })
+                .collect();
+            json_response(StatusCode::OK, &json!({ "sessions": merged }))
+        }
         Err(err) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "error": err.to_string() }),
         ),
     }
+}
+
+async fn session_meta_by_id(store: &vikram_kernel::KernelStore) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    if let Ok(tuples) = store.query_tuples("session_meta", None, now_ms()).await {
+        for t in tuples {
+            let sid = t
+                .payload
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| t.id.strip_prefix("smeta-").unwrap_or(&t.id));
+            out.insert(sid.to_owned(), t.payload);
+        }
+    }
+    out
 }
 
 async fn handle_agents(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
@@ -1038,7 +1068,10 @@ async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayB
     };
 
     let cfg = web_api::config_get_value();
-    let cfg_model = cfg.get("model").and_then(Value::as_str).unwrap_or("default");
+    let cfg_model = cfg
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
     let posture = ctx.state.permission_posture();
     let mut payload = json!({
         "ok": true,
@@ -1054,6 +1087,7 @@ async fn handle_status(ctx: &ServerContext, is_owner: bool) -> Response<GatewayB
         "hive_count": hives.len(),
         "mcp_pool_count": ctx.state.mcp_pool.read().await.len(),
         "untold_inbox": ctx.state.agent_inbox.read().await.untold_news().len(),
+        "config_unset": web_api::config_unset_blocks(),
     });
     if let Some(computer) = &ctx.state.guide_computer {
         payload["guide_overlays"] = json!(computer.guide_overlays().shapes.len());
@@ -1130,6 +1164,40 @@ struct GuideUpdateRequest {
     action: Option<String>,
 }
 
+const GUIDE_ACTIONS: [&str; 4] = ["clear", "take_control", "resume_control", "stop_pilot"];
+
+fn guide_snapshot(computer: &ComputerController) -> Value {
+    let overlays = computer.guide_overlays();
+    let paused = computer.is_control_paused();
+    let preempt_reason = computer.take_control_guard().last_preempt_reason();
+    let pilot = computer.pilot_status().map(|status| {
+        json!({
+            "running": status.status == PilotStatus::Running,
+            "status": status.status.as_str(),
+            "goal": status.goal,
+            "steps_used": status.steps_used,
+            "max_steps": status.max_steps,
+        })
+    });
+    let screenshot_count = computer
+        .screenshot_budget()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .history()
+        .len();
+    let audit_count = computer.audit_log_snapshot().len();
+    json!({
+        "mode": computer.mode(),
+        "overlays": overlays.shapes,
+        "updated_ms": overlays.updated_ms,
+        "paused": paused,
+        "preempt_reason": preempt_reason,
+        "pilot": pilot,
+        "screenshot_count": screenshot_count,
+        "audit_count": audit_count,
+    })
+}
+
 async fn handle_guide_get(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
     if !is_owner {
         return json_response(
@@ -1143,15 +1211,7 @@ async fn handle_guide_get(ctx: &ServerContext, is_owner: bool) -> Response<Gatew
             &json!({ "error": "computer controller not configured" }),
         );
     };
-    let overlays = computer.guide_overlays();
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "mode": computer.mode(),
-            "overlays": overlays.shapes,
-            "updated_ms": overlays.updated_ms,
-        }),
-    )
+    json_response(StatusCode::OK, &guide_snapshot(computer))
 }
 
 async fn handle_guide_post(
@@ -1179,30 +1239,43 @@ async fn handle_guide_post(
     if body.mode.is_none() && body.action.is_none() {
         return json_response(
             StatusCode::BAD_REQUEST,
-            &json!({ "error": "expected `mode` or `action` in request body" }),
+            &json!({
+                "error": "expected `mode` or `action` (`clear`, `take_control`, `resume_control`, `stop_pilot`) in request body"
+            }),
         );
     }
     if let Some(action) = body.action.as_deref() {
-        if action != "clear" {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": format!("unsupported guide action `{action}`") }),
-            );
+        match action {
+            "clear" => {
+                computer.apply_guide_action(GuideOverlayShape::Clear);
+            }
+            "take_control" => computer.trigger_take_control(),
+            "resume_control" => computer.resume_control(),
+            "stop_pilot" => {
+                if let Err(err) = computer.stop_pilot() {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": err.to_string() }),
+                    );
+                }
+            }
+            other => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({
+                        "error": format!(
+                            "unsupported guide action `{other}` (expected one of: {})",
+                            GUIDE_ACTIONS.join(", ")
+                        )
+                    }),
+                );
+            }
         }
-        computer.apply_guide_action(GuideOverlayShape::Clear);
     }
     if let Some(mode) = body.mode {
         computer.set_mode(mode);
     }
-    let overlays = computer.guide_overlays();
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "mode": computer.mode(),
-            "overlays": overlays.shapes,
-            "updated_ms": overlays.updated_ms,
-        }),
-    )
+    json_response(StatusCode::OK, &guide_snapshot(computer))
 }
 
 async fn handle_session_get(
@@ -1218,7 +1291,10 @@ async fn handle_session_get(
     }
     let sid = session_id.trim();
     if sid.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "empty session id" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "empty session id" }),
+        );
     }
     let events = match ctx.state.store.list_events(sid, 0).await {
         Ok(ev) => ev,
@@ -1265,7 +1341,9 @@ async fn handle_session_get(
             "tool_call_started" => {
                 flush_assistant(&mut rows, &mut assistant_buf, &mut reasoning_buf);
                 let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
-                rows.push(json!({ "role": "tool", "name": tool, "text": format!("Running {tool}...") }));
+                rows.push(
+                    json!({ "role": "tool", "name": tool, "text": format!("Running {tool}...") }),
+                );
             }
             "tool_call_completed" => {
                 let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
@@ -1281,14 +1359,28 @@ async fn handle_session_get(
         }
     }
     flush_assistant(&mut rows, &mut assistant_buf, &mut reasoning_buf);
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "sessionId": sid,
-            "title": sid,
-            "rows": rows,
-        }),
-    )
+    let meta = session_meta_by_id(&ctx.state.store)
+        .await
+        .remove(sid)
+        .unwrap_or(Value::Null);
+    let title = meta
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(sid);
+    let mut body = json!({
+        "sessionId": sid,
+        "title": title,
+        "rows": rows,
+    });
+    if let (Some(dst), Some(src)) = (body.as_object_mut(), meta.as_object()) {
+        for key in ["archived", "pinned", "unread", "hidden"] {
+            if let Some(v) = src.get(key) {
+                dst.insert(key.to_owned(), v.clone());
+            }
+        }
+    }
+    json_response(StatusCode::OK, &body)
 }
 
 async fn handle_session_delete(
@@ -1378,7 +1470,10 @@ async fn handle_workspace_files(
     }
     let dir = query_param(query, "dir");
     let Some(target) = resolve_workspace_subpath(&ctx.state.workspace_root, &dir) else {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid directory" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "invalid directory" }),
+        );
     };
     let mut rd = match tokio::fs::read_dir(&target).await {
         Ok(r) => r,
@@ -1422,7 +1517,8 @@ async fn handle_workspace_files(
     entries.sort_by(|a, b| {
         let ad = a["isDir"].as_bool().unwrap_or(false);
         let bd = b["isDir"].as_bool().unwrap_or(false);
-        bd.cmp(&ad).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        bd.cmp(&ad)
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
     json_response(StatusCode::OK, &json!({ "files": entries }))
 }
@@ -1440,7 +1536,10 @@ async fn handle_workspace_read_file(
     }
     let rel = query_param(query, "path");
     let Some(target) = resolve_workspace_subpath(&ctx.state.workspace_root, &rel) else {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid file path" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "invalid file path" }),
+        );
     };
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
@@ -1452,10 +1551,7 @@ async fn handle_workspace_read_file(
             let content = String::from_utf8_lossy(capped).into_owned();
             json_response(StatusCode::OK, &json!({ "path": rel, "content": content }))
         }
-        Err(err) => json_response(
-            StatusCode::NOT_FOUND,
-            &json!({ "error": err.to_string() }),
-        ),
+        Err(err) => json_response(StatusCode::NOT_FOUND, &json!({ "error": err.to_string() })),
     }
 }
 
@@ -1702,7 +1798,8 @@ async fn handle_workspace_shell(
         Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
     };
     let mut cmd = tokio::process::Command::new("sh");
-    cmd.args(["-c", command]).current_dir(&ctx.state.workspace_root);
+    cmd.args(["-c", command])
+        .current_dir(&ctx.state.workspace_root);
     match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
         Ok(Ok(out)) => {
             let code = out.status.code().unwrap_or(-1);
@@ -1758,12 +1855,24 @@ async fn handle_config_update(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let patch = body.get("patch").unwrap_or(&body);
-    match web_api::config_update_patch(patch) {
+    let (patch, unset_raw) = match body.get("patch") {
+        Some(patch) => (patch, body.get("unset")),
+        None => (&body, None),
+    };
+    let unset = match web_api::validate_config_unset(unset_raw) {
+        Ok(paths) => paths,
+        Err(err) => {
+            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": err }));
+        }
+    };
+    match web_api::config_update_with_unset(patch, &unset) {
         Ok(updated) => {
-            if patch.get("permissions").is_some()
+            let posture_patch = patch.get("permission_posture").is_some()
+                || patch.get("permissions").is_some_and(Value::is_string);
+            if posture_patch
                 && let Some(posture) = updated
-                    .get("permissions")
+                    .get("permission_posture")
+                    .or_else(|| updated.get("permissions"))
                     .and_then(Value::as_str)
                     .and_then(PermissionPosture::parse)
             {
@@ -1823,7 +1932,7 @@ async fn handle_permissions_set(
         );
     };
     let canonical = serde_json::Value::String(posture.as_str().to_owned());
-    match web_api::config_update_patch(&json!({ "permissions": canonical })) {
+    match web_api::config_update_patch(&json!({ "permission_posture": canonical })) {
         Ok(_) => {
             ctx.state.apply_permission_posture(posture);
             json_response(StatusCode::OK, &permissions_payload(posture))
@@ -1882,7 +1991,10 @@ fn handle_mcp_config_list(is_owner: bool) -> Response<GatewayBody> {
     if let Some(r) = require_owner_resp(is_owner) {
         return r;
     }
-    json_response(StatusCode::OK, &json!({ "servers": web_api::mcp_config_list() }))
+    json_response(
+        StatusCode::OK,
+        &json!({ "servers": web_api::mcp_config_list() }),
+    )
 }
 
 async fn handle_mcp_config_save(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
@@ -1902,9 +2014,16 @@ async fn handle_mcp_config_toggle(req: Request<Incoming>, is_owner: bool) -> Res
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if name.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "missing `name`" }),
+        );
     }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::mcp_config_set_enabled(name, enabled) {
@@ -1918,9 +2037,16 @@ async fn handle_mcp_config_remove(req: Request<Incoming>, is_owner: bool) -> Res
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if name.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "missing `name`" }),
+        );
     }
     match web_api::mcp_config_remove(name) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
@@ -1935,7 +2061,10 @@ fn handle_skill_detail(query: Option<&str>, is_owner: bool) -> Response<GatewayB
     let name = query_param(query, "name");
     match web_api::disk_skill_get(&name) {
         Some(detail) => json_response(StatusCode::OK, &detail),
-        None => json_response(StatusCode::NOT_FOUND, &json!({ "error": "skill not found" })),
+        None => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "skill not found" }),
+        ),
     }
 }
 
@@ -1945,7 +2074,11 @@ async fn handle_skill_create(req: Request<Incoming>, is_owner: bool) -> Response
         Err(r) => return r,
     };
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-    let desc = body.get("description").or_else(|| body.get("desc")).and_then(Value::as_str).unwrap_or("");
+    let desc = body
+        .get("description")
+        .or_else(|| body.get("desc"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let content = body.get("content").and_then(Value::as_str).unwrap_or("");
     match web_api::disk_skill_create(name, desc, content) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true, "name": name })),
@@ -1959,7 +2092,11 @@ async fn handle_skill_rename(req: Request<Incoming>, is_owner: bool) -> Response
         Err(r) => return r,
     };
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-    let new_name = body.get("newName").or_else(|| body.get("new_name")).and_then(Value::as_str).unwrap_or("");
+    let new_name = body
+        .get("newName")
+        .or_else(|| body.get("new_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     match web_api::disk_skill_rename(name, new_name) {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
@@ -2045,13 +2182,16 @@ async fn handle_trigger_fire(
     let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
     let id = format!("trig-{}", Uuid::new_v4());
     let payload = json!({ "id": id, "name": name, "detail": detail, "fired_ms": now_ms() });
-    if let Err(err) =
-        web_api::upsert_tuple(&ctx.state.store, "triggers", "triggers", id, payload.clone()).await
+    if let Err(err) = web_api::upsert_tuple(
+        &ctx.state.store,
+        "triggers",
+        "triggers",
+        id,
+        payload.clone(),
+    )
+    .await
     {
-        return json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "error": err }),
-        );
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
     }
     json_response(StatusCode::OK, &payload)
 }
@@ -2066,7 +2206,11 @@ async fn handle_hive_run(
         Err(r) => return r,
     };
     let run_id = format!("hiverun-{}", Uuid::new_v4());
-    let roster = body.get("roster").or_else(|| body.get("name")).and_then(Value::as_str).unwrap_or("default");
+    let roster = body
+        .get("roster")
+        .or_else(|| body.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
     let message = body.get("message").and_then(Value::as_str).unwrap_or("");
     let payload = json!({
         "runId": run_id,
@@ -2075,13 +2219,16 @@ async fn handle_hive_run(
         "status": "started",
         "ts_ms": now_ms(),
     });
-    if let Err(err) =
-        web_api::upsert_tuple(&ctx.state.store, "hive_runs", "runs", run_id, payload.clone()).await
+    if let Err(err) = web_api::upsert_tuple(
+        &ctx.state.store,
+        "hive_runs",
+        "runs",
+        run_id,
+        payload.clone(),
+    )
+    .await
     {
-        return json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "error": err }),
-        );
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
     }
     json_response(StatusCode::OK, &payload)
 }
@@ -2101,10 +2248,15 @@ async fn handle_hive_run_get(
         .query_tuples("hive_runs", None, now_ms())
         .await
         .unwrap_or_default();
-    if let Some(t) = tuples.into_iter().find(|t| t.id == run || t.payload.get("runId").and_then(Value::as_str) == Some(run.as_str())) {
+    if let Some(t) = tuples.into_iter().find(|t| {
+        t.id == run || t.payload.get("runId").and_then(Value::as_str) == Some(run.as_str())
+    }) {
         json_response(StatusCode::OK, &t.payload)
     } else {
-        json_response(StatusCode::NOT_FOUND, &json!({ "error": "hive run not found" }))
+        json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "hive run not found" }),
+        )
     }
 }
 
@@ -2117,7 +2269,11 @@ async fn handle_feedback_save(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let text = body.get("feedback").or_else(|| body.get("text")).and_then(Value::as_str).unwrap_or("");
+    let text = body
+        .get("feedback")
+        .or_else(|| body.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let id = format!("fb-{}", Uuid::new_v4());
     let payload = json!({
         "id": id,
@@ -2129,15 +2285,15 @@ async fn handle_feedback_save(
     if let Err(err) =
         web_api::upsert_tuple(&ctx.state.store, "memory", "memory", id, payload.clone()).await
     {
-        return json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "error": err }),
-        );
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
     }
     json_response(StatusCode::OK, &payload)
 }
 
-async fn handle_verify_command_set(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+async fn handle_verify_command_set(
+    req: Request<Incoming>,
+    is_owner: bool,
+) -> Response<GatewayBody> {
     let body = match read_json_body_owner(req, is_owner).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2154,7 +2310,10 @@ fn handle_imports_list(is_owner: bool) -> Response<GatewayBody> {
     if let Some(r) = require_owner_resp(is_owner) {
         return r;
     }
-    json_response(StatusCode::OK, &json!({ "imports": web_api::discover_local_imports() }))
+    json_response(
+        StatusCode::OK,
+        &json!({ "imports": web_api::discover_local_imports() }),
+    )
 }
 
 async fn handle_skill_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
@@ -2162,9 +2321,16 @@ async fn handle_skill_toggle(req: Request<Incoming>, is_owner: bool) -> Response
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if name.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "missing `name`" }),
+        );
     }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::toggle_disabled_list("disabled_skills", name, enabled) {
@@ -2178,9 +2344,16 @@ async fn handle_tool_toggle(req: Request<Incoming>, is_owner: bool) -> Response<
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if name.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `name`" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "missing `name`" }),
+        );
     }
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match web_api::toggle_disabled_list("disabled_tools", name, enabled) {
@@ -2193,7 +2366,10 @@ fn handle_plugins_list(is_owner: bool) -> Response<GatewayBody> {
     if let Some(r) = require_owner_resp(is_owner) {
         return r;
     }
-    json_response(StatusCode::OK, &json!({ "plugins": web_api::disk_plugins_list() }))
+    json_response(
+        StatusCode::OK,
+        &json!({ "plugins": web_api::disk_plugins_list() }),
+    )
 }
 
 async fn handle_plugin_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
@@ -2216,7 +2392,21 @@ fn handle_platforms_list(is_owner: bool) -> Response<GatewayBody> {
     if let Some(r) = require_owner_resp(is_owner) {
         return r;
     }
-    json_response(StatusCode::OK, &json!({ "platforms": web_api::gateway_platforms_list() }))
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "platforms": web_api::gateway_platforms_list(),
+            "available": [],
+        }),
+    )
+}
+
+fn platform_id_from_body(body: &Value) -> &str {
+    body.get("id")
+        .or_else(|| body.get("platform"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
 }
 
 async fn handle_platform_toggle(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
@@ -2224,27 +2414,107 @@ async fn handle_platform_toggle(req: Request<Incoming>, is_owner: bool) -> Respo
         Ok(v) => v,
         Err(r) => return r,
     };
-    let platform = body.get("platform").and_then(Value::as_str).unwrap_or("").trim();
+    let platform = platform_id_from_body(&body).to_ascii_lowercase();
     if platform.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `platform`" }));
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `id`" }));
     }
+    let Some(spec) = crate::platforms::find(&platform) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": format!("unknown platform `{platform}`") }),
+        );
+    };
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let patch = json!({ "gateways": { platform: { "enabled": enabled } } });
+    let mut gateways = serde_json::Map::new();
+    gateways.insert(spec.id.to_owned(), json!({ "enabled": enabled }));
+    let patch = json!({ "gateways": Value::Object(gateways) });
     match web_api::config_update_patch(&patch) {
-        Ok(_) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Ok(_) => {
+            let configured = web_api::gateway_platforms_list()
+                .into_iter()
+                .find(|row| row.get("id").and_then(Value::as_str) == Some(spec.id))
+                .and_then(|row| row.get("configured").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let state = if !configured {
+                "not_configured"
+            } else if enabled {
+                "pending_restart"
+            } else {
+                "configured"
+            };
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "platform": spec.id,
+                    "enabled": enabled,
+                    "configured": configured,
+                    "hot_served": false,
+                    "live": {
+                        "applied": false,
+                        "state": state,
+                        "detail": "Saved to gateway config. Platform adapters are not running in gateway-v2; restart the runtime gateway after configuring credentials.",
+                    },
+                }),
+            )
+        }
         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
     }
 }
 
-async fn handle_platform_credential(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
+async fn handle_platform_credential(
+    req: Request<Incoming>,
+    is_owner: bool,
+) -> Response<GatewayBody> {
     let body = match read_json_body_owner(req, is_owner).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let key = body.get("field").or_else(|| body.get("key")).or_else(|| body.get("envKey")).and_then(Value::as_str).unwrap_or("");
+    let platform = platform_id_from_body(&body).to_ascii_lowercase();
+    if platform.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `id`" }));
+    }
+    if crate::platforms::find(&platform).is_none() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": format!("unknown platform `{platform}`") }),
+        );
+    }
+    let key = body
+        .get("field")
+        .or_else(|| body.get("key"))
+        .or_else(|| body.get("envKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if key.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "missing credential `field`" }),
+        );
+    }
+    if !crate::platforms::env_allowed(&platform, key) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": format!("`{key}` is not a recognized credential for platform `{platform}`") }),
+        );
+    }
     let val = body.get("value").and_then(Value::as_str).unwrap_or("");
     match web_api::env_set_key(key, val) {
-        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "platform": platform,
+                "field": key,
+                "configured": !val.trim().is_empty(),
+                "hot_served": false,
+                "live": {
+                    "applied": false,
+                    "detail": "Credential saved to ~/.vikram/.env. Platform adapters are not running in gateway-v2; restart the runtime gateway to apply.",
+                },
+            }),
+        ),
         Err(e) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": e })),
     }
 }
@@ -2310,10 +2580,7 @@ async fn handle_voice_toggle(
     )
 }
 
-async fn handle_audio_speak(
-    req: Request<Incoming>,
-    is_owner: bool,
-) -> Response<GatewayBody> {
+async fn handle_audio_speak(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
     let body = match read_json_body_owner(req, is_owner).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2324,13 +2591,16 @@ async fn handle_audio_speak(
         .map(str::trim)
         .filter(|text| !text.is_empty())
     else {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "expected {text}" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "expected {text}" }),
+        );
     };
     let text = text.to_owned();
     let result = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
         use vikram_voice::Synthesizer;
-        let config = vikram_voice::VoiceConfig::load()
-            .map_err(|err| format!("voice config: {err}"))?;
+        let config =
+            vikram_voice::VoiceConfig::load().map_err(|err| format!("voice config: {err}"))?;
         let synth = vikram_voice::HelperSynth::new(&config);
         synth
             .synthesize(&text)
@@ -2366,10 +2636,7 @@ async fn handle_audio_speak(
     }
 }
 
-async fn handle_audio_transcribe(
-    req: Request<Incoming>,
-    is_owner: bool,
-) -> Response<GatewayBody> {
+async fn handle_audio_transcribe(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
     let body = match read_json_body_owner(req, is_owner).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -2387,14 +2654,17 @@ async fn handle_audio_transcribe(
         .unwrap_or(data_url);
     use base64::Engine as _;
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid base64 audio" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "invalid base64 audio" }),
+        );
     };
     let mime_owned = mime.to_owned();
     let is_wav_hint = data_url.starts_with("data:audio/wav");
     let result = tokio::task::spawn_blocking(move || -> std::result::Result<String, String> {
         use vikram_voice::Recognizer;
-        let config = vikram_voice::VoiceConfig::load()
-            .map_err(|err| format!("voice config: {err}"))?;
+        let config =
+            vikram_voice::VoiceConfig::load().map_err(|err| format!("voice config: {err}"))?;
         let target_rate = config.sample_rate.max(1) as u32;
         let mut pcm = decode_audio_pcm(&bytes, &mime_owned, is_wav_hint, target_rate)?;
         vikram_voice::condition_for_stt(&mut pcm, target_rate as u16, true);
@@ -2410,7 +2680,7 @@ async fn handle_audio_transcribe(
     match result {
         Ok(Ok(text)) => json_response(
             StatusCode::OK,
-            &json!({ "ok": true, "provider": "vikram", "text": text }),
+            &json!({ "ok": true, "provider": "vikram", "transcript": text }),
         ),
         Ok(Err(error)) => json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2523,7 +2793,8 @@ fn resample_mono(mono: &[i16], source_rate: u32, target_rate: u32) -> Vec<i16> {
     if mono.is_empty() || source_rate == target_rate || source_rate == 0 || target_rate == 0 {
         return mono.to_vec();
     }
-    let target_len = ((mono.len() as u64 * u64::from(target_rate)) / u64::from(source_rate)) as usize;
+    let target_len =
+        ((mono.len() as u64 * u64::from(target_rate)) / u64::from(source_rate)) as usize;
     let mut out = Vec::with_capacity(target_len.max(1));
     for i in 0..target_len {
         let src = ((i as u64 * u64::from(source_rate)) / u64::from(target_rate)) as usize;
@@ -2534,10 +2805,7 @@ fn resample_mono(mono: &[i16], source_rate: u32, target_rate: u32) -> Vec<i16> {
     out
 }
 
-async fn handle_audio_lease(
-    req: Request<Incoming>,
-    is_owner: bool,
-) -> Response<GatewayBody> {
+async fn handle_audio_lease(req: Request<Incoming>, is_owner: bool) -> Response<GatewayBody> {
     match read_json_body_owner(req, is_owner).await {
         Ok(body) => json_response(
             StatusCode::OK,
@@ -2551,6 +2819,16 @@ async fn handle_audio_lease(
     }
 }
 
+async fn handle_cron_list(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if let Some(r) = require_owner_resp(is_owner) {
+        return r;
+    }
+    match crate::cron_gateway::list(&ctx.state.store).await {
+        Ok(jobs) => json_response(StatusCode::OK, &json!({ "jobs": jobs })),
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
+    }
+}
+
 async fn handle_cron_get(
     query: Option<&str>,
     ctx: &ServerContext,
@@ -2560,15 +2838,13 @@ async fn handle_cron_get(
         return r;
     }
     let needle = query_param(query, "needle");
-    let tuples = ctx.state.store.query_tuples("cron_jobs", None, now_ms()).await.unwrap_or_default();
-    if let Some(t) = tuples.into_iter().find(|t| {
-        t.id == needle
-            || t.payload.get("id").and_then(Value::as_str) == Some(needle.as_str())
-            || t.payload.get("name").and_then(Value::as_str) == Some(needle.as_str())
-    }) {
-        json_response(StatusCode::OK, &t.payload)
-    } else {
-        json_response(StatusCode::NOT_FOUND, &json!({ "error": "cron job not found" }))
+    match crate::cron_gateway::find(&ctx.state.store, &needle).await {
+        Ok(Some(job)) => json_response(StatusCode::OK, &job),
+        Ok(None) => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "cron job not found" }),
+        ),
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
     }
 }
 
@@ -2581,13 +2857,25 @@ async fn handle_cron_history(
         return r;
     }
     let needle = query_param(query, "needle");
-    let tuples = ctx.state.store.query_tuples("cron_history", None, now_ms()).await.unwrap_or_default();
-    let rows: Vec<Value> = tuples
-        .into_iter()
-        .map(|t| t.payload)
-        .filter(|p| needle.is_empty() || p.get("jobId").and_then(Value::as_str) == Some(needle.as_str()))
-        .collect();
-    json_response(StatusCode::OK, &json!({ "history": rows }))
+    match crate::cron_gateway::list_runs(&ctx.state.store, &needle).await {
+        Ok(runs) => {
+            let rows: Vec<Value> = runs
+                .into_iter()
+                .map(|run| {
+                    json!({
+                        "id": run.run_id,
+                        "jobId": run.job_id,
+                        "session_id": run.session_id,
+                        "triggered_ms": run.triggered_ms,
+                        "ts_ms": run.triggered_ms,
+                        "status": run.status,
+                    })
+                })
+                .collect();
+            json_response(StatusCode::OK, &json!({ "history": rows }))
+        }
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
+    }
 }
 
 async fn handle_cron_update(
@@ -2599,27 +2887,22 @@ async fn handle_cron_update(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let needle = body.get("needle").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("");
-    let tuples = ctx.state.store.query_tuples("cron_jobs", None, now_ms()).await.unwrap_or_default();
-    if let Some(t) = tuples.into_iter().find(|t| t.id == needle || t.payload.get("id").and_then(Value::as_str) == Some(needle)) {
-        let mut payload = t.payload;
-        if let Some(obj) = payload.as_object_mut() {
-            for k in ["name", "schedule", "prompt", "enabled"] {
-                if let Some(v) = body.get(k)
-                    && !v.is_null()
-                {
-                    obj.insert(k.to_owned(), v.clone());
-                }
-            }
-        }
-        if let Err(err) =
-            web_api::upsert_tuple(&ctx.state.store, "cron_jobs", "jobs", t.id, payload.clone()).await
-        {
-            return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
-        }
-        json_response(StatusCode::OK, &payload)
-    } else {
-        json_response(StatusCode::NOT_FOUND, &json!({ "error": "cron job not found" }))
+    let needle = body
+        .get("needle")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if needle.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `id`" }));
+    }
+    match crate::cron_gateway::update(&ctx.state.store, needle, &body).await {
+        Ok(Some(job)) => json_response(StatusCode::OK, &job),
+        Ok(None) => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "cron job not found" }),
+        ),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": err })),
     }
 }
 
@@ -2632,20 +2915,31 @@ async fn handle_cron_run(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let needle = body.get("needle").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("");
-    let run_id = format!("cronrun-{}", Uuid::new_v4());
-    let entry = json!({
-        "id": run_id,
-        "jobId": needle,
-        "status": "triggered",
-        "ts_ms": now_ms(),
-    });
-    if let Err(err) =
-        web_api::upsert_tuple(&ctx.state.store, "cron_history", "history", run_id, entry.clone()).await
-    {
-        return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+    let needle = body
+        .get("needle")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if needle.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `id`" }));
     }
-    json_response(StatusCode::OK, &entry)
+    let job = match crate::cron_gateway::find(&ctx.state.store, needle).await {
+        Ok(Some(job)) => job,
+        Ok(None) => {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "cron job not found" }),
+            );
+        }
+        Err(err) => {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+        }
+    };
+    match crate::cron_gateway::dispatch(&ctx.state.store, &ctx.state.submit_tx, job).await {
+        Ok((job, _record)) => json_response(StatusCode::OK, &job),
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
+    }
 }
 
 async fn handle_bot_update(
@@ -2657,9 +2951,21 @@ async fn handle_bot_update(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let id = body.get("botId").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("");
-    let tuples = ctx.state.store.query_tuples("bots", None, now_ms()).await.unwrap_or_default();
-    if let Some(t) = tuples.into_iter().find(|t| t.id == id || t.payload.get("id").and_then(Value::as_str) == Some(id)) {
+    let id = body
+        .get("botId")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("bots", None, now_ms())
+        .await
+        .unwrap_or_default();
+    if let Some(t) = tuples
+        .into_iter()
+        .find(|t| t.id == id || t.payload.get("id").and_then(Value::as_str) == Some(id))
+    {
         let mut payload = t.payload;
         if let Some(obj) = payload.as_object_mut() {
             for k in ["name", "role", "soul", "state", "activity"] {
@@ -2692,8 +2998,16 @@ async fn handle_hive_remove_member(
     };
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let member = body.get("member").and_then(Value::as_str).unwrap_or("");
-    let tuples = ctx.state.store.query_tuples("hives", None, now_ms()).await.unwrap_or_default();
-    if let Some(t) = tuples.into_iter().find(|t| t.id == format!("hive-{name}") || t.payload.get("name").and_then(Value::as_str) == Some(name)) {
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("hives", None, now_ms())
+        .await
+        .unwrap_or_default();
+    if let Some(t) = tuples.into_iter().find(|t| {
+        t.id == format!("hive-{name}")
+            || t.payload.get("name").and_then(Value::as_str) == Some(name)
+    }) {
         let mut payload = t.payload;
         if let Some(arr) = payload.get_mut("members").and_then(Value::as_array_mut) {
             arr.retain(|m| m.as_str() != Some(member));
@@ -2718,27 +3032,50 @@ async fn handle_session_meta(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let sid = body.get("sessionId").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let sid = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     if sid.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "sessionId required" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "sessionId required" }),
+        );
     }
     let id = format!("smeta-{sid}");
-    let existing = ctx.state.store.query_tuples("session_meta", None, now_ms()).await.unwrap_or_default()
+    let existing = ctx
+        .state
+        .store
+        .query_tuples("session_meta", None, now_ms())
+        .await
+        .unwrap_or_default()
         .into_iter()
         .find(|t| t.id == id)
         .map(|t| t.payload)
         .unwrap_or_else(|| json!({ "sessionId": sid }));
     let mut obj = existing.as_object().cloned().unwrap_or_default();
-    for k in ["title", "archived"] {
+    for k in ["title", "archived", "pinned", "unread", "hidden"] {
         if let Some(v) = body.get(k)
             && !v.is_null()
         {
             obj.insert(k.to_owned(), v.clone());
         }
     }
+    // Archiving a session clears its pinned flag (mirrors the desktop semantics).
+    if obj.get("archived").and_then(Value::as_bool) == Some(true) {
+        obj.insert("pinned".to_owned(), Value::Bool(false));
+    }
     let payload = Value::Object(obj);
-    if let Err(err) =
-        web_api::upsert_tuple(&ctx.state.store, "session_meta", "meta", id, payload.clone()).await
+    if let Err(err) = web_api::upsert_tuple(
+        &ctx.state.store,
+        "session_meta",
+        "meta",
+        id,
+        payload.clone(),
+    )
+    .await
     {
         return json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
     }
@@ -2749,7 +3086,12 @@ async fn handle_sessions_archived(ctx: &ServerContext, is_owner: bool) -> Respon
     if let Some(r) = require_owner_resp(is_owner) {
         return r;
     }
-    let tuples = ctx.state.store.query_tuples("session_meta", None, now_ms()).await.unwrap_or_default();
+    let tuples = ctx
+        .state
+        .store
+        .query_tuples("session_meta", None, now_ms())
+        .await
+        .unwrap_or_default();
     let archived: Vec<Value> = tuples
         .into_iter()
         .map(|t| t.payload)
@@ -2800,7 +3142,10 @@ async fn handle_artifacts_list(ctx: &ServerContext, is_owner: bool) -> Response<
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let kind = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
+                let kind = if matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+                ) {
                     "image"
                 } else {
                     "file"
@@ -2826,9 +3171,17 @@ async fn handle_memory_save(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let key = body.get("key").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let key = body
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     if key.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "memory key is required" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "memory key is required" }),
+        );
     }
     let scope = body.get("scope").and_then(Value::as_str).unwrap_or("user");
     let value = body.get("value").and_then(Value::as_str).unwrap_or("");
@@ -2875,11 +3228,20 @@ async fn handle_task_complete(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     if id.is_empty() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "task id required" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "task id required" }),
+        );
     }
-    let payload = json!({ "id": id, "status": "completed", "completed": true, "updated_ms": now_ms() });
+    let payload =
+        json!({ "id": id, "status": "completed", "completed": true, "updated_ms": now_ms() });
     match put_space_tuple(&ctx.state.store, "tasks", "tasks", id, payload).await {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
         Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
@@ -2895,22 +3257,30 @@ async fn handle_cron_create(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let id = format!("cron-{}", Uuid::new_v4());
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("Scheduled job");
-    let schedule = body.get("schedule").and_then(Value::as_str).unwrap_or("0 9 * * *");
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Scheduled job");
+    let schedule = body
+        .get("schedule")
+        .and_then(Value::as_str)
+        .unwrap_or("0 9 * * *");
     let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let payload = json!({
-        "id": id,
-        "name": name,
-        "schedule": schedule,
-        "prompt": prompt,
-        "enabled": enabled,
-        "created_ms": now_ms(),
-    });
-    match put_space_tuple(&ctx.state.store, "cron_jobs", "jobs", id, payload.clone()).await {
-        Ok(()) => json_response(StatusCode::OK, &payload),
-        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
+    let bot_name = body
+        .get("bot_name")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match crate::cron_gateway::create(&ctx.state.store, name, schedule, prompt, bot_name).await {
+        Ok(mut job) => {
+            if body.get("enabled").and_then(Value::as_bool) == Some(false)
+                && let Ok(Some(updated)) =
+                    crate::cron_gateway::set_enabled(&ctx.state.store, &job.id, false).await
+            {
+                job = updated;
+            }
+            json_response(StatusCode::OK, &job)
+        }
+        Err(err) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": err })),
     }
 }
 
@@ -2923,18 +3293,23 @@ async fn handle_cron_toggle(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    if let Ok(tuples) = ctx.state.store.query_tuples("cron_jobs", None, now_ms()).await
-        && let Some(t) = tuples.into_iter().find(|t| t.id == id || t.payload.get("id").and_then(Value::as_str) == Some(id.as_str()))
-    {
-        let mut payload = t.payload;
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("enabled".to_owned(), Value::Bool(enabled));
-        }
-        let _ = put_space_tuple(&ctx.state.store, "cron_jobs", "jobs", t.id, payload).await;
+    let id = body
+        .get("id")
+        .or_else(|| body.get("needle"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if id.trim().is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "missing `id`" }));
     }
-    json_response(StatusCode::OK, &json!({ "ok": true }))
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    match crate::cron_gateway::set_enabled(&ctx.state.store, id, enabled).await {
+        Ok(Some(job)) => json_response(StatusCode::OK, &job),
+        Ok(None) => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "cron job not found" }),
+        ),
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
+    }
 }
 
 async fn handle_cron_delete(
@@ -2947,8 +3322,14 @@ async fn handle_cron_delete(
         Err(r) => return r,
     };
     let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
-    let _ = ctx.state.store.delete_tuple(id).await;
-    json_response(StatusCode::OK, &json!({ "ok": true }))
+    match crate::cron_gateway::delete(&ctx.state.store, id).await {
+        Ok(true) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Ok(false) => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "cron job not found" }),
+        ),
+        Err(err) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
+    }
 }
 
 async fn handle_bot_create(
@@ -2960,8 +3341,15 @@ async fn handle_bot_create(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("Bot").trim();
-    let role = body.get("role").and_then(Value::as_str).unwrap_or("assistant");
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Bot")
+        .trim();
+    let role = body
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("assistant");
     let id = format!("bot-{}", Uuid::new_v4());
     let payload = json!({
         "id": id,
@@ -2985,7 +3373,12 @@ async fn handle_bot_delete(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let id = body.get("botId").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("").trim();
+    let id = body
+        .get("botId")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let _ = ctx.state.store.delete_tuple(id).await;
     json_response(StatusCode::OK, &json!({ "ok": true }))
 }
@@ -2999,7 +3392,11 @@ async fn handle_hive_create(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("hive").trim();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("hive")
+        .trim();
     let id = format!("hive-{name}");
     let payload = json!({
         "id": id,
@@ -3022,7 +3419,12 @@ async fn handle_hive_delete(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let name = body.get("name").or_else(|| body.get("id")).and_then(Value::as_str).unwrap_or("").trim();
+    let name = body
+        .get("name")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let _ = ctx.state.store.delete_tuple(&format!("hive-{name}")).await;
     let _ = ctx.state.store.delete_tuple(name).await;
     json_response(StatusCode::OK, &json!({ "ok": true }))
@@ -3044,7 +3446,15 @@ async fn handle_approval_rule_add(
         "resource": body.get("resource").and_then(Value::as_str).unwrap_or("*"),
         "created_ms": now_ms(),
     });
-    match put_space_tuple(&ctx.state.store, "approval_rules", "rules", id, payload.clone()).await {
+    match put_space_tuple(
+        &ctx.state.store,
+        "approval_rules",
+        "rules",
+        id,
+        payload.clone(),
+    )
+    .await
+    {
         Ok(()) => json_response(StatusCode::OK, &payload),
         Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": e })),
     }
@@ -3298,12 +3708,8 @@ async fn handle_owner_resolve(
     let session_id = body.session_id.clone();
     let epoch = body.epoch;
     let resolved = match &body.op {
-        Op::Approve { request_id, .. } => {
-            Some(("approval_resolved", request_id.clone()))
-        }
-        Op::AnswerAskUser { request_id, .. } => {
-            Some(("ask_user_resolved", request_id.clone()))
-        }
+        Op::Approve { request_id, .. } => Some(("approval_resolved", request_id.clone())),
+        Op::AnswerAskUser { request_id, .. } => Some(("ask_user_resolved", request_id.clone())),
         _ => None,
     };
     if ctx.state.submit_tx.send(body).await.is_err() {
@@ -4444,11 +4850,7 @@ impl Body for SseEventBody {
 
 fn is_valid_area_capture_path(raw: &str) -> bool {
     let path = Path::new(raw);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -4528,6 +4930,31 @@ mod tests {
     }
 
     #[test]
+    fn shape_rejection_blocks_foreign_host_on_public_get() {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "attacker.example:4096")
+            .body(())
+            .expect("valid request");
+        let resp = shape_rejection(&req, &Method::GET, None, loopback_addr());
+        assert!(resp.is_some());
+        assert_eq!(resp.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn shape_rejection_allows_loopback_host_on_public_get() {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:4096")
+            .body(())
+            .expect("valid request");
+        let resp = shape_rejection(&req, &Method::GET, None, loopback_addr());
+        assert!(resp.is_none());
+    }
+
+    #[test]
     fn area_capture_path_validator_restricts_to_temp_area_pngs() {
         assert!(is_valid_area_capture_path("/tmp/vikram-area-1234-1.png"));
         assert!(!is_valid_area_capture_path("/etc/passwd"));
@@ -4568,7 +4995,10 @@ mod tests {
         let oversized = "a".repeat(MAX_WORKSPACE_SHELL_COMMAND_BYTES + 1);
         assert_eq!(
             validate_workspace_shell_command(&oversized),
-            Err((StatusCode::PAYLOAD_TOO_LARGE, "command exceeds maximum length"))
+            Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "command exceeds maximum length"
+            ))
         );
         assert_eq!(
             validate_workspace_shell_command("echo hi\0"),

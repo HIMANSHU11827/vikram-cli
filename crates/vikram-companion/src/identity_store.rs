@@ -102,7 +102,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = temp_home("perms");
         save_identity(&home, &default_persona()).unwrap();
-        let mode = fs::metadata(identity_path(&home)).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(identity_path(&home))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
 }

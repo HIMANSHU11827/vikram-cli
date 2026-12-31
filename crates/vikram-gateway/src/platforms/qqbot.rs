@@ -34,10 +34,14 @@
 //!
 //! Deliberately not ported (each needs process state, a media pipeline or a long-lived socket this
 //! stateless wire adapter does not own):
-//! - the WebSocket gateway client: `/gateway` discovery, `op 2` Identify / `op 6` Resume, the
-//!   `op 10` Hello heartbeat at 80 % of `heartbeat_interval`, `op 7`/`op 9` handling, close-code
-//!   reconnect ladders and quick-disconnect detection. The host owns the socket and feeds each
-//!   dispatch frame to [`QqBotAdapter::parse_webhook`];
+//! - the WebSocket loop itself: the host owns the socket and feeds each frame to
+//!   [`QqBotGatewayState`] (for lifecycle control frames) and [`QqBotAdapter::parse_webhook`] (for
+//!   inbound dispatch). The gateway lifecycle state/helpers are ported here — `/gateway` discovery
+//!   ([`QqBotAdapter::gateway_url`]), `op 10` Hello heartbeat at 80 % of `heartbeat_interval`,
+//!   `op 11` ACK tracking with the max(2.5× interval, 60 s) watchdog, `op 2` Identify / `op 6`
+//!   Resume payloads, `READY`/`RESUMED` session and `seq` tracking, `op 7`/`op 9` reconnect
+//!   handling, close-code classification ([`classify_close_code`]), and the reconnect
+//!   backoff/slow-probe/quick-disconnect policy ([`QqBotReconnectPolicy`]);
 //! - the chunked local-file uploader (`chunked_upload.py`: `POST .../upload_prepare`, a pre-signed
 //!   COS `PUT` per block, `POST .../upload_part_finish`, then `POST .../files` with the resulting
 //!   `upload_id`), which is why [`MediaSource::Bytes`] attachments are refused instead of being
@@ -61,14 +65,17 @@
 use async_trait::async_trait;
 use ring::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde_json::{Value, json};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::event::{MessageEvent, Platform, SessionSource, platform_names};
 use crate::helpers::{codepoint_len, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
+use crate::socket::{SharedLineSocket, SocketError, WsSocket};
 use crate::transport::{HttpRequest, SharedTransport};
 
 /// QQ Open Platform origin for the bot REST API (hermes `API_BASE`).
@@ -77,6 +84,50 @@ pub const QQ_API_BASE: &str = "https://api.sgroup.qq.com";
 /// The app-access-token endpoint (hermes `TOKEN_URL`). A separate host from [`QQ_API_BASE`], and
 /// deliberately not derived from `api_base`: `with_api_base` only redirects the message API.
 pub const QQ_TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
+
+/// Gateway discovery path on the bot REST API (hermes `GATEWAY_URL_PATH`).
+pub const QQ_GATEWAY_PATH: &str = "/gateway";
+
+/// `intents` in the Identify payload: `C2C_GROUP_AT_MESSAGES | PUBLIC_GUILD_MESSAGES |
+/// DIRECT_MESSAGE | INTERACTION` (hermes `_send_identify`: bits 25, 30, 12 and 26).
+pub const QQ_INTENTS: u64 = (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26);
+
+/// Initial heartbeat cadence before Hello arrives, in milliseconds (hermes `_heartbeat_interval`
+/// starts at 30 s). Hello replaces this with 80 % of the server's `heartbeat_interval`.
+pub const QQ_DEFAULT_HEARTBEAT_MS: u64 = 30_000;
+
+/// Server `heartbeat_interval` assumed when a Hello frame omits it (hermes default `30000`).
+const QQ_FALLBACK_HELLO_INTERVAL_MS: i64 = 30_000;
+
+/// The heartbeat ACK watchdog never waits less than this, even when 2.5× the send cadence is
+/// shorter (hermes `_ack_timeout_seconds`: `max(interval * 2.5, 60.0)`).
+pub const QQ_ACK_TIMEOUT_FLOOR_SECS: u64 = 60;
+
+/// Reconnect delays for the active budget (hermes `RECONNECT_BACKOFF`).
+pub const QQ_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 30, 60];
+
+/// After this many failed active-budget reconnects the adapter degrades to a slow probe forever
+/// instead of giving up (hermes `MAX_RECONNECT_ATTEMPTS`).
+pub const QQ_MAX_RECONNECT_ATTEMPTS: u32 = 100;
+
+/// Slow-probe cadence once the active reconnect budget is exhausted (hermes
+/// `SLOW_PROBE_INTERVAL`).
+pub const QQ_SLOW_PROBE_INTERVAL_SECS: u64 = 300;
+
+/// A wall-clock jump larger than this while reconnecting resets the backoff (hermes
+/// `SLEEP_RESUME_THRESHOLD_SECONDS`, suspend/wake detection).
+pub const QQ_SLEEP_RESUME_THRESHOLD_SECS: u64 = 300;
+
+/// Delay before reconnecting after close code `4008` (hermes `RATE_LIMIT_DELAY`).
+pub const QQ_RATE_LIMIT_DELAY_SECS: u64 = 60;
+
+/// A connection lasting less than this counts as a quick disconnect (hermes
+/// `QUICK_DISCONNECT_THRESHOLD`).
+pub const QQ_QUICK_DISCONNECT_THRESHOLD_SECS: f64 = 5.0;
+
+/// This many consecutive quick disconnects is treated as a permissions/misconfiguration stop
+/// (hermes `MAX_QUICK_DISCONNECT_COUNT`).
+pub const QQ_MAX_QUICK_DISCONNECT_COUNT: u32 = 3;
 
 /// QQ's per-message text cap in code points (hermes `MAX_MESSAGE_LENGTH`); longer answers are
 /// chunked by [`QqBotAdapter::send`].
@@ -91,6 +142,9 @@ const DEFAULT_TOKEN_TTL_SECS: i64 = 7200;
 
 /// `msg_type` for a plain text message (hermes `MSG_TYPE_TEXT`).
 const MSG_TYPE_TEXT: i64 = 0;
+
+/// `msg_type` for a markdown message (hermes `MSG_TYPE_MARKDOWN`).
+const MSG_TYPE_MARKDOWN: i64 = 2;
 
 /// `msg_type` for a RichMedia message — a message that carries an uploaded attachment
 /// (hermes `MSG_TYPE_MEDIA`).
@@ -109,14 +163,34 @@ const MEDIA_TYPE_VOICE: i64 = 3;
 /// that also carries `file_name` in the upload body.
 const MEDIA_TYPE_FILE: i64 = 4;
 
-/// The `msg_seq` stamped on a passive reply. hermes' `_next_msg_seq` derives a pseudo-random
-/// `0..65535` value so repeated passive replies to one `msg_id` stay distinct; this adapter sends
-/// at most one reply per turn, so the same fixed `1` that [`text_body`] stamps is enough — and a
-/// constant keeps the wire body deterministic for tests.
-const PASSIVE_MSG_SEQ: i64 = 1;
+/// Structured QQ failures that are permanent for a request (retrying the same payload cannot help).
+const FINAL_QQ_ERROR_CODES: [i64; 11] = [
+    4_003_4005, // passive reply msg_id expired
+    4_005_4005, // duplicate (msg_id, msg_seq)
+    4_003_4102, // proactive permission denied
+    11_251,     // missing API permission
+    11_253,     // missing proactive/send permission
+    304_103, 4_003_4024, 4_003_4105, 4_003_4128, 4_005_4004, 4_005_4013,
+];
+
+static MSG_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Per-message passive sequence, fresh for every outbound message and chunk.
+fn next_msg_seq() -> i64 {
+    let time_part = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let counter = MSG_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = time_part
+        .wrapping_mul(1_000_003)
+        .wrapping_add(counter.wrapping_mul(97_409))
+        .wrapping_add(0x9e37);
+    (mixed % 65_536) as i64
+}
 
 /// QQ codes meaning "you are sending too fast" (`11244` group/C2C, `11245` guild frequency limit).
-const RATE_LIMIT_CODES: [i64; 2] = [11_244, 11_245];
+const RATE_LIMIT_CODES: [i64; 3] = [11_244, 11_245, 22_009];
 
 /// QQ code meaning "token does not exist or has expired" — the cached token is worthless after it.
 const TOKEN_INVALID_CODE: i64 = 11_241;
@@ -207,6 +281,503 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// What an inbound QQ gateway frame asks the socket host to do next.
+///
+/// Mirrors hermes `_dispatch_payload`: control frames update session/seq/ACK state here and
+/// return the outbound/control action; message dispatch frames are still normalized by
+/// [`QqBotAdapter::parse_webhook`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QqBotGatewayAction {
+    /// Unknown frame or one with no lifecycle effect.
+    Ignore,
+    /// Reply to Hello (`op 10`) with `op 2` Identify: no resumable session is stored.
+    Identify,
+    /// Reply to Hello (`op 10`) with `op 6` Resume from the stored session id and sequence.
+    Resume,
+    /// `op 0` `READY` stored the new session id.
+    Ready,
+    /// `op 0` `RESUMED` confirmed the stored session is live.
+    Resumed,
+    /// `op 0` dispatch of type `event_type` (host decides whether to parse an event).
+    Dispatch { event_type: String },
+    /// `op 11` heartbeat ACK refreshed the liveness timestamp.
+    HeartbeatAck,
+    /// `op 7` server requested a reconnect; the session is kept so the host can Resume.
+    ServerReconnect,
+    /// `op 9` invalid session; `resumable` reflects the truthiness of `d`. A non-resumable
+    /// session has already been cleared, so the next Hello must Identify.
+    InvalidSession { resumable: bool },
+}
+
+impl QqBotGatewayAction {
+    /// Whether the host must close the socket and reconnect after this frame (`op 7` / `op 9`).
+    pub fn should_close_socket(&self) -> bool {
+        matches!(self, Self::ServerReconnect | Self::InvalidSession { .. })
+    }
+}
+
+/// The QQ gateway lifecycle state a socket host keeps across frames and reconnects.
+///
+/// This is the hermes adapter's `_heartbeat_interval` / `_last_ack_at` / `_session_id` /
+/// `_last_seq` tuple, with the same state transitions:
+/// - `s` on any frame advances [`last_seq`](Self::last_seq) only when strictly greater;
+/// - Hello (`op 10`) sets the 80 %-of-server heartbeat cadence, resets the ACK window, and selects
+///   Resume when a session id and sequence are both stored, else Identify;
+/// - `READY` stores `d.session_id`; `RESUMED` leaves it untouched;
+/// - `op 11` records the ACK timestamp;
+/// - `op 7` keeps session state for Resume;
+/// - `op 9` clears session/seq only when `d` is falsy.
+#[derive(Debug, Clone)]
+pub struct QqBotGatewayState {
+    heartbeat_interval: Duration,
+    last_ack_at: Option<Instant>,
+    session_id: Option<String>,
+    last_seq: Option<i64>,
+}
+
+impl Default for QqBotGatewayState {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: Duration::from_millis(QQ_DEFAULT_HEARTBEAT_MS),
+            last_ack_at: None,
+            session_id: None,
+            last_seq: None,
+        }
+    }
+}
+
+impl QqBotGatewayState {
+    /// A fresh lifecycle state: 30 s heartbeat until Hello, no ACK yet, no session/seq.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The current heartbeat send cadence (80 % of the last Hello interval).
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+    }
+
+    /// Monotonic timestamp of the last accepted `op 11` ACK, reset on every Hello.
+    pub fn last_ack_at(&self) -> Option<Instant> {
+        self.last_ack_at
+    }
+
+    /// The session id captured from `READY`, if any.
+    pub fn session_id(&self) -> Option<String> {
+        self.session_id.clone()
+    }
+
+    /// The latest gateway sequence number (`s`), if one has arrived.
+    pub fn last_seq(&self) -> Option<i64> {
+        self.last_seq
+    }
+
+    /// Whether a Hello should Resume (a truthy session id plus a stored sequence, as in hermes
+    /// `resume = self._session_id and self._last_seq is not None`).
+    pub fn has_resume_state(&self) -> bool {
+        self.session_id
+            .as_deref()
+            .is_some_and(|session| !session.is_empty())
+            && self.last_seq.is_some()
+    }
+
+    /// The heartbeat ACK deadline: `max(heartbeat_interval * 2.5, 60 s)` (hermes
+    /// `_ack_timeout_seconds`). Tolerates one lost ACK but never waits longer than the floor.
+    pub fn ack_timeout(&self) -> Duration {
+        let scaled = self.heartbeat_interval.saturating_mul(5) / 2;
+        scaled.max(Duration::from_secs(QQ_ACK_TIMEOUT_FLOOR_SECS))
+    }
+
+    /// Whether the last `op 11` ACK is older than [`Self::ack_timeout`] at `now`. A fresh socket
+    /// that has not seen Hello yet (`last_ack_at == None`) never times out.
+    pub fn ack_timed_out_at(&self, now: Instant) -> bool {
+        self.last_ack_at
+            .is_some_and(|last| now.saturating_duration_since(last) > self.ack_timeout())
+    }
+
+    /// [`Self::ack_timed_out_at`] against the current monotonic clock.
+    pub fn ack_timed_out(&self) -> bool {
+        self.ack_timed_out_at(Instant::now())
+    }
+
+    /// The `op 1` heartbeat frame, carrying the latest sequence (or `null` before any frame).
+    pub fn heartbeat_frame(&self) -> Value {
+        json!({ "op": 1, "d": self.last_seq })
+    }
+
+    /// The `op 2` Identify frame carrying `token` (the raw app access token; `QQBot ` is added
+    /// here exactly as hermes `_send_identify` does).
+    pub fn identify_frame(&self, token: &str) -> Value {
+        identify_payload(token)
+    }
+
+    /// The `op 6` Resume frame when a resumable session exists; `None` otherwise.
+    pub fn resume_frame(&self, token: &str) -> Option<Value> {
+        let session_id = self
+            .session_id
+            .as_deref()
+            .filter(|session| !session.is_empty())?;
+        let seq = self.last_seq?;
+        Some(resume_payload(token, session_id, seq))
+    }
+
+    /// The handshake frame to send after Hello: Resume when session state exists, else Identify.
+    pub fn handshake_frame(&self, token: &str) -> Value {
+        self.resume_frame(token)
+            .unwrap_or_else(|| identify_payload(token))
+    }
+
+    /// Observe one decoded gateway frame at time `now`.
+    pub fn observe_frame_at(&mut self, frame: &Value, now: Instant) -> QqBotGatewayAction {
+        self.record_sequence(frame);
+        match value_to_i64(frame.get("op")) {
+            Some(10) => self.on_hello(frame, now),
+            Some(0) => self.on_dispatch(frame),
+            Some(11) => {
+                self.last_ack_at = Some(now);
+                QqBotGatewayAction::HeartbeatAck
+            }
+            Some(7) => QqBotGatewayAction::ServerReconnect,
+            Some(9) => self.on_invalid_session(frame),
+            _ => QqBotGatewayAction::Ignore,
+        }
+    }
+
+    /// [`Self::observe_frame_at`] against the current monotonic clock.
+    pub fn observe_frame(&mut self, frame: &Value) -> QqBotGatewayAction {
+        self.observe_frame_at(frame, Instant::now())
+    }
+
+    /// Reset per-connection transient state before opening a new socket (hermes `_reconnect`:
+    /// heartbeat interval back to 30 s, ACK window cleared). Session id and sequence are preserved
+    /// so the next Hello can Resume.
+    pub fn reset_transport(&mut self) {
+        self.heartbeat_interval = Duration::from_millis(QQ_DEFAULT_HEARTBEAT_MS);
+        self.last_ack_at = None;
+    }
+
+    /// Graceful-close bookkeeping for the host-owned socket: a clean close stops heartbeats and
+    /// resets the transient ACK window, while keeping the resumable session for the next Hello.
+    pub fn graceful_close(&mut self) {
+        self.reset_transport();
+    }
+
+    /// Drop the stored session id and sequence so the next Hello Identifies from scratch.
+    pub fn clear_resume_state(&mut self) {
+        self.session_id = None;
+        self.last_seq = None;
+    }
+
+    /// Apply the state transitions for a WebSocket close code (see [`classify_close_code`]):
+    /// session-invalidating codes clear the session/seq, and the transport is reset for reconnect.
+    pub fn on_close(&mut self, code: u16) -> QqBotCloseAction {
+        let action = classify_close_code(code);
+        if let QqBotCloseAction::Reconnect { clear_session, .. } = action
+            && clear_session
+        {
+            self.clear_resume_state();
+        }
+        self.reset_transport();
+        action
+    }
+
+    fn record_sequence(&mut self, frame: &Value) {
+        let Some(seq) = json_integer(frame.get("s")) else {
+            return;
+        };
+        if self.last_seq.is_none_or(|last| seq > last) {
+            self.last_seq = Some(seq);
+        }
+    }
+
+    fn on_hello(&mut self, frame: &Value, now: Instant) -> QqBotGatewayAction {
+        let interval_ms = frame
+            .get("d")
+            .filter(|data| data.is_object())
+            .and_then(|data| json_integer(data.get("heartbeat_interval")))
+            .filter(|ms| *ms >= 0)
+            .unwrap_or(QQ_FALLBACK_HELLO_INTERVAL_MS);
+        self.heartbeat_interval = Duration::from_secs_f64(interval_ms as f64 / 1000.0 * 0.8);
+        self.last_ack_at = Some(now);
+        if self.has_resume_state() {
+            QqBotGatewayAction::Resume
+        } else {
+            QqBotGatewayAction::Identify
+        }
+    }
+
+    fn on_dispatch(&mut self, frame: &Value) -> QqBotGatewayAction {
+        let Some(event_type) = frame
+            .get("t")
+            .and_then(Value::as_str)
+            .filter(|event_type| !event_type.is_empty())
+        else {
+            return QqBotGatewayAction::Ignore;
+        };
+        match event_type {
+            "READY" => {
+                if let Some(data) = frame.get("d").and_then(Value::as_object) {
+                    self.session_id = data
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .filter(|session| !session.is_empty())
+                        .map(str::to_string);
+                }
+                QqBotGatewayAction::Ready
+            }
+            "RESUMED" => QqBotGatewayAction::Resumed,
+            other => QqBotGatewayAction::Dispatch {
+                event_type: other.to_string(),
+            },
+        }
+    }
+
+    fn on_invalid_session(&mut self, frame: &Value) -> QqBotGatewayAction {
+        let resumable = python_truthy(frame.get("d"));
+        if !resumable {
+            self.clear_resume_state();
+        }
+        QqBotGatewayAction::InvalidSession { resumable }
+    }
+}
+
+/// The `op 2` Identify payload (hermes `_send_identify`). `token` is the raw app access token.
+pub fn identify_payload(token: &str) -> Value {
+    json!({
+        "op": 2,
+        "d": {
+            "token": format!("QQBot {token}"),
+            "intents": QQ_INTENTS,
+            "shard": [0, 1],
+            "properties": {
+                "$os": "macOS",
+                "$browser": "hermes-agent",
+                "$device": "hermes-agent",
+            },
+        },
+    })
+}
+
+/// The `op 6` Resume payload (hermes `_send_resume`). `token` is the raw app access token.
+pub fn resume_payload(token: &str, session_id: &str, seq: i64) -> Value {
+    json!({
+        "op": 6,
+        "d": {
+            "token": format!("QQBot {token}"),
+            "session_id": session_id,
+            "seq": seq,
+        },
+    })
+}
+
+/// What a WebSocket close code means for the reconnect loop (hermes `_FATAL_CLOSE_CODES`,
+/// `_SESSION_INVALID_CLOSE_CODES`, `4004`, `4008`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QqBotCloseAction {
+    /// Close and reconnect. `invalidate_token` drops the cached access token (`4004`);
+    /// `clear_session` clears session/seq so the next Hello Identifies (`4006`, `4007`,
+    /// `4900..=4913`); `delay` is the pre-reconnect wait (`4008` only). `4009` is deliberately
+    /// resumable and leaves both flags clear.
+    Reconnect {
+        invalidate_token: bool,
+        clear_session: bool,
+        delay: Option<Duration>,
+    },
+    /// Unrecoverable close code: stop reconnecting and report the reason.
+    Fatal { description: &'static str },
+}
+
+impl QqBotCloseAction {
+    /// True when reconnecting must stop.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::Fatal { .. })
+    }
+
+    /// True when the cached access token must be dropped before reconnecting (`4004`).
+    pub fn invalidates_token(&self) -> bool {
+        matches!(
+            self,
+            Self::Reconnect {
+                invalidate_token: true,
+                ..
+            }
+        )
+    }
+
+    /// True when session/seq must be cleared before reconnecting.
+    pub fn clears_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Reconnect {
+                clear_session: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Description for a fatal QQ close code, or `None` when the code is reconnectable
+/// (hermes `_FATAL_CLOSE_CODES`).
+pub fn fatal_close_description(code: u16) -> Option<&'static str> {
+    match code {
+        4001 => Some("invalid opcode"),
+        4002 => Some("invalid payload"),
+        4010 => Some("invalid shard"),
+        4011 => Some("sharding required"),
+        4012 => Some("invalid API version"),
+        4013 => Some("invalid intent"),
+        4014 => Some("intent not authorized"),
+        4914 => Some("offline/sandbox-only"),
+        4915 => Some("banned"),
+        _ => None,
+    }
+}
+
+/// Whether a close code invalidates the session so the next Hello must Identify
+/// (hermes `_SESSION_INVALID_CLOSE_CODES`). `4009` (connection timeout) is deliberately excluded:
+/// it is resumable per the QQ protocol.
+pub fn is_session_invalid_close_code(code: u16) -> bool {
+    matches!(code, 4006 | 4007 | 4900..=4913)
+}
+
+/// Classify a WebSocket close code into the reconnect/fatal action hermes' `_listen_loop` takes.
+pub fn classify_close_code(code: u16) -> QqBotCloseAction {
+    if let Some(description) = fatal_close_description(code) {
+        return QqBotCloseAction::Fatal { description };
+    }
+    QqBotCloseAction::Reconnect {
+        invalidate_token: code == 4004,
+        clear_session: is_session_invalid_close_code(code),
+        delay: (code == 4008).then(|| Duration::from_secs(QQ_RATE_LIMIT_DELAY_SECS)),
+    }
+}
+
+/// Reconnect delay for a 0-based attempt number (hermes `_reconnect`): the active backoff curve
+/// until [`QQ_MAX_RECONNECT_ATTEMPTS`], then the slow probe forever.
+pub fn reconnect_delay(attempt: u32) -> Duration {
+    if attempt >= QQ_MAX_RECONNECT_ATTEMPTS {
+        Duration::from_secs(QQ_SLOW_PROBE_INTERVAL_SECS)
+    } else {
+        let index = attempt as usize;
+        let delay = QQ_RECONNECT_BACKOFF_SECS[index.min(QQ_RECONNECT_BACKOFF_SECS.len() - 1)];
+        Duration::from_secs(delay)
+    }
+}
+
+/// Reconnect-loop bookkeeping ported from hermes `_listen_loop`: active backoff index, quick
+/// disconnect count, suspend/wake backoff reset, and indefinite slow-probe degradation.
+#[derive(Debug, Clone, Default)]
+pub struct QqBotReconnectPolicy {
+    backoff_idx: u32,
+    quick_disconnect_count: u32,
+}
+
+impl QqBotReconnectPolicy {
+    /// A fresh policy at the start of the active backoff curve.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current 0-based reconnect attempt index.
+    pub fn backoff_idx(&self) -> u32 {
+        self.backoff_idx
+    }
+
+    /// Consecutive quick-disconnect count.
+    pub fn quick_disconnect_count(&self) -> u32 {
+        self.quick_disconnect_count
+    }
+
+    /// Whether the active budget is exhausted and reconnects are in slow-probe mode.
+    pub fn in_slow_probe_mode(&self) -> bool {
+        self.backoff_idx >= QQ_MAX_RECONNECT_ATTEMPTS
+    }
+
+    /// Delay before the next reconnect attempt.
+    pub fn delay(&self) -> Duration {
+        reconnect_delay(self.backoff_idx)
+    }
+
+    /// A reconnect succeeded: reset both the backoff and the quick-disconnect counter.
+    pub fn on_reconnect_success(&mut self) {
+        self.backoff_idx = 0;
+        self.quick_disconnect_count = 0;
+    }
+
+    /// A socket opened successfully: reset the reconnect backoff while keeping the
+    /// consecutive quick-disconnect counter so three immediate closes still trip the guard.
+    pub fn on_connection_open(&mut self) {
+        self.backoff_idx = 0;
+    }
+
+    /// A reconnect failed: advance the backoff index. Returns `true` exactly when the active
+    /// budget has just been exhausted (hermes logs the slow-probe warning at that point).
+    pub fn on_reconnect_failure(&mut self) -> bool {
+        self.backoff_idx = self.backoff_idx.saturating_add(1);
+        self.backoff_idx == QQ_MAX_RECONNECT_ATTEMPTS
+    }
+
+    /// Record a socket close for quick-disconnect detection. `uptime` is `Some(duration)` for a
+    /// connection that had opened and `None` when the disconnect happened before connecting.
+    /// Returns the fatal reason when [`QQ_MAX_QUICK_DISCONNECT_COUNT`] consecutive quick
+    /// disconnects were seen (hermes `qq_quick_disconnect`), else `None`.
+    pub fn record_disconnect(&mut self, uptime: Option<Duration>) -> Option<&'static str> {
+        let quick =
+            uptime.is_some_and(|uptime| uptime.as_secs_f64() < QQ_QUICK_DISCONNECT_THRESHOLD_SECS);
+        if quick {
+            self.quick_disconnect_count = self.quick_disconnect_count.saturating_add(1);
+            if self.quick_disconnect_count >= QQ_MAX_QUICK_DISCONNECT_COUNT {
+                return Some("Too many quick disconnects — check bot permissions");
+            }
+        } else {
+            self.quick_disconnect_count = 0;
+        }
+        None
+    }
+
+    /// Observe the wall-clock time elapsed between reconnect-loop iterations. A jump larger than
+    /// [`QQ_SLEEP_RESUME_THRESHOLD_SECS`] while reconnecting is treated as suspend/wake and resets
+    /// the backoff; once in slow-probe mode the probe's own 300 s sleep is subtracted so it does
+    /// not look like a suspend. Returns `true` when the backoff was reset.
+    pub fn observe_wall_jump(&mut self, wall_jump: Duration) -> bool {
+        let jump = if self.backoff_idx > QQ_MAX_RECONNECT_ATTEMPTS {
+            wall_jump.saturating_sub(Duration::from_secs(QQ_SLOW_PROBE_INTERVAL_SECS))
+        } else {
+            wall_jump
+        };
+        if jump > Duration::from_secs(QQ_SLEEP_RESUME_THRESHOLD_SECS)
+            && (self.backoff_idx > 0 || self.quick_disconnect_count > 0)
+        {
+            self.on_reconnect_success();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A JSON integer as `i64` (hermes `isinstance(x, int)`): strings/floats/bools are not sequences
+/// or intervals.
+fn json_integer(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        _ => None,
+    }
+}
+
+/// Python truthiness for a JSON value (`bool(d)`): `null`, `false`, `0`, `""`, `[]` and `{}` are
+/// falsy; every other value is truthy. Used for `op 9`'s resumable flag.
+fn python_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+    }
+}
+
 /// QQ Bot Open Platform adapter.
 ///
 /// Holds one shared [`crate::transport::Transport`], the app credentials and the access-token
@@ -218,6 +789,8 @@ pub struct QqBotAdapter {
     client_secret: String,
     api_base: String,
     token: Mutex<Option<CachedToken>>,
+    markdown_support: bool,
+    seen_webhooks: Mutex<HashMap<String, Instant>>,
 }
 
 impl QqBotAdapter {
@@ -233,7 +806,15 @@ impl QqBotAdapter {
             client_secret: client_secret.into(),
             api_base: QQ_API_BASE.to_string(),
             token: Mutex::new(None),
+            markdown_support: true,
+            seen_webhooks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Toggle QQ markdown messages (`QQ_MARKDOWN_SUPPORT`, Hermes default true).
+    pub fn with_markdown_support(mut self, enabled: bool) -> Self {
+        self.markdown_support = enabled;
+        self
     }
 
     /// Point the message API at a mirror or a test double; a trailing `/` is dropped. The token
@@ -254,6 +835,69 @@ impl QqBotAdapter {
             .map_err(|failure| failure.message)
     }
 
+    /// Discover the bot WebSocket gateway URL: `GET {api_base}/gateway` with the app token
+    /// (hermes `_get_gateway_url`). A trailing `/` on `api_base` is already dropped by
+    /// [`Self::with_api_base`]; the token endpoint itself stays at [`QQ_TOKEN_URL`].
+    pub async fn gateway_url(&self) -> Result<String, String> {
+        self.fetch_gateway_url()
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    /// Handle one WebSocket close code at the adapter level: classify it with
+    /// [`classify_close_code`] and drop the cached access token when the close means `4004`
+    /// (invalid token). The session state machine lives in [`QqBotGatewayState`]; use
+    /// [`Self::handle_gateway_close`] to apply both together.
+    pub fn on_gateway_close(&self, code: u16) -> QqBotCloseAction {
+        let action = classify_close_code(code);
+        if action.invalidates_token() {
+            self.invalidate_token();
+        }
+        action
+    }
+
+    /// Apply a WebSocket close code to `state` and the adapter together: session-invalidating
+    /// codes clear session/seq, reconnect prep resets heartbeat/ACK state, and `4004` drops the
+    /// cached token.
+    pub fn handle_gateway_close(
+        &self,
+        state: &mut QqBotGatewayState,
+        code: u16,
+    ) -> QqBotCloseAction {
+        let action = state.on_close(code);
+        if action.invalidates_token() {
+            self.invalidate_token();
+        }
+        action
+    }
+
+    async fn fetch_gateway_url(&self) -> Result<String, Failure> {
+        let token = self.acquire_token().await?;
+        let request = HttpRequest::get(format!("{}{}", self.api_base, QQ_GATEWAY_PATH))
+            .header("Authorization", format!("QQBot {token}"));
+        let response = self.transport.execute(request).await.map_err(|err| {
+            Failure::transient(format!("qqbot gateway discovery transport error: {err}"))
+        })?;
+        let parsed = response.json().unwrap_or(Value::Null);
+        let rejected = body_code(&parsed).is_some_and(|code| code != 0);
+        if !response.ok() || rejected {
+            let failure = classify(response.status, &parsed, response.retry_after);
+            if failure.token_invalid {
+                self.invalidate_token();
+            }
+            return Err(failure);
+        }
+        match parsed
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            Some(url) => Ok(url.to_string()),
+            None => Err(Failure::unknown("qqbot gateway response carried no url")),
+        }
+    }
+
     /// Normalize one gateway dispatch frame into events.
     ///
     /// Only `op: 0` dispatch frames of type `AT_MESSAGE_CREATE` (guild),
@@ -262,11 +906,12 @@ impl QqBotAdapter {
     /// reconnect (`op 7`), invalid session (`op 9`), `INTERACTION_CREATE`, other dispatch types —
     /// yields an empty vector, and so does a message with blank content.
     ///
-    /// WebSocket delivery is the **host's** job: this adapter never opens a socket, so `op 10`'s
-    /// `heartbeat_interval`, the `op 1` heartbeat cadence, `op 2` Identify / `op 6` Resume and the
-    /// `seq`-based resume bookkeeping all belong to whoever owns the connection. This function
-    /// parses exactly one already-received frame. Invalid JSON is an `Err`, because that means the
-    /// host is not forwarding QQ frames at all.
+    /// WebSocket delivery is the **host's** job: this adapter never opens a socket. A host that
+    /// owns the connection feeds lifecycle frames (`op 10` Hello, `op 11` ACK, `op 7`/`op 9`
+    /// control, `READY`/`RESUMED`) to [`QqBotGatewayState`] for heartbeat/session/sequence
+    /// bookkeeping and feeds dispatch frames here. This function parses exactly one
+    /// already-received frame. Invalid JSON is an `Err`, because that means the host is not
+    /// forwarding QQ frames at all.
     pub fn parse_webhook(&self, body: &str) -> Result<Vec<MessageEvent>, String> {
         let root: Value =
             serde_json::from_str(body).map_err(|err| format!("invalid json: {err}"))?;
@@ -283,6 +928,11 @@ impl QqBotAdapter {
         let Some(data) = root.get("d").filter(|data| data.is_object()) else {
             return Ok(Vec::new());
         };
+        if let Some(event_id) = text_field(Some(data), "id")
+            && !self.record_webhook_id(&event_id)
+        {
+            return Ok(Vec::new());
+        }
         match parse_dispatch(kind, data) {
             Some(event) => Ok(vec![event]),
             None => Ok(Vec::new()),
@@ -294,6 +944,32 @@ impl QqBotAdapter {
     /// using the `client_secret` verbatim as one.
     pub fn has_webhook_secret(&self) -> bool {
         self.client_secret.len() == ED25519_SEED_LEN
+    }
+
+    fn record_webhook_id(&self, id: &str) -> bool {
+        const TTL: Duration = Duration::from_secs(24 * 60 * 60);
+        const CAP: usize = 4096;
+        let Ok(mut seen) = self.seen_webhooks.lock() else {
+            return true;
+        };
+        let now = Instant::now();
+        seen.retain(|_, at| now.duration_since(*at) < TTL);
+        if seen.contains_key(id) {
+            return false;
+        }
+        while seen.len() >= CAP {
+            if let Some(oldest) = seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+            {
+                seen.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        seen.insert(id.to_string(), now);
+        true
     }
 
     /// Verify one QQ webhook delivery against its signature headers.
@@ -463,8 +1139,11 @@ impl QqBotAdapter {
     ) -> Result<String, Failure> {
         let token = self.acquire_token().await?;
         let url = format!("{}{}", self.api_base, messages_path(kind, chat_id));
-        let request = HttpRequest::json(url, &text_body(kind, chunk, reply_to))
-            .header("Authorization", format!("QQBot {token}"));
+        let request = HttpRequest::json(
+            url,
+            &text_body(kind, chunk, reply_to, self.markdown_support),
+        )
+        .header("Authorization", format!("QQBot {token}"));
         let response = self
             .transport
             .execute(request)
@@ -550,8 +1229,11 @@ impl QqBotAdapter {
     ) -> Result<SendResult, Failure> {
         let token = self.acquire_token().await?;
         let url = format!("{}{}", self.api_base, messages_path(kind, chat_id));
-        let request = HttpRequest::json(url, &media_body(file_info, caption, reply_to))
-            .header("Authorization", format!("QQBot {token}"));
+        let request = HttpRequest::json(
+            url,
+            &media_body(file_info, caption, reply_to, next_msg_seq()),
+        )
+        .header("Authorization", format!("QQBot {token}"));
         let response = self.transport.execute(request).await.map_err(|err| {
             Failure::transient(format!("qqbot media send transport error: {err}"))
         })?;
@@ -876,10 +1558,13 @@ fn classify(status: u16, body: &Value, retry_after: Option<f64>) -> Failure {
     let code = body_code(body);
     let message = render_error(status, code, body);
     let token_invalid = code == Some(TOKEN_INVALID_CODE);
+    let final_code = code.is_some_and(|code| FINAL_QQ_ERROR_CODES.contains(&code));
     let kind = if status == 429 || code.is_some_and(|code| RATE_LIMIT_CODES.contains(&code)) {
         "rate_limited"
     } else if matches!(status, 401 | 403)
-        || code.is_some_and(|code| TOKEN_REJECTED_CODES.contains(&code))
+        || code.is_some_and(|code| {
+            TOKEN_REJECTED_CODES.contains(&code) || FINAL_QQ_ERROR_CODES.contains(&code)
+        })
     {
         "forbidden"
     } else if status == 404 {
@@ -887,6 +1572,7 @@ fn classify(status: u16, body: &Value, retry_after: Option<f64>) -> Failure {
     } else {
         match status {
             500..=599 => "transient",
+            400..=499 if final_code => "bad_format",
             400..=499 => "bad_format",
             _ if code.is_some_and(|code| code != 0) => "bad_format",
             _ => "transient",
@@ -966,14 +1652,22 @@ fn messages_path(kind: ChatKind, chat_id: &str) -> String {
 
 /// The outbound body: `{"content", "msg_type": 0}`, plus the passive-reply `msg_id`/`msg_seq`
 /// pair on the group and C2C endpoints (hermes `_build_text_body`, `_send_text_to`).
-fn text_body(kind: ChatKind, chunk: &str, reply_to: Option<&str>) -> Value {
-    let mut body = json!({ "content": chunk, "msg_type": MSG_TYPE_TEXT });
-    if matches!(kind, ChatKind::Group | ChatKind::Dm)
-        && let Some(reply_to) = reply_to.map(str::trim).filter(|anchor| !anchor.is_empty())
-    {
+fn text_body(kind: ChatKind, chunk: &str, reply_to: Option<&str>, markdown_support: bool) -> Value {
+    let mut body = match kind {
+        ChatKind::Group | ChatKind::Dm if markdown_support => json!({
+            "markdown": { "content": chunk },
+            "msg_type": MSG_TYPE_MARKDOWN,
+            "msg_seq": next_msg_seq(),
+        }),
+        ChatKind::Group | ChatKind::Dm => json!({
+            "content": chunk,
+            "msg_type": MSG_TYPE_TEXT,
+            "msg_seq": next_msg_seq(),
+        }),
+        ChatKind::Guild => json!({ "content": chunk, "msg_type": MSG_TYPE_TEXT }),
+    };
+    if let Some(reply_to) = reply_to.map(str::trim).filter(|anchor| !anchor.is_empty()) {
         body["msg_id"] = json!(reply_to);
-        // A fixed sequence of 1: this adapter sends at most one passive reply per turn.
-        body["msg_seq"] = json!(1);
     }
     body
 }
@@ -1028,11 +1722,16 @@ fn upload_body(file_type: i64, url: &str, file_name: Option<&str>) -> Value {
 /// The RichMedia message body (hermes `_send_media`'s `body`):
 /// `{"msg_type": 7, "media": {"file_info": …}, "msg_seq": …}`, plus the capped caption as
 /// `content` and the caller's `msg_id` anchor when either is present.
-fn media_body(file_info: &Value, caption: Option<&str>, reply_to: Option<&str>) -> Value {
+fn media_body(
+    file_info: &Value,
+    caption: Option<&str>,
+    reply_to: Option<&str>,
+    msg_seq: i64,
+) -> Value {
     let mut body = json!({
         "msg_type": MSG_TYPE_MEDIA,
         "media": { "file_info": file_info },
-        "msg_seq": PASSIVE_MSG_SEQ,
+        "msg_seq": msg_seq,
     });
     if let Some(caption) = caption {
         body["content"] = json!(caption);
@@ -1341,14 +2040,431 @@ fn parse_dispatch(kind: ChatKind, data: &Value) -> Option<MessageEvent> {
     Some(event)
 }
 
+/// Opens a gateway transport for a discovered URL. Production connects a [`WsSocket`];
+/// tests inject a scripted [`SharedLineSocket`].
+pub type QqBotSocketConnector =
+    Arc<dyn Fn(&str) -> Result<SharedLineSocket, SocketError> + Send + Sync>;
+
+/// How long one idle poll waits before yielding control back to the host loop so shutdown
+/// requests and the host's own backoff can be noticed.
+const QQBOT_IDLE_POLL: Duration = Duration::from_millis(250);
+
+/// The long-lived QQBot gateway connection: discovery, Hello/Identify/Resume handshake,
+/// heartbeat/ACK watchdog, close-code handling, reconnect backoff and dispatch normalization.
+///
+/// The socket is a [`SharedLineSocket`]; production uses [`WsSocket`] via [`Self::websocket`].
+/// Lifecycle frames update [`QqBotGatewayState`], dispatch frames are normalized by the existing
+/// [`QqBotAdapter::parse_webhook`], and close codes go through
+/// [`QqBotAdapter::handle_gateway_close`] so token invalidation and session clearing stay in one
+/// place.
+pub struct QqBotGateway {
+    adapter: Arc<QqBotAdapter>,
+    connector: QqBotSocketConnector,
+    state: QqBotGatewayState,
+    policy: QqBotReconnectPolicy,
+    socket: Option<SharedLineSocket>,
+    connected_at: Option<Instant>,
+    next_heartbeat_at: Option<Instant>,
+    next_reconnect_at: Option<Instant>,
+    last_wall: SystemTime,
+    poll_interval: Duration,
+    pending: VecDeque<MessageEvent>,
+    fatal: Arc<Mutex<Option<String>>>,
+    stopped: bool,
+}
+
+impl QqBotGateway {
+    /// Build a gateway over `adapter` using `connector` to dial discovered gateway URLs.
+    pub fn new(adapter: Arc<QqBotAdapter>, connector: QqBotSocketConnector) -> Self {
+        Self {
+            adapter,
+            connector,
+            state: QqBotGatewayState::new(),
+            policy: QqBotReconnectPolicy::new(),
+            socket: None,
+            connected_at: None,
+            next_heartbeat_at: None,
+            next_reconnect_at: None,
+            last_wall: SystemTime::now(),
+            poll_interval: QQBOT_IDLE_POLL,
+            pending: VecDeque::new(),
+            fatal: Arc::new(Mutex::new(None)),
+            stopped: false,
+        }
+    }
+
+    /// Build a gateway that connects real `ws://`/`wss://` sockets through [`WsSocket`].
+    pub fn websocket(adapter: Arc<QqBotAdapter>) -> Self {
+        let connector: QqBotSocketConnector =
+            Arc::new(|url| WsSocket::connect(url).map(WsSocket::into_shared));
+        Self::new(adapter, connector)
+    }
+
+    /// Override the idle poll interval (tests use a short interval; production keeps
+    /// [`QQBOT_IDLE_POLL`]).
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Current lifecycle/session state.
+    pub fn state(&self) -> &QqBotGatewayState {
+        &self.state
+    }
+
+    /// Current reconnect policy bookkeeping.
+    pub fn policy(&self) -> &QqBotReconnectPolicy {
+        &self.policy
+    }
+
+    /// The fatal reason that stopped reconnects, if any.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.fatal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Stop the gateway cleanly: drop the socket and keep the resumable session state.
+    pub fn close(&mut self) {
+        self.stopped = true;
+        self.state.graceful_close();
+        self.socket = None;
+        self.connected_at = None;
+        self.next_heartbeat_at = None;
+        self.next_reconnect_at = None;
+        self.pending.clear();
+    }
+
+    /// Reconnect now, bypassing any scheduled backoff wait. Used by the host supervisor when
+    /// repeated read failures indicate the transport is gone.
+    pub async fn reconnect(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Err("qqbot gateway is closed".to_string());
+        }
+        if let Some(fatal) = self.fatal_error() {
+            return Err(fatal);
+        }
+        self.socket = None;
+        self.connected_at = None;
+        self.next_heartbeat_at = None;
+        self.state.graceful_close();
+        self.next_reconnect_at = None;
+        if let Err(err) = self.connect_socket().await {
+            let slow = self.policy.on_reconnect_failure();
+            let delay = self.policy.delay();
+            self.next_reconnect_at = Some(Instant::now() + delay);
+            return Err(format!(
+                "qqbot reconnect failed: {err}{}",
+                if slow { " (slow probe mode)" } else { "" }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Wait for the next normalized QQBot message, current lifecycle/heartbeat work, and
+    /// reconnect after socket failures. An idle poll returns `Ok(None)` so the host loop can
+    /// observe shutdown without the gateway losing socket state.
+    pub async fn next_event(&mut self) -> Result<Option<MessageEvent>, String> {
+        if self.stopped {
+            return Ok(None);
+        }
+        if let Some(fatal) = self.fatal_error() {
+            return Err(fatal);
+        }
+        self.observe_wall_clock();
+        let mut sent_heartbeat = false;
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(Some(event));
+            }
+            if self.socket.is_none() {
+                if let Some(at) = self.next_reconnect_at {
+                    let now = Instant::now();
+                    if now < at {
+                        let wait = at.saturating_duration_since(now).min(self.poll_interval);
+                        tokio::time::sleep(wait).await;
+                        return Ok(None);
+                    }
+                }
+                let was_retry = self.next_reconnect_at.take().is_some();
+                if let Err(err) = self.connect_socket().await {
+                    // The first failure schedules the first reconnect delay (2 s); a failed
+                    // scheduled retry advances the backoff before scheduling the next delay.
+                    let slow = if was_retry {
+                        self.policy.on_reconnect_failure()
+                    } else {
+                        false
+                    };
+                    let delay = self.policy.delay();
+                    self.next_reconnect_at = Some(Instant::now() + delay);
+                    return Err(format!(
+                        "qqbot gateway connect failed: {err}{}",
+                        if slow { " (slow probe mode)" } else { "" }
+                    ));
+                }
+            }
+
+            if self.state.last_ack_at().is_some() {
+                let now = Instant::now();
+                let due = *self
+                    .next_heartbeat_at
+                    .get_or_insert(now + self.heartbeat_period());
+                if now >= due {
+                    if self.state.ack_timed_out_at(now) {
+                        let reason = "qqbot heartbeat ACK timed out".to_string();
+                        self.schedule_connection_loss();
+                        return Err(reason);
+                    }
+                    let socket = self.socket.clone().expect("socket is open");
+                    if let Err(err) =
+                        send_gateway_json(&socket, &self.state.heartbeat_frame()).await
+                    {
+                        let reason = format!("qqbot heartbeat send failed: {err}");
+                        self.schedule_connection_loss();
+                        return Err(reason);
+                    }
+                    self.next_heartbeat_at = Some(Instant::now() + self.heartbeat_period());
+                    sent_heartbeat = true;
+                    continue;
+                }
+            }
+
+            let socket = match self.socket.clone() {
+                Some(socket) => socket,
+                None => continue,
+            };
+            let now = Instant::now();
+            let wait = self
+                .next_heartbeat_at
+                .filter(|_| self.state.last_ack_at().is_some())
+                .map(|due| due.saturating_duration_since(now).min(self.poll_interval))
+                .unwrap_or(self.poll_interval)
+                .max(Duration::from_millis(1));
+            let line = match tokio::time::timeout(wait, socket.next_line()).await {
+                Err(_) => {
+                    let heartbeat_due = self.state.last_ack_at().is_some()
+                        && self
+                            .next_heartbeat_at
+                            .is_some_and(|due| Instant::now() >= due);
+                    if heartbeat_due && !sent_heartbeat {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    let code = socket.close_code();
+                    let summary = match code {
+                        Some(code) => format!("qqbot gateway closed (code {code})"),
+                        None => "qqbot gateway closed".to_string(),
+                    };
+                    let error = self.handle_socket_closed(code, &summary);
+                    return Err(error);
+                }
+                Ok(Err(err)) => {
+                    let reason = format!("qqbot websocket read failed: {err}");
+                    self.schedule_connection_loss();
+                    return Err(reason);
+                }
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let action = self.state.observe_frame(&frame);
+            let resume = matches!(&action, QqBotGatewayAction::Resume);
+            match action {
+                QqBotGatewayAction::Identify | QqBotGatewayAction::Resume => {
+                    if let Err(err) = self.send_handshake(&socket, resume).await {
+                        self.schedule_connection_loss();
+                        return Err(err);
+                    }
+                }
+                QqBotGatewayAction::Ready
+                | QqBotGatewayAction::Resumed
+                | QqBotGatewayAction::HeartbeatAck
+                | QqBotGatewayAction::Ignore => {}
+                QqBotGatewayAction::ServerReconnect => {
+                    let error = self.handle_protocol_reconnect("qqbot server requested reconnect");
+                    return Err(error);
+                }
+                QqBotGatewayAction::InvalidSession { resumable } => {
+                    let error = if resumable {
+                        self.handle_protocol_reconnect("qqbot invalid session (resumable)")
+                    } else {
+                        self.handle_protocol_reconnect("qqbot invalid session (cleared)")
+                    };
+                    return Err(error);
+                }
+                QqBotGatewayAction::Dispatch { .. } => match self.adapter.parse_webhook(&line) {
+                    Ok(mut events) => {
+                        if events.is_empty() {
+                            continue;
+                        }
+                        let first = events.remove(0);
+                        self.pending.extend(events);
+                        return Ok(Some(first));
+                    }
+                    Err(err) => {
+                        let reason = format!("qqbot dispatch parse failed: {err}");
+                        self.schedule_connection_loss();
+                        return Err(reason);
+                    }
+                },
+            }
+        }
+    }
+
+    fn heartbeat_period(&self) -> Duration {
+        self.state
+            .heartbeat_interval()
+            .max(Duration::from_millis(1))
+    }
+
+    fn observe_wall_clock(&mut self) {
+        let now = SystemTime::now();
+        if let Ok(elapsed) = now.duration_since(self.last_wall) {
+            let _ = self.policy.observe_wall_jump(elapsed);
+        }
+        self.last_wall = now;
+    }
+
+    async fn connect_socket(&mut self) -> Result<(), String> {
+        let url = self
+            .adapter
+            .gateway_url()
+            .await
+            .map_err(|err| format!("discover gateway url: {err}"))?;
+        let connector = Arc::clone(&self.connector);
+        let connect_url = url.clone();
+        let socket = tokio::task::spawn_blocking(move || connector(&connect_url))
+            .await
+            .map_err(|err| format!("connect {url} task failed: {err}"))?
+            .map_err(|err| format!("connect {url}: {err}"))?;
+        self.socket = Some(socket);
+        self.connected_at = Some(Instant::now());
+        self.state.reset_transport();
+        self.next_heartbeat_at = None;
+        self.next_reconnect_at = None;
+        self.policy.on_connection_open();
+        Ok(())
+    }
+
+    async fn send_handshake(
+        &mut self,
+        socket: &SharedLineSocket,
+        resume: bool,
+    ) -> Result<(), String> {
+        let token = self
+            .adapter
+            .access_token()
+            .await
+            .map_err(|err| format!("qqbot access token for handshake failed: {err}"))?;
+        let payload = if resume {
+            self.state
+                .resume_frame(&token)
+                .unwrap_or_else(|| self.state.identify_frame(&token))
+        } else {
+            self.state.identify_frame(&token)
+        };
+        if let Err(err) = send_gateway_json(socket, &payload).await {
+            if resume {
+                self.state.clear_resume_state();
+            }
+            return Err(format!("qqbot handshake send failed: {err}"));
+        }
+        self.next_heartbeat_at = Some(Instant::now() + self.heartbeat_period());
+        Ok(())
+    }
+
+    fn schedule_connection_loss(&mut self) {
+        self.socket = None;
+        self.connected_at = None;
+        self.next_heartbeat_at = None;
+        self.state.graceful_close();
+        let delay = self.policy.delay();
+        self.next_reconnect_at = Some(Instant::now() + delay);
+    }
+
+    fn handle_protocol_reconnect(&mut self, summary: &str) -> String {
+        self.socket = None;
+        self.connected_at = None;
+        self.next_heartbeat_at = None;
+        self.state.graceful_close();
+        let delay = self.policy.delay();
+        self.next_reconnect_at = Some(Instant::now() + delay);
+        summary.to_string()
+    }
+
+    fn handle_socket_closed(&mut self, close_code: Option<u16>, summary: &str) -> String {
+        let uptime = self.connected_at.take().map(|at| at.elapsed());
+        if let Some(code) = close_code {
+            // Hermes counts quick disconnects before inspecting the close code.
+            if let Some(reason) = self.policy.record_disconnect(uptime) {
+                return self.set_fatal(format!("qqbot gateway stopped: {reason}"));
+            }
+            let action = self.adapter.handle_gateway_close(&mut self.state, code);
+            if let QqBotCloseAction::Fatal { description } = action {
+                return self.set_fatal(format!(
+                    "qqbot gateway closed with fatal code {code}: {description}"
+                ));
+            }
+            let extra_delay = match action {
+                QqBotCloseAction::Reconnect { delay, .. } => delay.unwrap_or_default(),
+                QqBotCloseAction::Fatal { .. } => Duration::ZERO,
+            };
+            self.socket = None;
+            self.next_heartbeat_at = None;
+            let delay = extra_delay + self.policy.delay();
+            self.next_reconnect_at = Some(Instant::now() + delay);
+            format!("{summary}")
+        } else {
+            self.socket = None;
+            self.next_heartbeat_at = None;
+            self.state.graceful_close();
+            let delay = self.policy.delay();
+            self.next_reconnect_at = Some(Instant::now() + delay);
+            summary.to_string()
+        }
+    }
+
+    fn set_fatal(&mut self, message: String) -> String {
+        *self
+            .fatal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.clone());
+        self.state.graceful_close();
+        self.socket = None;
+        self.connected_at = None;
+        self.next_heartbeat_at = None;
+        self.next_reconnect_at = None;
+        self.pending.clear();
+        message
+    }
+}
+
+impl Drop for QqBotGateway {
+    fn drop(&mut self) {
+        self.state.graceful_close();
+        self.socket = None;
+    }
+}
+
+async fn send_gateway_json(socket: &SharedLineSocket, payload: &Value) -> Result<(), String> {
+    let line = serde_json::to_string(payload).map_err(|err| err.to_string())?;
+    socket.send_line(&line).await.map_err(|err| err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::socket::LineSocket;
     use crate::transport::{HttpMethod, HttpResponse, Transport, TransportError};
     use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
     use curve25519_dalek::scalar::Scalar;
     use ring::digest::{self, SHA512};
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicU16;
     use std::sync::{Arc, Mutex, MutexGuard};
 
     /// Records every request and replays scripted responses in order.
@@ -1436,8 +2552,12 @@ mod tests {
     }
 
     fn content_of(request: &HttpRequest) -> String {
-        request_body(request)
-            .get("content")
+        let body = request_body(request);
+        body.get("content")
+            .or_else(|| {
+                body.get("markdown")
+                    .and_then(|markdown| markdown.get("content"))
+            })
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string()
@@ -1530,10 +2650,9 @@ mod tests {
             "https://api.example.test/channels/channel_42/messages"
         );
         assert_eq!(header(&requests[1], "Authorization"), Some("QQBot TOKEN-A"));
-        // Guild bodies carry only content + msg_type: no passive-reply fields.
         assert_eq!(
             request_body(&requests[1]),
-            json!({ "content": "hello", "msg_type": 0 })
+            json!({ "content": "hello", "msg_type": 0, "msg_id": "msg-9" })
         );
     }
 
@@ -1550,9 +2669,14 @@ mod tests {
             requests[1].url,
             "https://api.sgroup.qq.com/v2/groups/group_abc/messages"
         );
-        assert_eq!(
-            request_body(&requests[1]),
-            json!({ "content": "pong", "msg_type": 0, "msg_id": "msg-1", "msg_seq": 1 })
+        let anchored = request_body(&requests[1]);
+        assert_eq!(anchored["markdown"]["content"], json!("pong"));
+        assert_eq!(anchored["msg_type"], json!(MSG_TYPE_MARKDOWN));
+        assert_eq!(anchored["msg_id"], json!("msg-1"));
+        assert!(
+            anchored["msg_seq"]
+                .as_i64()
+                .is_some_and(|seq| (0..65_536).contains(&seq))
         );
 
         // Without an anchor the passive-reply fields are omitted entirely.
@@ -1563,10 +2687,11 @@ mod tests {
                 .await
                 .success
         );
-        assert_eq!(
-            request_body(&plain.requests()[1]),
-            json!({ "content": "pong", "msg_type": 0 })
-        );
+        let plain_body = request_body(&plain.requests()[1]);
+        assert_eq!(plain_body["markdown"]["content"], json!("pong"));
+        assert_eq!(plain_body["msg_type"], json!(MSG_TYPE_MARKDOWN));
+        assert!(plain_body.get("msg_id").is_none());
+        assert!(plain_body["msg_seq"].as_i64().is_some());
     }
 
     #[tokio::test]
@@ -1584,8 +2709,8 @@ mod tests {
         );
         let body = request_body(request);
         assert_eq!(body["msg_id"], json!("msg-2"));
-        assert_eq!(body["msg_seq"], json!(1));
-        assert_eq!(body["msg_type"], json!(0));
+        assert!(body["msg_seq"].as_i64().is_some());
+        assert_eq!(body["msg_type"], json!(MSG_TYPE_MARKDOWN));
 
         // A numeric id is a group openid; a `channel_` id is a guild channel.
         let numeric = MockTransport::new(vec![token_ok("TOKEN-A"), message_sent("m-4")]);
@@ -1627,9 +2752,10 @@ mod tests {
                 content_of(request)
             );
         }
-        // Only the leading chunk replies to the anchor; the guild surface never carries it.
+        // Only the leading chunk replies to the anchor.
+        assert_eq!(request_body(&requests[1])["msg_id"], json!("msg-1"));
         assert!(
-            requests[1..]
+            requests[2..]
                 .iter()
                 .all(|request| request_body(request).get("msg_id").is_none())
         );
@@ -1744,6 +2870,49 @@ mod tests {
         assert!(!result.success);
         assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
         assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn duplicate_webhook_delivery_is_ignored() {
+        let mock = MockTransport::new(Vec::new());
+        let subject = adapter(&mock);
+        let body = json!({
+            "op": 0,
+            "t": "C2C_MESSAGE_CREATE",
+            "d": {
+                "id": "dup-1",
+                "content": "hello",
+                "author": { "user_openid": "u-1" },
+                "timestamp": 1_700_000_000,
+            }
+        })
+        .to_string();
+        assert_eq!(subject.parse_webhook(&body).unwrap().len(), 1);
+        assert!(subject.parse_webhook(&body).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn final_qq_codes_are_permanent_and_other_codes_classify() {
+        let duplicate = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            chat_error(400, 4_005_4005, "duplicate msg_seq"),
+        ]);
+        let result = adapter(&duplicate)
+            .send("group_abc", "hi", Some("m1"), None)
+            .await;
+        assert!(!result.success);
+        assert!(!result.retryable);
+        assert_eq!(result.error_kind.as_deref(), Some("forbidden"));
+
+        let rate = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            chat_error(400, 22_009, "too frequent"),
+        ]);
+        let result = adapter(&rate)
+            .send("group_abc", "hi", Some("m1"), None)
+            .await;
+        assert_eq!(result.error_kind.as_deref(), Some("rate_limited"));
+        assert!(result.retryable);
     }
 
     // ---- Outbound media: `POST .../files` (url=) then a RichMedia `msg_type: 7` message ----
@@ -1910,15 +3079,15 @@ mod tests {
             "https://api.sgroup.qq.com/v2/users/openid_xyz/messages"
         );
         assert_eq!(header(&requests[2], "Authorization"), Some("QQBot TOKEN-A"));
-        assert_eq!(
-            request_body(&requests[2]),
-            json!({
-                "msg_type": 7,
-                "media": { "file_info": "FILE-INFO-9" },
-                "msg_seq": 1,
-                "content": "look",
-                "msg_id": "msg-3",
-            })
+        let media_body = request_body(&requests[2]);
+        assert_eq!(media_body["msg_type"], json!(7));
+        assert_eq!(media_body["media"], json!({ "file_info": "FILE-INFO-9" }));
+        assert_eq!(media_body["content"], json!("look"));
+        assert_eq!(media_body["msg_id"], json!("msg-3"));
+        assert!(
+            media_body["msg_seq"]
+                .as_i64()
+                .is_some_and(|seq| (0..65_536).contains(&seq))
         );
 
         // A blank caption and an absent anchor leave both fields out entirely.
@@ -1935,14 +3104,12 @@ mod tests {
                 .await
                 .success
         );
-        assert_eq!(
-            request_body(&plain.requests()[2]),
-            json!({
-                "msg_type": 7,
-                "media": { "file_info": "FI-1" },
-                "msg_seq": 1,
-            })
-        );
+        let plain_media = request_body(&plain.requests()[2]);
+        assert_eq!(plain_media["msg_type"], json!(7));
+        assert_eq!(plain_media["media"], json!({ "file_info": "FI-1" }));
+        assert!(plain_media.get("content").is_none());
+        assert!(plain_media.get("msg_id").is_none());
+        assert!(plain_media["msg_seq"].as_i64().is_some());
     }
 
     #[tokio::test]
@@ -2302,15 +3469,15 @@ mod tests {
             json!("a.pdf")
         );
         assert_eq!(
-            media_body(&json!("FI"), None, None),
-            json!({ "msg_type": 7, "media": { "file_info": "FI" }, "msg_seq": 1 })
+            media_body(&json!("FI"), None, None, 7),
+            json!({ "msg_type": 7, "media": { "file_info": "FI" }, "msg_seq": 7 })
         );
         assert_eq!(
-            media_body(&json!("FI"), Some("cap"), Some(" msg-1 ")),
+            media_body(&json!("FI"), Some("cap"), Some(" msg-1 "), 7),
             json!({
                 "msg_type": 7,
                 "media": { "file_info": "FI" },
-                "msg_seq": 1,
+                "msg_seq": 7,
                 "content": "cap",
                 "msg_id": "msg-1",
             })
@@ -3165,5 +4332,853 @@ mod tests {
             decode_hex_bytes(&"ab".repeat(400)).map(|v| v.len()),
             Some(400)
         );
+    }
+
+    // ---- Gateway lifecycle: discovery, Hello/ACK, session/seq, op 7/9, close codes, reconnect ----
+
+    fn seeded_gateway_state() -> QqBotGatewayState {
+        let mut state = QqBotGatewayState::new();
+        state.observe_frame(&json!({"op": 10, "d": {"heartbeat_interval": 30000}}));
+        state.observe_frame(&json!({
+            "op": 0,
+            "t": "READY",
+            "s": 42,
+            "d": {"session_id": "sess-1"},
+        }));
+        assert!(state.has_resume_state());
+        state
+    }
+
+    #[tokio::test]
+    async fn gateway_url_discovers_the_websocket_endpoint() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({ "url": "wss://api.sgroup.qq.com/websocket" })),
+        ]);
+        let subject = adapter(&mock).with_api_base("https://api.example.test/");
+        assert_eq!(
+            subject.gateway_url().await.as_deref(),
+            Ok("wss://api.sgroup.qq.com/websocket")
+        );
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, QQ_TOKEN_URL);
+        assert_eq!(requests[1].method, HttpMethod::Get);
+        assert_eq!(requests[1].url, "https://api.example.test/gateway");
+        assert_eq!(header(&requests[1], "Authorization"), Some("QQBot TOKEN-A"));
+        assert!(requests[1].body.is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_url_reports_missing_url_and_drops_token_on_401() {
+        let missing = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({ "url": "   " })),
+        ]);
+        let error = adapter(&missing).gateway_url().await.unwrap_err();
+        assert!(error.contains("no url"), "{error}");
+
+        let unauthorized = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            chat_error(401, 11_241, "token not exist or expire"),
+            token_ok("TOKEN-B"),
+            response(200, json!({ "url": "wss://ok.example.test/ws" })),
+        ]);
+        let subject = adapter(&unauthorized);
+        let error = subject.gateway_url().await.unwrap_err();
+        assert!(error.contains("11241"), "{error}");
+        assert_eq!(
+            subject.gateway_url().await.as_deref(),
+            Ok("wss://ok.example.test/ws")
+        );
+        let requests = unauthorized.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].url, QQ_TOKEN_URL);
+        assert_eq!(header(&requests[3], "Authorization"), Some("QQBot TOKEN-B"));
+    }
+
+    #[test]
+    fn hello_sets_eighty_percent_heartbeat_and_selects_identify_then_resume() {
+        let start = Instant::now();
+        let mut state = QqBotGatewayState::new();
+        assert_eq!(state.heartbeat_interval(), Duration::from_secs(30));
+        assert!(!state.ack_timed_out_at(start + Duration::from_secs(10_000)));
+
+        assert_eq!(
+            state.observe_frame_at(
+                &json!({"op": 10, "d": {"heartbeat_interval": 30000}}),
+                start
+            ),
+            QqBotGatewayAction::Identify
+        );
+        assert_eq!(state.heartbeat_interval(), Duration::from_secs(24));
+        assert_eq!(state.ack_timeout(), Duration::from_secs(60));
+        assert_eq!(state.last_ack_at(), Some(start));
+
+        let identify = state.handshake_frame("TOKEN-A");
+        assert_eq!(identify["op"], json!(2));
+        assert_eq!(identify["d"]["token"], json!("QQBot TOKEN-A"));
+        assert_eq!(identify["d"]["intents"], json!(QQ_INTENTS));
+        assert_eq!(identify["d"]["shard"], json!([0, 1]));
+        assert_eq!(identify["d"]["properties"]["$os"], json!("macOS"));
+        assert_eq!(
+            identify["d"]["properties"]["$browser"],
+            json!("hermes-agent")
+        );
+        assert_eq!(
+            identify["d"]["properties"]["$device"],
+            json!("hermes-agent")
+        );
+        assert_eq!(state.identify_frame("TOKEN-A"), identify);
+
+        assert_eq!(
+            state.observe_frame_at(
+                &json!({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "sess-1"}}),
+                start
+            ),
+            QqBotGatewayAction::Ready
+        );
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        assert_eq!(state.last_seq(), Some(1));
+        assert!(state.has_resume_state());
+
+        let hello_later = start + Duration::from_secs(25);
+        assert_eq!(
+            state.observe_frame_at(
+                &json!({"op": 10, "d": {"heartbeat_interval": 150000}}),
+                hello_later
+            ),
+            QqBotGatewayAction::Resume
+        );
+        assert_eq!(state.heartbeat_interval(), Duration::from_secs(120));
+        assert_eq!(state.ack_timeout(), Duration::from_secs(300));
+        assert_eq!(state.last_ack_at(), Some(hello_later));
+
+        let resume = state.resume_frame("TOKEN-B").expect("resumable");
+        assert_eq!(
+            resume,
+            json!({
+                "op": 6,
+                "d": {
+                    "token": "QQBot TOKEN-B",
+                    "session_id": "sess-1",
+                    "seq": 1,
+                },
+            })
+        );
+        assert_eq!(state.handshake_frame("TOKEN-B"), resume);
+
+        let mut fresh = QqBotGatewayState::new();
+        assert_eq!(
+            fresh.observe_frame_at(&json!({"op": 10, "d": {}}), start),
+            QqBotGatewayAction::Identify
+        );
+        assert_eq!(fresh.heartbeat_interval(), Duration::from_secs(24));
+        assert!(fresh.resume_frame("TOKEN-A").is_none());
+    }
+
+    #[test]
+    fn heartbeat_ack_refreshes_the_window_and_stale_ack_times_out() {
+        let start = Instant::now();
+        let mut state = QqBotGatewayState::new();
+        assert_eq!(state.heartbeat_frame(), json!({"op": 1, "d": null}));
+        // No Hello yet: a missing ACK timestamp must never trigger the watchdog.
+        assert!(!state.ack_timed_out_at(start + Duration::from_secs(9_999)));
+
+        state.observe_frame_at(
+            &json!({"op": 10, "d": {"heartbeat_interval": 30000}}),
+            start,
+        );
+        let ack_time = start + Duration::from_secs(24);
+        assert_eq!(
+            state.observe_frame_at(&json!({"op": 11}), ack_time),
+            QqBotGatewayAction::HeartbeatAck
+        );
+        assert_eq!(state.last_ack_at(), Some(ack_time));
+        // Strictly newer than the deadline: exactly at 60 s is not stale yet.
+        assert!(!state.ack_timed_out_at(ack_time + Duration::from_secs(60)));
+        assert!(
+            state.ack_timed_out_at(ack_time + Duration::from_secs(60) + Duration::from_millis(1))
+        );
+
+        state.observe_frame_at(
+            &json!({"op": 0, "t": "C2C_MESSAGE_CREATE", "s": 17, "d": {}}),
+            ack_time,
+        );
+        assert_eq!(state.heartbeat_frame(), json!({"op": 1, "d": 17}));
+    }
+
+    #[test]
+    fn sequence_tracking_only_moves_forward_on_integer_sequences() {
+        let mut state = QqBotGatewayState::new();
+        assert_eq!(
+            state.observe_frame(&json!({"op": 99, "s": 5})),
+            QqBotGatewayAction::Ignore
+        );
+        assert_eq!(state.last_seq(), Some(5));
+
+        state.observe_frame(&json!({"op": 99, "s": 10}));
+        assert_eq!(state.last_seq(), Some(10));
+        // Out-of-order replays and non-integer `s` values never rewind or advance the sequence.
+        state.observe_frame(&json!({"op": 99, "s": 7}));
+        state.observe_frame(&json!({"op": 99, "s": "12"}));
+        state.observe_frame(&json!({"op": 99, "s": 10.5}));
+        assert_eq!(state.last_seq(), Some(10));
+
+        state.observe_frame(&json!({"op": 0, "t": "RESUMED", "s": 11, "d": {}}));
+        assert_eq!(state.last_seq(), Some(11));
+    }
+
+    #[test]
+    fn op7_and_op9_preserve_or_clear_resume_state_like_hermes() {
+        let mut state = seeded_gateway_state();
+        let action = state.observe_frame(&json!({"op": 7, "d": null}));
+        assert_eq!(action, QqBotGatewayAction::ServerReconnect);
+        assert!(action.should_close_socket());
+        // op 7 keeps the session so the next Hello Resumes.
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        assert_eq!(state.last_seq(), Some(42));
+        assert!(state.has_resume_state());
+
+        let action = state.observe_frame(&json!({"op": 9, "d": true}));
+        assert_eq!(
+            action,
+            QqBotGatewayAction::InvalidSession { resumable: true }
+        );
+        assert!(action.should_close_socket());
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        assert_eq!(state.last_seq(), Some(42));
+
+        let action = state.observe_frame(&json!({"op": 9, "d": false}));
+        assert_eq!(
+            action,
+            QqBotGatewayAction::InvalidSession { resumable: false }
+        );
+        assert_eq!(state.session_id(), None);
+        assert_eq!(state.last_seq(), None);
+        assert!(!state.has_resume_state());
+        assert_eq!(
+            state.observe_frame(&json!({"op": 10, "d": {"heartbeat_interval": 30000}})),
+            QqBotGatewayAction::Identify
+        );
+
+        // Hermes uses `bool(d)`: any non-empty/non-zero value keeps the session, all falsy clear it.
+        for falsy in [json!(null), json!(0), json!(""), json!([]), json!({})] {
+            let mut state = seeded_gateway_state();
+            assert_eq!(
+                state.observe_frame(&json!({"op": 9, "d": falsy.clone()})),
+                QqBotGatewayAction::InvalidSession { resumable: false },
+                "d={falsy} must be non-resumable"
+            );
+            assert_eq!(state.session_id(), None);
+            assert_eq!(state.last_seq(), None);
+        }
+        for truthy in [
+            json!(true),
+            json!(1),
+            json!("yes"),
+            json!([1]),
+            json!({"x": 1}),
+        ] {
+            let mut state = seeded_gateway_state();
+            assert_eq!(
+                state.observe_frame(&json!({"op": 9, "d": truthy.clone()})),
+                QqBotGatewayAction::InvalidSession { resumable: true },
+                "d={truthy} must be resumable"
+            );
+            assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+            assert_eq!(state.last_seq(), Some(42));
+        }
+    }
+
+    #[test]
+    fn close_codes_classify_fatal_session_token_and_rate_limit_cases() {
+        for (code, description) in [
+            (4001, "invalid opcode"),
+            (4002, "invalid payload"),
+            (4010, "invalid shard"),
+            (4011, "sharding required"),
+            (4012, "invalid API version"),
+            (4013, "invalid intent"),
+            (4014, "intent not authorized"),
+            (4914, "offline/sandbox-only"),
+            (4915, "banned"),
+        ] {
+            assert_eq!(
+                classify_close_code(code),
+                QqBotCloseAction::Fatal { description },
+                "close code {code}"
+            );
+        }
+
+        assert_eq!(
+            classify_close_code(4004),
+            QqBotCloseAction::Reconnect {
+                invalidate_token: true,
+                clear_session: false,
+                delay: None,
+            }
+        );
+        assert_eq!(
+            classify_close_code(4008),
+            QqBotCloseAction::Reconnect {
+                invalidate_token: false,
+                clear_session: false,
+                delay: Some(Duration::from_secs(QQ_RATE_LIMIT_DELAY_SECS)),
+            }
+        );
+        for code in [4006, 4007, 4900, 4913] {
+            assert!(
+                classify_close_code(code).clears_session(),
+                "close code {code} must clear the session"
+            );
+        }
+        // 4009 (connection timeout) is resumable per QQ's protocol, and generic closes keep state.
+        for code in [4009, 1000, 4004] {
+            assert!(
+                !classify_close_code(code).clears_session(),
+                "close code {code} must keep the session"
+            );
+        }
+        assert_eq!(
+            classify_close_code(1000),
+            QqBotCloseAction::Reconnect {
+                invalidate_token: false,
+                clear_session: false,
+                delay: None,
+            }
+        );
+
+        let mut state = seeded_gateway_state();
+        assert_eq!(
+            state.on_close(4004),
+            QqBotCloseAction::Reconnect {
+                invalidate_token: true,
+                clear_session: false,
+                delay: None,
+            }
+        );
+        // 4004 refreshes the token, not the session, but resets transient transport state.
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        assert_eq!(state.last_seq(), Some(42));
+        assert_eq!(state.heartbeat_interval(), Duration::from_secs(30));
+        assert_eq!(state.last_ack_at(), None);
+
+        let mut state = seeded_gateway_state();
+        assert!(state.on_close(4006).clears_session());
+        assert_eq!(state.session_id(), None);
+        assert_eq!(state.last_seq(), None);
+    }
+
+    #[tokio::test]
+    async fn adapter_gateway_close_4004_drops_the_cached_token() {
+        let mock = MockTransport::new(vec![token_ok("TOKEN-A"), token_ok("TOKEN-B")]);
+        let subject = adapter(&mock);
+        assert_eq!(subject.access_token().await.as_deref(), Ok("TOKEN-A"));
+
+        let mut state = seeded_gateway_state();
+        let action = subject.handle_gateway_close(&mut state, 4004);
+        assert!(action.invalidates_token());
+        assert!(!action.is_fatal());
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        assert_eq!(state.last_seq(), Some(42));
+        assert_eq!(state.last_ack_at(), None);
+        // The cached token was dropped, so the next call fetches TOKEN-B.
+        assert_eq!(subject.access_token().await.as_deref(), Ok("TOKEN-B"));
+        assert_eq!(mock.requests().len(), 2);
+
+        let mut state = seeded_gateway_state();
+        assert!(subject.on_gateway_close(4007).clears_session());
+        // `on_gateway_close` only classifies; `handle_gateway_close` also applies it to state.
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        subject.handle_gateway_close(&mut state, 4007);
+        assert_eq!(state.session_id(), None);
+        assert_eq!(state.last_seq(), None);
+    }
+
+    #[test]
+    fn reconnect_policy_backs_off_to_slow_probe_and_detects_quick_disconnects() {
+        for (attempt, secs) in [
+            (0, 2),
+            (1, 5),
+            (2, 10),
+            (3, 30),
+            (4, 60),
+            (99, 60),
+            (100, 300),
+            (101, 300),
+        ] {
+            assert_eq!(
+                reconnect_delay(attempt),
+                Duration::from_secs(secs),
+                "attempt {attempt}"
+            );
+        }
+
+        let mut policy = QqBotReconnectPolicy::new();
+        assert_eq!(policy.backoff_idx(), 0);
+        assert_eq!(policy.delay(), Duration::from_secs(2));
+        for _ in 0..(QQ_MAX_RECONNECT_ATTEMPTS - 1) {
+            assert!(!policy.on_reconnect_failure());
+        }
+        assert_eq!(policy.backoff_idx(), QQ_MAX_RECONNECT_ATTEMPTS - 1);
+        // The failure that reaches the budget logs the transition exactly once.
+        assert!(policy.on_reconnect_failure());
+        assert_eq!(policy.backoff_idx(), QQ_MAX_RECONNECT_ATTEMPTS);
+        assert!(policy.in_slow_probe_mode());
+        assert_eq!(
+            policy.delay(),
+            Duration::from_secs(QQ_SLOW_PROBE_INTERVAL_SECS)
+        );
+        assert!(!policy.on_reconnect_failure());
+        assert_eq!(
+            policy.delay(),
+            Duration::from_secs(QQ_SLOW_PROBE_INTERVAL_SECS)
+        );
+        policy.on_reconnect_success();
+        assert_eq!(policy.backoff_idx(), 0);
+
+        let mut policy = QqBotReconnectPolicy::new();
+        assert_eq!(policy.record_disconnect(Some(Duration::from_secs(1))), None);
+        assert_eq!(policy.record_disconnect(Some(Duration::from_secs(2))), None);
+        assert_eq!(policy.quick_disconnect_count(), 2);
+        let reason = policy
+            .record_disconnect(Some(Duration::from_millis(100)))
+            .expect("third quick disconnect is fatal");
+        assert!(reason.contains("quick disconnects"), "{reason}");
+        assert_eq!(policy.quick_disconnect_count(), 3);
+        // A connection that lived past the threshold resets the quick counter.
+        assert_eq!(policy.record_disconnect(Some(Duration::from_secs(8))), None);
+        assert_eq!(policy.quick_disconnect_count(), 0);
+        // A disconnect before the socket opened is not a quick disconnect either.
+        policy.record_disconnect(Some(Duration::from_secs(1)));
+        assert_eq!(policy.record_disconnect(None), None);
+        assert_eq!(policy.quick_disconnect_count(), 0);
+
+        // Suspend/wake resets backoff when the wall clock jumps > 300 s.
+        let mut policy = QqBotReconnectPolicy::new();
+        for _ in 0..3 {
+            policy.on_reconnect_failure();
+        }
+        assert!(!policy.observe_wall_jump(Duration::from_secs(120)));
+        assert!(policy.observe_wall_jump(Duration::from_secs(900)));
+        assert_eq!(policy.backoff_idx(), 0);
+
+        // Slow-probe mode's own 300 s sleep is subtracted and must not look like suspend/wake.
+        let mut slow = QqBotReconnectPolicy::new();
+        for _ in 0..=QQ_MAX_RECONNECT_ATTEMPTS {
+            slow.on_reconnect_failure();
+        }
+        assert!(slow.backoff_idx() > QQ_MAX_RECONNECT_ATTEMPTS);
+        assert!(!slow.observe_wall_jump(Duration::from_millis(300_050)));
+        assert!(slow.backoff_idx() > QQ_MAX_RECONNECT_ATTEMPTS);
+        assert!(slow.observe_wall_jump(Duration::from_secs(900)));
+        assert_eq!(slow.backoff_idx(), 0);
+    }
+
+    #[test]
+    fn graceful_close_resets_transport_and_resumes_on_the_next_hello() {
+        let mut state = seeded_gateway_state();
+        let ack_time = Instant::now();
+        assert_eq!(
+            state.observe_frame_at(&json!({"op": 11}), ack_time),
+            QqBotGatewayAction::HeartbeatAck
+        );
+        assert_eq!(state.last_ack_at(), Some(ack_time));
+
+        state.graceful_close();
+        // Transient connection state resets; the resumable session survives a clean close.
+        assert_eq!(state.heartbeat_interval(), Duration::from_secs(30));
+        assert_eq!(state.last_ack_at(), None);
+        assert_eq!(state.session_id().as_deref(), Some("sess-1"));
+        assert_eq!(state.last_seq(), Some(42));
+        assert!(state.has_resume_state());
+
+        assert_eq!(
+            state.observe_frame(&json!({"op": 10, "d": {"heartbeat_interval": 30000}})),
+            QqBotGatewayAction::Resume
+        );
+        let resume = state.resume_frame("TOKEN-A").expect("resume after close");
+        assert_eq!(resume["op"], json!(6));
+        assert_eq!(resume["d"]["session_id"], json!("sess-1"));
+        assert_eq!(resume["d"]["seq"], json!(42));
+    }
+
+    // ---- Gateway host loop: discovery, Hello/Identify/Resume, heartbeat, close codes ----
+
+    enum ScriptStep {
+        Line(Value),
+        Close(u16),
+        IoError,
+    }
+
+    struct ScriptedSocket {
+        steps: Mutex<VecDeque<ScriptStep>>,
+        sent: Mutex<Vec<Value>>,
+        close_code: AtomicU16,
+    }
+
+    impl ScriptedSocket {
+        fn new(steps: Vec<ScriptStep>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps.into()),
+                sent: Mutex::new(Vec::new()),
+                close_code: AtomicU16::new(0),
+            })
+        }
+
+        fn sent(&self) -> Vec<Value> {
+            lock(&self.sent).clone()
+        }
+    }
+
+    #[async_trait]
+    impl LineSocket for ScriptedSocket {
+        async fn send_line(&self, line: &str) -> Result<(), SocketError> {
+            let frame: Value =
+                serde_json::from_str(line).map_err(|err| SocketError::Io(err.to_string()))?;
+            lock(&self.sent).push(frame);
+            Ok(())
+        }
+
+        async fn next_line(&self) -> Result<Option<String>, SocketError> {
+            let step = lock(&self.steps).pop_front();
+            match step {
+                Some(ScriptStep::Line(value)) => Ok(Some(value.to_string())),
+                Some(ScriptStep::Close(code)) => {
+                    self.close_code.store(code, Ordering::Relaxed);
+                    Ok(None)
+                }
+                Some(ScriptStep::IoError) => Err(SocketError::Io("scripted read failure".into())),
+                None => std::future::pending::<Result<Option<String>, SocketError>>().await,
+            }
+        }
+
+        fn close_code(&self) -> Option<u16> {
+            let code = self.close_code.load(Ordering::Relaxed);
+            (code != 0).then_some(code)
+        }
+    }
+
+    fn hello(interval_ms: i64) -> Value {
+        json!({"op": 10, "d": {"heartbeat_interval": interval_ms}})
+    }
+
+    fn c2c_message(id: &str, content: &str) -> Value {
+        json!({
+            "op": 0,
+            "t": "C2C_MESSAGE_CREATE",
+            "s": 7,
+            "d": {
+                "id": id,
+                "content": content,
+                "author": {"id": "u-1", "username": "U"},
+            },
+        })
+    }
+
+    fn gateway_with_sockets(
+        mock: Arc<MockTransport>,
+        sockets: Vec<Arc<ScriptedSocket>>,
+    ) -> (QqBotGateway, Arc<Mutex<Vec<String>>>) {
+        let queue: Arc<Mutex<VecDeque<SharedLineSocket>>> = Arc::new(Mutex::new(
+            sockets
+                .into_iter()
+                .map(|socket| socket as SharedLineSocket)
+                .collect(),
+        ));
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let connector_queue = Arc::clone(&queue);
+        let connector_urls = Arc::clone(&urls);
+        let connector: QqBotSocketConnector = Arc::new(move |url: &str| {
+            lock(&connector_urls).push(url.to_string());
+            lock(&connector_queue)
+                .pop_front()
+                .ok_or_else(|| SocketError::Io("no scripted socket".into()))
+        });
+        let gateway = QqBotGateway::new(Arc::new(adapter(&mock)), connector)
+            .with_poll_interval(Duration::from_millis(10));
+        (gateway, urls)
+    }
+
+    #[tokio::test]
+    async fn gateway_discovers_identifies_and_normalizes_a_dispatch() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/ws"})),
+        ]);
+        let socket = ScriptedSocket::new(vec![
+            ScriptStep::Line(hello(30_000)),
+            ScriptStep::Line(json!({
+                "op": 0,
+                "t": "READY",
+                "s": 1,
+                "d": {"session_id": "sess-1"},
+            })),
+            ScriptStep::Line(c2c_message("m-1", "hello gateway")),
+        ]);
+        let (mut gateway, urls) = gateway_with_sockets(mock.clone(), vec![Arc::clone(&socket)]);
+
+        let event = gateway.next_event().await.unwrap().expect("dispatch event");
+        assert_eq!(event.text, "hello gateway");
+        assert_eq!(event.message_id.as_deref(), Some("m-1"));
+        assert_eq!(event.source.platform.as_str(), "qqbot");
+        assert_eq!(event.source.chat_type, "dm");
+        assert_eq!(gateway.state().session_id().as_deref(), Some("sess-1"));
+        assert_eq!(gateway.state().last_seq(), Some(7));
+        assert_eq!(
+            gateway.state().heartbeat_interval(),
+            Duration::from_secs(24)
+        );
+        assert_eq!(lock(&urls).as_slice(), ["wss://api.example.test/ws"]);
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, QQ_TOKEN_URL);
+        assert_eq!(requests[1].url, "https://api.sgroup.qq.com/gateway");
+        assert_eq!(header(&requests[1], "Authorization"), Some("QQBot TOKEN-A"));
+
+        let sent = socket.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["op"], json!(2));
+        assert_eq!(sent[0]["d"]["token"], json!("QQBot TOKEN-A"));
+        assert_eq!(sent[0]["d"]["intents"], json!(QQ_INTENTS));
+        assert_eq!(sent[0]["d"]["shard"], json!([0, 1]));
+    }
+
+    #[tokio::test]
+    async fn gateway_reconnects_with_resume_after_a_clean_close() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/one"})),
+            response(200, json!({"url": "wss://api.example.test/two"})),
+        ]);
+        let first = ScriptedSocket::new(vec![
+            ScriptStep::Line(hello(30_000)),
+            ScriptStep::Line(json!({
+                "op": 0,
+                "t": "READY",
+                "s": 42,
+                "d": {"session_id": "sess-1"},
+            })),
+            ScriptStep::Close(1000),
+        ]);
+        let second = ScriptedSocket::new(vec![ScriptStep::Line(hello(30_000))]);
+        let (mut gateway, urls) =
+            gateway_with_sockets(mock.clone(), vec![Arc::clone(&first), Arc::clone(&second)]);
+
+        let error = gateway.next_event().await.unwrap_err();
+        assert!(error.contains("closed"), "{error}");
+        assert_eq!(gateway.state().session_id().as_deref(), Some("sess-1"));
+        assert_eq!(gateway.state().last_seq(), Some(42));
+
+        gateway.next_reconnect_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(gateway.next_event().await.unwrap().is_none());
+
+        let sent = second.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["op"], json!(6));
+        assert_eq!(sent[0]["d"]["token"], json!("QQBot TOKEN-A"));
+        assert_eq!(sent[0]["d"]["session_id"], json!("sess-1"));
+        assert_eq!(sent[0]["d"]["seq"], json!(42));
+        assert_eq!(
+            lock(&urls).as_slice(),
+            ["wss://api.example.test/one", "wss://api.example.test/two"]
+        );
+        // Token stayed cached across the reconnect; only discovery ran again.
+        assert_eq!(mock.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn gateway_reconnects_with_resume_after_a_read_error() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/one"})),
+            response(200, json!({"url": "wss://api.example.test/two"})),
+        ]);
+        let first = ScriptedSocket::new(vec![
+            ScriptStep::Line(hello(30_000)),
+            ScriptStep::Line(json!({
+                "op": 0,
+                "t": "READY",
+                "s": 5,
+                "d": {"session_id": "sess-io"},
+            })),
+            ScriptStep::IoError,
+        ]);
+        let second = ScriptedSocket::new(vec![ScriptStep::Line(hello(30_000))]);
+        let (mut gateway, _urls) =
+            gateway_with_sockets(mock.clone(), vec![Arc::clone(&first), Arc::clone(&second)]);
+
+        let error = gateway.next_event().await.unwrap_err();
+        assert!(error.contains("read failed"), "{error}");
+        assert_eq!(gateway.state().session_id().as_deref(), Some("sess-io"));
+        assert_eq!(gateway.state().last_seq(), Some(5));
+        assert!(gateway.next_reconnect_at.is_some());
+
+        gateway.next_reconnect_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(gateway.next_event().await.unwrap().is_none());
+        let sent = second.sent();
+        assert_eq!(sent[0]["op"], json!(6));
+        assert_eq!(sent[0]["d"]["session_id"], json!("sess-io"));
+        assert_eq!(sent[0]["d"]["seq"], json!(5));
+    }
+
+    #[tokio::test]
+    async fn close_4004_invalidates_the_token_before_the_next_connect() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/one"})),
+            token_ok("TOKEN-B"),
+            response(200, json!({"url": "wss://api.example.test/two"})),
+        ]);
+        let first = ScriptedSocket::new(vec![
+            ScriptStep::Line(hello(30_000)),
+            ScriptStep::Close(4004),
+        ]);
+        let second = ScriptedSocket::new(vec![ScriptStep::Line(hello(30_000))]);
+        let (mut gateway, _urls) =
+            gateway_with_sockets(mock.clone(), vec![Arc::clone(&first), Arc::clone(&second)]);
+
+        let error = gateway.next_event().await.unwrap_err();
+        assert!(error.contains("4004"), "{error}");
+        gateway.next_reconnect_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(gateway.next_event().await.unwrap().is_none());
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].url, QQ_TOKEN_URL);
+        assert_eq!(requests[3].url, "https://api.sgroup.qq.com/gateway");
+        assert_eq!(header(&requests[3], "Authorization"), Some("QQBot TOKEN-B"));
+        let sent = second.sent();
+        assert_eq!(sent[0]["op"], json!(2));
+        assert_eq!(sent[0]["d"]["token"], json!("QQBot TOKEN-B"));
+    }
+
+    #[tokio::test]
+    async fn fatal_close_sets_fatal_error_and_does_not_reconnect() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/ws"})),
+        ]);
+        let socket = ScriptedSocket::new(vec![ScriptStep::Close(4001)]);
+        let (mut gateway, _urls) = gateway_with_sockets(mock.clone(), vec![socket]);
+
+        let error = gateway.next_event().await.unwrap_err();
+        assert!(error.contains("4001"), "{error}");
+        assert!(error.contains("invalid opcode"), "{error}");
+        assert!(gateway.fatal_error().is_some());
+        let again = gateway.next_event().await.unwrap_err();
+        assert_eq!(again, error);
+        assert_eq!(mock.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn three_quick_disconnects_stop_reconnecting() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/one"})),
+            response(200, json!({"url": "wss://api.example.test/two"})),
+            response(200, json!({"url": "wss://api.example.test/three"})),
+        ]);
+        let sockets = (0..3)
+            .map(|_| ScriptedSocket::new(vec![ScriptStep::Close(1000)]))
+            .collect();
+        let (mut gateway, _urls) = gateway_with_sockets(mock.clone(), sockets);
+
+        for attempt in 0..3 {
+            let error = gateway.next_event().await.unwrap_err();
+            if attempt == 2 {
+                assert!(error.contains("quick disconnect"), "{error}");
+                assert!(error.contains("permissions"), "{error}");
+            } else {
+                gateway.next_reconnect_at = Some(Instant::now() - Duration::from_millis(1));
+            }
+        }
+        assert!(gateway.fatal_error().is_some());
+        assert_eq!(mock.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn gateway_sends_heartbeats_and_times_out_a_missing_ack() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/ws"})),
+        ]);
+        let socket = ScriptedSocket::new(vec![ScriptStep::Line(hello(10))]);
+        let (gateway, _urls) = gateway_with_sockets(mock.clone(), vec![Arc::clone(&socket)]);
+        let mut gateway = gateway.with_poll_interval(Duration::from_millis(20));
+
+        assert!(gateway.next_event().await.unwrap().is_none());
+        let sent = socket.sent();
+        assert_eq!(sent[0]["op"], json!(2));
+        let heartbeat = sent
+            .iter()
+            .find(|frame| frame["op"] == json!(1))
+            .expect("a heartbeat was sent");
+        assert!(heartbeat["d"].is_null());
+
+        gateway.state.last_ack_at = Some(Instant::now() - Duration::from_secs(61));
+        gateway.next_heartbeat_at = Some(Instant::now() - Duration::from_millis(1));
+        let error = gateway.next_event().await.unwrap_err();
+        assert!(error.contains("heartbeat ACK timed out"), "{error}");
+        assert!(gateway.state.last_ack_at().is_none());
+        assert!(gateway.next_reconnect_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn close_4006_clears_the_session_and_reidentifies() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/one"})),
+            response(200, json!({"url": "wss://api.example.test/two"})),
+        ]);
+        let first = ScriptedSocket::new(vec![
+            ScriptStep::Line(hello(30_000)),
+            ScriptStep::Line(json!({
+                "op": 0,
+                "t": "READY",
+                "s": 3,
+                "d": {"session_id": "sess-1"},
+            })),
+            ScriptStep::Close(4006),
+        ]);
+        let second = ScriptedSocket::new(vec![ScriptStep::Line(hello(30_000))]);
+        let (mut gateway, _urls) =
+            gateway_with_sockets(mock.clone(), vec![Arc::clone(&first), Arc::clone(&second)]);
+
+        assert!(gateway.next_event().await.is_err());
+        assert_eq!(gateway.state().session_id(), None);
+        assert_eq!(gateway.state().last_seq(), None);
+
+        gateway.next_reconnect_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(gateway.next_event().await.unwrap().is_none());
+        let sent = second.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["op"], json!(2));
+        assert_eq!(sent[0]["d"]["token"], json!("QQBot TOKEN-A"));
+    }
+
+    #[tokio::test]
+    async fn close_releases_the_socket_and_stops_further_dialing() {
+        let mock = MockTransport::new(vec![
+            token_ok("TOKEN-A"),
+            response(200, json!({"url": "wss://api.example.test/ws"})),
+        ]);
+        let socket = ScriptedSocket::new(Vec::new());
+        let weak = Arc::downgrade(&socket);
+        let (mut gateway, urls) = gateway_with_sockets(mock.clone(), vec![socket]);
+
+        // Connect (Hello never arrives; one idle poll returns no event).
+        assert!(gateway.next_event().await.unwrap().is_none());
+        assert!(weak.upgrade().is_some());
+        assert_eq!(lock(&urls).len(), 1);
+
+        gateway.close();
+        assert!(weak.upgrade().is_none(), "close must drop the socket");
+        assert!(gateway.next_event().await.unwrap().is_none());
+        assert_eq!(lock(&urls).len(), 1, "closed gateway must not redial");
+        assert_eq!(mock.requests().len(), 2);
     }
 }

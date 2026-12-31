@@ -151,3 +151,17 @@ Full engine and flag reference: [`voice-plan.md`](voice-plan.md) §3.
 MCP serve is real (`vikram mcp serve` starts a JSON-RPC stdio server). Its `approved_tools` list is
 an explicit allowlist with no implicit allow-all, so an empty list starts the server but exposes
 nothing; an empty `auth_token` with `auth_required` is what fails validation.
+
+
+## `vikram plugins` (signed Wasm plugins)
+
+| Command | Behaviour |
+| - | - |
+| `plugins list [--json]` | Lists verified plugins; text shows `name v<version> api=v<N> hooks=[...] hooks_27=[...] fuel=...` and v2 registration counts. JSON adds `api_version`, `hooks_27`, `capabilities`, `memory_limit_bytes`. |
+| `plugins init <name> [--hooks ...] [--global] [--api-version 1\|2]` | v1: scaffolds and signs a hook plugin (default). v2: scaffolds and signs the sample registration/event plugin (`describe`/`invoke`). |
+| `plugins verify <name>` | Verifies a plugin from disk and executes its first hook/event (v1 hook or v2 first declared event). |
+| `plugins reload` | Rescans workspace and home plugin directories, swaps the live catalog without restart, refreshes plugin tools in the registry, and keeps the previous verified version if a reload fails. |
+| `plugins sign <name> --wasm <path> [--key <hex>] [--api-version 2] [--capabilities ...] [--host-capabilities ...] [--global]` | Computes SHA-256, signs the canonical manifest, writes `plugin.wasm` + `manifest.json`, pins keys (`$VIKRAM_HOME/plugin-keys/<name>.hex` for workspace; `public_key.hex` for `--global`) and self-verifies. |
+
+MCP tools update live when a stdio server sends
+`notifications/tools/list_changed`; HTTP servers refresh on reconnect/CLI reload.

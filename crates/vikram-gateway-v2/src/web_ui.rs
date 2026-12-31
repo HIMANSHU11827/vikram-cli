@@ -1242,6 +1242,26 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   const TOKEN_STORAGE_KEY = 'vikram_bearer_token';
   const SESSION_STORAGE_KEY = 'vikram_active_session_id';
 
+  function bootstrapToken() {
+    let token = sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    try {
+      const url = new URL(window.location.href);
+      const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+      const incoming = hashParams.get('token') || url.searchParams.get('token') || '';
+      if (incoming) {
+        token = incoming;
+        sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+      }
+      if (hashParams.has('token') || url.searchParams.has('token')) {
+        hashParams.delete('token');
+        url.searchParams.delete('token');
+        url.hash = hashParams.toString() ? '#' + hashParams.toString() : '';
+        window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+      }
+    } catch (e) {}
+    return token;
+  }
+
   const TOOL_LABELS = {
     'fs.list': ['Listing', 'Listed', 'List failed', 'List aborted'],
     'fs.read': ['Reading', 'Read', 'Read failed', 'Read aborted'],
@@ -1283,7 +1303,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     sessionId: sessionStorage.getItem(SESSION_STORAGE_KEY) || ('ses-' + randomId(8)),
     epoch: 0,
     sessions: [],
-    token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || '',
+    token: bootstrapToken(),
     sseAbort: null,
     reconnectTimer: null,
     spinnerFrame: 0,

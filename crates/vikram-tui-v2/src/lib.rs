@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod doctor;
+pub mod error_display;
 pub mod inspector;
 pub mod keymap;
 pub mod media_stream;
@@ -61,7 +62,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
 use vikram_kernel::{
     BlackboardTuple, EventBus, EventMsg, KernelStore, Op, SessionSummary, SharedBeliefStore,
-    Submission, TokenUsage,
+    Submission, TokenPrice, TokenUsage, estimate_cost_usd,
 };
 
 const MAX_EVENT_COALESCE_BATCH: usize = 256;
@@ -115,37 +116,21 @@ fn should_draw_now(
     }
 }
 
-/// Custom slash command loaded from `.vikram/commands/` or `~/.vikram/commands/`.
+/// Custom slash command loaded from `.vikram/command(s)/` or `~/.vikram/command(s)/`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiCustomCommand {
     pub name: String,
     pub description: String,
     pub template: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub subagent: Option<bool>,
 }
 
 impl TuiCustomCommand {
-    /// Expand command template against `args`, substituting `$ARGUMENTS` and `$1`..`$9`,
-    /// or appending `\n\n{args}` when no placeholder is present and `args` is non-empty.
+    /// Expand command template using OpenCode-compatible argument and placeholder rules.
     pub fn expand(&self, args: &str) -> String {
-        let trimmed = args.trim();
-        let has_placeholder = self.template.contains("$ARGUMENTS")
-            || (1..=9).any(|i| self.template.contains(&format!("${i}")));
-        if !has_placeholder {
-            if trimmed.is_empty() {
-                return self.template.clone();
-            }
-            return format!("{}\n\n{trimmed}", self.template);
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        let mut out = self.template.replace("$ARGUMENTS", trimmed);
-        for i in 1..=9 {
-            let token = format!("${i}");
-            if out.contains(&token) {
-                let val = parts.get(i - 1).copied().unwrap_or("");
-                out = out.replace(&token, val);
-            }
-        }
-        out
+        vikram_kernel::expand_command_template(&self.template, args)
     }
 }
 
@@ -181,6 +166,24 @@ pub struct TuiProviderItem {
     pub custom: bool,
 }
 
+/// Discovered custom agent metadata exposed to TUI command resolution and `/custom-agents`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiCustomAgent {
+    pub name: String,
+    pub description: Option<String>,
+    pub mode: String,
+    /// Effective agent model formatted as `provider/model#variant`.
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub steps: Option<u64>,
+    pub tools: Vec<(String, bool)>,
+    pub has_permission: bool,
+    pub has_temperature: bool,
+    pub has_options: bool,
+    pub hidden: bool,
+    pub source: String,
+}
+
 /// Detailed persistent specialist bot metadata exposed to the sidebar and Bot workspace tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TuiBotInfo {
@@ -202,6 +205,7 @@ pub struct TuiRuntimeInfo {
     pub bot_details: Vec<TuiBotInfo>,
     pub hives: Vec<(String, usize)>,
     pub custom_commands: Vec<TuiCustomCommand>,
+    pub custom_agents: Vec<TuiCustomAgent>,
     pub hive_details: Vec<TuiHiveInfo>,
     pub providers: Vec<TuiProviderItem>,
     pub recent_sessions: Vec<SessionSummary>,
@@ -309,6 +313,10 @@ pub struct TuiConfig {
     pub permission_posture: TuiPermissionPosture,
     pub reasoning_mode: TuiReasoningMode,
     pub runtime_info: TuiRuntimeInfo,
+    /// Per-model token prices (USD per million tokens) from `config.json`.
+    pub pricing: HashMap<String, TokenPrice>,
+    /// Context window size in tokens from `config.json` (default 200,000).
+    pub context_window: u64,
     /// Path to the durable per-workspace tab store (`None` disables persistence).
     pub tabs_store_path: Option<PathBuf>,
 }
@@ -754,6 +762,17 @@ async fn run_tui_loop(
                     CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => Vec::new(),
                 };
 
+                if let Some((pid, model_opt)) = state.pending_provider_switch.take() {
+                    // Variant is retained for diagnostics until the switch is consumed; it is
+                    // not applied by the runtime (no per-request variant mechanism).
+                    state.pending_model_variant = None;
+                    let outcome = match &on_provider_switch {
+                        Some(cb) => cb(&pid, model_opt.as_deref()),
+                        None => Err("live provider switching not wired in this session".to_owned()),
+                    };
+                    state.apply_provider_switch_result(outcome);
+                    dirty = true;
+                }
                 if !ops.is_empty() && dispatch_ops(&mut state, &submit_tx, ops).await.is_err() {
                     return Err(TuiError::ChannelClosed);
                 }
@@ -769,14 +788,6 @@ async fn run_tui_loop(
                     let events = bus.store().list_events(&resume_sid, 0).await?;
                     state.resume_session_from_events(&resume_sid, &events);
                     state.apply_belief(&belief.load());
-                    dirty = true;
-                }
-                if let Some((pid, model_opt)) = state.pending_provider_switch.take() {
-                    let outcome = match &on_provider_switch {
-                        Some(cb) => cb(&pid, model_opt.as_deref()),
-                        None => Err("live provider switching not wired in this session".to_owned()),
-                    };
-                    state.apply_provider_switch_result(outcome);
                     dirty = true;
                 }
                 if let Some((pid, key)) = state.pending_provider_connect.take() {
@@ -1816,25 +1827,32 @@ pub(crate) async fn push_usage_summary_from_store(
         }
     }
 
-    let active_cost = render::estimate_cost_usd(
-        state.usage.input_tokens,
-        state.usage.output_tokens,
-        state.usage.cache_read_tokens,
-    );
-    let total_cost = render::estimate_cost_usd(
-        total_usage.input_tokens,
-        total_usage.output_tokens,
-        total_usage.cache_read_tokens,
-    );
+    let format_cost = |cost: Option<f64>| match cost {
+        Some(cost) => format!("${cost:.4}"),
+        None => "unpriced".to_owned(),
+    };
+    let active_cost = format_cost(estimate_cost_usd(
+        &state.pricing,
+        &state.model_label,
+        &state.usage,
+    ));
+    let total_cost = format_cost(estimate_cost_usd(
+        &state.pricing,
+        &state.model_label,
+        &total_usage,
+    ));
 
     let mut items = vec![
         state::ActionPaletteItem {
             label: "Active session".to_owned(),
             detail: format!(
-                "in={} out={} cache_r={} est=${:.4}",
+                "in={} out={} rsn={} cache_r={} cache={:.1}% total={} est={}",
                 state.usage.input_tokens,
                 state.usage.output_tokens,
+                state.usage.reasoning_tokens,
                 state.usage.cache_read_tokens,
+                state.usage.cache_read_rate_pct(),
+                state.usage.total_tokens(),
                 active_cost
             ),
             action: state::PaletteAction::Close,
@@ -1842,20 +1860,30 @@ pub(crate) async fn push_usage_summary_from_store(
         state::ActionPaletteItem {
             label: format!("Recent total · {} session(s)", sessions.len()),
             detail: format!(
-                "{} turn(s) · in={} out={} est=${:.4}",
-                total_turns, total_usage.input_tokens, total_usage.output_tokens, total_cost
+                "{} turn(s) · in={} out={} rsn={} cache={:.1}% total={} est={}",
+                total_turns,
+                total_usage.input_tokens,
+                total_usage.output_tokens,
+                total_usage.reasoning_tokens,
+                total_usage.cache_read_rate_pct(),
+                total_usage.total_tokens(),
+                total_cost
             ),
             action: state::PaletteAction::Close,
         },
     ];
 
     for (sid, turns, u) in per_session.iter().take(8) {
-        let cost = render::estimate_cost_usd(u.input_tokens, u.output_tokens, u.cache_read_tokens);
+        let cost = format_cost(estimate_cost_usd(&state.pricing, &state.model_label, u));
         items.push(state::ActionPaletteItem {
             label: sid.clone(),
             detail: format!(
-                "{turns}t · in={} out={} est=${:.4}",
-                u.input_tokens, u.output_tokens, cost
+                "{turns}t · in={} out={} rsn={} total={} est={}",
+                u.input_tokens,
+                u.output_tokens,
+                u.reasoning_tokens,
+                u.total_tokens(),
+                cost
             ),
             action: state::PaletteAction::Close,
         });
@@ -2482,6 +2510,8 @@ mod tests {
             permission_posture: TuiPermissionPosture::AcceptEdits,
             reasoning_mode: TuiReasoningMode::Default,
             runtime_info: TuiRuntimeInfo::default(),
+            pricing: HashMap::new(),
+            context_window: 200_000,
             tabs_store_path: None,
         }
     }
@@ -2849,6 +2879,7 @@ mod tests {
                 usage: TokenUsage {
                     input_tokens: 1200,
                     output_tokens: 350,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 400,
                     cache_write_tokens: 0,
                 },
@@ -3813,6 +3844,7 @@ mod tests {
             name: "review".into(),
             description: "Review target file".into(),
             template: "Review $1 focus=$2 all=($ARGUMENTS)".into(),
+            ..Default::default()
         };
         assert_eq!(
             cmd_positional.expand("src/lib.rs safety"),
@@ -3823,6 +3855,7 @@ mod tests {
             name: "summarize".into(),
             description: "Summarize changes".into(),
             template: "Summarize cleanly".into(),
+            ..Default::default()
         };
         assert_eq!(cmd_append.expand(""), "Summarize cleanly");
         assert_eq!(
@@ -3878,6 +3911,208 @@ mod tests {
                 .filtered_action_items()
                 .iter()
                 .any(|item| item.label == "/review")
+        );
+    }
+
+    #[test]
+    fn custom_command_preserves_raw_args_switches_model_and_warns_on_unsupported_metadata() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.custom_commands = vec![TuiCustomCommand {
+            name: "review".into(),
+            description: "Review".into(),
+            template: "Review $ARGUMENTS!".into(),
+            agent: Some("plan".into()),
+            model: Some("openai/gpt-5#high".into()),
+            subagent: Some(true),
+        }];
+        let mut state = TuiState::new(cfg);
+
+        let ops = submit_line(&mut state, "/review   src/lib.rs  ");
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [Op::UserPrompt { text, .. }] if text == "Review   src/lib.rs  !"
+            ),
+            "raw arguments must be preserved: {ops:?}"
+        );
+        assert_eq!(
+            state.pending_provider_switch,
+            Some(("openai".to_owned(), Some("gpt-5".to_owned())))
+        );
+        assert_eq!(state.pending_model_variant.as_deref(), Some("high"));
+        let toasts: Vec<&str> = state
+            .toasts
+            .items
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|message| message.contains("subagent dispatch is not available")),
+            "missing subagent warning: {toasts:?}"
+        );
+        assert!(
+            toasts
+                .iter()
+                .any(|message| message.contains("Custom agent `plan` not found")),
+            "missing unknown-agent warning: {toasts:?}"
+        );
+        assert!(
+            toasts
+                .iter()
+                .any(|message| message.contains("variant `high` is not applied")),
+            "missing variant warning: {toasts:?}"
+        );
+    }
+
+    #[test]
+    fn custom_command_resolves_agent_model_prompt_mode_and_limitations() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.custom_commands = vec![TuiCustomCommand {
+            name: "plan".into(),
+            description: "Plan work".into(),
+            template: "Plan $ARGUMENTS".into(),
+            agent: Some("planner".into()),
+            model: None,
+            subagent: None,
+        }];
+        cfg.runtime_info.custom_agents = vec![TuiCustomAgent {
+            name: "planner".into(),
+            description: Some("Planner".into()),
+            mode: "subagent".into(),
+            model: Some("anthropic/claude#high".into()),
+            prompt: Some("You are the planning agent.".into()),
+            steps: Some(5),
+            tools: vec![("*".into(), false), ("read".into(), true)],
+            has_permission: true,
+            has_temperature: true,
+            has_options: true,
+            hidden: false,
+            source: ".vikram/agents/planner.md".into(),
+        }];
+        let mut state = TuiState::new(cfg);
+
+        let ops = submit_line(&mut state, "/plan auth");
+        assert!(
+            matches!(
+                ops.as_slice(),
+                [Op::UserPrompt { text, .. }]
+                    if text.contains("You are the planning agent.")
+                        && text.ends_with("Plan auth")
+                        && text.contains("[End custom agent instructions]")
+            ),
+            "agent prompt must be composed into the inline prompt: {ops:?}"
+        );
+        // Agent model is used when the command does not specify one.
+        assert_eq!(
+            state.pending_provider_switch,
+            Some(("anthropic".to_owned(), Some("claude".to_owned())))
+        );
+        assert_eq!(state.pending_model_variant.as_deref(), Some("high"));
+        let toasts: Vec<&str> = state
+            .toasts
+            .items
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|message| message.contains("subagent dispatch is not available")),
+            "subagent mode must warn that TUI runs inline: {toasts:?}"
+        );
+        for needle in [
+            "variant `high` is not applied",
+            "tool toggles",
+            "permissions",
+            "steps",
+            "sampling parameters",
+            "options",
+        ] {
+            assert!(
+                toasts.iter().any(|message| message.contains(needle)),
+                "missing warning containing {needle:?}: {toasts:?}"
+            );
+        }
+
+        // Command model wins over agent model and explicit `subagent: false` overrides
+        // agent `mode: subagent` (OpenCode `subagent ?? mode === "subagent"`).
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.custom_commands = vec![TuiCustomCommand {
+            name: "plan".into(),
+            description: "Plan work".into(),
+            template: "Plan $ARGUMENTS".into(),
+            agent: Some("planner".into()),
+            model: Some("openai/gpt-5".into()),
+            subagent: Some(false),
+        }];
+        cfg.runtime_info.custom_agents = vec![TuiCustomAgent {
+            name: "planner".into(),
+            mode: "subagent".into(),
+            model: Some("anthropic/claude#high".into()),
+            prompt: None,
+            source: "config.json".into(),
+            ..Default::default()
+        }];
+        let mut state = TuiState::new(cfg);
+        let ops = submit_line(&mut state, "/plan auth");
+        assert!(
+            matches!(ops.as_slice(), [Op::UserPrompt { text, .. }] if text == "Plan auth"),
+            "{ops:?}"
+        );
+        assert_eq!(
+            state.pending_provider_switch,
+            Some(("openai".to_owned(), Some("gpt-5".to_owned())))
+        );
+        assert_eq!(state.pending_model_variant, None);
+        let toasts: Vec<&str> = state
+            .toasts
+            .items
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(
+            !toasts
+                .iter()
+                .any(|message| message.contains("subagent dispatch")),
+            "explicit subagent: false must not warn about subagent dispatch: {toasts:?}"
+        );
+    }
+
+    #[test]
+    fn custom_agents_slash_lists_discovered_agents() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.custom_agents = vec![TuiCustomAgent {
+            name: "reviewer".into(),
+            description: Some("Review code".into()),
+            mode: "all".into(),
+            model: Some("openai/gpt-5#high".into()),
+            prompt: None,
+            hidden: false,
+            source: ".vikram/agents/reviewer.md".into(),
+            ..Default::default()
+        }];
+        let mut state = TuiState::new(cfg);
+        let ops = submit_line(&mut state, "/custom-agents");
+        assert!(ops.is_empty());
+        assert!(matches!(state.dialog, Some(DialogState::ActionPalette(_))));
+        let items = state.filtered_action_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "reviewer");
+        assert!(items[0].detail.contains("all mode"), "{}", items[0].detail);
+        assert!(
+            items[0].detail.contains(".vikram/agents/reviewer.md"),
+            "{}",
+            items[0].detail
+        );
+        assert!(
+            items[0].detail.contains("openai/gpt-5#high"),
+            "{}",
+            items[0].detail
         );
     }
 
@@ -3962,11 +4197,13 @@ mod tests {
                 name: "review".into(),
                 description: "Review target file".into(),
                 template: "Review $ARGUMENTS".into(),
+                ..Default::default()
             },
             TuiCustomCommand {
                 name: "summarize".into(),
                 description: String::new(),
                 template: "Summarize cleanly".into(),
+                ..Default::default()
             },
         ];
         let mut state = TuiState::new(cfg);
@@ -6574,6 +6811,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 1200,
                         output_tokens: 300,
+                        reasoning_tokens: 0,
                         cache_read_tokens: 100,
                         cache_write_tokens: 50,
                     },
@@ -6591,6 +6829,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 800,
                         output_tokens: 200,
+                        reasoning_tokens: 0,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                     },
@@ -7284,6 +7523,7 @@ And a compact summary:
                 usage: TokenUsage {
                     input_tokens: 1200,
                     output_tokens: 350,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                 },
@@ -7310,6 +7550,160 @@ And a compact summary:
             sidebar_txt.contains("In ") && sidebar_txt.contains("Out "),
             "sidebar must keep token stats:\n{sidebar_txt}"
         );
+    }
+
+    #[test]
+    fn sidebar_shows_normalized_context_reasoning_cache_cost_and_steps() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.context_window = 100_000;
+        cfg.pricing.insert(
+            "claude-sonnet-4".into(),
+            TokenPrice {
+                input_per_mtok: 3.0,
+                output_per_mtok: 15.0,
+                cache_read_per_mtok: Some(0.3),
+                cache_write_per_mtok: Some(3.75),
+            },
+        );
+        let mut state = TuiState::new(cfg);
+        state.apply_event(&mk_event(1, EventMsg::StepStarted { step: 1 }));
+        state.apply_event(&mk_event(2, EventMsg::StepStarted { step: 2 }));
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage {
+                    input_tokens: 10_000,
+                    output_tokens: 1_000,
+                    reasoning_tokens: 2_000,
+                    cache_read_tokens: 5_000,
+                    cache_write_tokens: 5_000,
+                },
+            },
+        ));
+        assert_eq!(state.steps, 2);
+        let sidebar_txt = render::build_sidebar_content(&state, 60)
+            .into_iter()
+            .map(|(line, _)| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            sidebar_txt.contains("Context 20.0k/100.0k (20.0%)"),
+            "sidebar context line missing:\n{sidebar_txt}"
+        );
+        assert!(
+            sidebar_txt.contains("Rsn 2.0k") && sidebar_txt.contains("Cache 25.0%"),
+            "sidebar reasoning/cache line missing:\n{sidebar_txt}"
+        );
+        assert!(
+            sidebar_txt.contains("Total 23.0k") && sidebar_txt.contains("Steps 2"),
+            "sidebar total/steps line missing:\n{sidebar_txt}"
+        );
+        assert!(
+            sidebar_txt.contains("$0.0953"),
+            "sidebar priced cost missing:\n{sidebar_txt}"
+        );
+
+        let mut unpriced = TuiState::new(test_config(dir.path().to_path_buf()));
+        unpriced.apply_event(&mk_event(
+            1,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage {
+                    input_tokens: 1_000,
+                    output_tokens: 100,
+                    reasoning_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            },
+        ));
+        let unpriced_txt = render::build_sidebar_content(&unpriced, 60)
+            .into_iter()
+            .map(|(line, _)| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            unpriced_txt.contains("Cost unpriced"),
+            "sidebar must not invent a cost when unpriced:\n{unpriced_txt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_palette_prices_with_configured_model_and_marks_unpriced() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.unwrap();
+        store
+            .append_event(
+                "ses-priced",
+                1,
+                1000,
+                &EventMsg::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    usage: TokenUsage {
+                        input_tokens: 1_000,
+                        output_tokens: 100,
+                        reasoning_tokens: 100,
+                        cache_read_tokens: 1_000,
+                        cache_write_tokens: 0,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.pricing.insert(
+            "claude-sonnet-4".into(),
+            TokenPrice {
+                input_per_mtok: 3.0,
+                output_per_mtok: 15.0,
+                cache_read_per_mtok: None,
+                cache_write_per_mtok: None,
+            },
+        );
+        let mut state = TuiState::new(cfg);
+        state.pending_usage_refresh = true;
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let items = state.filtered_action_items();
+        let active = items
+            .iter()
+            .find(|item| item.label == "Active session")
+            .expect("active row");
+        assert!(active.detail.contains("rsn=0"), "{}", active.detail);
+        assert!(active.detail.contains("cache=0.0%"), "{}", active.detail);
+        assert!(active.detail.contains("total=0"), "{}", active.detail);
+        assert!(active.detail.contains("est=$0.0000"), "{}", active.detail);
+        let recent = items
+            .iter()
+            .find(|item| item.label.starts_with("Recent total"))
+            .expect("recent row");
+        assert!(recent.detail.contains("in=1000"), "{}", recent.detail);
+        assert!(recent.detail.contains("rsn=100"), "{}", recent.detail);
+        assert!(recent.detail.contains("cache=50.0%"), "{}", recent.detail);
+        assert!(recent.detail.contains("total=2200"), "{}", recent.detail);
+        assert!(recent.detail.contains("est=$0.0090"), "{}", recent.detail);
+        let row = items
+            .iter()
+            .find(|item| item.label == "ses-priced")
+            .expect("session row");
+        assert!(row.detail.contains("rsn=100"), "{}", row.detail);
+        assert!(row.detail.contains("total=2200"), "{}", row.detail);
+        assert!(row.detail.contains("est=$0.0090"), "{}", row.detail);
+
+        // Switching to an unconfigured model label must report unpriced, not $0.
+        state.model_label = "unknown-model".into();
+        state.dialog = None;
+        state.pending_usage_refresh = true;
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let items = state.filtered_action_items();
+        let recent = items
+            .iter()
+            .find(|item| item.label.starts_with("Recent total"))
+            .expect("recent row");
+        assert!(recent.detail.contains("est=unpriced"), "{}", recent.detail);
+        store.shutdown().await.unwrap();
     }
 
     #[test]
@@ -7537,6 +7931,119 @@ And a compact summary:
             }]
         );
         assert!(s4.dialog.is_none());
+    }
+
+    #[test]
+    fn ask_user_question_and_answer_render_in_conversation_transcript() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::AskUserRequested {
+                request_id: "ask-row".into(),
+                question: "Which database backend should we use?".into(),
+                choices: vec!["SQLite".into(), "Postgres".into()],
+            },
+        ));
+        assert!(
+            state.transcript.iter().any(|row| matches!(
+                row,
+                TranscriptRow::QuestionNotice {
+                    question,
+                    choices,
+                    answer: None,
+                } if question == "Which database backend should we use?" && choices.len() == 2
+            )),
+            "question should be recorded in the transcript"
+        );
+        let pending_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(pending_txt.contains("Which database backend should we use?"));
+
+        let ops = state.handle_key(key(KeyCode::Char('2')), 100);
+        assert_eq!(
+            ops,
+            vec![Op::AnswerAskUser {
+                request_id: "ask-row".into(),
+                answer: "Postgres".into(),
+            }]
+        );
+        assert!(state.transcript.iter().rev().any(|row| matches!(
+            row,
+            TranscriptRow::QuestionNotice {
+                answer: Some(answer),
+                ..
+            } if answer == "Postgres"
+        )));
+        let answered_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            answered_txt.contains("Answer: Postgres"),
+            "answered transcript:\n{answered_txt}"
+        );
+    }
+
+    #[test]
+    fn error_notices_render_clean_readable_cards_without_raw_provider_json() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let raw = r#"Turn failed: provider error: provider stream error: HTTP 404 Not Found: {"type":"error","error":{"type":"not_found_error","message":"Function 'chat' not found for account 'acct-123'"}}"#;
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::Error {
+                message: raw.into(),
+            },
+        ));
+        // A failed turn summary for the same provider failure is the usual follow-up event; it
+        // must not append a second identical error card.
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Failed { error: raw.into() },
+                usage: TokenUsage::default(),
+            },
+        ));
+        let error_notices = state
+            .transcript
+            .iter()
+            .filter(|row| matches!(row, TranscriptRow::SystemNotice { is_error: true, .. }))
+            .count();
+        assert_eq!(error_notices, 1, "duplicate failure was rendered twice");
+        assert_eq!(
+            state.toasts.items.len(),
+            1,
+            "duplicate failure toasted twice"
+        );
+
+        let txt = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(
+            txt.contains("Endpoint or model not found (404)"),
+            "rendered:\n{txt}"
+        );
+        assert!(
+            txt.contains("Check `model` and `base_url`"),
+            "rendered:\n{txt}"
+        );
+        assert!(
+            txt.contains("Function 'chat' not found for account 'acct-123'"),
+            "rendered:\n{txt}"
+        );
+        assert!(
+            !txt.contains("{\"type\":\"error\""),
+            "raw JSON leaked into the conversation:\n{txt}"
+        );
+        assert!(
+            !txt.contains(r#"{"error""#),
+            "raw JSON leaked into the conversation:\n{txt}"
+        );
+
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::Error {
+                message: "No model configured: set `model` and the API key named by `api_key_env`"
+                    .into(),
+            },
+        ));
+        let txt = buffer_text(&render_to_buffer(&state, 120, 40));
+        assert!(txt.contains("No model configured"), "rendered:\n{txt}");
     }
 
     #[test]
@@ -9077,5 +9584,176 @@ And a compact summary:
         let next_hidden = layout.pills.last().expect("visible pill").tab_index + 1;
         assert!(state.handle_mouse_with_width(click(ax0), 80));
         assert_eq!(state.active_tab, next_hidden);
+    }
+
+    #[test]
+    fn ctrl_c_and_d_in_permission_prompt_reject_without_quitting() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::ApprovalRequested {
+                request_id: "req-ctrl-c".into(),
+                tool: "shell.exec".into(),
+                preview: "rm -rf /tmp/x".into(),
+            },
+        ));
+
+        let ops = state.handle_key(ctrl('c'), 100);
+        assert!(ops.is_empty());
+        assert!(!state.should_quit);
+        let perm = state
+            .pending_approval
+            .as_ref()
+            .expect("permission still open");
+        assert_eq!(perm.selected_pill, 2);
+        assert_eq!(perm.reject_reason.as_deref(), Some(""));
+
+        for ch in "unsafe".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        assert_eq!(
+            state
+                .pending_approval
+                .as_ref()
+                .unwrap()
+                .reject_reason
+                .as_deref(),
+            Some("unsafe")
+        );
+        assert!(state.handle_key(ctrl('c'), 100).is_empty());
+        assert_eq!(
+            state
+                .pending_approval
+                .as_ref()
+                .unwrap()
+                .reject_reason
+                .as_deref(),
+            Some("")
+        );
+        assert!(!state.should_quit);
+
+        assert!(state.handle_key(ctrl('c'), 100).is_empty());
+        let perm = state
+            .pending_approval
+            .as_ref()
+            .expect("permission still open");
+        assert!(perm.reject_reason.is_none());
+        assert_eq!(perm.selected_pill, 2);
+        assert!(!state.should_quit);
+    }
+
+    #[test]
+    fn ctrl_d_in_permission_prompt_opens_reject_flow_and_reject_input_closes() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ApprovalRequested {
+                request_id: "req-ctrl-d".into(),
+                tool: "fs.write".into(),
+                preview: "write a.txt".into(),
+            },
+        ));
+
+        assert!(state.handle_key(ctrl('d'), 100).is_empty());
+        assert!(!state.should_quit);
+        let perm = state
+            .pending_approval
+            .as_ref()
+            .expect("permission still open");
+        assert_eq!(perm.selected_pill, 2);
+        assert_eq!(perm.reject_reason.as_deref(), Some(""));
+
+        assert!(state.handle_key(ctrl('d'), 100).is_empty());
+        assert!(!state.should_quit);
+        let perm = state
+            .pending_approval
+            .as_ref()
+            .expect("permission still open");
+        assert!(perm.reject_reason.is_none());
+        assert_eq!(perm.selected_pill, 2);
+    }
+
+    #[test]
+    fn ctrl_c_clears_non_empty_composer_without_quitting() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.handle_key(key(KeyCode::Char('!')), 100);
+        for ch in "echo hi".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        assert!(state.prompt.shell_mode);
+        assert_eq!(state.prompt.lines, vec!["echo hi".to_string()]);
+
+        let ops = state.handle_key(ctrl('c'), 100);
+        assert!(ops.is_empty());
+        assert!(!state.should_quit);
+        assert!(state.prompt.is_empty());
+        assert_eq!(state.prompt.lines, vec![String::new()]);
+        assert_eq!(state.prompt.cursor_row, 0);
+        assert_eq!(state.prompt.cursor_col, 0);
+        assert!(!state.prompt.shell_mode);
+    }
+
+    #[test]
+    fn ctrl_d_deletes_in_non_empty_composer_without_quitting() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for ch in "abc".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+
+        assert!(state.handle_key(ctrl('d'), 100).is_empty());
+        assert!(!state.should_quit);
+        assert_eq!(state.prompt.lines, vec!["abc".to_string()]);
+
+        state.handle_key(ctrl('a'), 100);
+        assert!(state.handle_key(ctrl('d'), 100).is_empty());
+        assert!(!state.should_quit);
+        assert_eq!(state.prompt.lines, vec!["bc".to_string()]);
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_empty_composer() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let ops = state.handle_key(ctrl('c'), 100);
+        assert_eq!(ops, vec![Op::Shutdown]);
+        assert!(state.should_quit);
+    }
+
+    #[test]
+    fn ctrl_c_and_d_close_open_dialog_without_quitting() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        state.handle_key(ctrl('p'), 100);
+        assert!(state.dialog.is_some());
+        let ops = state.handle_key(ctrl('c'), 100);
+        assert!(ops.is_empty());
+        assert!(!state.should_quit);
+        assert!(state.dialog.is_none());
+
+        state.handle_key(ctrl('p'), 100);
+        assert!(state.dialog.is_some());
+        let ops = state.handle_key(ctrl('d'), 100);
+        assert!(ops.is_empty());
+        assert!(!state.should_quit);
+        assert!(state.dialog.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_dismisses_autocomplete_without_quitting_or_clearing_prompt() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.handle_key(key(KeyCode::Char('/')), 100);
+        assert!(state.prompt.autocomplete.is_some());
+
+        let ops = state.handle_key(ctrl('c'), 100);
+        assert!(ops.is_empty());
+        assert!(!state.should_quit);
+        assert!(state.prompt.autocomplete.is_none());
+        assert_eq!(state.prompt.lines, vec!["/".to_string()]);
     }
 }

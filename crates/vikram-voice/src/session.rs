@@ -2,10 +2,11 @@ use crate::aec::{DEFAULT_RENDER_REFERENCE_SECS, RenderReference};
 use crate::cancel::CancelToken;
 use crate::capture::DeviceSource;
 use crate::cloud_stt::CloudRecognizer;
-use crate::cloud_tts::{CloudSynth, OpenAiSynth};
+use crate::cloud_tts::{CartesiaSynth, CloudSynth, OpenAiSynth};
 use crate::helpers::{
     Scratch, first_available, missing_tool_message, pcm_from_bytes, run_cancellable, which,
 };
+use crate::kokoro::KokoroSynth;
 use crate::piper::{ResidentError, ResidentPiper};
 use crate::player::DevicePlayer;
 use crate::vad::{chunk_rms, detect_speech, is_loud};
@@ -100,7 +101,7 @@ pub trait Recognizer: Send {
 /// An engine that can caption a growing buffer while the operator is still speaking.
 ///
 /// Kept apart from [`Recognizer`] on purpose: captioning is only honest on an engine that can
-/// run on a partial take, and wavo is the only engine, with a partial path of its own. A session
+/// run on a partial take, and the local engine owns the partial path. A session
 /// whose recognizer does not implement this has no [`VoiceSession::listen_live`] at all rather
 /// than one that never fires.
 pub trait Captioner {
@@ -116,7 +117,7 @@ pub trait Captioner {
     }
 }
 
-/// The built-in chain captions through wavo's partial path; `AsrEngine::transcribe_partial`
+/// The built-in chain captions through the local engine's partial path; `AsrEngine::transcribe_partial`
 /// is the inherent method that already refuses to download mid-stream.
 impl Captioner for AsrEngine {
     fn transcribe_partial(&mut self, pcm: &[i16]) -> Result<String> {
@@ -928,8 +929,9 @@ impl Synthesizer for HelperSynth {
 }
 
 /// The synthesizer a session speaks through. `Local` is the built-in vikram voice; `Cloud` is
-/// ElevenLabs and `Compatible` the OpenAI-compatible shape, each with a local synthesizer behind
-/// it, so a cloud failure costs one note and never the turn.
+/// ElevenLabs, `Compatible` the OpenAI-compatible shape, `Cartesia` the Cartesia REST API, and
+/// `Kokoro` the local Kokoro helper. Each opt-in provider has a local synthesizer behind it, so
+/// a cloud or helper failure costs one note and never the turn.
 pub enum VoiceSynth {
     Local(HelperSynth),
     Cloud {
@@ -940,11 +942,19 @@ pub enum VoiceSynth {
         cloud: OpenAiSynth,
         local: Box<dyn Synthesizer + Send + Sync>,
     },
+    Cartesia {
+        cloud: CartesiaSynth,
+        local: Box<dyn Synthesizer + Send + Sync>,
+    },
+    Kokoro {
+        kokoro: KokoroSynth,
+        local: Box<dyn Synthesizer + Send + Sync>,
+    },
 }
 
 impl VoiceSynth {
-    /// The backend the operator asked for. Anything but `elevenlabs` is the local voice, which is
-    /// also where an unreadable `tts_backend` lands after `validate` has refused it.
+    /// The backend the operator asked for. Anything unrecognised lands on the local voice, which
+    /// is also where an unreadable `tts_backend` lands after `validate` has refused it.
     pub fn new(config: &VoiceConfig) -> Self {
         let local = HelperSynth::new(config);
         match TtsProvider::parse(&config.tts_provider) {
@@ -955,6 +965,17 @@ impl VoiceSynth {
             Some(provider) if provider.is_compatible() => Self::Compatible {
                 cloud: OpenAiSynth::new(config),
                 local: Box::new(local),
+            },
+            Some(TtsProvider::Cartesia) => Self::Cartesia {
+                cloud: CartesiaSynth::new(config),
+                local: Box::new(local),
+            },
+            Some(TtsProvider::Kokoro) => match KokoroSynth::from_config(config) {
+                Ok(kokoro) => Self::Kokoro {
+                    kokoro,
+                    local: Box::new(local),
+                },
+                Err(_) => Self::Local(local),
             },
             _ => Self::Local(local),
         }
@@ -976,9 +997,30 @@ impl VoiceSynth {
         Self::Compatible { cloud, local }
     }
 
+    /// The Cartesia pair built from parts, for the fallback test.
+    #[cfg(test)]
+    pub(crate) fn with_cartesia_parts(
+        cloud: CartesiaSynth,
+        local: Box<dyn Synthesizer + Send + Sync>,
+    ) -> Self {
+        Self::Cartesia { cloud, local }
+    }
+
+    /// The Kokoro pair built from parts, for the fallback test.
+    #[cfg(test)]
+    pub(crate) fn with_kokoro_parts(
+        kokoro: KokoroSynth,
+        local: Box<dyn Synthesizer + Send + Sync>,
+    ) -> Self {
+        Self::Kokoro { kokoro, local }
+    }
+
     /// True when a cloud voice is the one that speaks first.
     pub fn is_cloud(&self) -> bool {
-        matches!(self, Self::Cloud { .. } | Self::Compatible { .. })
+        matches!(
+            self,
+            Self::Cloud { .. } | Self::Compatible { .. } | Self::Cartesia { .. }
+        )
     }
 
     /// The ElevenLabs half, when that is the provider selected.
@@ -996,13 +1038,24 @@ impl VoiceSynth {
             _ => None,
         }
     }
+
+    /// The Cartesia half, when that is the provider selected.
+    pub fn cartesia(&self) -> Option<&CartesiaSynth> {
+        match self {
+            Self::Cartesia { cloud, .. } => Some(cloud),
+            _ => None,
+        }
+    }
 }
 
 impl Synthesizer for VoiceSynth {
     fn warm(&self) {
         match self {
             Self::Local(local) => local.warm(),
-            Self::Cloud { local, .. } | Self::Compatible { local, .. } => local.warm(),
+            Self::Cloud { local, .. }
+            | Self::Compatible { local, .. }
+            | Self::Cartesia { local, .. }
+            | Self::Kokoro { local, .. } => local.warm(),
         }
     }
 
@@ -1039,15 +1092,41 @@ impl Synthesizer for VoiceSynth {
                     }
                 }
             }
+            Self::Cartesia { cloud, local } => match cloud.synthesize_cancellable(text, cancel) {
+                Ok(wav) => Ok(wav),
+                Err(VoiceError::Cancelled) => Err(VoiceError::Cancelled),
+                Err(err) => {
+                    cloud.note_once(
+                        "cartesia",
+                        format!("cartesia: {err}; the vikram voice spoke instead"),
+                    );
+                    local.synthesize_cancellable(text, cancel)
+                }
+            },
+            Self::Kokoro { kokoro, local } => match kokoro.synthesize_cancellable(text, cancel) {
+                Ok(wav) => Ok(wav),
+                Err(VoiceError::Cancelled) => Err(VoiceError::Cancelled),
+                Err(err) => {
+                    kokoro.note_once(
+                        "kokoro",
+                        format!("kokoro: {err}; the vikram voice spoke instead"),
+                    );
+                    local.synthesize_cancellable(text, cancel)
+                }
+            },
         }
     }
 
-    /// Raw PCM only from the local voice. A cloud provider is the one that speaks first, and its
-    /// audio never reaches this path: the WAV path keeps its existing fallback to the local voice.
+    /// Raw PCM only from the local voice. A cloud or helper provider is the one that speaks
+    /// first, and its audio never reaches this path: the WAV path keeps its existing fallback to
+    /// the local voice.
     fn raw_producer(&self) -> Option<RawProducer> {
         match self {
             Self::Local(local) => local.raw_producer(),
-            Self::Cloud { .. } | Self::Compatible { .. } => None,
+            Self::Cloud { .. }
+            | Self::Compatible { .. }
+            | Self::Cartesia { .. }
+            | Self::Kokoro { .. } => None,
         }
     }
 
@@ -1064,11 +1143,21 @@ impl Synthesizer for VoiceSynth {
                 notes.extend(local.notes());
                 notes
             }
+            Self::Cartesia { cloud, local } => {
+                let mut notes = cloud.notes();
+                notes.extend(local.notes());
+                notes
+            }
+            Self::Kokoro { kokoro, local } => {
+                let mut notes = kokoro.notes();
+                notes.extend(local.notes());
+                notes
+            }
         }
     }
 }
 
-/// The recognizer a session listens through. `Local` is the built-in wavo chain; `Cloud` is the
+/// The recognizer a session listens through. `Local` is the built-in local engine chain; `Cloud` is the
 /// opt-in cloud recognizer with the local chain behind it; `WebSpeech` is the optional keyless
 /// browser bridge, also with the local chain behind it. Either opt-in failure costs one note and
 /// never the turn. Captions always come from the local chain: a cloud call every 400 ms of speech
@@ -1181,7 +1270,7 @@ fn transcribe_via(
         Err(err) => {
             if note.is_none() {
                 *note = Some(format!(
-                    "{label}: {err}; transcribing with the built-in wavo model"
+                    "{label}: {err}; transcribing with the built-in local model"
                 ));
             }
             local.transcribe_cancellable(pcm, cancel)
@@ -1319,7 +1408,7 @@ fn samples_for(sample_rate: u16, ms: u64) -> usize {
 }
 
 /// A push-to-talk loop. The four stages are traits so tests run without a microphone or model.
-/// The default source is the built-in cpal engine, the default recognizer the built-in wavo
+/// The default source is the built-in cpal engine, the default recognizer the built-in local
 /// engine, and the default player the built-in cpal output; helper binaries are only fallback
 /// tiers inside capture and synthesis.
 pub struct VoiceSession<S = DeviceSource, R = VoiceRecognizer, Y = VoiceSynth, P = DevicePlayer> {
@@ -1336,6 +1425,10 @@ pub struct VoiceSession<S = DeviceSource, R = VoiceRecognizer, Y = VoiceSynth, P
     firewall: crate::TurnFirewall,
     /// Tool work running off the audio loop (see [`Self::spawn_thinking`]).
     thinking: Option<ThinkingTask>,
+    /// The speech-trimmed PCM of the last take, at [`VoiceConfig::sample_rate`], kept for a
+    /// caller that needs the audio as well as the transcript (speaker ID, diagnostics). Cleared
+    /// when a take has no speech.
+    last_take: Vec<i16>,
 }
 
 struct ThinkingTask {
@@ -1446,7 +1539,19 @@ where
             notes: Mutex::new(Vec::new()),
             firewall: crate::TurnFirewall::new(),
             thinking: None,
+            last_take: Vec::new(),
         }
+    }
+
+    /// The speech-trimmed PCM of the last take, at [`Self::sample_rate`]. Empty when the last
+    /// listen heard no speech or used a remote recognizer that did not capture local audio.
+    pub fn last_take_pcm(&self) -> &[i16] {
+        &self.last_take
+    }
+
+    /// The rate [`Self::last_take_pcm`] is sampled at.
+    pub fn sample_rate(&self) -> u16 {
+        self.config.sample_rate
     }
 
     /// Ask every stage of this session to stop what it is doing. Safe to call from any thread.
@@ -1628,11 +1733,30 @@ where
     pub fn listen_live_tapped_with_prefix<F: FnMut(&str), G: FnMut(f32)>(
         &mut self,
         prefix: &[i16],
-        mut on_partial: F,
-        mut on_level: G,
+        on_partial: F,
+        on_level: G,
     ) -> Result<Option<String>>
     where
         R: Captioner,
+    {
+        self.listen_live_tapped_with_prefix_and_chunks(prefix, on_partial, on_level, |_| {})
+    }
+
+    /// [`Self::listen_live_tapped_with_prefix`] with a raw-chunk tap: `on_chunk` receives every
+    /// config-rate mono chunk as it arrives, which is what feeds an acoustic wake detector or
+    /// another live monitor without opening a second microphone. Only local capture fires it.
+    pub fn listen_live_tapped_with_prefix_and_chunks<F, G, H>(
+        &mut self,
+        prefix: &[i16],
+        mut on_partial: F,
+        mut on_level: G,
+        mut on_chunk: H,
+    ) -> Result<Option<String>>
+    where
+        R: Captioner,
+        F: FnMut(&str),
+        G: FnMut(f32),
+        H: FnMut(&[i16]),
     {
         // The browser bridge records in the page, so there is no local audio to caption. The
         // plain path is the honest one, and it needs no microphone.
@@ -1640,7 +1764,7 @@ where
             return self.listen_once();
         }
         self.phase = VoicePhase::Capturing;
-        let turn = self.listen_live_turn(prefix, &mut on_partial, &mut on_level);
+        let turn = self.listen_live_turn(prefix, &mut on_partial, &mut on_level, &mut on_chunk);
         if turn.is_err() {
             self.phase = VoicePhase::Idle;
         }
@@ -1653,6 +1777,7 @@ where
         if !self.config.stt_enabled {
             return Err(VoiceError::SttDisabled);
         }
+        self.last_take.clear();
         if !self.recognizer.captures_audio() {
             return self.listen_once();
         }
@@ -1679,6 +1804,7 @@ where
         if !self.config.stt_enabled {
             return Err(VoiceError::SttDisabled);
         }
+        self.last_take.clear();
         // The browser bridge records the microphone in the page; opening the local one as well
         // would be a second microphone for one utterance, and its audio would be thrown away.
         if !self.recognizer.captures_audio() {
@@ -1713,6 +1839,7 @@ where
     /// `local_only` skips the selected provider: the path a failed bridge takes so it is not
     /// opened a second time for the take that was just recorded for the fallback.
     fn transcribe_take_with(&mut self, pcm: Vec<i16>, local_only: bool) -> Result<Option<String>> {
+        self.last_take.clear();
         if pcm.len() < self.config.sample_rate as usize / 100 {
             self.phase = VoicePhase::Idle;
             return Ok(None);
@@ -1736,6 +1863,7 @@ where
         };
         self.phase = VoicePhase::Transcribing;
         let mut take = pcm[start..end].to_vec();
+        self.last_take = take.clone();
         crate::dsp::condition_for_stt(&mut take, self.config.sample_rate, true);
         let turn = if local_only {
             self.recognizer.transcribe_local(&take, &self.cancel)
@@ -1751,6 +1879,7 @@ where
         prefix: &[i16],
         on_partial: &mut dyn FnMut(&str),
         on_level: &mut dyn FnMut(f32),
+        on_chunk: &mut dyn FnMut(&[i16]),
     ) -> Result<Option<String>>
     where
         R: Captioner,
@@ -1758,6 +1887,7 @@ where
         if !self.config.stt_enabled {
             return Err(VoiceError::SttDisabled);
         }
+        self.last_take.clear();
         // Pay the model load before the microphone opens: on an integrated GPU the first decode
         // compiles kernels for tens of seconds, and doing that inside the first caption reads as a
         // hung microphone.
@@ -1785,6 +1915,7 @@ where
         let mut caption_due = Instant::now();
         let mut caption_error: Option<String> = None;
         let pcm = source.record_streaming(max_ms, cancel, &mut |chunk: &[i16]| {
+            on_chunk(chunk);
             on_level(chunk_rms(chunk));
             buffer.extend_from_slice(chunk);
             if caption_error.is_some() {
@@ -2497,10 +2628,17 @@ mod tests {
         session.phase = VoicePhase::Speaking;
         let err = session.listen_once().unwrap_err();
         assert!(matches!(err, VoiceError::InputSuspended));
-        assert_eq!(session.phase, VoicePhase::Speaking, "phase untouched by refused listen");
+        assert_eq!(
+            session.phase,
+            VoicePhase::Speaking,
+            "phase untouched by refused listen"
+        );
         session.phase = VoicePhase::Idle;
         // Once idle again the guard is gone (the mock source yields nothing here).
-        assert!(!matches!(session.listen_once(), Err(VoiceError::InputSuspended)));
+        assert!(!matches!(
+            session.listen_once(),
+            Err(VoiceError::InputSuspended)
+        ));
     }
 
     #[test]
@@ -2513,7 +2651,10 @@ mod tests {
             })
             .unwrap();
         assert!(session.is_thinking());
-        assert!(!heard.lock().unwrap().is_empty(), "the ack was spoken immediately");
+        assert!(
+            !heard.lock().unwrap().is_empty(),
+            "the ack was spoken immediately"
+        );
         // Speaking blocks the safe point: a finished result waits until playback ends.
         session.phase = VoicePhase::Speaking;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -2523,7 +2664,10 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
         session.phase = VoicePhase::Idle;
-        let answer = session.take_thinking_result().expect("answer at idle").unwrap();
+        let answer = session
+            .take_thinking_result()
+            .expect("answer at idle")
+            .unwrap();
         assert_eq!(answer, "The build is green.");
         assert!(!session.is_thinking(), "collected once");
     }
@@ -2531,7 +2675,9 @@ mod tests {
     #[test]
     fn barge_in_drops_a_stale_thinking_result() {
         let (mut session, _, _) = session(Vec::new(), None);
-        session.spawn_thinking(None, || Ok("old answer".to_string())).unwrap();
+        session
+            .spawn_thinking(None, || Ok("old answer".to_string()))
+            .unwrap();
         session.barge_in();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         while std::time::Instant::now() < deadline {
@@ -3325,7 +3471,14 @@ mod tests {
         impl Recognizer for PrefixRecognizer {
             fn transcribe(&mut self, pcm: &[i16]) -> Result<Option<String>> {
                 self.saw_prefix = pcm.iter().any(|s| *s >= self.prefix_sample);
-                Ok(Some(if self.saw_prefix { "interrupted words" } else { "missing prefix" }.to_owned()))
+                Ok(Some(
+                    if self.saw_prefix {
+                        "interrupted words"
+                    } else {
+                        "missing prefix"
+                    }
+                    .to_owned(),
+                ))
             }
         }
         impl Captioner for PrefixRecognizer {
@@ -3353,6 +3506,40 @@ mod tests {
         );
         let heard = session.listen_live_tapped_with_prefix(&prefix, |_| {}, |_| {});
         assert_eq!(heard.unwrap().as_deref(), Some("interrupted words"));
+    }
+
+    #[test]
+    fn live_chunk_tap_sees_every_chunk_and_the_last_take_keeps_the_speech() {
+        let chunks = spoken_chunks();
+        let expected_samples: usize = chunks.iter().map(Vec::len).sum();
+        let (mut session, _) = live_session(chunks.clone(), Some("hello vikram"));
+        let mut tapped = 0usize;
+        let heard = session.listen_live_tapped_with_prefix_and_chunks(
+            &[],
+            |_| {},
+            |_| {},
+            |chunk| tapped += chunk.len(),
+        );
+        assert_eq!(heard.unwrap().as_deref(), Some("hello vikram"));
+        assert_eq!(
+            tapped, expected_samples,
+            "the tap sees every captured sample"
+        );
+        let take = session.last_take_pcm();
+        assert!(!take.is_empty(), "a spoken take is kept for speaker ID");
+        assert!(take.iter().any(|sample| *sample != 0));
+        assert_eq!(
+            session.sample_rate(),
+            VoiceConfig::default().sample_rate,
+            "last_take_pcm is at the configured rate"
+        );
+    }
+
+    #[test]
+    fn a_silent_take_leaves_no_audio_for_speaker_id() {
+        let (mut session, _, _) = session(vec![0; 3_200], Some("invented"));
+        assert_eq!(session.listen_once().unwrap(), None);
+        assert!(session.last_take_pcm().is_empty());
     }
 
     #[test]
@@ -3894,6 +4081,80 @@ mod tests {
         assert_eq!(cloud.cloud().map(CloudSynth::voice_id), Some("abc"));
     }
 
+    #[test]
+    fn a_cartesia_failure_speaks_through_the_local_voice_and_says_so_once() {
+        let config = VoiceConfig {
+            tts_provider: "cartesia".into(),
+            tts_voice_id: "voice-123".into(),
+            ..Default::default()
+        };
+        let cloud = CartesiaSynth::with_parts(
+            &config,
+            Some("test-key".into()),
+            Box::new(OfflineTransport("HTTP 500: upstream".into())),
+        );
+        let mut synth =
+            VoiceSynth::with_cartesia_parts(cloud, Box::new(FixedSynth(b"RIFF-local".to_vec())));
+        assert!(synth.is_cloud());
+        assert_eq!(
+            synth.cartesia().map(CartesiaSynth::voice_id),
+            Some("voice-123")
+        );
+
+        assert_eq!(
+            synth.synthesize("turn on the lights").unwrap(),
+            b"RIFF-local"
+        );
+        let notes = synth.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("cartesia:"), "{notes:?}");
+        assert!(notes[0].contains("vikram voice"), "{notes:?}");
+        synth.synthesize("and again").unwrap();
+        assert_eq!(synth.notes().len(), 1, "still one note per session");
+
+        let selected = VoiceSynth::new(&config);
+        assert!(selected.is_cloud());
+        assert_eq!(
+            selected.cartesia().map(CartesiaSynth::model),
+            Some("sonic-3")
+        );
+        assert!(selected.cloud().is_none());
+    }
+
+    #[test]
+    fn a_kokoro_helper_failure_falls_back_to_the_local_voice_once() {
+        if crate::which("python3").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("broken_kokoro.py");
+        fs::write(
+            &script,
+            "import sys\nprint('missing kokoro', file=sys.stderr)\nsys.exit(2)\n",
+        )
+        .unwrap();
+        let config = VoiceConfig {
+            tts_provider: "kokoro".into(),
+            kokoro_helper: Some(script),
+            ..Default::default()
+        };
+        let kokoro = KokoroSynth::from_config(&config).unwrap();
+        let mut synth =
+            VoiceSynth::with_kokoro_parts(kokoro, Box::new(FixedSynth(b"RIFF-local".to_vec())));
+        assert!(!synth.is_cloud(), "Kokoro is a local helper, not a cloud");
+        assert_eq!(synth.synthesize("hello").unwrap(), b"RIFF-local");
+        let notes = synth.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("kokoro:"), "{notes:?}");
+        assert!(notes[0].contains("vikram voice"), "{notes:?}");
+        synth.synthesize("again").unwrap();
+        assert_eq!(synth.notes().len(), 1, "still one note per session");
+
+        let selected = VoiceSynth::new(&config);
+        assert!(!selected.is_cloud());
+        assert!(matches!(selected, VoiceSynth::Kokoro { .. }));
+    }
+
     /// A transport that never opens a socket and always answers with a fixed transcript.
     struct OfflineStt(String);
 
@@ -3920,9 +4181,11 @@ mod tests {
         }
     }
 
-    fn google_config() -> VoiceConfig {
+    fn custom_config() -> VoiceConfig {
         VoiceConfig {
-            stt_provider: "google".into(),
+            stt_provider: "custom".into(),
+            stt_base_url: "https://asr.example.test/v1".into(),
+            stt_model: "whisper-1".into(),
             ..Default::default()
         }
     }
@@ -3930,11 +4193,9 @@ mod tests {
     #[test]
     fn a_cloud_transcript_is_used_as_it_arrives() {
         let mut cloud = CloudRecognizer::with_parts(
-            &google_config(),
+            &custom_config(),
             Some("k".into()),
-            Box::new(OfflineStt(
-                r#"{"results":[{"alternatives":[{"transcript":"hello from google"}]}]}"#.into(),
-            )),
+            Box::new(OfflineStt(r#"{"text":"hello from custom cloud"}"#.into())),
         );
         let mut local = FakeRecognizer {
             text: Some("local words".into()),
@@ -3949,7 +4210,7 @@ mod tests {
             &mut note,
         )
         .unwrap();
-        assert_eq!(text.as_deref(), Some("hello from google"));
+        assert_eq!(text.as_deref(), Some("hello from custom cloud"));
         assert_eq!(
             local.calls.load(Ordering::SeqCst),
             0,
@@ -3961,7 +4222,7 @@ mod tests {
     #[test]
     fn a_cloud_failure_transcribes_locally_and_leaves_one_note() {
         let mut cloud = CloudRecognizer::with_parts(
-            &google_config(),
+            &custom_config(),
             Some("k".into()),
             Box::new(BrokenStt("HTTP 503: unavailable".into())),
         );
@@ -3982,9 +4243,9 @@ mod tests {
         assert_eq!(text.as_deref(), Some("local words"));
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the turn is never dead");
         let first = note.clone().expect("a failure is reported");
-        assert!(first.starts_with("google:"), "{first}");
+        assert!(first.starts_with("custom:"), "{first}");
         assert!(first.contains("503"), "{first}");
-        assert!(first.contains("built-in wavo"), "{first}");
+        assert!(first.contains("built-in local model"), "{first}");
 
         // A second failure keeps the one note: one per session, not one per utterance.
         transcribe_via_cloud(
@@ -4005,7 +4266,7 @@ mod tests {
     #[test]
     fn a_cloud_cancel_is_not_a_failure_and_never_falls_back() {
         let mut cloud = CloudRecognizer::with_parts(
-            &google_config(),
+            &custom_config(),
             Some("k".into()),
             Box::new(OfflineStt("{}".into())),
         );
@@ -4028,7 +4289,7 @@ mod tests {
     #[test]
     fn a_missing_cloud_key_is_a_note_not_a_dead_turn() {
         let mut cloud =
-            CloudRecognizer::with_parts(&google_config(), None, Box::new(OfflineStt("{}".into())));
+            CloudRecognizer::with_parts(&custom_config(), None, Box::new(OfflineStt("{}".into())));
         let mut local = FakeRecognizer {
             text: Some("local words".into()),
             calls: Arc::new(AtomicUsize::new(0)),
@@ -4051,11 +4312,11 @@ mod tests {
         assert!(!local.is_cloud());
         assert!(local.cloud().is_none());
 
-        let cloud = VoiceRecognizer::new(&google_config());
+        let cloud = VoiceRecognizer::new(&custom_config());
         assert!(cloud.is_cloud());
         assert_eq!(
             cloud.cloud().map(CloudRecognizer::provider),
-            Some(SttProvider::Google)
+            Some(SttProvider::Custom)
         );
     }
 
@@ -4124,7 +4385,7 @@ mod tests {
         let first = note.clone().expect("a bridge failure is reported");
         assert!(first.starts_with("webspeech:"), "{first}");
         assert!(first.contains("xdg-open"), "{first}");
-        assert!(first.contains("built-in wavo"), "{first}");
+        assert!(first.contains("built-in local model"), "{first}");
 
         // A second failure keeps the one note.
         transcribe_via(

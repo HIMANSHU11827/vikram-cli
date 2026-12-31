@@ -261,6 +261,22 @@ You reported the work as finished, but a file-editing call in this turn failed a
 retried successfully — its ✗ result is above. A change that was never made cannot be finished. Fix \
 the cause and run that call again, or say plainly what failed and what is still undone.";
 
+/// What the model is told when it claims the task is done after failed tool calls with no
+/// successful call this turn (or after the last mutating call failed). Conservative: this only
+/// fires when the transcript already contradicts the claim.
+const CLAIMED_DONE_UNVERIFIED_NUDGE: &str = "\
+You reported the work as done, but no tool call this turn succeeded and the last mutating action \
+failed — its ✗ result is above. The claim and the evidence disagree. Retry with a different \
+approach, or say plainly what failed and what is still undone.";
+
+/// What the model is told when a loop of identical or all-failing tool rounds reaches the nudge
+/// threshold. It names the repetition and asks for a different approach or an honest blocker.
+const STALLED_ROUNDS_NUDGE: &str = "\
+Your recent tool calls are stuck in a loop — the same call with identical or near-identical \
+arguments, or nothing but failures — and no progress is being made. Stop repeating it: change the \
+approach (different arguments, a different tool for the same goal) or report plainly what is \
+blocking you. Repeating it unchanged again will end the turn as failed.";
+
 /// What the model is told when it tries to end a turn while its own plan still has steps that
 /// are not done. The gate nudges rather than blocks: the honest exits are finishing the steps or
 /// rewriting the plan, and a reply that says why the rest cannot be done is an answer too.
@@ -276,6 +292,7 @@ const GATE_ANNOUNCED: &str = "announced_but_not_performed";
 const GATE_UNVERIFIED_EDITS: &str = "unverified_edits";
 const GATE_UNVERIFIED_CLAIM: &str = "unverified_claim";
 const GATE_TERMINAL: &str = "terminal_guard";
+const GATE_CLAIMED_DONE: &str = "claimed_done_without_success";
 const GATE_PLAN_PENDING: &str = "plan_pending";
 /// A plugin's `stop` hook forcing continuation. Charged through this same chain (see
 /// [`StopChain::charge_stop_hook`]) so a hook that forces at every stop decision spends the
@@ -333,7 +350,7 @@ fn announces_action(reply: &str) -> bool {
 /// Whether the reply declares the work finished. Narrow for the same reason as the claim
 /// detector: it only matters when a failed edit already contradicts the declaration.
 fn claims_completion(reply: &str) -> bool {
-    let mut text = reply.to_lowercase();
+    let mut text = reply.to_lowercase().replace('’', "'");
     for negated in [
         "not done",
         "not finished",
@@ -350,6 +367,11 @@ fn claims_completion(reply: &str) -> bool {
         "have not finished",
         "not yet",
         "left undone",
+        "not fixed",
+        "couldn't fix",
+        "could not fix",
+        "नहीं हुआ",
+        "नहीं हुआ है",
     ] {
         text = text.replace(negated, " ");
     }
@@ -358,10 +380,73 @@ fn claims_completion(reply: &str) -> bool {
         "finished",
         "complete",
         "completed",
+        "fixed",
+        "resolved",
         "all set",
         "that's it",
+        "✅",
+        "✓",
+        "ho gaya",
+        "ho gya",
+        "kar diya",
+        "pur ho gaya",
+        "हो गया",
+        "पूरा हुआ",
+        "सफल",
+        "terminé",
+        "hecho",
+        "fertig",
     ];
     CLAIMS.iter().any(|claim| text.contains(claim))
+}
+
+/// Best-effort classification of tool calls that can change host or workspace state. The
+/// tree-editing check is authoritative for file writes and edit-looking shell commands; the
+/// remaining explicit tools are known mutators. Read-only shell/terminal commands are excluded
+/// so a failed check is not mistaken for a failed mutation.
+fn is_mutating_call(call: &ToolCall) -> bool {
+    if call_edits_the_tree(call) {
+        return true;
+    }
+    matches!(
+        call.name.as_str(),
+        "terminal.write"
+            | "process.start"
+            | "process.kill"
+            | "process.write"
+            | "process.restart"
+            | "computer.click"
+            | "computer.key"
+            | "computer.type"
+            | "computer.scroll"
+            | "computer.focus"
+            | "computer.guide"
+            | "browser.click"
+            | "browser.type"
+            | "browser.navigate"
+            | "browser.eval"
+            | "browser.scroll"
+            | "media.play"
+            | "media.stop"
+            | "memory.save"
+            | "memory.note"
+            | "memory.delete"
+            | "memory.forget"
+            | "plan.update"
+            | "goal.set"
+            | "goal.update"
+            | "ticket.create"
+            | "ticket.update"
+            | "ticket.delete"
+            | "ticket.comment"
+            | "skill.create"
+            | "skill.delete"
+            | "subagent.spawn"
+            | "bot.run"
+            | "hive.delegate"
+            | "worker.stop"
+            | "worker.resume"
+    )
 }
 
 /// What one text-only reply is judged against: the reply itself, and what the turn has actually
@@ -373,6 +458,13 @@ struct StopFacts<'a> {
     verified_this_turn: bool,
     /// Tree-editing tools that ran and failed this turn and were never retried successfully.
     failed_edits: &'a [String],
+    /// Successful tool calls this turn (any tool).
+    tool_calls_succeeded: u32,
+    /// Failed non-verification tool calls this turn. A failed check has its own auto-repair
+    /// path, so it is deliberately excluded here.
+    tool_calls_failed: u32,
+    /// Whether the most recent mutating tool call returned an error.
+    last_mutation_failed: bool,
     /// The session's plan still has pending or in-progress steps.
     unfinished_plan: bool,
 }
@@ -410,6 +502,7 @@ struct StopChain {
     edits: u32,
     claim: u32,
     terminal: u32,
+    claimed_done: u32,
     plan: u32,
     hook_stop: u32,
     total: u32,
@@ -428,6 +521,7 @@ impl StopChain {
             edits: 0,
             claim: 0,
             terminal: 0,
+            claimed_done: 0,
             plan: 0,
             hook_stop: 0,
             total: 0,
@@ -447,6 +541,7 @@ impl StopChain {
             GATE_UNVERIFIED_EDITS => self.edits,
             GATE_UNVERIFIED_CLAIM => self.claim,
             GATE_TERMINAL => self.terminal,
+            GATE_CLAIMED_DONE => self.claimed_done,
             GATE_PLAN_PENDING => self.plan,
             GATE_STOP_HOOK => self.hook_stop,
             _ => 0,
@@ -480,6 +575,7 @@ impl StopChain {
             GATE_UNVERIFIED_EDITS => self.edits += 1,
             GATE_UNVERIFIED_CLAIM => self.claim += 1,
             GATE_TERMINAL => self.terminal += 1,
+            GATE_CLAIMED_DONE => self.claimed_done += 1,
             GATE_PLAN_PENDING => self.plan += 1,
             _ => {}
         }
@@ -559,6 +655,28 @@ impl StopChain {
                     &format!(
                         "the reply declared the work finished while `{failed}` failed this turn and \
                          was never retried successfully"
+                    ),
+                ),
+            );
+        }
+        // The conservative second half of the claimed-done guard: a completion claim with
+        // zero successful tool calls and at least one failed call, or after the last mutating
+        // call failed. One nudge, then a repeated claim is allowed through.
+        if self.claimed_done < Self::WORD_GATE_LIMIT
+            && self.can_veto()
+            && claims_completion(facts.reply)
+            && (facts.last_mutation_failed
+                || (facts.tool_calls_succeeded == 0 && facts.tool_calls_failed > 0))
+        {
+            return self.veto(
+                GATE_CLAIMED_DONE,
+                CLAIMED_DONE_UNVERIFIED_NUDGE,
+                stop_notice(
+                    GATE_CLAIMED_DONE,
+                    &format!(
+                        "the reply claimed completion with no successful tool call this turn \
+                         ({} failed, {} succeeded) — asked the model to retry or report the blocker",
+                        facts.tool_calls_failed, facts.tool_calls_succeeded
                     ),
                 ),
             );
@@ -779,6 +897,222 @@ impl StuckDetector {
         } else {
             None
         }
+    }
+
+    /// Whether this detector already reported `kind` earlier in the turn.
+    fn has_fired(&self, kind: &str) -> bool {
+        self.fired.contains(&kind)
+    }
+}
+
+/// Which stalled shape [`StallGuard`] observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StallKind {
+    /// The same tool call signature repeated consecutively.
+    IdenticalRounds,
+    /// Consecutive rounds in which every tool call failed.
+    FailedRounds,
+}
+
+impl StallKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IdenticalRounds => "stalled_identical_calls",
+            Self::FailedRounds => "stalled_failed_rounds",
+        }
+    }
+}
+
+/// What [`StallGuard`] says about the current round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StallVerdict {
+    None,
+    Nudge {
+        kind: StallKind,
+        rounds: u32,
+        tool: Option<String>,
+        instruction: String,
+    },
+    Abort {
+        kind: StallKind,
+        rounds: u32,
+        tool: Option<String>,
+        reason: String,
+    },
+}
+
+/// Consecutive identical-call and all-failed-round tracker with a one-shot nudge and a hard cap.
+///
+/// This complements the earlier [`StuckDetector`] (which names exact repeats and alternation once)
+/// and [`RepeatGuard`] (which advises every third failure). It exists to put a hard ceiling on a
+/// loop that never changes anything: after [`STALL_NUDGE_AT`] rounds the model gets one steering
+/// instruction, and after [`STALL_ABORT_AT`] the turn ends honestly as failed instead of spending
+/// the whole step budget.
+///
+/// Polling tools (worker status/list, process list/read, jobs, daemon, cron status) are exempt:
+/// an agent waiting for a background job can repeat the same read legally.
+struct StallGuard {
+    last_signature: Option<Vec<(String, String)>>,
+    identical_rounds: u32,
+    failed_rounds: u32,
+    nudged_identical: bool,
+    nudged_failed: bool,
+}
+
+/// Rounds of repetition before the model is steered once.
+const STALL_NUDGE_AT: u32 = 3;
+/// Hard cap of consecutive stalled rounds before the turn ends as failed. Kept above the 8-round
+/// retry behaviour a turn test pins ("a model repeating a failing call keeps working"), while
+/// still guaranteeing a finite wall well below the default step budget.
+const STALL_ABORT_AT: u32 = 10;
+
+fn is_polling_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "worker.list"
+            | "worker.status"
+            | "worker.collect"
+            | "worker.notes"
+            | "process.list"
+            | "process.read"
+            | "jobs.list"
+            | "jobs.status"
+            | "jobs.wait"
+            | "daemon.status"
+            | "daemon.list"
+            | "cron.list"
+            | "cron.status"
+            | "cron.history"
+            | "time.now"
+    )
+}
+
+/// Canonical, near-identical-tolerant string for tool arguments: object keys sorted, string
+/// whitespace collapsed. Paths stay case-sensitive; only formatting noise is normalised.
+fn normalized_argument(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => {
+            let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            serde_json::to_string(&normalized).unwrap_or_else(|_| "\"\"".to_owned())
+        }
+        serde_json::Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(normalized_argument)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    let key_json = serde_json::to_string(key).unwrap_or_default();
+                    format!("{key_json}:{}", normalized_argument(&map[key]))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+impl StallGuard {
+    fn new() -> Self {
+        Self {
+            last_signature: None,
+            identical_rounds: 0,
+            failed_rounds: 0,
+            nudged_identical: false,
+            nudged_failed: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_signature = None;
+        self.identical_rounds = 0;
+        self.failed_rounds = 0;
+        self.nudged_identical = false;
+        self.nudged_failed = false;
+    }
+
+    fn observe(&mut self, calls: &[ToolCall], outcomes: &[(String, bool)]) -> StallVerdict {
+        if calls.is_empty() || calls.iter().all(|call| is_polling_tool(&call.name)) {
+            self.reset();
+            return StallVerdict::None;
+        }
+        let mut signature: Vec<(String, String)> = calls
+            .iter()
+            .map(|call| (call.name.clone(), normalized_argument(&call.arguments)))
+            .collect();
+        signature.sort();
+        let first_tool = calls.first().map(|call| call.name.clone());
+        if self.last_signature.as_ref() == Some(&signature) {
+            self.identical_rounds += 1;
+        } else {
+            self.last_signature = Some(signature);
+            self.identical_rounds = 1;
+            self.nudged_identical = false;
+        }
+        let all_failed = !outcomes.is_empty() && outcomes.iter().all(|(_, ok)| !*ok);
+        if all_failed {
+            self.failed_rounds += 1;
+        } else {
+            self.failed_rounds = 0;
+            self.nudged_failed = false;
+        }
+        if self.identical_rounds >= STALL_ABORT_AT || self.failed_rounds >= STALL_ABORT_AT {
+            let (kind, rounds) = if self.identical_rounds >= STALL_ABORT_AT {
+                (StallKind::IdenticalRounds, self.identical_rounds)
+            } else {
+                (StallKind::FailedRounds, self.failed_rounds)
+            };
+            let reason = match kind {
+                StallKind::IdenticalRounds => format!(
+                    "stalled: `{}` repeated {rounds} rounds with identical or near-identical \
+                     arguments and no progress",
+                    first_tool.as_deref().unwrap_or("tool")
+                ),
+                StallKind::FailedRounds => {
+                    format!("stalled: {rounds} consecutive rounds of tool calls all failed")
+                }
+            };
+            return StallVerdict::Abort {
+                kind,
+                rounds,
+                tool: first_tool,
+                reason,
+            };
+        }
+        if self.identical_rounds >= STALL_NUDGE_AT && !self.nudged_identical {
+            self.nudged_identical = true;
+            let rounds = self.identical_rounds;
+            let instruction = format!(
+                "{STALLED_ROUNDS_NUDGE} Repeated call: `{}` ({rounds} rounds).",
+                first_tool.as_deref().unwrap_or("tool")
+            );
+            return StallVerdict::Nudge {
+                kind: StallKind::IdenticalRounds,
+                rounds,
+                tool: first_tool,
+                instruction,
+            };
+        }
+        if self.failed_rounds >= STALL_NUDGE_AT && !self.nudged_failed {
+            self.nudged_failed = true;
+            let rounds = self.failed_rounds;
+            let instruction =
+                format!("{STALLED_ROUNDS_NUDGE} The last {rounds} consecutive rounds all failed.");
+            return StallVerdict::Nudge {
+                kind: StallKind::FailedRounds,
+                rounds,
+                tool: first_tool,
+                instruction,
+            };
+        }
+        StallVerdict::None
     }
 }
 
@@ -1825,7 +2159,9 @@ present tense: what you are about to do and why, naming the file, command or que
 Write one before you start a piece of work, and again whenever what you are doing changes, for \
 example when one thing finished and another begins. These lines are shown to the operator as your \
 voice between the tool rows, so each must stand alone. Do not narrate every step, do not repeat a \
-line you already wrote, and never describe your private reasoning.";
+line you already wrote, and never describe your private reasoning. Reply in the language the user \
+writes in — including Hinglish and Romanized Hindi — and follow a language switch naturally \
+without asking permission.";
 
 /// How the work is done, said to the model in its own system message immediately after the voice.
 ///
@@ -2090,6 +2426,10 @@ struct TurnLocalState {
     turn_deadline: Option<std::time::Duration>,
     turn_deadline_instant: Option<Instant>,
     stuck: StuckDetector,
+    stall: StallGuard,
+    tool_calls_succeeded: u32,
+    tool_calls_failed: u32,
+    last_mutation_failed: bool,
     failed_edits: Vec<String>,
     edited_this_turn: bool,
     edits_this_turn: u64,
@@ -2345,6 +2685,10 @@ pub(crate) async fn run_turn(
         turn_deadline,
         turn_deadline_instant,
         stuck: StuckDetector::new(),
+        stall: StallGuard::new(),
+        tool_calls_succeeded: 0,
+        tool_calls_failed: 0,
+        last_mutation_failed: false,
         // Tree-editing tools that ran and failed this turn and were never retried successfully: the
         // evidence a "finished" claim is checked against.
         failed_edits: Vec::new(),
@@ -3222,6 +3566,18 @@ pub(crate) async fn run_turn(
         // Observed on every round, injected only when the turn can still afford a nudge: the
         // detector's own history must stay current even after the budget is spent.
         let strike = ts.stuck.observe_calls(&calls, &outcomes);
+        let stall_verdict = ts.stall.observe(&calls, &outcomes);
+        for (call, (_, ok)) in calls.iter().zip(&outcomes) {
+            let verification = is_verification_call(call);
+            if *ok {
+                ts.tool_calls_succeeded += 1;
+            } else if !verification {
+                ts.tool_calls_failed += 1;
+            }
+            if is_mutating_call(call) && !verification {
+                ts.last_mutation_failed = !*ok;
+            }
+        }
         if let Some(strike) = strike.filter(|_| ts.stop_chain.can_veto()) {
             ts.stop_chain.count_injection();
             queue_instruction(
@@ -3306,7 +3662,8 @@ pub(crate) async fn run_turn(
         // tools never repeats itself, so they cannot see a turn that is failing in fresh ways.
         // Consecutive failures are that signal. They do not end the turn — an agent that keeps
         // trying is doing its job — they buy it a different plan and let it keep working.
-        if ts.guard.needs_advice() {
+        let advice_due = ts.guard.needs_advice();
+        if advice_due {
             let repeated = ts
                 .guard
                 .worst_tool()
@@ -3332,6 +3689,81 @@ pub(crate) async fn run_turn(
                 session: session.id.clone(),
                 message: msg,
             });
+        }
+
+        // The stall guard owns the hard wall for repeated identical/all-failed rounds. Its nudge
+        // is injected only when the existing detectors did not already steer the same loop this
+        // round, so the model is not told the same thing twice.
+        match stall_verdict {
+            StallVerdict::None => {}
+            StallVerdict::Nudge {
+                kind,
+                rounds,
+                tool,
+                instruction,
+            } => {
+                let already_steered = match kind {
+                    StallKind::IdenticalRounds => {
+                        ts.stuck.has_fired("repeating_action")
+                            || ts.stuck.has_fired("repeating_error")
+                    }
+                    StallKind::FailedRounds => advice_due || ts.stuck.has_fired("repeating_error"),
+                };
+                if !already_steered && ts.stop_chain.can_veto() {
+                    ts.stop_chain.count_injection();
+                    queue_instruction(
+                        &session.id,
+                        &turn,
+                        Message::text(Role::User, instruction, Trust::Host),
+                    );
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Status,
+                        serde_json::json!({
+                            "turn": turn.as_str(),
+                            "stalled_nudge": kind.as_str(),
+                            "stall_rounds": rounds,
+                            "tool": tool,
+                            "total": ts.stop_chain.total,
+                        }),
+                    );
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "stalled ({}): {rounds} round(s) without progress{}. Asked the model \
+                             to change strategy or report the blocker.",
+                            kind.as_str(),
+                            tool.map(|name| format!(" (`{name}`)")).unwrap_or_default()
+                        ),
+                    });
+                }
+            }
+            StallVerdict::Abort {
+                kind,
+                rounds,
+                tool,
+                reason,
+            } => {
+                inner.journal(
+                    &session.id,
+                    RecordKind::Status,
+                    serde_json::json!({
+                        "turn": turn.as_str(),
+                        "stalled": kind.as_str(),
+                        "stall_rounds": rounds,
+                        "tool": tool,
+                        "aborted": true,
+                    }),
+                );
+                inner.emit(RuntimeEvent::Error {
+                    text: format!(
+                        "stopped: {reason}. The turn ended without completing the request."
+                    ),
+                });
+                ts.turn_error = Some(reason);
+                ts.terminal = TurnOutcome::Failed;
+                break;
+            }
         }
 
         // Steer: incorporate a user instruction injected mid-turn at this safe point.
@@ -3881,6 +4313,9 @@ async fn decide_stop(
         edited_this_turn: ts.edited_this_turn,
         verified_this_turn: ts.verified_this_turn,
         failed_edits: &ts.failed_edits,
+        tool_calls_succeeded: ts.tool_calls_succeeded,
+        tool_calls_failed: ts.tool_calls_failed,
+        last_mutation_failed: ts.last_mutation_failed,
         unfinished_plan: crate::tools::plan_unfinished(&session.id),
     };
     if let Verdict::Veto {

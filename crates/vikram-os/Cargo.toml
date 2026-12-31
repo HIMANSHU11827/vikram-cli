@@ -13,12 +13,15 @@ path = "src/main.rs"
 [dependencies]
 vikram-kernel.workspace = true
 vikram-loop.workspace = true
+vikram-runtime.workspace = true
 vikram-providers.workspace = true
 vikram-tools.workspace = true
+vikram-skills.workspace = true
 vikram-memory.workspace = true
 vikram-hive.workspace = true
 vikram-presence.workspace = true
 vikram-gateway-v2.workspace = true
+vikram-gateway-host.workspace = true
 vikram-tui-v2.workspace = true
 vikram-sandbox.workspace = true
 vikram-voice.workspace = true

@@ -1,5 +1,6 @@
 import type {
   MessagingCatalogInstallResponse,
+  MessagingEnvVarInfo,
   MessagingPlatformInfo,
   MessagingPlatformsResponse,
   MessagingPlatformTestResponse,
@@ -30,7 +31,7 @@ type V2PlatformRow = {
   docs_url?: null | string
   enabled?: boolean
   envKey?: string
-  env_vars?: MessagingPlatformInfo['env_vars'] | null
+  env_vars?: unknown[] | null
   gateway_running?: boolean | null
   id?: string
   name?: string
@@ -49,22 +50,33 @@ function mapV2Platform(row: V2PlatformRow): MessagingPlatformInfo {
   const name = String(row.name ?? row.id ?? '')
   const configured = Boolean(row.configured)
   const enabled = Boolean(row.enabled)
-  const envVars =
-    Array.isArray(row.env_vars) && row.env_vars.length > 0
-      ? row.env_vars
-      : typeof row.envKey === 'string' && row.envKey.trim()
-        ? [
-            {
-              name: row.envKey.trim(),
-              label: `${name} Token`,
-              description: `Credential stored in ${row.envKey.trim()}`,
-              required: true,
-              secret: true,
-              is_set: configured,
-              value: ''
-            }
-          ]
-        : []
+  const rawEnvVars = Array.isArray(row.env_vars) ? row.env_vars : []
+  const envVars: MessagingEnvVarInfo[] = rawEnvVars
+    .filter((field): field is Record<string, unknown> => Boolean(field) && typeof field === 'object')
+    .map(field => {
+      const key = String(field.key ?? field.name ?? '')
+      const label = String(field.prompt ?? field.label ?? key)
+      return {
+        advanced: Boolean(field.advanced),
+        description: String(field.description ?? ''),
+        is_password: Boolean(field.is_password ?? field.secret),
+        is_set: Boolean(field.is_set),
+        key,
+        prompt: label,
+        redacted_value: typeof field.redacted_value === 'string' ? field.redacted_value : null,
+        required: Boolean(field.required),
+        url: typeof field.url === 'string' ? field.url : null,
+        value: typeof field.value === 'string' ? field.value : ''
+      }
+    })
+  const state =
+    typeof row.state === 'string' && row.state
+      ? row.state
+      : !configured
+        ? 'not_configured'
+        : enabled
+          ? 'pending_restart'
+          : 'configured'
   return {
     ...row,
     configured,
@@ -72,10 +84,11 @@ function mapV2Platform(row: V2PlatformRow): MessagingPlatformInfo {
     docs_url: typeof row.docs_url === 'string' ? row.docs_url : '',
     enabled,
     env_vars: envVars,
-    gateway_running: typeof row.gateway_running === 'boolean' ? row.gateway_running : true,
+    // Never invent a running/connected state: the backend reports what is actually true.
+    gateway_running: typeof row.gateway_running === 'boolean' ? row.gateway_running : false,
     id,
     name,
-    state: configured ? (enabled ? 'connected' : 'configured') : 'not_configured'
+    state
   } as unknown as MessagingPlatformInfo
 }
 
@@ -127,33 +140,58 @@ export async function updateMessagingPlatform(
   profile?: ProfileScope
 ): Promise<MessagingPlatformUpdateResponse> {
   void profile
-  const envVars = (body as { env_vars?: Record<string, unknown> }).env_vars
-  if (envVars && typeof envVars === 'object') {
-    for (const [key, val] of Object.entries(envVars)) {
+  type CredentialReply = {
+    live?: { applied?: boolean; detail?: string; state?: string | null }
+    ok?: boolean
+  }
+  let lastLive: { applied: boolean; detail?: string; state?: string | null } = {
+    applied: false,
+    detail: 'Saved to gateway config; restart the gateway to apply.'
+  }
+  let ok = true
+
+  const env = (body.env ?? (body as { env_vars?: Record<string, unknown> }).env_vars) as
+    | Record<string, unknown>
+    | undefined
+  if (env && typeof env === 'object') {
+    for (const [key, val] of Object.entries(env)) {
       const value = typeof val === 'string' ? val.trim() : ''
       if (!value) continue
-      await v2Fetch('/v2/platforms/credential', {
+      const reply = await v2Fetch<CredentialReply>('/v2/platforms/credential', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: platformId, key, value })
       })
+      ok = ok && reply?.ok !== false
+      if (reply?.live) lastLive = { applied: Boolean(reply.live.applied), ...reply.live }
     }
   }
+
+  for (const key of body.clear_env ?? []) {
+    const reply = await v2Fetch<CredentialReply>('/v2/platforms/credential', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: platformId, key, value: '' })
+    })
+    ok = ok && reply?.ok !== false
+    if (reply?.live) lastLive = { applied: Boolean(reply.live.applied), ...reply.live }
+  }
+
   if (typeof body.enabled === 'boolean') {
-    await v2Fetch('/v2/platforms/toggle', {
+    const reply = await v2Fetch<CredentialReply>('/v2/platforms/toggle', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: platformId, enabled: body.enabled })
     })
+    ok = ok && reply?.ok !== false
+    if (reply?.live) lastLive = { applied: Boolean(reply.live.applied), ...reply.live }
   }
+
   return {
-    ok: true,
+    ok,
     platform: platformId,
-    hot_served: true,
-    live: {
-      applied: true,
-      state: body.enabled === false ? 'configured' : 'connected'
-    }
+    hot_served: lastLive.applied,
+    live: lastLive
   }
 }
 
@@ -164,13 +202,14 @@ export async function testMessagingPlatform(
   void profile
   const res = await getMessagingPlatforms()
   const row = res.platforms.find(p => p.id === platformId)
-  const ok = Boolean(row?.configured)
+  const configured = Boolean(row?.configured)
   return {
-    ok,
-    platform: platformId,
-    state: ok ? (row?.enabled ? 'connected' : 'configured') : 'not_configured',
-    detail: ok ? 'Credential configured in Vikram' : 'Credential not set yet'
-  } as unknown as MessagingPlatformTestResponse
+    ok: false,
+    state: row?.state ?? (configured ? 'configured' : 'not_configured'),
+    message: configured
+      ? 'Credentials are present, but live adapter connectivity is not implemented in Vikram yet.'
+      : 'Credentials are not configured yet.'
+  }
 }
 
 // -- Team Gateway account links -----------------------------------------------

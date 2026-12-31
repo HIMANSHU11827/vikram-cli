@@ -33,11 +33,23 @@ pub struct EventContext {
 }
 
 impl EventContext {
-    pub fn new(session_id: Option<SessionId>, turn_id: Option<Uuid>, task_id: Option<Uuid>) -> Self {
-        Self { session_id, turn_id, task_id }
+    pub fn new(
+        session_id: Option<SessionId>,
+        turn_id: Option<Uuid>,
+        task_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            session_id,
+            turn_id,
+            task_id,
+        }
     }
     pub fn empty() -> Self {
-        Self { session_id: None, turn_id: None, task_id: None }
+        Self {
+            session_id: None,
+            turn_id: None,
+            task_id: None,
+        }
     }
 }
 
@@ -51,40 +63,91 @@ pub struct VikramEvent {
 }
 
 impl VikramEvent {
-    pub fn new(kind: EventKind, name: impl Into<String>, context: EventContext, payload: serde_json::Value) -> Self {
-        Self { id: Uuid::new_v4(), kind, name: name.into(), context, payload }
+    pub fn new(
+        kind: EventKind,
+        name: impl Into<String>,
+        context: EventContext,
+        payload: serde_json::Value,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            kind,
+            name: name.into(),
+            context,
+            payload,
+        }
     }
 
     pub fn voice_ready(context: EventContext) -> Self {
-        Self::new(EventKind::Voice, "voice_ready", context, serde_json::json!({}))
+        Self::new(
+            EventKind::Voice,
+            "voice_ready",
+            context,
+            serde_json::json!({}),
+        )
     }
 
     pub fn voice_state(context: EventContext, state: impl Into<String>) -> Self {
-        Self::new(EventKind::Voice, "voice_state", context, serde_json::json!({"state": state.into()}))
+        Self::new(
+            EventKind::Voice,
+            "voice_state",
+            context,
+            serde_json::json!({"state": state.into()}),
+        )
     }
 
     pub fn task_created(context: EventContext, task_id: Uuid) -> Self {
-        Self::new(EventKind::Task, "task_created", context, serde_json::json!({"task_id": task_id}))
+        Self::new(
+            EventKind::Task,
+            "task_created",
+            context,
+            serde_json::json!({"task_id": task_id}),
+        )
     }
 
     pub fn task_completed(context: EventContext, task_id: Uuid) -> Self {
-        Self::new(EventKind::Task, "task_completed", context, serde_json::json!({"task_id": task_id}))
+        Self::new(
+            EventKind::Task,
+            "task_completed",
+            context,
+            serde_json::json!({"task_id": task_id}),
+        )
     }
 
     pub fn computer_captured(context: EventContext) -> Self {
-        Self::new(EventKind::Computer, "computer_captured", context, serde_json::json!({}))
+        Self::new(
+            EventKind::Computer,
+            "computer_captured",
+            context,
+            serde_json::json!({}),
+        )
     }
 
     pub fn memory_fact_added(context: EventContext, fact: impl Into<String>) -> Self {
-        Self::new(EventKind::Memory, "memory_fact_added", context, serde_json::json!({"fact": fact.into()}))
+        Self::new(
+            EventKind::Memory,
+            "memory_fact_added",
+            context,
+            serde_json::json!({"fact": fact.into()}),
+        )
     }
 
     pub fn companion_notification(context: EventContext, message: impl Into<String>) -> Self {
-        Self::new(EventKind::Companion, "companion_notification", context, serde_json::json!({"message": message.into()}))
+        Self::new(
+            EventKind::Companion,
+            "companion_notification",
+            context,
+            serde_json::json!({"message": message.into()}),
+        )
     }
 
     pub fn permission_request(context: EventContext, permission: impl Into<String>) -> Self {
-        Self::new(EventKind::Permission, "permission_request", context, serde_json::json!({"permission": permission.into()}))
+        Self::new(
+            EventKind::Permission,
+            "permission_request",
+            context,
+            serde_json::json!({"permission": permission.into()}),
+        )
     }
 }
 
@@ -112,7 +175,9 @@ pub struct InMemoryEventJournal {
 
 impl InMemoryEventJournal {
     pub fn new() -> Self {
-        Self { events: std::sync::Mutex::new(Vec::new()) }
+        Self {
+            events: std::sync::Mutex::new(Vec::new()),
+        }
     }
 }
 
@@ -141,7 +206,9 @@ pub struct SubscriberRegistry {
 
 impl SubscriberRegistry {
     pub fn new() -> Self {
-        Self { subscribers: Vec::new() }
+        Self {
+            subscribers: Vec::new(),
+        }
     }
 
     pub fn register(&mut self, subscriber: Box<dyn EventSubscriber + Send + Sync>) {
@@ -167,7 +234,10 @@ impl EventBus {
         Self::new_with_journal(capacity, None)
     }
 
-    pub fn new_with_journal(capacity: usize, journal: Option<Arc<dyn EventJournal + Send + Sync>>) -> Self {
+    pub fn new_with_journal(
+        capacity: usize,
+        journal: Option<Arc<dyn EventJournal + Send + Sync>>,
+    ) -> Self {
         let (tx, _) = broadcast::channel(capacity);
         Self { tx, journal }
     }
@@ -204,7 +274,12 @@ mod tests {
     async fn publish_and_receive() {
         let bus = EventBus::new(16);
         let mut rx = bus.subscribe();
-        let ev = VikramEvent::new(EventKind::System, "ping", EventContext::empty(), serde_json::json!({}));
+        let ev = VikramEvent::new(
+            EventKind::System,
+            "ping",
+            EventContext::empty(),
+            serde_json::json!({}),
+        );
         bus.publish(ev.clone());
         let got = rx.recv().await.unwrap();
         assert_eq!(got.name, "ping");
@@ -255,8 +330,8 @@ mod tests {
 
     #[test]
     fn registry_dispatch() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct Counter(Arc<AtomicUsize>);
         impl EventSubscriber for Counter {
@@ -276,7 +351,12 @@ mod tests {
     fn in_memory_journal() {
         let j = InMemoryEventJournal::new();
         assert!(j.is_empty());
-        let ev = VikramEvent::new(EventKind::System, "ping", EventContext::empty(), serde_json::json!({}));
+        let ev = VikramEvent::new(
+            EventKind::System,
+            "ping",
+            EventContext::empty(),
+            serde_json::json!({}),
+        );
         j.append(ev.clone());
         assert_eq!(j.len(), 1);
         let replayed = j.replay();
@@ -291,7 +371,12 @@ mod tests {
     async fn bus_publish_appends_journal() {
         let journal = Arc::new(InMemoryEventJournal::new());
         let bus = EventBus::new_with_journal(16, Some(journal.clone()));
-        let ev = VikramEvent::new(EventKind::System, "ping", EventContext::empty(), serde_json::json!({}));
+        let ev = VikramEvent::new(
+            EventKind::System,
+            "ping",
+            EventContext::empty(),
+            serde_json::json!({}),
+        );
         let mut rx = bus.subscribe();
         bus.publish(ev.clone());
         let got = rx.recv().await.unwrap();
@@ -303,7 +388,12 @@ mod tests {
     #[test]
     fn bus_without_journal() {
         let bus = EventBus::default();
-        let ev = VikramEvent::new(EventKind::System, "ping", EventContext::empty(), serde_json::json!({}));
+        let ev = VikramEvent::new(
+            EventKind::System,
+            "ping",
+            EventContext::empty(),
+            serde_json::json!({}),
+        );
         bus.publish(ev);
         // no panic
     }

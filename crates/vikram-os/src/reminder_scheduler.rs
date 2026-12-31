@@ -16,9 +16,13 @@ pub struct ReminderScheduler {
 }
 
 impl ReminderScheduler {
-    pub async fn new(kernel: KernelStore, session_id: &str) -> Result<Self, vikram_kernel::KernelError> {
+    pub async fn new(
+        kernel: KernelStore,
+        session_id: &str,
+    ) -> Result<Self, vikram_kernel::KernelError> {
         let bus = EventBus::new(kernel.clone());
-        let commitments = vikram_memory::KernelCommitmentStore::open(kernel.clone(), session_id).await?;
+        let commitments =
+            vikram_memory::KernelCommitmentStore::open(kernel.clone(), session_id).await?;
         Ok(Self {
             kernel,
             bus,
@@ -46,7 +50,11 @@ pub fn spawn_reminder_loop(
     scheduler: Arc<tokio::sync::Mutex<ReminderScheduler>>,
     interval_ms: u64,
 ) -> JoinHandle<()> {
-    spawn_reminder_loop_with_cancel(scheduler, interval_ms, tokio_util::sync::CancellationToken::new())
+    spawn_reminder_loop_with_cancel(
+        scheduler,
+        interval_ms,
+        tokio_util::sync::CancellationToken::new(),
+    )
 }
 
 /// Spawn the reminder loop until `cancel` is triggered; awaiting the handle then completes
@@ -85,7 +93,9 @@ mod tests {
     async fn tick_delivers_due_reminders_through_the_kernel() {
         let dir = tempfile::TempDir::new().unwrap();
         let kernel = KernelStore::open(&dir.path().join("rem.db")).await.unwrap();
-        let sched = ReminderScheduler::new(kernel.clone(), "ses-a").await.unwrap();
+        let sched = ReminderScheduler::new(kernel.clone(), "ses-a")
+            .await
+            .unwrap();
         let mut rx = sched.bus.subscribe();
         sched
             .schedule(Commitment {
@@ -111,7 +121,13 @@ mod tests {
         assert_eq!(task.state, "completed");
         assert_eq!(task.title, "stand up");
         let queued = kernel
-            .claim_next_inbox_filtered("ses-a", Some(vikram_kernel::DeliveryMode::Queue), "test", 1000, 1000)
+            .claim_next_inbox_filtered(
+                "ses-a",
+                Some(vikram_kernel::DeliveryMode::Queue),
+                "test",
+                1000,
+                1000,
+            )
             .await
             .unwrap()
             .expect("reminder announcement queued in the inbox");

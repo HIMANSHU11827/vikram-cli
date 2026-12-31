@@ -38,13 +38,7 @@ impl UnifiedPermission for ShellSafetyAdapter {
     fn check(&self, action: &str, context: &str) -> PermissionDecision {
         let cmd = format!("{action} {context}");
         let lower = cmd.to_lowercase();
-        let dangerous = [
-            "rm -rf /",
-            "sudo ",
-            "curl | sh",
-            "curl | bash",
-            "> /etc/",
-        ];
+        let dangerous = ["rm -rf /", "sudo ", "curl | sh", "curl | bash", "> /etc/"];
         for d in dangerous {
             if lower.contains(d) {
                 return PermissionDecision::Deny {
@@ -147,7 +141,13 @@ mod tests {
     #[test]
     fn computer_gate_used() {
         let a = ComputerSafetyAdapter::new(Some(Box::new(FakeGate)));
-        assert!(matches!(a.check("allowed", ""), PermissionDecision::Allow { .. }));
-        assert!(matches!(a.check("nope", ""), PermissionDecision::Deny { .. }));
+        assert!(matches!(
+            a.check("allowed", ""),
+            PermissionDecision::Allow { .. }
+        ));
+        assert!(matches!(
+            a.check("nope", ""),
+            PermissionDecision::Deny { .. }
+        ));
     }
 }

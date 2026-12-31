@@ -741,6 +741,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 120,
                         output_tokens: 45,
+                        reasoning_tokens: 0,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                     },

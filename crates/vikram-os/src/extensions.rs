@@ -1,14 +1,22 @@
 //! Skills auto-discovery (`SKILL.md`), progressive-disclosure `skills.*` tools,
 //! and fail-closed Ed25519-verified Wasm plugin loader.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use vikram_loop::{ChatMessage, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use vikram_loop::{
+    ChatMessage, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry,
+    ToolSource,
+};
 use vikram_memory::MemoryFabric;
-use vikram_tools::{PluginManifest, SkillLoader, SkillSummary, VerifyingKey, WasmPluginHost};
+use vikram_tools::{
+    AgentRegistration, CommandRegistration, ConfigKeyRegistration, PluginManifest, SkillLoader,
+    SkillRegistration, SkillSummary, VerifyingKey, WasmPluginHost, collect_plugin_tools,
+    is_valid_plugin_name,
+};
 
 /// Report returned by [`load_verified_plugins`].
 #[derive(Debug, Clone, Default)]
@@ -18,31 +26,10 @@ pub struct PluginLoadReport {
 }
 
 /// Discovers `SKILL.md` skills from `<workspace>/skills`, `<workspace>/.vikram/skills`,
-/// and `<vikram_home>/skills`, deduplicating by skill name (workspace overrides home).
+/// configured local paths and cached remote sources (in config order), and
+/// `<vikram_home>/skills`, deduplicating by skill name (workspace overrides home).
 pub fn discover_skills(workspace_root: &Path, vikram_home: Option<&Path>) -> Vec<SkillSummary> {
-    let mut candidate_roots: Vec<PathBuf> = vec![
-        workspace_root.join("skills"),
-        workspace_root.join(".vikram").join("skills"),
-    ];
-    if let Some(home) = vikram_home {
-        candidate_roots.push(home.join("skills"));
-    }
-
-    let mut by_name: HashMap<String, SkillSummary> = HashMap::new();
-    for root in candidate_roots {
-        if !root.is_dir() {
-            continue;
-        }
-        if let Ok(found) = SkillLoader::discover(&root) {
-            for summary in found {
-                by_name.entry(summary.name.clone()).or_insert(summary);
-            }
-        }
-    }
-
-    let mut skills: Vec<SkillSummary> = by_name.into_values().collect();
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    skills
+    crate::skills_service::discover_skill_summaries(workspace_root, vikram_home)
 }
 
 /// Retains only skills that are not durably quarantined in `memory`.
@@ -156,12 +143,7 @@ pub fn load_verified_plugins(
             if seen_names.contains(&manifest.name) {
                 continue;
             }
-            if manifest.name.is_empty()
-                || manifest.name.contains('/')
-                || manifest.name.contains('\\')
-                || manifest.name == "."
-                || manifest.name == ".."
-            {
+            if !is_valid_plugin_name(&manifest.name) {
                 report.warnings.push(format!(
                     "plugin at `{}` refused: invalid plugin name {:?}",
                     dir.display(),
@@ -784,4 +766,360 @@ mod tests {
             .unwrap_err();
         assert!(matches!(missing, ToolError::NotFound(_)));
     }
+    #[test]
+    fn plugin_loaders_reject_dotted_manifest_names_before_key_lookup() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let plug_dir = ws.join(".vikram").join("plugins").join("bad-name-dir");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::write(
+            plug_dir.join("manifest.json"),
+            r#"{"name":"bad.name","version":"0.1.0","hooks":[],"fuel_limit":1000,"sha256":"00","signature_hex":"00"}"#,
+        )
+        .unwrap();
+
+        let host = WasmPluginHost::new();
+        let report = load_verified_plugins(&host, &ws, None);
+        assert!(report.loaded.is_empty());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid plugin name") && w.contains("bad.name")),
+            "warnings: {:?}",
+            report.warnings
+        );
+
+        let reload = reload_verified_plugins(&host, &ws, None);
+        assert!(reload.loaded.is_empty());
+        assert!(
+            reload
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid plugin name") && w.contains("bad.name")),
+            "warnings: {:?}",
+            reload.warnings
+        );
+    }
+
+    struct SentinelTool;
+
+    #[async_trait]
+    impl Tool for SentinelTool {
+        fn name(&self) -> &str {
+            "plugin.shadow.echo"
+        }
+
+        fn description(&self) -> &str {
+            "builtin sentinel"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect_class(&self, _input: &Value) -> ToolEffectClass {
+            ToolEffectClass::PureRead
+        }
+
+        fn conflict_key(&self, _input: &Value) -> Option<String> {
+            None
+        }
+
+        async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::ok("sentinel"))
+        }
+    }
+
+    #[test]
+    fn register_plugin_tools_does_not_shadow_non_plugin_tools() {
+        use vikram_tools::{PluginCapabilities, PluginManifest, SigningKey, sign_manifest};
+
+        let describe = serde_json::json!({
+            "tools": [
+                {
+                    "name": "echo",
+                    "description": "plugin echo",
+                    "input_schema": {"type": "object"},
+                    "effect": "pure_read"
+                },
+                {
+                    "name": "other",
+                    "description": "plugin other",
+                    "input_schema": {"type": "object"},
+                    "effect": "pure_read"
+                }
+            ]
+        })
+        .to_string();
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{desc_wat}")
+  (func (export "alloc") (param i32) (result i32) i32.const 1024)
+  (func (export "describe") (result i64) (i64.const {desc_len}))
+  (func (export "invoke") (param i32 i32 i32) (result i64) i64.const 0)
+)"#,
+            desc_wat = describe.replace('"', "\\\""),
+            desc_len = describe.len(),
+        );
+        let signing_key = SigningKey::from_bytes(&[31u8; 32]);
+        let mut manifest = PluginManifest {
+            name: "shadow".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: Vec::new(),
+            hooks_27: Vec::new(),
+            fuel_limit: 50_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+            api_version: 2,
+            capabilities: PluginCapabilities {
+                tools: true,
+                ..Default::default()
+            },
+            memory_limit_bytes: None,
+        };
+        sign_manifest(&mut manifest, &signing_key, wat.as_bytes());
+        let host = WasmPluginHost::new();
+        host.load_and_verify(manifest, wat.as_bytes(), &signing_key.verifying_key())
+            .unwrap();
+
+        let registry = ToolRegistry::new();
+        registry.register_deferred_with_source(Arc::new(SentinelTool), ToolSource::Builtin);
+        let names = register_plugin_tools(&host, &registry);
+
+        assert_eq!(names, vec!["plugin.shadow.other".to_owned()]);
+        assert_eq!(
+            registry.source_of("plugin.shadow.echo"),
+            Some(ToolSource::Builtin)
+        );
+        assert_eq!(
+            registry.get("plugin.shadow.echo").unwrap().description(),
+            "builtin sentinel"
+        );
+        assert_eq!(
+            registry.source_of("plugin.shadow.other"),
+            Some(ToolSource::Plugin)
+        );
+    }
+}
+
+/// Registers every tool exposed by a loaded v2 plugin as a deferred `Tool` on
+/// `registry`, tagged with [`ToolSource::Plugin`].
+pub fn register_plugin_tools(host: &WasmPluginHost, registry: &ToolRegistry) -> Vec<String> {
+    let mut names = Vec::new();
+    for plugin in host.catalog().plugins() {
+        for tool in collect_plugin_tools(host, &plugin) {
+            let name = tool.name().to_owned();
+            if let Some(existing) = registry.source_of(&name)
+                && existing != ToolSource::Plugin
+            {
+                // Never shadow a non-plugin tool with a plugin registration.
+                continue;
+            }
+            registry.register_deferred_with_source(Arc::new(tool), ToolSource::Plugin);
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Services registered by v2 plugins (skills, commands, agents, config keys).
+#[derive(Debug, Clone, Default)]
+pub struct PluginServices {
+    pub skills: Vec<SkillRegistration>,
+    pub commands: Vec<CommandRegistration>,
+    pub agents: Vec<AgentRegistration>,
+    pub config: Vec<ConfigKeyRegistration>,
+}
+
+/// Collects the v2 plugin registration set into service buckets.
+pub fn collect_plugin_services(host: &WasmPluginHost) -> PluginServices {
+    let mut services = PluginServices::default();
+    for (_name, v2) in host.catalog().v2_registrations() {
+        services
+            .skills
+            .extend(v2.skill_registrations().iter().cloned());
+        services
+            .commands
+            .extend(v2.command_registrations().iter().cloned());
+        services
+            .agents
+            .extend(v2.agent_registrations().iter().cloned());
+        services
+            .config
+            .extend(v2.config_registrations().iter().cloned());
+    }
+    services
+}
+
+/// Validates a value for a plugin-declared config key and returns the merged
+/// map key (`plugin.<plugin>.<key>`).
+pub fn validate_plugin_config_value(
+    host: &WasmPluginHost,
+    plugin: &str,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<String, String> {
+    for (name, v2) in host.catalog().v2_registrations() {
+        if name != plugin {
+            continue;
+        }
+        for reg in v2.config_registrations() {
+            if reg.key == key {
+                if let Some(default) = &reg.default {
+                    // Schema is inferred from default when present; registration
+                    // already validated the default shape.
+                    if std::mem::discriminant(default) != std::mem::discriminant(value) {
+                        return Err(format!(
+                            "config key `plugin.{plugin}.{key}` has the wrong value type"
+                        ));
+                    }
+                }
+                return Ok(format!("plugin.{plugin}.{key}"));
+            }
+        }
+    }
+    Err(format!(
+        "plugin `{plugin}` does not declare config key `{key}`"
+    ))
+}
+
+/// Reloads verified plugins from disk into the live `ArcSwap` catalog without
+/// restart. Invalid or failed plugins keep their previous verified version.
+pub fn reload_verified_plugins(
+    host: &WasmPluginHost,
+    workspace_root: &Path,
+    vikram_home: Option<&Path>,
+) -> PluginLoadReport {
+    let previous = host.catalog().plugins();
+    let mut report = PluginLoadReport::default();
+    let mut seen_names = HashSet::new();
+    let mut next: Vec<vikram_tools::LoadedPlugin> = Vec::new();
+    let mut plugin_roots: Vec<(PathBuf, bool)> =
+        vec![(workspace_root.join(".vikram").join("plugins"), false)];
+    if let Some(home) = vikram_home {
+        plugin_roots.push((home.join("plugins"), true));
+    }
+    for (root, is_home) in plugin_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let manifest_path = dir.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
+                report
+                    .warnings
+                    .push(format!("{}: failed reading manifest", dir.display()));
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw_manifest) else {
+                report
+                    .warnings
+                    .push(format!("{}: invalid manifest JSON", dir.display()));
+                continue;
+            };
+            if seen_names.contains(&manifest.name) {
+                continue;
+            }
+            if !is_valid_plugin_name(&manifest.name) {
+                report.warnings.push(format!(
+                    "plugin at `{}` refused: invalid plugin name {:?}",
+                    dir.display(),
+                    manifest.name
+                ));
+                continue;
+            }
+            let key_path = if is_home {
+                dir.join("public_key.hex")
+            } else {
+                let Some(home) = vikram_home else {
+                    report.warnings.push(format!(
+                        "plugin `{}` refused: workspace plugins require a pinned key under $VIKRAM_HOME/plugin-keys/{}.hex",
+                        manifest.name, manifest.name
+                    ));
+                    continue;
+                };
+                home.join("plugin-keys")
+                    .join(format!("{}.hex", manifest.name))
+            };
+            let Ok(key_hex) = std::fs::read_to_string(&key_path) else {
+                report.warnings.push(format!(
+                    "plugin `{}` refused: missing key `{}`",
+                    manifest.name,
+                    key_path.display()
+                ));
+                continue;
+            };
+            let Some(verifying_key) = parse_verifying_key_hex(key_hex.trim()) else {
+                report.warnings.push(format!(
+                    "plugin `{}` refused: invalid public key",
+                    manifest.name
+                ));
+                continue;
+            };
+            let wasm_candidates = [
+                dir.join("plugin.wasm"),
+                dir.join(format!("{}.wasm", manifest.name)),
+                dir.join("plugin.wat"),
+            ];
+            let Some(wasm_path) = wasm_candidates.into_iter().find(|p| p.is_file()) else {
+                report.warnings.push(format!(
+                    "plugin `{}` refused: missing wasm artifact",
+                    manifest.name
+                ));
+                continue;
+            };
+            let Ok(wasm_bytes) = std::fs::read(&wasm_path) else {
+                report.warnings.push(format!(
+                    "plugin `{}` refused: failed reading wasm",
+                    manifest.name
+                ));
+                continue;
+            };
+            match host.compile_verified(manifest.clone(), &wasm_bytes, &verifying_key) {
+                Ok(loaded) => {
+                    seen_names.insert(manifest.name.clone());
+                    report.loaded.push(manifest.name);
+                    next.push(loaded);
+                }
+                Err(err) => {
+                    let kept = previous
+                        .iter()
+                        .find(|p| p.manifest.name == manifest.name)
+                        .cloned();
+                    if let Some(kept) = kept {
+                        seen_names.insert(manifest.name.clone());
+                        report.loaded.push(manifest.name.clone());
+                        report.warnings.push(format!(
+                            "plugin `{}` reload failed ({err}); kept previous verified version",
+                            manifest.name
+                        ));
+                        next.push(kept);
+                    } else {
+                        report.warnings.push(format!(
+                            "plugin `{}` verification failed: {err}",
+                            manifest.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Keep plugins that were loaded earlier but whose directories disappeared
+    // only when they are still present on disk (removed plugins are dropped).
+    host.catalog().reload(next);
+    report
 }

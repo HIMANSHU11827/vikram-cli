@@ -11,10 +11,14 @@ pub mod intent;
 pub mod locks;
 pub mod lookahead;
 pub mod permissions;
-pub use permissions::PermissionPosture;
+pub use permissions::{
+    PermissionLayers, PermissionPolicy, PermissionPosture, PermissionRule, RuleEffect,
+    SavedPermissionStore,
+};
 pub mod policy;
 pub mod provider;
 pub mod roamies_route;
+pub mod schema;
 pub mod stall;
 pub mod step;
 pub mod streaming_executor;
@@ -80,12 +84,17 @@ pub use provider::{
     ScriptedResponse, StopReason, ToolCall, ToolChoice, ToolSpec, fork_cache_aligned_prefix,
     sanitize_companion_transcript, transcript_without_images,
 };
+pub use schema::validate as validate_json_schema;
 pub use stall::{StallMonitor, StallReason, TurnTelemetry};
-pub use step::{StepOutcome, StepParams, run_step, run_step_with_options};
+pub use step::{
+    StepOutcome, StepParams, StepPermissionConfig, run_step, run_step_with_options,
+    run_step_with_options_and_permissions,
+};
 pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
 pub use tool::{
     LcmDescribeTool, LcmExpandTool, LcmGrepTool, SessionApprovals, Tool, ToolContext,
-    ToolEffectClass, ToolError, ToolOutput, ToolRegistry, ToolsSearchTool,
+    ToolEffectClass, ToolError, ToolOutput, ToolRegistry, ToolRegistryEdit, ToolSnapshot,
+    ToolSnapshotPolicy, ToolSource, ToolsSearchTool,
 };
 pub use turn::{
     StepTransition, TurnContext, TurnResult, TurnState, run_turn, run_turn_with_approvals,

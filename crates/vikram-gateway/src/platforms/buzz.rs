@@ -34,9 +34,12 @@
 //!   channel with the reference's filter — `kinds` = the dispatch kinds, `#h` = the channel, and
 //!   `since` = the cursor's high-water mark − 1 (same-second overlap de-duped by id) or `limit` =
 //!   [`BUZZ_FETCH_LIMIT`] when the channel has no mark yet (`_send_channel_subscription`,
-//!   adapter.py:1039–1055). `EOSE` is recorded per subscription, and a `CLOSED` whose reason is
-//!   permanent (`restricted`, `not a channel member`, `auth-required`) drops that channel while any
-//!   other `CLOSED` fails the stream so the host reconnects (`_handle_ws_message`, adapter.py:1185–1210).
+//!   adapter.py:1039–1055), plus the live membership subscription `kinds:[44100]`, `#p:[self]`
+//!   (`_subscribe_websocket`, adapter.py:1057–1069). An empty `channels` list is watch-all: connect
+//!   succeeds and membership `h` tags adopt new conversations into their own `REQ`. `EOSE` is
+//!   recorded per subscription, and a `CLOSED` whose reason is permanent (`restricted`, `not a channel
+//!   member`, `auth-required`) drops that channel while any other `CLOSED` fails the stream so the host
+//!   reconnects (`_handle_ws_message`, adapter.py:1185–1210).
 //! - **Dispatch** ([`BuzzAdapter::plan_event`]): kinds 9 (chat), 45001 (forum post) and 45003 (forum
 //!   comment) are dispatched and every other kind only advances the cursor (`_CHAT_KIND` line 74,
 //!   `_DISPATCH_KINDS` line 81, `_handle_event` lines 1444–1470). Order is the reference's: id/dup
@@ -48,15 +51,21 @@
 //!   closed) — and the latch sticks (`_maybe_latch_dm`, lines 1537–1543). Mention gating is
 //!   `_is_mentioned` / `_is_addressed` (lines 1545–1560) with the reference's hex/npub/`@name`
 //!   boundaries; the leading `@mention` is stripped so `@Vikram /whoami` is still a command
-//!   (`_strip_mention`, lines 1562–1574). De-duplication and cursors are [`ChannelCursor`] /
-//!   [`BuzzCursorStore`] (`buzz_cursors.py`: `last_ts`, `seen` capped at [`BUZZ_SEEN_CAP`], the file
-//!   keyed by `identity` + `relay` so another identity's cursors are ignored, lines 21–55).
-//! - **Text extraction and media markers**: `content` verbatim, leading mention stripped, NIP-94
-//!   `imeta` tags parsed with the reference's structural limits ([`parse_imeta_attachments`],
+//!   (`_strip_mention`, lines 1562–1574). Inbound `created_at` maps to
+//!   [`MessageEvent::platform_update_id`] (Unix seconds, matching the reference's timestamp mapping).
+//!   De-duplication and cursors are [`ChannelCursor`] / [`BuzzCursorStore`] (`buzz_cursors.py`:
+//!   `last_ts`, `seen` capped at [`BUZZ_SEEN_CAP`], the file keyed by `identity` + `relay` so another
+//!   identity's cursors are ignored, lines 21–55).
+//! - **Text extraction and media**: `content` verbatim, leading mention stripped, NIP-94 `imeta`
+//!   tags parsed with the reference's structural limits ([`parse_imeta_attachments`],
 //!   adapter.py:1344–1386 — https-only URL, 64-hex `x` digest, `0 < size ≤ 20 MiB`, at most 4
 //!   attachments, malformed/over-limit ones counted and reported with the reference's
-//!   `_attachment_rejection_note`, line 1388) and each accepted attachment surfaced as a marker line.
-//!   The message type follows the attachment mime (`image/*` → photo, `audio/*` → audio,
+//!   `_attachment_rejection_note`, line 1388). When an HTTP transport is available (production
+//!   `from_env`/`dial`, or [`BuzzAdapter::with_transport`]) accepted attachments are downloaded from
+//!   the relay/allow-listed origin, size- and SHA-256-verified, cached to temp files and exposed in
+//!   `media_urls`/`media_types`/`media_filenames`; same-relay `/media/<sha64>` links are localized
+//!   with a signed Blossom GET. Without a transport the marker line stays as the honest fallback.
+//!   The message type follows the downloaded/declared mime (`image/*` → photo, `audio/*` → audio,
 //!   `video/*` → video, mixed/other → document).
 //! - **Reactions**: `send_reaction` (`["EVENT", …]` kind 7) is the confirming variant; the reference's
 //!   👀 "seen" acknowledgement after dispatch and its 👀 for a `reaction_only_users` sender that
@@ -68,6 +77,11 @@
 //!   nesting, `_resolve_reply_anchor` lines 1634–1636) and a `p` tag for the parent author when it is
 //!   known. Content is chunked at [`BUZZ_MAX_MESSAGE_LENGTH`] and each chunk's `OK` is awaited; a
 //!   `false` is a failed [`SendResult`], never a delivered message.
+//! - **Outbound media, edits and deletes**: `MediaSource::Url` sends a link through `send`; held
+//!   bytes upload via Blossom `PUT /upload` (fallback `/media/upload`) with a signed kind-24242
+//!   proof, then publish kind 9 with the returned NIP-92 `imeta` tag. `edit_message` publishes kind
+//!   40003 and returns the original id; `delete_message` publishes kind 9005. Both await `OK` and
+//!   mark their own events seen, matching the CLI-backed reference (`adapter.py:869–959`).
 //! - **Cursors across a restart** ([`BuzzAdapter::cursors`] / [`BuzzAdapter::restore_cursors`]): the
 //!   persisted cursor is what closes the restart gap — reseeding from current history would mark
 //!   everything that arrived while the gateway was down as already seen (`_load_cursors` /
@@ -80,28 +94,23 @@
 //! no-op for a delivery.
 //!
 //! - **The `buzz` CLI** (`_exec_buzz`, `_run_cli`, `_cli_error_message`, `_parse_send_receipt`,
-//!   `_run_message_send`'s four recovery rungs, `edit_message`, `delete_message`, `send_typing`,
-//!   `_standalone_send`, `interactive_setup`): every operation goes over the injected WebSocket
-//!   instead. Consequences: `edit_message` / `delete_message` keep the trait defaults (unsupported),
-//!   and the CLI-only recoveries — retrying without `--mention` when a mentioned pubkey left the
+//!   `_run_message_send`'s four recovery rungs, `send_typing`, `_standalone_send`,
+//!   `interactive_setup`): operations go over the injected WebSocket and HTTP transport instead.
+//!   The CLI-only recoveries — retrying without `--mention` when a mentioned pubkey left the
 //!   channel, escaping an unresolvable `@token` with a zero-width separator, and the final
 //!   `--mention <self>` downgrade — have no counterpart here.
 //! - **Mention ``p``-tags on send**: the reference resolves `@Name` to member pubkeys through
 //!   `channels members` + `users get` (`_mention_pubkeys_for`, `_channel_member_pubkeys`,
 //!   `_profile_display_name`) so a genuine mention notifies. No member directory exists without the
 //!   CLI, so an `@Name` stays plain prose and only the reply parent's author is `p`-tagged.
-//! - **Inbound media download**: `_download_attachment` (NIP-94 size + SHA-256 verification, cached
-//!   through `cache_media_bytes_async`) and `_localize_inbound_media` (same-relay `/media/<sha64>`
-//!   URLs localized via `buzz media get`, `_find_relay_media_refs` / `_replace_media_refs`, lines
-//!   179–222) are not ported. Nothing is fetched: `media_urls` stays empty, an accepted `imeta`
-//!   attachment becomes a marker line naming its filename/mime/size, and a same-relay media URL stays
-//!   in the text as a plain link.
-//! - **The poll transport and DM discovery**: `_poll_loop`, `_poll_channel`, `_seed_channel`,
-//!   `_discover_dms`, `_adopt_conversation`, the `dms list` fallback and the live kind-44100
-//!   membership subscription (`_WS_MEMBERSHIP_KIND`, `_WS_MEMBERSHIP_SUB_ID`) are absent. The watch
-//!   set is exactly the channels the host configures, and DM-shaped conversations are recognized
-//!   from the same `channels list` metadata the reference's `_may_reclassify_as_dm` reads — supplied
-//!   as [`BuzzChannel`] rather than fetched.
+//! - **Poll transport and metadata-backed DM discovery**: `_poll_loop`, `_poll_channel`,
+//!   `_seed_channel`, `_discover_dms` via the `buzz` CLI (`dms list` / `channels list`) and periodic
+//!   re-discovery are absent. Live kind-44100 membership notifications are subscribed and adopt
+//!   their `h`-tagged conversations; DM-shaped metadata still comes from [`BuzzChannel`] rather
+//!   than an HTTP channel-list fetch, so a DM without configured metadata dispatches through its
+//!   normal p-tag addressing as a group conversation. Without an HTTP transport (or if it cannot
+//!   be built) inbound attachment fetching falls back to the marker line instead of fabricating
+//!   media paths.
 //! - **Process-level policy**: `check_requirements` / `validate_config` / `is_connected`, the
 //!   YAML/env bridge, the profile secret scope, `_acquire_platform_lock`, the fatal-error map, the
 //!   reconnect/backoff loop, the deferred cursor write lock, the serial-receive burst barrier and
@@ -126,13 +135,21 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource};
 use crate::helpers::{codepoint_len, truncate_message};
-use crate::platform::{ChatInfo, PlatformAdapter, SendResult};
+use crate::media_fetch::base64_encode;
+use crate::platform::{
+    ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
+};
 use crate::socket::{LineSocket, SharedLineSocket, WsSocket};
+use crate::transport::{HttpRequest, ReqwestTransport, SharedTransport};
 
 // ---------------------------------------------------------------------------
 // Protocol constants (adapter.py:74–160, nostr_auth.py, buzz_cursors.py)
@@ -172,6 +189,30 @@ pub const BUZZ_AUTH_KIND: u64 = 22_242;
 
 /// Kind of a NIP-25 reaction (`send_reaction`, adapter.py:859–868).
 pub const BUZZ_REACTION_KIND: u64 = 7;
+
+/// Kind of a channel-membership notification (`_WS_MEMBERSHIP_KIND`, adapter.py:152).
+pub const BUZZ_MEMBERSHIP_KIND: u64 = 44_100;
+
+/// Kind of a Buzz message edit (`build_edit`, buzz-sdk builders).
+pub const BUZZ_EDIT_KIND: u64 = 40_003;
+
+/// Kind of a Buzz message delete tombstone (`build_delete_message`, buzz-sdk builders).
+pub const BUZZ_DELETE_KIND: u64 = 9_005;
+
+/// Kind of a Blossom upload/get authorization event (BUD-11 / buzz-media auth).
+pub const BUZZ_BLOSSOM_AUTH_KIND: u64 = 24_242;
+
+/// Subscription id for membership notifications; also the marker that routes those events.
+pub const BUZZ_MEMBERSHIP_SUB_ID: &str = "vikram-buzz-membership";
+
+/// Upper bound on a same-relay `/media/<sha64>` object localized from message text.
+pub const BUZZ_MAX_LOCALIZED_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Upper bound on outbound blob bytes accepted by this adapter before upload.
+pub const BUZZ_MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+
+/// Sequence for unique temporary media files (same pattern as the LINE adapter).
+static BUZZ_MEDIA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The emoji the reference publishes as its "seen" acknowledgement (adapter.py:1758).
 pub const BUZZ_SEEN_EMOJI: &str = "\u{1f440}";
@@ -1108,8 +1149,11 @@ impl BuzzChannel {
 pub struct BuzzConfig {
     /// Relay base URL (`https://…`, `wss://…`, …); the host dials [`BuzzAdapter::websocket_url`].
     pub relay_url: String,
-    /// Conversations to watch, in subscription order. Empty means nothing is subscribed.
+    /// Conversations to watch, in subscription order. Empty means watch-all: the adapter
+    /// subscribes to membership notifications and adopts conversations dynamically.
     pub channels: Vec<BuzzChannel>,
+    /// Additional hosts (besides the relay host) trusted for inbound `imeta` downloads.
+    pub attachment_hosts: Vec<String>,
     /// Optional NIP-OA owner-attestation tag added to the AUTH event (`BUZZ_AUTH_TAG`).
     pub auth_tag: Option<Vec<String>>,
     /// The agent's own display name, as `buzz users get` reports it; enables `@name` gating.
@@ -1140,6 +1184,7 @@ impl BuzzConfig {
         Self {
             relay_url: relay_url.into(),
             channels: Vec::new(),
+            attachment_hosts: Vec::new(),
             auth_tag: None,
             display_name: None,
             require_mention: true,
@@ -1157,6 +1202,15 @@ impl BuzzConfig {
     /// Watch `channel` in addition to whatever is already configured.
     pub fn with_channel(mut self, channel: BuzzChannel) -> Self {
         self.channels.push(channel);
+        self
+    }
+
+    /// Trust `host` for inbound `imeta` attachment downloads in addition to the relay host.
+    pub fn with_attachment_host(mut self, host: impl Into<String>) -> Self {
+        let host = host.into().trim().to_ascii_lowercase();
+        if !host.is_empty() {
+            self.attachment_hosts.push(host);
+        }
         self
     }
 
@@ -1222,6 +1276,13 @@ impl BuzzConfig {
         }
         if let Ok(list) = std::env::var("BUZZ_REACTION_ONLY_USERS") {
             config.reaction_only_pubkeys = list.split(',').filter_map(normalize_user_ref).collect();
+        }
+        if let Ok(list) = std::env::var("BUZZ_ATTACHMENT_HOSTS") {
+            config.attachment_hosts = list
+                .split(',')
+                .map(|entry| entry.trim().to_ascii_lowercase())
+                .filter(|entry| !entry.is_empty())
+                .collect();
         }
         if let Ok(flag) = std::env::var("BUZZ_REQUIRE_MENTION") {
             config.require_mention = !matches!(
@@ -1524,6 +1585,7 @@ fn strip_leading_mention(content: &str, identity: &Identity) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImetaAttachment {
     url: String,
+    sha256: String,
     filename: String,
     mime_type: String,
     size: u64,
@@ -1629,6 +1691,7 @@ fn parse_imeta_attachments(tags: &[Vec<String>]) -> (Vec<ImetaAttachment>, usize
         total_declared += size;
         accepted.push(ImetaAttachment {
             url: url.to_string(),
+            sha256: sha256.clone(),
             filename: fields
                 .get("filename")
                 .copied()
@@ -1674,6 +1737,381 @@ fn attachment_marker(attachments: &[ImetaAttachment]) -> String {
         attachments.len(),
         names.join(", ")
     )
+}
+
+/// Parsed absolute URL components used by the media trust checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UrlParts {
+    scheme: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+/// Split an absolute URL into lowercased scheme/host, effective port and path (query/fragment
+/// dropped). Rejects userinfo; this is a trust boundary, not a general URL parser.
+fn parse_url_parts(url: &str) -> Option<UrlParts> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" | "wss" => 443,
+        "http" | "ws" => 80,
+        _ => return None,
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        let host = bracketed[..close].to_ascii_lowercase();
+        let after = &bracketed[close + 1..];
+        let port = if let Some(port) = after.strip_prefix(':') {
+            port.parse::<u16>().ok()?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+        (host.to_ascii_lowercase(), port.parse::<u16>().ok()?)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let path_with_query = &rest[authority_end..];
+    let path = path_with_query.split('?').next().unwrap_or("/").to_string();
+    Some(UrlParts {
+        scheme,
+        host,
+        port,
+        path: if path.is_empty() {
+            "/".to_string()
+        } else {
+            path
+        },
+    })
+}
+
+/// Split a configured `host[:port]` entry; no port means 443 (attachment URLs are https).
+fn split_host_port(entry: &str, default_port: u16) -> (String, u16) {
+    let entry = entry.trim().trim_end_matches('.');
+    if let Some((host, port)) = entry.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.chars().all(|ch| ch.is_ascii_digit())
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (host.to_ascii_lowercase(), port);
+    }
+    (entry.to_ascii_lowercase(), default_port)
+}
+
+/// The `host[:port]` authority a Blossom `server` tag names.
+fn url_authority(url: &str) -> Option<String> {
+    let parts = parse_url_parts(url)?;
+    let default_port = if parts.scheme == "https" || parts.scheme == "wss" {
+        443
+    } else {
+        80
+    };
+    if parts.host.contains(':') {
+        Some(format!("[{}]:{}", parts.host, parts.port))
+    } else if parts.port == default_port {
+        Some(parts.host)
+    } else {
+        Some(format!("{}:{}", parts.host, parts.port))
+    }
+}
+
+/// Match `/media/<64hex>[.ext][/]` and return the digest + extension.
+fn media_path_sha_and_ext(path: &str) -> Option<(String, Option<String>)> {
+    let rest = path.strip_prefix("/media/")?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (sha, extension) = match rest.split_once('.') {
+        Some((sha, ext)) => {
+            if ext.is_empty() || ext.len() > 10 || !ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            (sha, Some(ext.to_ascii_lowercase()))
+        }
+        None => (rest, None),
+    };
+    if !is_hex64(sha) {
+        return None;
+    }
+    Some((sha.to_ascii_lowercase(), extension))
+}
+
+/// True when `url` names a media object on the configured relay (same host and effective port).
+fn relay_media_sha_and_ext(url: &str, relay_url: &str) -> Option<(String, Option<String>)> {
+    let candidate = parse_url_parts(url)?;
+    let relay = parse_url_parts(relay_url)?;
+    if !matches!(candidate.scheme.as_str(), "http" | "https")
+        || candidate.host != relay.host
+        || candidate.port != relay.port
+    {
+        return None;
+    }
+    media_path_sha_and_ext(&candidate.path)
+}
+
+/// One same-relay media URL occurrence in message text and its replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MediaRef {
+    start: usize,
+    end: usize,
+    url: String,
+    replacement: String,
+}
+
+/// Find same-relay `/media/<sha64>` references in markdown links/images and bare URLs
+/// (`_find_relay_media_refs`, adapter.py:179–205).
+fn find_relay_media_refs(text: &str, relay_url: &str) -> Vec<MediaRef> {
+    let mut refs = Vec::new();
+    let mut markdown_spans: Vec<(usize, usize)> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'[' {
+            if let Some(close_bracket_rel) = text[index + 1..].find("](") {
+                let close_bracket = index + 1 + close_bracket_rel;
+                if let Some(close_paren_rel) = text[close_bracket + 2..].find(')') {
+                    let close_paren = close_bracket + 2 + close_paren_rel;
+                    let alt = &text[index + 1..close_bracket];
+                    let url = &text[close_bracket + 2..close_paren];
+                    if !alt.contains('\n') && relay_media_sha_and_ext(url, relay_url).is_some() {
+                        let start = index;
+                        let end = close_paren + 1;
+                        refs.push(MediaRef {
+                            start,
+                            end,
+                            url: url.to_string(),
+                            replacement: alt.trim().to_string(),
+                        });
+                        markdown_spans.push((start, end));
+                        index = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    for (needle, offset) in [("https://", 8usize), ("http://", 7usize)] {
+        let mut cursor = 0usize;
+        while let Some(found) = text[cursor..].find(needle) {
+            let start = cursor + found;
+            cursor = start + needle.len();
+            if markdown_spans
+                .iter()
+                .any(|(span_start, span_end)| start >= *span_start && start < *span_end)
+            {
+                continue;
+            }
+            let rest = &text[start..];
+            let end_rel = rest
+                .char_indices()
+                .find(|(_, ch)| ch.is_whitespace() || matches!(ch, ')' | ']' | '<' | '>' | '"'))
+                .map(|(idx, _)| idx)
+                .unwrap_or(rest.len());
+            let url = &rest[..end_rel.max(offset)];
+            if relay_media_sha_and_ext(url, relay_url).is_some() {
+                refs.push(MediaRef {
+                    start,
+                    end: start + end_rel,
+                    url: url.to_string(),
+                    replacement: String::new(),
+                });
+            }
+        }
+    }
+    refs.sort_by_key(|media_ref| media_ref.start);
+    refs
+}
+
+/// Replace every matched media ref in reverse order and normalize trailing whitespace
+/// (`_replace_media_refs`, adapter.py:208–212).
+fn replace_media_refs(text: &str, refs: &[MediaRef]) -> String {
+    let mut cleaned = text.to_string();
+    let mut ordered = refs.to_vec();
+    ordered.sort_by(|a, b| b.start.cmp(&a.start));
+    for media_ref in ordered {
+        if media_ref.start <= cleaned.len() && media_ref.end <= cleaned.len() {
+            cleaned.replace_range(media_ref.start..media_ref.end, &media_ref.replacement);
+        }
+    }
+    let normalized = cleaned
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut collapsed = String::with_capacity(normalized.len());
+    let mut blank_run = 0usize;
+    for line in normalized.lines() {
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run > 2 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        if !collapsed.is_empty() {
+            collapsed.push('\n');
+        }
+        collapsed.push_str(line);
+    }
+    collapsed.trim().to_string()
+}
+
+/// Result of localizing same-relay media refs from a message.
+struct LocalizedMedia {
+    text: String,
+    media: Vec<(String, String, String)>,
+    had_refs: bool,
+}
+
+fn message_type_for_mime(mime_type: &str) -> MessageType {
+    if mime_type.starts_with("image/") {
+        MessageType::Photo
+    } else if mime_type.starts_with("audio/") {
+        MessageType::Audio
+    } else if mime_type.starts_with("video/") {
+        MessageType::Video
+    } else {
+        MessageType::Document
+    }
+}
+
+fn mime_for_extension(extension: &str) -> &'static str {
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Write `bytes` to a unique temp file, keeping only an alphanumeric extension from `filename`.
+fn write_media_temp_file(bytes: &[u8], filename: &str) -> std::io::Result<PathBuf> {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| {
+            ext.chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .take(10)
+                .collect::<String>()
+        })
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or_else(|| "bin".to_string());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    for _ in 0..4 {
+        let sequence = BUZZ_MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "vikram-buzz-{}-{nanos}-{sequence}.{extension}",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(
+        "could not pick an unused buzz media temp name",
+    ))
+}
+
+/// Unpadded base64url for Blossom `Authorization: Nostr <event-json>` headers.
+fn base64url_no_pad(data: &[u8]) -> String {
+    base64_encode(data)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+/// Relay HTTP(S) base URL: `wss`/`https` → `https`, `ws`/`http` → `http`, trailing slash removed.
+fn relay_http_base(relay_url: &str) -> Option<String> {
+    let trimmed = relay_url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let mapped = match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => "https",
+        "http" | "ws" => "http",
+        _ => return None,
+    };
+    let rest = rest.split('#').next().unwrap_or(rest).trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!("{mapped}://{rest}"))
+}
+
+/// Effective MIME for an outbound attachment: explicit metadata first, then magic bytes, then the
+/// media-kind default.
+fn media_mime(media: &OutboundMedia, bytes: &[u8]) -> String {
+    if let Some(mime) = media
+        .mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+    {
+        return mime.to_string();
+    }
+    let sniffed = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        Some("video/mp4")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else {
+        None
+    };
+    if let Some(mime) = sniffed {
+        return mime.to_string();
+    }
+    match media.kind {
+        MediaKind::Image => "image/png",
+        MediaKind::Video => "video/mp4",
+        MediaKind::Audio => "audio/mpeg",
+        MediaKind::Document => "application/octet-stream",
+    }
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,6 +2209,9 @@ enum DispatchPlan {
 struct Deliverable {
     message: Box<MessageEvent>,
     event_id: String,
+    base_text: String,
+    rejected_attachments: usize,
+    attachments: Vec<ImetaAttachment>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1781,6 +2222,9 @@ struct Deliverable {
 struct Runtime {
     cursors: HashMap<String, ChannelCursor>,
     subscriptions: Vec<(String, String)>,
+    membership_subscription: Option<String>,
+    membership_since: u64,
+    media_cache: VecDeque<PathBuf>,
     threads: VecDeque<(String, Option<String>)>,
     inbox: VecDeque<MessageEvent>,
     eose: HashSet<String>,
@@ -1796,6 +2240,9 @@ impl Runtime {
         Self {
             cursors: HashMap::new(),
             subscriptions: Vec::new(),
+            membership_subscription: None,
+            membership_since: 0,
+            media_cache: VecDeque::new(),
             threads: VecDeque::new(),
             inbox: VecDeque::new(),
             eose: HashSet::new(),
@@ -1821,6 +2268,7 @@ pub struct BuzzAdapter {
     identity: Identity,
     config: BuzzConfig,
     clock: Arc<dyn BuzzClock>,
+    transport: Option<SharedTransport>,
     runtime: Mutex<Runtime>,
 }
 
@@ -1844,6 +2292,7 @@ impl BuzzAdapter {
             identity,
             config,
             clock: Arc::new(SystemClock),
+            transport: None,
             runtime: Mutex::new(Runtime::new()),
         };
         adapter.seed_channels();
@@ -1853,7 +2302,7 @@ impl BuzzAdapter {
     /// Build an adapter from `BUZZ_PRIVATE_KEY` and the `BUZZ_*` environment surface.
     pub fn from_env(socket: SharedLineSocket) -> Result<Self, BuzzError> {
         let keys = BuzzKeypair::from_env()?;
-        Ok(Self::new(socket, keys, BuzzConfig::from_env()))
+        Ok(Self::new(socket, keys, BuzzConfig::from_env()).with_default_transport())
     }
 
     /// Dial [`BuzzAdapter::websocket_url`] with a real [`crate::socket::WsSocket`] and build the
@@ -1864,12 +2313,29 @@ impl BuzzAdapter {
         let url = relay_websocket_url(&config.relay_url)?;
         let socket =
             WsSocket::connect(&url).map_err(|error| BuzzError::Socket(error.to_string()))?;
-        Ok(Self::new(socket.into_shared(), keys, config))
+        Ok(Self::new(socket.into_shared(), keys, config).with_default_transport())
+    }
+
+    /// Attach the production HTTP transport when it can be built; failures leave media paths in
+    /// their truthful unavailable state rather than fabricating a fetch.
+    fn with_default_transport(mut self) -> Self {
+        if self.transport.is_none()
+            && let Ok(transport) = ReqwestTransport::new()
+        {
+            self.transport = Some(transport.into_shared());
+        }
+        self
     }
 
     /// Replace the clock (deterministic `created_at` for tests and replays).
     pub fn with_clock(mut self, clock: Arc<dyn BuzzClock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Use `transport` for inbound media downloads/localization and outbound Blossom uploads.
+    pub fn with_transport(mut self, transport: SharedTransport) -> Self {
+        self.transport = Some(transport);
         self
     }
 
@@ -1977,8 +2443,20 @@ impl BuzzAdapter {
         }
         let mut runtime = self.lock();
         let mut installed = 0usize;
-        for channel in &self.config.channels {
-            let Some(persisted) = store.channels.get(&channel.id) else {
+        let configured: Vec<String> = self
+            .config
+            .channels
+            .iter()
+            .map(|channel| channel.id.clone())
+            .collect();
+        let ids: Vec<String> = if configured.is_empty() {
+            // Watch-all mode restores every cursor in this identity/relay document.
+            store.channels.keys().cloned().collect()
+        } else {
+            configured
+        };
+        for channel_id in ids {
+            let Some(persisted) = store.channels.get(&channel_id) else {
                 continue;
             };
             let chat_type =
@@ -1989,7 +2467,7 @@ impl BuzzAdapter {
             for event_id in persisted.seen.iter().skip(keep) {
                 cursor.mark_seen(event_id, self.config.seen_cap);
             }
-            runtime.cursors.insert(channel.id.clone(), cursor);
+            runtime.cursors.insert(channel_id, cursor);
             installed += 1;
         }
         installed
@@ -2027,8 +2505,24 @@ impl BuzzAdapter {
             .find_map(|cursor| cursor.lookup(event_id).map(|meta| meta.author.clone()))
     }
 
-    /// Subscribe to every watched channel (`_subscribe_websocket` + `_send_channel_subscription`,
-    /// adapter.py:1039–1070).
+    /// Build the filter for one conversation's `REQ` (`_send_channel_subscription`,
+    /// adapter.py:1039–1055). A conversation adopted mid-run with no high-water mark gets the
+    /// bounded replay window; a known mark resumes one second early (inclusive `since`).
+    fn channel_filter(&self, channel_id: &str, last_ts: u64) -> Value {
+        let mut filter = json!({
+            "kinds": BUZZ_DISPATCH_KINDS,
+            "#h": [channel_id],
+        });
+        if last_ts > 0 {
+            filter["since"] = json!(last_ts.saturating_sub(1));
+        } else {
+            filter["limit"] = json!(self.config.fetch_limit);
+        }
+        filter
+    }
+
+    /// Subscribe to every watched channel plus membership notifications
+    /// (`_subscribe_websocket` + `_send_channel_subscription`, adapter.py:1039–1070).
     async fn subscribe(&self) -> Result<usize, BuzzError> {
         let watched: Vec<String> = self
             .config
@@ -2053,16 +2547,7 @@ impl BuzzAdapter {
                     .unwrap_or(0)
             };
             let subscription = format!("vikram-buzz-{index}");
-            let mut filter = json!({
-                "kinds": BUZZ_DISPATCH_KINDS,
-                "#h": [channel_id],
-            });
-            if last_ts > 0 {
-                // Nostr `since` is inclusive: same-second events re-fetch and de-dupe by id.
-                filter["since"] = json!(last_ts.saturating_sub(1));
-            } else {
-                filter["limit"] = json!(self.config.fetch_limit);
-            }
+            let filter = self.channel_filter(channel_id, last_ts);
             let frame = json!(["REQ", subscription, filter]);
             self.socket
                 .send_line(&serde_json::to_string(&frame).unwrap_or_default())
@@ -2070,11 +2555,101 @@ impl BuzzAdapter {
                 .map_err(|error| BuzzError::Socket(error.to_string()))?;
             issued.push((subscription, channel_id.clone()));
         }
+        // Membership events (kind 44100 p-tagged to us) are the live DM/adoption fast path.
+        if !self.identity.pubkey_hex.is_empty() {
+            let membership_since = self.lock().membership_since;
+            let filter = json!({
+                "kinds": [BUZZ_MEMBERSHIP_KIND],
+                "#p": [self.identity.pubkey_hex],
+                "since": membership_since.saturating_sub(1),
+            });
+            let frame = json!(["REQ", BUZZ_MEMBERSHIP_SUB_ID, filter]);
+            self.socket
+                .send_line(&serde_json::to_string(&frame).unwrap_or_default())
+                .await
+                .map_err(|error| BuzzError::Socket(error.to_string()))?;
+            self.lock().membership_subscription = Some(BUZZ_MEMBERSHIP_SUB_ID.to_string());
+        }
         {
             let mut runtime = self.lock();
             runtime.subscriptions = issued.clone();
         }
         Ok(issued.len())
+    }
+
+    /// Subscribe a conversation discovered mid-run. Fresh conversations replay from the bounded
+    /// window so the event that created them is not dropped (`_rediscover_and_subscribe`).
+    async fn subscribe_adopted_channel(&self, channel_id: &str) -> Result<(), BuzzError> {
+        let (subscription, last_ts) = {
+            let runtime = self.lock();
+            if runtime
+                .restricted
+                .iter()
+                .any(|id| id.as_str() == channel_id)
+            {
+                return Ok(());
+            }
+            if runtime
+                .subscriptions
+                .iter()
+                .any(|(_, known)| known.as_str() == channel_id)
+            {
+                return Ok(());
+            }
+            let subscription = format!("vikram-buzz-dm-{}", runtime.subscriptions.len());
+            let last_ts = runtime
+                .cursors
+                .get(channel_id)
+                .map(|cursor| cursor.last_ts)
+                .unwrap_or(0);
+            (subscription, last_ts)
+        };
+        let filter = self.channel_filter(channel_id, last_ts);
+        let frame = json!(["REQ", subscription, filter]);
+        self.socket
+            .send_line(&serde_json::to_string(&frame).unwrap_or_default())
+            .await
+            .map_err(|error| BuzzError::Socket(error.to_string()))?;
+        self.lock()
+            .subscriptions
+            .push((subscription, channel_id.to_string()));
+        Ok(())
+    }
+
+    /// Handle a verified membership event: advance the membership cursor and adopt any `h`-tagged
+    /// conversation not already watched (`_handle_ws_message`, adapter.py:1185–1210, plus the
+    /// membership notice shape: `["h", channel_id]`, `["p", member_pubkey]`).
+    async fn handle_membership_event(&self, event: &NostrEvent) -> Result<(), BuzzError> {
+        let mut adopted = Vec::new();
+        {
+            let mut runtime = self.lock();
+            runtime.membership_since = runtime.membership_since.max(event.created_at);
+            for tag in &event.tags {
+                if tag.first().map(String::as_str) != Some("h") {
+                    continue;
+                }
+                let Some(channel_id) = tag.get(1).map(String::as_str).filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                if runtime
+                    .restricted
+                    .iter()
+                    .any(|id| id.as_str() == channel_id)
+                    || runtime.cursors.contains_key(channel_id)
+                {
+                    continue;
+                }
+                runtime
+                    .cursors
+                    .insert(channel_id.to_string(), ChannelCursor::new(ChatType::Group));
+                adopted.push(channel_id.to_string());
+            }
+        }
+        for channel_id in adopted {
+            self.subscribe_adopted_channel(&channel_id).await?;
+        }
+        Ok(())
     }
 
     /// Authenticate and subscribe. `Ok(())` means the relay accepted our AUTH and every `REQ` is on
@@ -2090,11 +2665,6 @@ impl BuzzAdapter {
             Ok(url) => url,
             Err(error) => return Err(failure(error)),
         };
-        if self.config.channels.is_empty() {
-            return Err(failure(BuzzError::RelayUrl(
-                "no Buzz channels to watch".to_string(),
-            )));
-        }
         let created_at = self.clock.now_unix();
         if let Err(error) = authenticate(
             &*self.socket,
@@ -2157,6 +2727,19 @@ impl BuzzAdapter {
                 subscription,
                 event,
             } => {
+                if self
+                    .lock()
+                    .membership_subscription
+                    .as_deref()
+                    .is_some_and(|known| known == subscription.as_str())
+                {
+                    if event.verify().is_err() {
+                        self.lock().rejected_events += 1;
+                        return Ok(());
+                    }
+                    self.handle_membership_event(&event).await?;
+                    return Ok(());
+                }
                 let channel = {
                     let runtime = self.lock();
                     runtime
@@ -2168,7 +2751,7 @@ impl BuzzAdapter {
                 let Some(channel) = channel else {
                     return Ok(());
                 };
-                if let Err(_error) = event.verify() {
+                if event.verify().is_err() {
                     // A relay event that does not verify is never dispatched; it is counted so the
                     // host can surface a hostile or broken relay instead of silently losing events.
                     self.lock().rejected_events += 1;
@@ -2184,7 +2767,8 @@ impl BuzzAdapter {
                         )
                         .await;
                     }
-                    DispatchPlan::Deliver(deliverable) => {
+                    DispatchPlan::Deliver(mut deliverable) => {
+                        self.finalize_delivery(&mut deliverable).await;
                         let event_id = deliverable.event_id.clone();
                         self.lock().inbox.push_back(*deliverable.message);
                         if self.config.send_seen_reaction {
@@ -2318,6 +2902,7 @@ impl BuzzAdapter {
                 };
             }
             let mut text = strip_leading_mention(&event.content, &self.identity);
+            let base_text = text.clone();
             let thread_root = event.thread_root();
             // Mixed kinds use document semantics so an audio member is not mistaken for a voice
             // note (adapter.py:1494–1498).
@@ -2341,6 +2926,8 @@ impl BuzzAdapter {
                 .to_string();
             }
             if !attachments.is_empty() {
+                // Without an injected transport this marker stays as the truthful fallback;
+                // finalize_delivery replaces it when downloads succeed.
                 text = format!("{text}\n{}", attachment_marker(&attachments))
                     .trim()
                     .to_string();
@@ -2368,6 +2955,7 @@ impl BuzzAdapter {
             message.user_id = Some(pubkey.clone());
             message.user_name = Some(Self::display_name_for(&pubkey));
             message.message_id = Some(event.id.clone());
+            message.platform_update_id = Some(event.created_at as i64);
             message.reply_to_message_id = reply_parent_id;
             message.reply_to_text = reply_meta.as_ref().map(|(_, snippet)| snippet.clone());
             message.reply_to_author_id = reply_meta.as_ref().map(|(author, _)| author.clone());
@@ -2376,6 +2964,9 @@ impl BuzzAdapter {
             let deliverable = Deliverable {
                 message: Box::new(message),
                 event_id: event.id.clone(),
+                base_text,
+                rejected_attachments,
+                attachments,
             };
             (deliverable, thread_root)
         };
@@ -2383,6 +2974,241 @@ impl BuzzAdapter {
         // nesting a sub-thread under every reply (`_record_thread_root`, adapter.py:1624–1633).
         Self::record_thread_root(&mut runtime, &event.id, thread_root);
         DispatchPlan::Deliver(Box::new(deliverable))
+    }
+
+    /// Download accepted `imeta` attachments and localize same-relay media refs once a message has
+    /// passed gating (`_handle_event` lines 1485–1505, `_download_attachment` lines 1392–1437,
+    /// `_localize_inbound_media` lines 1668–1717). With no transport the deterministic markers
+    /// built by `plan_event` stay untouched.
+    async fn finalize_delivery(&self, deliverable: &mut Deliverable) {
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let attachments = deliverable.attachments.clone();
+        let mut media_urls: Vec<String> = Vec::new();
+        let mut media_types: Vec<String> = Vec::new();
+        let mut media_filenames: Vec<String> = Vec::new();
+        let mut media_message_types: Vec<MessageType> = Vec::new();
+        let mut failed_attachments = 0usize;
+        for attachment in &attachments {
+            match self.download_attachment(&transport, attachment).await {
+                Ok((path, mime_type)) => {
+                    media_urls.push(path.to_string_lossy().into_owned());
+                    media_types.push(mime_type);
+                    media_filenames.push(attachment.safe_filename());
+                    media_message_types.push(attachment.message_type());
+                }
+                Err(_) => failed_attachments += 1,
+            }
+        }
+        let LocalizedMedia {
+            text: localized_text,
+            media: localized_media,
+            had_refs,
+        } = self
+            .localize_inbound_media(&transport, &deliverable.base_text)
+            .await;
+        for (path, mime_type, filename) in localized_media {
+            if !media_urls.contains(&path) {
+                media_urls.push(path);
+                media_types.push(mime_type.clone());
+                media_filenames.push(filename);
+                media_message_types.push(message_type_for_mime(&mime_type));
+            }
+        }
+        let mut text = localized_text.trim().to_string();
+        if deliverable.rejected_attachments > 0 {
+            text = format!(
+                "{text}\n{}",
+                attachment_rejection_note(deliverable.rejected_attachments)
+            )
+            .trim()
+            .to_string();
+        }
+        if failed_attachments > 0 {
+            text = format!(
+                "{text}\n[{failed_attachments} Buzz attachment(s) could not be downloaded or failed integrity checks.]"
+            )
+            .trim()
+            .to_string();
+        }
+        if text.is_empty() {
+            if !media_urls.is_empty() {
+                text = "(attachment)".to_string();
+            } else if had_refs {
+                text = "(Buzz media attachment unavailable)".to_string();
+            } else if !attachments.is_empty() || deliverable.rejected_attachments > 0 {
+                text = "(attachment)".to_string();
+            }
+        }
+        let message = &mut deliverable.message;
+        message.text = text;
+        message.media_urls = media_urls;
+        message.media_types = media_types;
+        message.media_filenames = media_filenames;
+        if let Some(first) = media_message_types.first().copied() {
+            message.message_type = if media_message_types.iter().all(|kind| *kind == first) {
+                first
+            } else {
+                MessageType::Document
+            };
+        }
+    }
+
+    /// Download, integrity-check, and cache one trusted `imeta` attachment.
+    async fn download_attachment(
+        &self,
+        transport: &SharedTransport,
+        attachment: &ImetaAttachment,
+    ) -> Result<(PathBuf, String), String> {
+        if !self.is_trusted_attachment_url(&attachment.url) {
+            return Err("untrusted attachment origin".to_string());
+        }
+        let request = HttpRequest::get(&attachment.url).header("Accept-Encoding", "identity");
+        let bytes = transport
+            .execute_bytes(request, attachment.size as usize)
+            .await
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 != attachment.size {
+            return Err("attachment size does not match imeta".to_string());
+        }
+        if sha256_hex(&bytes) != attachment.sha256 {
+            return Err("attachment SHA-256 does not match imeta".to_string());
+        }
+        let path = write_media_temp_file(&bytes, &attachment.safe_filename())
+            .map_err(|error| error.to_string())?;
+        self.remember_media_file(path.clone());
+        let mime_type = if attachment.mime_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            attachment.mime_type.clone()
+        };
+        Ok((path, mime_type))
+    }
+
+    /// True when an `https://` attachment URL is on the relay's origin or an allow-listed host.
+    fn is_trusted_attachment_url(&self, url: &str) -> bool {
+        let Some(candidate) = parse_url_parts(url) else {
+            return false;
+        };
+        if candidate.scheme != "https" {
+            return false;
+        }
+        if let Some(relay) = parse_url_parts(&self.config.relay_url)
+            && candidate.host == relay.host
+            && candidate.port == relay.port
+        {
+            return true;
+        }
+        self.config.attachment_hosts.iter().any(|entry| {
+            let (host, port) = split_host_port(entry, 443);
+            candidate.host == host && candidate.port == port
+        })
+    }
+
+    /// Localize same-relay `/media/<sha64>` references in text through an authenticated Blossom GET.
+    async fn localize_inbound_media(
+        &self,
+        transport: &SharedTransport,
+        text: &str,
+    ) -> LocalizedMedia {
+        let refs = find_relay_media_refs(text, &self.config.relay_url);
+        if refs.is_empty() {
+            return LocalizedMedia {
+                text: text.to_string(),
+                media: Vec::new(),
+                had_refs: false,
+            };
+        }
+        let cleaned = replace_media_refs(text, &refs);
+        let mut seen = HashSet::new();
+        let mut media = Vec::new();
+        for media_ref in &refs {
+            if !seen.insert(media_ref.url.clone()) {
+                continue;
+            }
+            let Some((sha256, ext)) =
+                relay_media_sha_and_ext(&media_ref.url, &self.config.relay_url)
+            else {
+                continue;
+            };
+            let Some(authority) = url_authority(&media_ref.url) else {
+                continue;
+            };
+            let Ok(authorization) = self.blossom_auth_header("get", None, &authority) else {
+                continue;
+            };
+            let request = HttpRequest::get(&media_ref.url)
+                .header("Accept-Encoding", "identity")
+                .header("Authorization", authorization);
+            let Ok(bytes) = transport
+                .execute_bytes(request, BUZZ_MAX_LOCALIZED_MEDIA_BYTES as usize)
+                .await
+            else {
+                continue;
+            };
+            if bytes.is_empty()
+                || bytes.len() as u64 > BUZZ_MAX_LOCALIZED_MEDIA_BYTES
+                || sha256_hex(&bytes) != sha256
+            {
+                continue;
+            }
+            let label = format!("{}.{}", &sha256[..12], ext.as_deref().unwrap_or("bin"));
+            let Ok(path) = write_media_temp_file(&bytes, &label) else {
+                continue;
+            };
+            self.remember_media_file(path.clone());
+            let mime_type = ext
+                .as_deref()
+                .map(mime_for_extension)
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            media.push((path.to_string_lossy().into_owned(), mime_type, label));
+        }
+        LocalizedMedia {
+            text: cleaned,
+            media,
+            had_refs: true,
+        }
+    }
+
+    /// Build the `Authorization: Nostr <base64url>` header for a Blossom upload/get proof.
+    fn blossom_auth_header(
+        &self,
+        verb: &str,
+        sha256: Option<&str>,
+        server: &str,
+    ) -> Result<String, BuzzError> {
+        let now = self.clock.now_unix();
+        let mut tags = vec![vec!["t".to_string(), verb.to_string()]];
+        if let Some(sha256) = sha256 {
+            tags.push(vec!["x".to_string(), sha256.to_string()]);
+        }
+        tags.push(vec![
+            "expiration".to_string(),
+            now.saturating_add(60).to_string(),
+        ]);
+        tags.push(vec!["server".to_string(), server.to_string()]);
+        let content = if verb == "upload" {
+            "Upload file"
+        } else {
+            "Get media"
+        };
+        let event = sign_event(&self.keys, BUZZ_BLOSSOM_AUTH_KIND, tags, content, now)?;
+        let json = serde_json::to_string(&event.to_value()).unwrap_or_default();
+        Ok(format!("Nostr {}", base64url_no_pad(json.as_bytes())))
+    }
+
+    /// Remember a cached media path and evict the oldest beyond the local cache bound.
+    fn remember_media_file(&self, path: PathBuf) {
+        const MAX_CACHED_MEDIA_FILES: usize = 256;
+        let mut runtime = self.lock();
+        runtime.media_cache.push_back(path);
+        while runtime.media_cache.len() > MAX_CACHED_MEDIA_FILES {
+            if let Some(old) = runtime.media_cache.pop_front() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
     }
 
     /// `_is_direct_message_event` (adapter.py:1527–1536): kind 9, from someone else, `p`-tagged to
@@ -2545,6 +3371,169 @@ impl BuzzAdapter {
         tags
     }
 
+    /// Mark a published event as seen in its conversation cursor (echo suppression and reply
+    /// parent bookkeeping, mirroring `_mark_seen` after CLI sends/edits/deletes).
+    fn remember_published_event(&self, channel: &str, event: &NostrEvent) {
+        let mut runtime = self.lock();
+        if let Some(cursor) = runtime.cursors.get_mut(channel) {
+            cursor.mark_seen(&event.id, self.config.seen_cap);
+            cursor.last_ts = cursor.last_ts.max(event.created_at);
+            cursor.remember(event, self.config.seen_cap);
+        }
+    }
+
+    fn publish_failure(&self, error: BuzzError) -> SendResult {
+        self.lock().last_error = Some(error.to_string());
+        match error {
+            BuzzError::PublishRejected(reason) => {
+                SendResult::failed(reason.clone(), Some(Self::error_kind_for(&reason)))
+            }
+            BuzzError::Timeout(what) => {
+                SendResult::failed(format!("buzz relay timed out: {what}"), Some("transient"))
+                    .retryable(None)
+            }
+            other => SendResult::failed(other.to_string(), Some("transient")).retryable(None),
+        }
+    }
+
+    /// Upload bytes to the relay's Blossom endpoint (`/upload`, falling back to legacy
+    /// `/media/upload` on 404/405) and return the NIP-92 `imeta` tag for the stored blob.
+    async fn upload_media(
+        &self,
+        media: &OutboundMedia,
+        bytes: &[u8],
+    ) -> Result<Vec<String>, SendResult> {
+        if bytes.is_empty() {
+            return Err(SendResult::failed(
+                "Media file is empty",
+                Some("bad_format"),
+            ));
+        }
+        if bytes.len() > BUZZ_MAX_UPLOAD_BYTES {
+            return Err(SendResult::failed(
+                format!(
+                    "Media file exceeds Buzz upload limit ({} > {} bytes)",
+                    bytes.len(),
+                    BUZZ_MAX_UPLOAD_BYTES
+                ),
+                Some("too_long"),
+            ));
+        }
+        let transport = self.transport.clone().ok_or_else(|| {
+            SendResult::failed(
+                "Buzz media upload needs an HTTP transport",
+                Some("transient"),
+            )
+        })?;
+        let relay_base = relay_http_base(&self.config.relay_url).ok_or_else(|| {
+            SendResult::failed("Buzz relay URL is not http(s)", Some("bad_format"))
+        })?;
+        let authority = url_authority(&relay_base)
+            .ok_or_else(|| SendResult::failed("Buzz relay URL has no host", Some("bad_format")))?;
+        let mime = media_mime(media, bytes);
+        let sha256 = sha256_hex(bytes);
+        let mut response = None;
+        for endpoint in [
+            format!("{relay_base}/upload"),
+            format!("{relay_base}/media/upload"),
+        ] {
+            let authorization = match self.blossom_auth_header("upload", Some(&sha256), &authority)
+            {
+                Ok(value) => value,
+                Err(error) => return Err(self.publish_failure(error)),
+            };
+            let request = HttpRequest::put(endpoint)
+                .header("Content-Type", mime.clone())
+                .header("X-SHA-256", sha256.clone())
+                .header("Authorization", authorization)
+                .body(bytes.to_vec());
+            let response_value = match transport.execute(request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(SendResult::failed(
+                        format!("Buzz media upload failed: {error}"),
+                        Some("transient"),
+                    )
+                    .retryable(None));
+                }
+            };
+            if matches!(response_value.status, 404 | 405) {
+                response = Some(response_value);
+                continue;
+            }
+            response = Some(response_value);
+            break;
+        }
+        let response = response.ok_or_else(|| {
+            SendResult::failed("Buzz media upload got no response", Some("transient"))
+        })?;
+        if !response.ok() {
+            let kind = match response.status {
+                401 | 403 => "forbidden",
+                413 => "too_long",
+                429 => "rate_limited",
+                _ => "unknown",
+            };
+            let body = response.body.trim();
+            let message = if body.is_empty() {
+                format!("Buzz media upload returned HTTP {}", response.status)
+            } else {
+                format!(
+                    "Buzz media upload returned HTTP {}: {}",
+                    response.status, body
+                )
+            };
+            let mut failure = SendResult::failed(message, Some(kind));
+            if matches!(response.status, 429 | 500..=599) {
+                failure = failure.retryable(response.retry_after);
+            }
+            return Err(failure);
+        }
+        let descriptor: Value = serde_json::from_str(&response.body).map_err(|error| {
+            SendResult::failed(
+                format!("Buzz upload response was not JSON: {error}"),
+                Some("unknown"),
+            )
+        })?;
+        let url = descriptor
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| SendResult::failed("Buzz upload response had no url", Some("unknown")))?
+            .to_string();
+        let returned_sha = descriptor
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        if let Some(returned) = returned_sha.as_deref()
+            && returned != sha256
+        {
+            return Err(SendResult::failed(
+                "Buzz upload response hash does not match the uploaded bytes",
+                Some("unknown"),
+            ));
+        }
+        let size = descriptor
+            .get("size")
+            .and_then(Value::as_u64)
+            .unwrap_or(bytes.len() as u64);
+        let mime_type = descriptor
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&mime)
+            .to_string();
+        Ok(vec![
+            "imeta".to_string(),
+            format!("url {url}"),
+            format!("m {mime_type}"),
+            format!("x {sha256}"),
+            format!("size {size}"),
+        ])
+    }
+
     /// Map a relay rejection onto the gateway's failure taxonomy.
     fn error_kind_for(reason: &str) -> &'static str {
         let lowered = reason.to_ascii_lowercase();
@@ -2663,6 +3652,110 @@ impl PlatformAdapter for BuzzAdapter {
         match delivered.last().cloned() {
             Some(last) => SendResult::ok_split(last, delivered),
             None => SendResult::failed("buzz delivered no chunks", Some("unknown")),
+        }
+    }
+
+    /// Send one attachment (`send_image` / `_send_file_attachment`, adapter.py:903–959): URL
+    /// sources travel as rendered links through [`Self::send`]; held bytes upload through Blossom
+    /// and publish kind 9 with the resulting NIP-92 `imeta` tag.
+    async fn send_media(
+        &self,
+        chat_id: &str,
+        media: &OutboundMedia,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let channel = chat_id.trim();
+        if channel.is_empty() {
+            return SendResult::failed("Buzz send needs a channel id", Some("bad_format"));
+        }
+        match &media.source {
+            MediaSource::Url(url) => {
+                let url = url.trim();
+                if url.is_empty() {
+                    return SendResult::failed("Media URL is empty", Some("bad_format"));
+                }
+                let caption = media
+                    .caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|caption| !caption.is_empty());
+                let content = match caption {
+                    Some(caption) => format!("{caption}\n{url}"),
+                    None => url.to_string(),
+                };
+                PlatformAdapter::send(self, channel, &content, reply_to, None).await
+            }
+            MediaSource::Bytes(bytes) => {
+                let imeta = match self.upload_media(media, bytes).await {
+                    Ok(tag) => tag,
+                    Err(failure) => return failure,
+                };
+                let mut tags = self.message_tags(channel, reply_to);
+                tags.push(imeta);
+                let content = media.caption.as_deref().unwrap_or_default();
+                match self.publish(BUZZ_CHAT_KIND, tags, content).await {
+                    Ok(event) => {
+                        self.remember_published_event(channel, &event);
+                        SendResult::ok(event.id)
+                    }
+                    Err(error) => self.publish_failure(error),
+                }
+            }
+        }
+    }
+
+    fn supports_media(&self) -> bool {
+        true
+    }
+
+    /// Edit a message with a kind-40003 replacement (`edit_message`, adapter.py:869–887). Returns
+    /// the original id (the stream consumer keeps targeting it) and marks the edit event seen.
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        _finalize: bool,
+    ) -> SendResult {
+        if message_id.trim().is_empty() {
+            return SendResult::failed("Buzz edit needs a message id", Some("bad_format"));
+        }
+        if content.is_empty() {
+            return SendResult::failed("Empty message", Some("bad_format"));
+        }
+        let channel = chat_id.trim();
+        if channel.is_empty() {
+            return SendResult::failed("Buzz edit needs a channel id", Some("bad_format"));
+        }
+        let tags = vec![
+            vec!["h".to_string(), channel.to_string()],
+            vec!["e".to_string(), message_id.trim().to_string()],
+        ];
+        match self.publish(BUZZ_EDIT_KIND, tags, content).await {
+            Ok(event) => {
+                self.remember_published_event(channel, &event);
+                SendResult::ok(message_id.trim())
+            }
+            Err(error) => self.publish_failure(error),
+        }
+    }
+
+    /// Delete a message with a kind-9005 tombstone (`delete_message`, adapter.py:888–901).
+    async fn delete_message(&self, chat_id: &str, message_id: &str) {
+        let channel = chat_id.trim();
+        let message_id = message_id.trim();
+        if channel.is_empty() || message_id.is_empty() {
+            return;
+        }
+        let tags = vec![
+            vec!["h".to_string(), channel.to_string()],
+            vec!["e".to_string(), message_id.to_string()],
+        ];
+        match self.publish(BUZZ_DELETE_KIND, tags, "").await {
+            Ok(event) => self.remember_published_event(channel, &event),
+            Err(error) => {
+                self.lock().last_error = Some(error.to_string());
+            }
         }
     }
 
@@ -2904,6 +3997,74 @@ mod tests {
 
     fn ok_frame(event_id: &str, accepted: bool, message: &str) -> String {
         json!(["OK", event_id, accepted, message]).to_string()
+    }
+
+    type ScriptedHttp = Result<crate::transport::HttpResponse, crate::transport::TransportError>;
+    type ScriptedBytes = Result<Vec<u8>, crate::transport::TransportError>;
+
+    struct MockTransport {
+        requests: Mutex<Vec<(HttpRequest, Option<usize>)>>,
+        responses: Mutex<VecDeque<ScriptedHttp>>,
+        byte_responses: Mutex<VecDeque<ScriptedBytes>>,
+    }
+
+    impl MockTransport {
+        fn new(responses: Vec<ScriptedHttp>) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+                byte_responses: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn with_bytes(bytes: Vec<ScriptedBytes>) -> Arc<Self> {
+            let transport = Self::new(Vec::new());
+            *transport.byte_responses.lock().unwrap() = bytes.into();
+            transport
+        }
+
+        fn requests(&self) -> Vec<(HttpRequest, Option<usize>)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl crate::transport::Transport for MockTransport {
+        async fn execute(
+            &self,
+            request: HttpRequest,
+        ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+            self.requests.lock().unwrap().push((request, None));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(crate::transport::TransportError::Request(
+                        "mock transport ran out of responses".to_string(),
+                    ))
+                })
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, crate::transport::TransportError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((request, Some(max_bytes)));
+            self.byte_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(crate::transport::TransportError::Request(
+                        "mock transport ran out of byte responses".to_string(),
+                    ))
+                })
+        }
     }
 
     fn from_other(kind: u64, tags: Vec<Vec<String>>, content: &str, created_at: u64) -> NostrEvent {
@@ -3587,11 +4748,11 @@ mod tests {
         adapter.connect_session().await.expect("connected");
         assert!(adapter.is_connected());
 
-        // AUTH first, then one REQ per channel.
+        // AUTH first, then one REQ per channel plus the membership subscription.
         let frames = socket.sent_frames();
         assert_eq!(frames[0][0], "AUTH");
         let requests = socket.sent_of("REQ");
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         // A cursor with a high-water mark resumes one second early (Nostr `since` is inclusive).
         assert_eq!(
             requests[0],
@@ -3611,6 +4772,14 @@ mod tests {
             ])
         );
         assert_eq!(
+            requests[2],
+            json!([
+                "REQ",
+                BUZZ_MEMBERSHIP_SUB_ID,
+                {"kinds": [44100], "#p": [GOLDEN_PUBKEY_HEX], "since": 0}
+            ])
+        );
+        assert_eq!(
             adapter.subscriptions(),
             vec![
                 ("vikram-buzz-0".to_string(), "chan-a".to_string()),
@@ -3620,18 +4789,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_fails_truthfully_without_a_relay_or_channels() {
-        // No channels: nothing to subscribe to.
+    async fn connect_allows_watch_all_without_configured_channels() {
+        // Empty channels means watch-all: connect and subscribe to membership events.
         let socket = MockSocket::new(vec![]);
+        socket.script(auth_exchange(true, ""));
         let adapter = adapter_over(&socket, quick(BuzzConfig::new(RELAY_URL)));
-        assert!(adapter.connect_session().await.is_err());
-        assert!(!adapter.is_connected());
-        assert!(
-            adapter
-                .last_error()
-                .is_some_and(|error| error.contains("no Buzz channels"))
+        adapter
+            .connect_session()
+            .await
+            .expect("watch-all connected");
+        assert!(adapter.is_connected());
+        let requests = socket.sent_of("REQ");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0],
+            json!([
+                "REQ",
+                BUZZ_MEMBERSHIP_SUB_ID,
+                {"kinds": [44100], "#p": [GOLDEN_PUBKEY_HEX], "since": 0}
+            ])
         );
-        assert!(socket.sent().is_empty());
 
         // A relay that rejects our AUTH.
         let socket = MockSocket::new(vec![]);
@@ -4280,6 +5457,197 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inbound_created_at_maps_to_platform_update_id() {
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config()).await;
+        let event = from_other(
+            BUZZ_CHAT_KIND,
+            vec![channel_tag(), p_tag_self()],
+            "@Vikram timestamp check",
+            NOW + 77,
+        );
+        socket.script(vec![event_frame(&subscription_id(0), &event)]);
+        let dispatched = adapter
+            .next_event()
+            .await
+            .expect("no error")
+            .expect("event");
+        assert_eq!(dispatched.platform_update_id, Some((NOW + 77) as i64));
+    }
+
+    #[tokio::test]
+    async fn membership_event_adopts_and_subscribes_a_new_conversation() {
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, quick(BuzzConfig::new(RELAY_URL))).await;
+        let membership = from_other(
+            BUZZ_MEMBERSHIP_KIND,
+            vec![vec!["h".to_string(), "dm-new".to_string()], p_tag_self()],
+            "",
+            NOW,
+        );
+        let message = from_other(
+            BUZZ_CHAT_KIND,
+            vec![vec!["h".to_string(), "dm-new".to_string()], p_tag_self()],
+            "hello from the new conversation",
+            NOW + 1,
+        );
+        socket.script(vec![
+            event_frame(BUZZ_MEMBERSHIP_SUB_ID, &membership),
+            event_frame("vikram-buzz-dm-0", &message),
+        ]);
+        let dispatched = adapter
+            .next_event()
+            .await
+            .expect("no error")
+            .expect("event from adopted conversation");
+        assert_eq!(dispatched.text, "hello from the new conversation");
+        assert_eq!(dispatched.source.chat_id, "dm-new");
+        let requests = socket.sent_of("REQ");
+        assert!(requests.iter().any(|frame| {
+            frame[1] == json!("vikram-buzz-dm-0")
+                && frame[2]["#h"] == json!(["dm-new"])
+                && frame[2]["limit"] == json!(50)
+        }));
+        assert_eq!(
+            adapter.subscriptions(),
+            vec![("vikram-buzz-dm-0".to_string(), "dm-new".to_string())]
+        );
+        // A replayed membership notice does not duplicate the subscription.
+        let before = socket.sent_of("REQ").len();
+        socket.script(vec![event_frame(BUZZ_MEMBERSHIP_SUB_ID, &membership)]);
+        assert!(adapter.next_event().await.is_err());
+        assert_eq!(socket.sent_of("REQ").len(), before);
+    }
+
+    #[tokio::test]
+    async fn inbound_imeta_downloads_verify_and_cache_media() {
+        let payload = b"hello world!".to_vec();
+        let digest = sha256_hex(&payload);
+        let url = format!("https://relay.buzz.example.com/media/{digest}.png");
+        let transport = MockTransport::with_bytes(vec![Ok(payload.clone())]);
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config())
+            .await
+            .with_transport(Arc::clone(&transport) as SharedTransport);
+        let event = from_other(
+            BUZZ_CHAT_KIND,
+            vec![
+                channel_tag(),
+                p_tag_self(),
+                vec![
+                    "imeta".to_string(),
+                    format!("url {url}"),
+                    format!("x {digest}"),
+                    "size 12".to_string(),
+                    "filename shot.png".to_string(),
+                    "m image/png".to_string(),
+                ],
+            ],
+            "@Vikram look",
+            NOW,
+        );
+        socket.script(vec![event_frame(&subscription_id(0), &event)]);
+        let dispatched = adapter
+            .next_event()
+            .await
+            .expect("no error")
+            .expect("event");
+        assert_eq!(dispatched.text, "look");
+        assert_eq!(dispatched.message_type, MessageType::Photo);
+        assert_eq!(dispatched.media_urls.len(), 1);
+        assert_eq!(dispatched.media_types, vec!["image/png".to_string()]);
+        assert_eq!(dispatched.media_filenames, vec!["shot.png".to_string()]);
+        let path = &dispatched.media_urls[0];
+        assert_eq!(std::fs::read(path).expect("cached bytes"), payload);
+        let _ = std::fs::remove_file(path);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0.url, url);
+        assert_eq!(requests[0].1, Some(12));
+    }
+
+    #[tokio::test]
+    async fn inbound_imeta_download_rejects_integrity_mismatch() {
+        let payload = b"hello world!".to_vec();
+        let digest = sha256_hex(&payload);
+        let transport = MockTransport::with_bytes(vec![Ok(b"XXXXXXXXXXXX".to_vec())]);
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config())
+            .await
+            .with_transport(Arc::clone(&transport) as SharedTransport);
+        let event = from_other(
+            BUZZ_CHAT_KIND,
+            vec![
+                channel_tag(),
+                p_tag_self(),
+                vec![
+                    "imeta".to_string(),
+                    format!("url https://relay.buzz.example.com/media/{digest}.png"),
+                    format!("x {digest}"),
+                    "size 12".to_string(),
+                    "filename shot.png".to_string(),
+                    "m image/png".to_string(),
+                ],
+            ],
+            "@Vikram look",
+            NOW,
+        );
+        socket.script(vec![event_frame(&subscription_id(0), &event)]);
+        let dispatched = adapter
+            .next_event()
+            .await
+            .expect("no error")
+            .expect("event");
+        assert!(dispatched.media_urls.is_empty());
+        assert_eq!(
+            dispatched.text,
+            "look\n[1 Buzz attachment(s) could not be downloaded or failed integrity checks.]"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_relay_media_urls_are_localized_with_blossom_auth() {
+        let payload = b"media bytes".to_vec();
+        let digest = sha256_hex(&payload);
+        let url = format!("https://relay.buzz.example.com/media/{digest}.png");
+        let transport = MockTransport::with_bytes(vec![Ok(payload.clone())]);
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config())
+            .await
+            .with_transport(Arc::clone(&transport) as SharedTransport);
+        let event = from_other(
+            BUZZ_CHAT_KIND,
+            vec![channel_tag(), p_tag_self()],
+            &format!("@Vikram look at {url}"),
+            NOW,
+        );
+        socket.script(vec![event_frame(&subscription_id(0), &event)]);
+        let dispatched = adapter
+            .next_event()
+            .await
+            .expect("no error")
+            .expect("event");
+        assert_eq!(dispatched.text, "look at");
+        assert_eq!(dispatched.message_type, MessageType::Photo);
+        assert_eq!(dispatched.media_urls.len(), 1);
+        assert_eq!(dispatched.media_types, vec!["image/png".to_string()]);
+        let path = &dispatched.media_urls[0];
+        assert_eq!(std::fs::read(path).expect("cached bytes"), payload);
+        let _ = std::fs::remove_file(path);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        let (request, max_bytes) = &requests[0];
+        assert_eq!(request.url, url);
+        assert_eq!(*max_bytes, Some(BUZZ_MAX_LOCALIZED_MEDIA_BYTES as usize));
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "Authorization" && value.starts_with("Nostr ") })
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Sending
     // -----------------------------------------------------------------------
@@ -4540,6 +5908,198 @@ mod tests {
         assert!(result.success, "send failed: {:?}", result.error);
     }
 
+    #[tokio::test]
+    async fn send_media_url_goes_through_send_as_a_link() {
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config()).await;
+        let media =
+            OutboundMedia::image_url("https://cdn.example.test/cat.png").with_caption("look");
+        let expected = sign_event(
+            &keys(),
+            BUZZ_CHAT_KIND,
+            vec![vec!["h".to_string(), CHANNEL.to_string()]],
+            "look\nhttps://cdn.example.test/cat.png",
+            NOW,
+        )
+        .expect("expected event");
+        socket.script(vec![ok_frame(&expected.id, true, "")]);
+        let result = adapter.send_media(CHANNEL, &media, None).await;
+        assert!(result.success, "send_media failed: {:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some(expected.id.as_str()));
+        assert!(PlatformAdapter::supports_media(&adapter));
+    }
+
+    #[tokio::test]
+    async fn send_media_bytes_uploads_and_publishes_an_imeta_message() {
+        let payload = b"hello world!".to_vec();
+        let digest = sha256_hex(&payload);
+        let descriptor = json!({
+            "url": format!("https://relay.buzz.example.com/media/{digest}.png"),
+            "sha256": digest,
+            "size": 12,
+            "type": "image/png",
+            "uploaded": NOW,
+        });
+        let transport = MockTransport::new(vec![Ok(crate::transport::HttpResponse {
+            status: 200,
+            body: descriptor.to_string(),
+            retry_after: None,
+        })]);
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config())
+            .await
+            .with_transport(Arc::clone(&transport) as SharedTransport);
+        let media = OutboundMedia::new(MediaKind::Image, MediaSource::Bytes(payload.clone()))
+            .with_filename("shot.png")
+            .with_mime("image/png")
+            .with_caption("here it is");
+        let expected = sign_event(
+            &keys(),
+            BUZZ_CHAT_KIND,
+            vec![
+                vec!["h".to_string(), CHANNEL.to_string()],
+                vec![
+                    "imeta".to_string(),
+                    format!("url https://relay.buzz.example.com/media/{digest}.png"),
+                    "m image/png".to_string(),
+                    format!("x {digest}"),
+                    "size 12".to_string(),
+                ],
+            ],
+            "here it is",
+            NOW,
+        )
+        .expect("expected event");
+        socket.script(vec![ok_frame(&expected.id, true, "")]);
+        let result = adapter.send_media(CHANNEL, &media, None).await;
+        assert!(result.success, "send_media failed: {:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some(expected.id.as_str()));
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        let (request, _) = &requests[0];
+        assert_eq!(request.method, crate::transport::HttpMethod::Put);
+        assert_eq!(request.url, "https://relay.buzz.example.com/upload");
+        assert_eq!(request.body.as_deref(), Some(payload.as_slice()));
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "X-SHA-256" && value == &digest })
+        );
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "Authorization" && value.starts_with("Nostr ") })
+        );
+        let published: Vec<Value> = socket
+            .sent_of("EVENT")
+            .into_iter()
+            .filter(|frame| frame[1]["kind"] == json!(BUZZ_CHAT_KIND))
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0][1], expected.to_value());
+    }
+
+    #[tokio::test]
+    async fn edit_publishes_kind_40003_and_returns_the_original_id() {
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config()).await;
+        let expected = sign_event(
+            &keys(),
+            BUZZ_EDIT_KIND,
+            vec![
+                vec!["h".to_string(), CHANNEL.to_string()],
+                vec!["e".to_string(), "original-id".to_string()],
+            ],
+            "--literal edit",
+            NOW,
+        )
+        .expect("expected edit");
+        socket.script(vec![ok_frame(&expected.id, true, "")]);
+        let result = adapter
+            .edit_message(CHANNEL, "original-id", "--literal edit", true)
+            .await;
+        assert!(result.success, "edit failed: {:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("original-id"));
+        let published: Vec<Value> = socket
+            .sent_of("EVENT")
+            .into_iter()
+            .filter(|frame| frame[1]["kind"] == json!(BUZZ_EDIT_KIND))
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0][1], expected.to_value());
+        assert!(
+            adapter
+                .cursors()
+                .channels
+                .get(CHANNEL)
+                .expect("cursor")
+                .seen
+                .contains(&expected.id)
+        );
+
+        // Empty content and missing message id never publish.
+        let before = socket.sent().len();
+        assert!(
+            !adapter
+                .edit_message(CHANNEL, "", "text", false)
+                .await
+                .success
+        );
+        assert!(!adapter.edit_message(CHANNEL, "id", "", false).await.success);
+        assert_eq!(socket.sent().len(), before);
+    }
+
+    #[tokio::test]
+    async fn delete_publishes_kind_9005_tombstone() {
+        let socket = MockSocket::new(vec![]);
+        let adapter = connected(&socket, test_config()).await;
+        let expected = sign_event(
+            &keys(),
+            BUZZ_DELETE_KIND,
+            vec![
+                vec!["h".to_string(), CHANNEL.to_string()],
+                vec!["e".to_string(), "gone-id".to_string()],
+            ],
+            "",
+            NOW,
+        )
+        .expect("expected delete");
+        socket.script(vec![ok_frame(&expected.id, true, "")]);
+        adapter.delete_message(CHANNEL, "gone-id").await;
+        let published: Vec<Value> = socket
+            .sent_of("EVENT")
+            .into_iter()
+            .filter(|frame| frame[1]["kind"] == json!(BUZZ_DELETE_KIND))
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0][1], expected.to_value());
+        assert!(
+            adapter
+                .cursors()
+                .channels
+                .get(CHANNEL)
+                .expect("cursor")
+                .seen
+                .contains(&expected.id)
+        );
+
+        // A rejected delete records the relay's reason on the adapter.
+        socket.script(vec![ok_frame(
+            &expected.id,
+            false,
+            "forbidden: not allowed",
+        )]);
+        // Force a fresh expectation on the next clock read: signs the same event id at fixed clock.
+        adapter.delete_message(CHANNEL, "gone-id").await;
+        assert!(
+            adapter
+                .last_error()
+                .is_some_and(|error| error.contains("not allowed"))
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Reactions
     // -----------------------------------------------------------------------
@@ -4665,14 +6225,9 @@ mod tests {
         );
         assert_eq!(adapter.pubkey_hex(), GOLDEN_PUBKEY_HEX);
         assert_eq!(adapter.npub(), GOLDEN_NPUB);
-        // No typing indicator and no edit path exist without the CLI.
+        assert!(PlatformAdapter::supports_media(&adapter));
+        // Buzz has no typing indicator API.
         adapter.send_typing(CHANNEL, None).await;
-        assert!(
-            !adapter
-                .edit_message(CHANNEL, "id", "text", false)
-                .await
-                .success
-        );
     }
 
     #[tokio::test]

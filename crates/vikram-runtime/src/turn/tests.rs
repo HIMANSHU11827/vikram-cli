@@ -12,6 +12,161 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 #[test]
+fn the_preamble_carries_the_language_and_hinglish_directive() {
+    assert!(
+        PREAMBLE.contains("Reply in the language the user"),
+        "the preamble tells the model to match the user's language"
+    );
+    assert!(
+        PREAMBLE.contains("Hinglish") && PREAMBLE.contains("Romanized Hindi"),
+        "Hinglish and Romanized Hindi are named explicitly"
+    );
+}
+
+#[test]
+fn multilingual_completion_claims_are_recognized_but_negations_are_not() {
+    for claim in [
+        "Done.",
+        "ho gaya, sab theek hai",
+        "kar diya",
+        "काम हो गया",
+        "✅ all good",
+        "The bug is fixed.",
+    ] {
+        assert!(claims_completion(claim), "claim: {claim}");
+    }
+    for refusal in [
+        "It is not fixed yet.",
+        "The task was not done.",
+        "I could not fix the bug.",
+        "काम नहीं हुआ है",
+    ] {
+        assert!(!claims_completion(refusal), "not a claim: {refusal}");
+    }
+}
+
+#[test]
+fn stall_guard_nudges_once_then_aborts_on_identical_rounds() {
+    let call = ToolCall::new("shell.run", serde_json::json!({"command": "ls"}));
+    let ok = vec![("listed".to_owned(), true)];
+    let mut guard = StallGuard::new();
+    for round in 1..STALL_NUDGE_AT {
+        assert_eq!(
+            guard.observe(std::slice::from_ref(&call), &ok),
+            StallVerdict::None,
+            "round {round} is below the nudge threshold"
+        );
+    }
+    let nudge = guard.observe(std::slice::from_ref(&call), &ok);
+    assert!(
+        matches!(
+            nudge,
+            StallVerdict::Nudge {
+                kind: StallKind::IdenticalRounds,
+                ..
+            }
+        ),
+        "third identical round nudges: {nudge:?}"
+    );
+    for _ in (STALL_NUDGE_AT + 1)..STALL_ABORT_AT {
+        assert_eq!(
+            guard.observe(std::slice::from_ref(&call), &ok),
+            StallVerdict::None,
+            "the nudge fires once, not every round"
+        );
+    }
+    let abort = guard.observe(std::slice::from_ref(&call), &ok);
+    assert!(
+        matches!(
+            abort,
+            StallVerdict::Abort {
+                kind: StallKind::IdenticalRounds,
+                rounds,
+                ..
+            } if rounds == STALL_ABORT_AT
+        ),
+        "the hard cap aborts: {abort:?}"
+    );
+}
+
+#[test]
+fn stall_guard_normalizes_argument_ordering_and_decays_on_progress() {
+    let first = ToolCall::new("fs.read", serde_json::json!({"path": "a.rs", "limit": 5}));
+    let reordered = ToolCall::new("fs.read", serde_json::json!({"limit": 5, "path": "a.rs"}));
+    let ok = vec![("read".to_owned(), true)];
+    let mut guard = StallGuard::new();
+    assert_eq!(
+        guard.observe(std::slice::from_ref(&first), &ok),
+        StallVerdict::None
+    );
+    assert_eq!(
+        guard.observe(std::slice::from_ref(&reordered), &ok),
+        StallVerdict::None
+    );
+    assert!(matches!(
+        guard.observe(std::slice::from_ref(&reordered), &ok),
+        StallVerdict::Nudge {
+            kind: StallKind::IdenticalRounds,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn stall_guard_counts_all_failed_rounds_with_changing_arguments() {
+    let failed = vec![("refused".to_owned(), false)];
+    let mut guard = StallGuard::new();
+    for round in 1..STALL_NUDGE_AT {
+        let call = ToolCall::new("flaky", serde_json::json!({"try": round}));
+        assert_eq!(
+            guard.observe(&[call], &failed),
+            StallVerdict::None,
+            "round {round}"
+        );
+    }
+    let call = ToolCall::new("flaky", serde_json::json!({"try": 3}));
+    let verdict = guard.observe(&[call], &failed);
+    assert!(
+        matches!(
+            verdict,
+            StallVerdict::Nudge {
+                kind: StallKind::FailedRounds,
+                rounds: 3,
+                ..
+            }
+        ),
+        "three all-failed rounds nudge: {verdict:?}"
+    );
+    // A successful round clears the failure streak.
+    let call = ToolCall::new("flaky", serde_json::json!({"try": 4}));
+    assert_eq!(
+        guard.observe(&[call], &[("worked".to_owned(), true)]),
+        StallVerdict::None
+    );
+    // It is not reset to zero: the next failed round starts at one, not abort.
+    let call = ToolCall::new("flaky", serde_json::json!({"try": 5}));
+    assert_eq!(guard.observe(&[call], &failed), StallVerdict::None);
+}
+
+#[test]
+fn stall_guard_exempts_polling_tools() {
+    let call = ToolCall::new("worker.status", serde_json::json!({"id": "w1"}));
+    let ok = vec![("running".to_owned(), true)];
+    let mut guard = StallGuard::new();
+    for round in 0..(STALL_ABORT_AT + 5) {
+        assert_eq!(
+            guard.observe(std::slice::from_ref(&call), &ok),
+            StallVerdict::None,
+            "polling round {round} is legitimate waiting"
+        );
+    }
+    for polling in ["process.list", "jobs.wait", "cron.status", "worker.collect"] {
+        let call = ToolCall::new(polling, serde_json::json!({}));
+        assert_eq!(guard.observe(&[call], &ok), StallVerdict::None);
+    }
+}
+
+#[test]
 fn only_a_real_check_runner_counts_as_verification() {
     assert!(command_looks_like_check("cargo test --workspace"));
     assert!(command_looks_like_check("cd crates/core && cargo test"));
@@ -2601,6 +2756,69 @@ async fn a_model_repeating_a_failing_call_keeps_working_instead_of_being_cut_off
         8,
         "every call the model asked for still gets an answer"
     );
+}
+
+/// The other side of the same wall: an unchanged identical call that keeps failing is eventually
+/// stopped at [`STALL_ABORT_AT`], with the failure recorded honestly instead of spinning out the
+/// whole step budget.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_repeated_identical_failing_call_is_stopped_at_the_hard_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let stuck = serde_json::json!({"url": "https://techcrunch.com/tagged/ai/"});
+    let script: Vec<Vec<ProviderEvent>> = (0..(STALL_ABORT_AT + 2))
+        .map(|_| {
+            vec![
+                ProviderEvent::ToolCall(ToolCall::new("flaky", stuck.clone())),
+                finished(),
+            ]
+        })
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new(script));
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), provider.clone())
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let runs = Arc::new(AtomicUsize::new(0));
+    handle.inner.tools.register(Box::new(AlwaysFailsTool {
+        runs: Arc::clone(&runs),
+    }));
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "what is the news".into())
+        .expect("the turn is accepted");
+    run_to_end(&mut events).await;
+
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        STALL_ABORT_AT as usize,
+        "the turn stops at the hard cap instead of spending every scripted round"
+    );
+    assert_eq!(
+        provider.taken().len(),
+        STALL_ABORT_AT as usize,
+        "no provider round is bought after the abort"
+    );
+    assert_eq!(
+        handle
+            .inner
+            .session(&session)
+            .expect("session survives the turn")
+            .last_outcome(),
+        Some(TurnOutcome::Failed),
+        "a stalled loop ends as failed, not as a normal answer"
+    );
+    let statuses = journaled(&handle, &session, RecordKind::Status);
+    let aborts: Vec<_> = statuses
+        .iter()
+        .filter(|payload| payload.get("stalled").is_some() && payload["aborted"] == true)
+        .collect();
+    assert_eq!(aborts.len(), 1, "one abort record: {aborts:?}");
+    assert_eq!(aborts[0]["stalled"], "stalled_identical_calls");
+    assert_eq!(aborts[0]["stall_rounds"], STALL_ABORT_AT);
 }
 
 /// The loop from the bug report: every attempt used a new query or a new tool, so the
@@ -9278,6 +9496,62 @@ async fn the_terminal_guard_vetoes_a_finished_claim_over_a_failed_edit() {
             .iter()
             .any(|notice| notice.contains("terminal_guard") && notice.contains("fs.write")),
         "the veto names the failed call: {notices:?}"
+    );
+}
+
+/// A completion claim after a failed non-edit call with no successful call this turn is sent
+/// back once, naming the earned gate; an honest second reply is allowed to finish.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_done_claim_over_failed_tools_without_success_is_vetoed_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ProviderEvent::ToolCall(ToolCall::new("flaky", serde_json::json!({}))),
+            finished(),
+        ],
+        vec![
+            ProviderEvent::TextDelta("Done — it is fixed.".into()),
+            finished(),
+        ],
+        vec![
+            ProviderEvent::TextDelta(
+                "The tool failed, so I could not change anything and it is still broken.".into(),
+            ),
+            finished(),
+        ],
+        vec![
+            ProviderEvent::TextDelta("a fourth batch that must never be sent".into()),
+            finished(),
+        ],
+    ]));
+    let (handle, requests, notices) = run_one_turn(
+        dir.path(),
+        provider,
+        vec![Box::new(FailedProbeTool("flaky"))],
+        "fix the thing",
+    )
+    .await;
+
+    assert_eq!(
+        requests.len(),
+        3,
+        "the failed call, the vetoed claim, then the honest answer"
+    );
+    assert!(
+        carries_nudge(&requests[2], CLAIMED_DONE_UNVERIFIED_NUDGE),
+        "the forcing round carries the unverified-claim nudge"
+    );
+    let session = requests_first_session(&handle);
+    let records = stop_gate_records(&handle, &session);
+    assert_eq!(records.len(), 1, "one veto, journaled once: {records:?}");
+    assert_eq!(records[0]["stop_gate"], "claimed_done_without_success");
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("claimed_done_without_success")),
+        "the veto notice names the gate: {notices:?}"
     );
 }
 

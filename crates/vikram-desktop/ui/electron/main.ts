@@ -56,6 +56,7 @@ import {
   withRetry
 } from './api-transport'
 import { installAppEntryNavigationGuard } from './app-entry-navigation'
+import { installIpcSenderGuard, isTrustedAppEntrySender } from './ipc-sender-guard'
 import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
 import { createAppRelauncher, relaunchApp } from './app-relaunch'
 import {
@@ -1233,6 +1234,10 @@ if (IS_WINDOWS || process.platform === 'linux') {
     }
   })
 }
+
+// Every renderer → main channel below is privileged; register the provenance guard
+// before the first handler so only the app's own entry document can invoke them.
+installIpcSenderGuard(ipcMain, event => isTrustedAppEntrySender(event, appEntry()))
 
 ipcMain.handle('hermes:get-remote-display-reason', () => REMOTE_DISPLAY_REASON)
 ipcMain.handle('hermes:embed-host:origin', () => embedHostOrigin())

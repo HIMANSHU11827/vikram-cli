@@ -12,6 +12,12 @@ use std::time::SystemTime;
 
 use vikram_contracts::UserId;
 
+use crate::config::Config;
+use crate::instructions::{
+    ConfiguredInstruction, content_hash, fetch_url_instruction, instruction_url_cache_path,
+    is_http_url, resolve_configured_instructions,
+};
+
 /// The kinds of Markdown context file the harness understands. Order matters: identity first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ContextFile {
@@ -537,9 +543,27 @@ struct CachedFile {
     mtime: Option<SystemTime>,
 }
 
-/// One stamp per ladder candidate: `(mtime, len)` of the candidate when it is a file, else `None`.
-/// `fs::metadata` follows symlinks, matching the `is_file` check and the read on the miss path.
-type LadderSignature = Vec<(PathBuf, Option<(Option<SystemTime>, u64)>)>;
+/// One stamp per ambient ladder candidate: `(mtime, len)` of the candidate when it is a file,
+/// else `None`. `fs::metadata` follows symlinks, matching the `is_file` check and the read on
+/// the miss path.
+type AmbientSignature = Vec<(PathBuf, Option<(Option<SystemTime>, u64)>)>;
+
+/// Signature of one configured instruction source: its label, content hash, and the `(mtime,
+/// len)` stamp of the backing local file or URL cache file. Re-resolution already updates the
+/// entry list and content hash when local files or globs change; the file stamp also notices
+/// cache-file changes for URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfiguredStamp {
+    source: String,
+    content_hash: u64,
+    file_stamp: Option<(Option<SystemTime>, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LadderSignature {
+    ambient: AmbientSignature,
+    configured: Vec<ConfiguredStamp>,
+}
 
 /// The assembled ladder and the signature it was built from. A signature hit needs only the stats;
 /// canonicalize, reads, assembly and fitting are skipped. Invalidation is `(mtime, len)` per
@@ -553,21 +577,51 @@ struct CachedLadder {
     fitted: Option<(u64, Option<(String, u64)>)>,
 }
 
-fn ladder_signature(dirs: &[PathBuf]) -> LadderSignature {
-    let mut signature = Vec::with_capacity(dirs.len() * INSTRUCTION_FILES.len());
+fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some((metadata.modified().ok(), metadata.len())),
+        _ => None,
+    }
+}
+
+fn ladder_signature(
+    dirs: &[PathBuf],
+    configured: &[ConfiguredInstruction],
+    base: &Path,
+) -> LadderSignature {
+    let mut ambient = Vec::with_capacity(dirs.len() * INSTRUCTION_FILES.len());
     for dir in dirs {
         for name in INSTRUCTION_FILES {
             let candidate = dir.join(name);
-            let stamp = match fs::metadata(&candidate) {
-                Ok(metadata) if metadata.is_file() => {
-                    Some((metadata.modified().ok(), metadata.len()))
-                }
-                _ => None,
-            };
-            signature.push((candidate, stamp));
+            let stamp = file_stamp(&candidate);
+            ambient.push((candidate, stamp));
         }
     }
-    signature
+    let configured = configured
+        .iter()
+        .map(|item| {
+            let backing = if is_http_url(&item.source) {
+                instruction_url_cache_path(base, &item.source)
+            } else {
+                PathBuf::from(&item.source)
+            };
+            ConfiguredStamp {
+                source: item.source.clone(),
+                content_hash: content_hash(&item.content),
+                file_stamp: file_stamp(&backing),
+            }
+        })
+        .collect();
+    LadderSignature {
+        ambient,
+        configured,
+    }
+}
+
+#[derive(Default)]
+struct ConfiguredState {
+    sources: Vec<String>,
+    urls: HashMap<String, String>,
 }
 
 pub struct ContextLoader {
@@ -593,6 +647,12 @@ pub struct ContextLoader {
     /// The home directory the default bound is measured against, captured from the environment by
     /// `new`, so the bound cannot move mid-conversation if the environment does.
     instruction_home: Option<PathBuf>,
+    /// Explicit configured instruction sources (paths/globs/URLs). `None` loads them from the
+    /// workspace's layered config on each ladder check so config edits are picked up.
+    configured_sources: Option<Vec<String>>,
+    /// Per-loader cache of URL content already fetched (and the last source list it belonged
+    /// to), so configured URLs are not fetched again on every context assembly.
+    configured_state: Mutex<ConfiguredState>,
 }
 
 impl ContextLoader {
@@ -606,11 +666,22 @@ impl ContextLoader {
             token_budget: 128_000,
             instruction_root: None,
             instruction_home: user_home_dir(),
+            configured_sources: None,
+            configured_state: Mutex::new(ConfiguredState::default()),
         }
     }
 
     pub fn with_budget(mut self, budget: u64) -> Self {
         self.token_budget = budget;
+        self
+    }
+
+    /// Override configured instruction sources (paths/globs/HTTP(S) URLs) instead of reading
+    /// `instructions` from the workspace config. Intended for tests and programmatic callers.
+    pub fn with_configured_instructions(mut self, sources: Vec<String>) -> Self {
+        self.configured_sources = Some(sources);
+        *self.ladder_cache_lock() = None;
+        *self.configured_state_lock() = ConfiguredState::default();
         self
     }
 
@@ -672,6 +743,55 @@ impl ContextLoader {
         }
     }
 
+    fn configured_state_lock(&self) -> std::sync::MutexGuard<'_, ConfiguredState> {
+        let guard = self.configured_state.lock();
+        match guard {
+            Ok(g) => g,
+            Err(poisoned) => {
+                eprintln!(
+                    "vikram: context configured instructions mutex poisoned; recovering inner value"
+                );
+                poisoned.into_inner()
+            }
+        }
+    }
+
+    fn configured_instruction_sources(&self) -> Vec<String> {
+        if let Some(sources) = &self.configured_sources {
+            return sources.clone();
+        }
+        match Config::load_in_workspace(&self.workspace) {
+            Ok(config) => config.instructions,
+            Err(err) => {
+                eprintln!("vikram: configured instructions skipped: could not load config: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn configured_instructions(&self) -> Vec<ConfiguredInstruction> {
+        let sources = self.configured_instruction_sources();
+        let mut state = self.configured_state_lock();
+        if state.sources != sources {
+            state.sources = sources.clone();
+            state.urls.clear();
+        }
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        let home = self.instruction_home.clone();
+        let workspace = self.workspace.clone();
+        let base = self.base.clone();
+        resolve_configured_instructions(&workspace, &sources, home.as_deref(), &mut |url| {
+            if let Some(content) = state.urls.get(url) {
+                return Some(content.clone());
+            }
+            let content = fetch_url_instruction(url, &base)?;
+            state.urls.insert(url.to_owned(), content.clone());
+            Some(content)
+        })
+    }
+
     /// Read one file with caching + mtime-based invalidation. Returns None if missing.
     /// A poisoned cache lock no longer swallows the read: it recovers the inner map.
     pub fn read_file(&self, path: &Path) -> Option<String> {
@@ -722,6 +842,7 @@ impl ContextLoader {
         self.cache_lock().clear();
         *self.ladder_cache_lock() = None;
         *self.instruction_dirs_cache_lock() = None;
+        *self.configured_state_lock() = ConfiguredState::default();
     }
 
     fn try_add(&self, bundle: &mut ContextBundle, file: ContextFile, path: PathBuf) -> bool {
@@ -995,7 +1116,8 @@ impl ContextLoader {
     /// old signature.
     fn instruction_ladder_cached(&self) -> (LadderSignature, Option<String>) {
         let dirs = self.instruction_dirs();
-        let signature = ladder_signature(&dirs);
+        let configured = self.configured_instructions();
+        let signature = ladder_signature(&dirs, &configured, &self.base);
         {
             let cache = self.ladder_cache_lock();
             if let Some(cached) = cache.as_ref()
@@ -1004,7 +1126,7 @@ impl ContextLoader {
                 return (signature, cached.block.clone());
             }
         }
-        let block = self.assemble_instruction_ladder(&dirs);
+        let block = self.assemble_instruction_ladder(&dirs, &configured);
         *self.ladder_cache_lock() = Some(CachedLadder {
             signature: signature.clone(),
             block: block.clone(),
@@ -1013,9 +1135,14 @@ impl ContextLoader {
         (signature, block)
     }
 
-    /// Every instruction file from the outermost directory down to the workspace, assembled into
-    /// one block. `None` when there is no file at all, so a bare workspace contributes no header.
-    fn assemble_instruction_ladder(&self, dirs: &[PathBuf]) -> Option<String> {
+    /// Every ambient instruction file from the outermost directory down to the workspace, then
+    /// every configured instruction source, assembled into one block. `None` when there is no
+    /// file at all, so a bare workspace contributes no header.
+    fn assemble_instruction_ladder(
+        &self,
+        dirs: &[PathBuf],
+        configured: &[ConfiguredInstruction],
+    ) -> Option<String> {
         let mut found: Vec<(PathBuf, String)> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for dir in dirs {
@@ -1040,7 +1167,33 @@ impl ContextLoader {
                 found.push((candidate, body.to_owned()));
             }
         }
-        if found.is_empty() {
+        let mut configured_entries: Vec<(String, String)> = Vec::new();
+        for item in configured {
+            let body = item.content.trim();
+            if body.is_empty() {
+                continue;
+            }
+            // Configured sources follow the ambient ladder, like OpenCode. Skip a source whose
+            // content is already present so the same rules are not sent twice.
+            if found.iter().any(|(_, existing)| existing == body)
+                || configured_entries
+                    .iter()
+                    .any(|(_, existing)| existing == body)
+            {
+                continue;
+            }
+            configured_entries.push((item.source.clone(), body.to_owned()));
+        }
+        let mut entries: Vec<(String, String, bool)> = found
+            .into_iter()
+            .map(|(path, body)| (path.display().to_string(), body, false))
+            .collect();
+        entries.extend(
+            configured_entries
+                .into_iter()
+                .map(|(source, body)| (source, body, true)),
+        );
+        if entries.is_empty() {
             return None;
         }
 
@@ -1050,18 +1203,24 @@ impl ContextLoader {
         );
         let mut used = 0usize;
         let mut notes: Vec<String> = Vec::new();
-        let total = found.len();
-        for (index, (path, body)) in found.iter().enumerate() {
-            let label = path.display().to_string();
+        let total = entries.len();
+        for (index, (label, body, is_configured)) in entries.iter().enumerate() {
             let heading = label.len() + 8;
             // Every file after this one keeps a slice, so a huge parent cannot eat the budget the
             // nearest file needs — the nearest file is the one that wins.
             let reserved =
                 (MIN_INSTRUCTION_SLICE + INSTRUCTION_SLICE_OVERHEAD) * (total - index - 1);
             let available = MAX_INSTRUCTION_BYTES.saturating_sub(used + reserved);
+            let render = |body: &str| {
+                if *is_configured {
+                    format!("\n[{label}]\n{body}\n")
+                } else {
+                    format!("\n## {label}\n\n{body}\n")
+                }
+            };
             if heading + body.len() <= available {
                 used += heading + body.len();
-                block.push_str(&format!("\n## {label}\n\n{body}\n"));
+                block.push_str(&render(body));
                 continue;
             }
             let room = available.saturating_sub(heading);
@@ -1079,7 +1238,7 @@ impl ContextLoader {
                 body.len()
             );
             used += heading + head.len() + marker.len();
-            block.push_str(&format!("\n## {label}\n\n{head}{marker}\n"));
+            block.push_str(&render(&format!("{head}{marker}")));
             notes.push(format!(
                 "- {label} ({} bytes): kept the first {} bytes",
                 body.len(),

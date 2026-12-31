@@ -460,6 +460,9 @@ export async function mutateSessionHttp<T>(
   const meta: Record<string, unknown> = { sessionId: id }
   if (typeof payload.archived === 'boolean') meta.archived = payload.archived
   if (typeof payload.title === 'string') meta.title = payload.title
+  if (typeof payload.pinned === 'boolean') meta.pinned = payload.pinned
+  if (typeof payload.unread === 'boolean') meta.unread = payload.unread
+  if (typeof payload.hidden === 'boolean') meta.hidden = payload.hidden
   if (Object.keys(meta).length === 1) {
     vikramUnavailable(`Session update (${Object.keys(payload).join(', ') || method})`)
   }

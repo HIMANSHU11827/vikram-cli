@@ -46,34 +46,43 @@ fn workspace_relative_path(path: &Path, workspace_root: &Path) -> String {
     }
 }
 
-/// Best-effort pre-mutation snapshot of `path` stored in `KernelStore` CAS + blackboard.
-pub async fn record_file_snapshot(ctx: &ToolContext, path: &Path, action: &str) {
-    let (existed_before, cas_uri, byte_len) = match tokio::fs::read(path).await {
-        Ok(bytes) => {
+/// Fallible pre-mutation snapshot of `path` stored in `KernelStore` CAS + blackboard.
+pub async fn try_record_file_snapshot(
+    ctx: &ToolContext,
+    path: &Path,
+    action: &str,
+) -> Result<(), ToolError> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => try_record_file_snapshot_from_bytes(ctx, path, action, Some(&bytes)).await,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            try_record_file_snapshot_from_bytes(ctx, path, action, None).await
+        }
+        Err(err) => Err(ToolError::ExecutionFailed(format!(
+            "checkpoint for `{action}` on `{}` failed at read-existing-file: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Fallible pre-mutation snapshot using bytes already captured before overwrite.
+pub async fn try_record_file_snapshot_from_bytes(
+    ctx: &ToolContext,
+    path: &Path,
+    action: &str,
+    prior_bytes: Option<&[u8]>,
+) -> Result<(), ToolError> {
+    let (existed_before, cas_uri, byte_len) = match prior_bytes {
+        Some(bytes) => {
             let len = bytes.len() as u64;
-            match ctx.store.put_artifact(&bytes).await {
-                Ok(uri) => (true, Some(uri), len),
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        action,
-                        error = %err,
-                        "checkpoint snapshot skipped: failed storing CAS artifact"
-                    );
-                    return;
-                }
-            }
+            let uri = ctx.store.put_artifact(bytes).await.map_err(|err| {
+                ToolError::ExecutionFailed(format!(
+                    "checkpoint for `{action}` on `{}` failed at store-cas-artifact: {err}",
+                    path.display()
+                ))
+            })?;
+            (true, Some(uri), len)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None, 0),
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                action,
-                error = %err,
-                "checkpoint snapshot skipped: failed reading existing file"
-            );
-            return;
-        }
+        None => (false, None, 0),
     };
 
     let created_ms = now_ms();
@@ -90,21 +99,14 @@ pub async fn record_file_snapshot(ctx: &ToolContext, path: &Path, action: &str) 
         created_ms,
     };
 
-    let payload = match serde_json::to_value(&record) {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                action,
-                error = %err,
-                "checkpoint snapshot skipped: failed serializing record"
-            );
-            return;
-        }
-    };
+    let payload = serde_json::to_value(&record).map_err(|err| {
+        ToolError::ExecutionFailed(format!(
+            "checkpoint for `{action}` on `{}` failed at serialize-record: {err}",
+            path.display()
+        ))
+    })?;
 
-    if let Err(err) = ctx
-        .store
+    ctx.store
         .put_tuple(BlackboardTuple {
             id,
             space: CHECKPOINT_SPACE.to_owned(),
@@ -115,12 +117,40 @@ pub async fn record_file_snapshot(ctx: &ToolContext, path: &Path, action: &str) 
             created_ms,
         })
         .await
-    {
+        .map_err(|err| {
+            ToolError::ExecutionFailed(format!(
+                "checkpoint for `{action}` on `{}` failed at persist-record: {err}",
+                path.display()
+            ))
+        })?;
+    Ok(())
+}
+
+/// Best-effort pre-mutation snapshot of `path` stored in `KernelStore` CAS + blackboard.
+pub async fn record_file_snapshot(ctx: &ToolContext, path: &Path, action: &str) {
+    if let Err(err) = try_record_file_snapshot(ctx, path, action).await {
         tracing::warn!(
             path = %path.display(),
             action,
             error = %err,
-            "checkpoint snapshot skipped: failed persisting tuple"
+            "checkpoint snapshot skipped"
+        );
+    }
+}
+
+/// Best-effort pre-mutation snapshot using bytes already captured before overwrite.
+pub async fn record_file_snapshot_from_bytes(
+    ctx: &ToolContext,
+    path: &Path,
+    action: &str,
+    prior_bytes: Option<&[u8]>,
+) {
+    if let Err(err) = try_record_file_snapshot_from_bytes(ctx, path, action, prior_bytes).await {
+        tracing::warn!(
+            path = %path.display(),
+            action,
+            error = %err,
+            "checkpoint snapshot skipped"
         );
     }
 }

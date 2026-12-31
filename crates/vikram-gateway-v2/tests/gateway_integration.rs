@@ -16,7 +16,7 @@ use vikram_gateway_v2::{
 };
 use vikram_kernel::{
     BeliefSnapshot, CapabilityLease, DeliveryMode, Event, EventBus, EventMsg, KernelStore, Op,
-    SharedBeliefStore, Submission, TurnOutcome, now_ms,
+    SharedBeliefStore, Submission, TokenUsage, TurnOutcome, now_ms,
 };
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry};
 
@@ -159,6 +159,41 @@ fn tool_set(names: &[&str]) -> HashSet<String> {
     names.iter().map(|s| (*s).to_owned()).collect()
 }
 
+async fn read_acp_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut tokio::io::Lines<BufReader<R>>,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let line = tokio::time::timeout_at(deadline, reader.next_line())
+        .await
+        .expect("timed out waiting for ACP line")
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+async fn read_acp_response<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut tokio::io::Lines<BufReader<R>>,
+    id: &Value,
+) -> Value {
+    loop {
+        let val = read_acp_line(reader).await;
+        if val.get("id") == Some(id) {
+            return val;
+        }
+        assert_eq!(
+            val["method"], "session/update",
+            "unexpected ACP line: {val}"
+        );
+    }
+}
+
+async fn send_acp_json<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
+    writer
+        .write_all(format!("{value}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
 fn test_http_client() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::new()
@@ -211,6 +246,21 @@ async fn setup_test_gateway(
         .await
         .unwrap();
     (dir, state, submit_rx, handle)
+}
+
+async fn bind_authed_handle(
+    state: &GatewayState,
+    token: &str,
+) -> (String, vikram_gateway_v2::GatewayHandle) {
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some(token.to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", handle.local_addr());
+    (base, handle)
 }
 
 #[tokio::test]
@@ -537,8 +587,10 @@ async fn mcp_streamable_http_initialize_list_and_call_tool() {
 
 #[tokio::test]
 async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
     let (submit_tx, mut submit_rx) = mpsc::channel(16);
-    let handler = AcpHandler::new(submit_tx);
+    let handler = AcpHandler::new(submit_tx).with_event_bus(bus.clone());
     let cancel = CancellationToken::new();
 
     let (client_in, server_out) = tokio::io::duplex(4096);
@@ -589,9 +641,6 @@ async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
         .write_all(format!("{prompt_req}\n").as_bytes())
         .await
         .unwrap();
-    let prompt_line = reader.next_line().await.unwrap().unwrap();
-    let prompt_val: Value = serde_json::from_str(&prompt_line).unwrap();
-    assert_eq!(prompt_val["result"]["stopReason"], "accepted");
 
     let sub1 = submit_rx.recv().await.unwrap();
     assert_eq!(sub1.session_id, session_id);
@@ -604,6 +653,13 @@ async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
         }
     );
 
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), reader.next_line())
+            .await
+            .is_err(),
+        "session/prompt must stay pending until the turn finishes"
+    );
+
     let cancel_req = json!({
         "jsonrpc": "2.0",
         "id": 4,
@@ -614,8 +670,8 @@ async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
         .write_all(format!("{cancel_req}\n").as_bytes())
         .await
         .unwrap();
-    let cancel_line = reader.next_line().await.unwrap().unwrap();
-    let cancel_val: Value = serde_json::from_str(&cancel_line).unwrap();
+    let cancel_val = read_acp_line(&mut reader).await;
+    assert_eq!(cancel_val["id"], 4);
     assert_eq!(cancel_val["result"]["canceled"], Value::Bool(true));
     assert_eq!(cancel_val["result"]["epoch"], 1);
 
@@ -624,19 +680,30 @@ async fn acp_jsonrpc_initialize_session_prompt_and_cancel() {
     assert_eq!(sub2.epoch, 1);
     assert_eq!(sub2.op, Op::Interrupt);
 
+    bus.publish(
+        &session_id,
+        1,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            usage: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let prompt_val = read_acp_response(&mut reader, &json!(3)).await;
+    assert_eq!(prompt_val["result"]["stopReason"], "cancelled");
+
     drop(client_out);
     cancel.cancel();
     serve_task.await.unwrap();
+    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn acp_goal_status_reports_persisted_session_goal() {
     let store = KernelStore::open_in_memory().await.unwrap();
-    let goal = vikram_loop::goal::GoalState::new(
-        "goal-acp-1",
-        "cargo test passes",
-        vikram_loop::goal::GoalBudget::new(5),
-    );
+    let goal = vikram_loop::goal::GoalState::new("goal-acp-1", "cargo test passes");
     vikram_loop::goal::save_session_goal(&store, "ses-acp-goal", &goal)
         .await
         .unwrap();
@@ -656,8 +723,7 @@ async fn acp_goal_status_reports_persisted_session_goal() {
     assert_eq!(val["result"]["goalId"], "goal-acp-1");
     assert_eq!(val["result"]["completionCondition"], "cargo test passes");
     assert_eq!(val["result"]["status"], "Active");
-    assert_eq!(val["result"]["budget"]["maxSteps"], 5);
-    assert_eq!(val["result"]["budget"]["stepsUsed"], 0);
+    assert!(val["result"].get("budget").is_none());
     assert_eq!(val["result"]["verification"], Value::Null);
 
     let missing = json!({
@@ -679,8 +745,10 @@ async fn acp_goal_status_reports_persisted_session_goal() {
 
 #[tokio::test]
 async fn acp_namespaced_status_extensions_return_clean_unavailable_errors() {
-    let (submit_tx, _submit_rx) = mpsc::channel(16);
-    let handler = AcpHandler::new(submit_tx);
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let (submit_tx, mut submit_rx) = mpsc::channel(16);
+    let handler = AcpHandler::new(submit_tx).with_event_bus(bus.clone());
     let cancel = CancellationToken::new();
 
     let (client_in, server_out) = tokio::io::duplex(4096);
@@ -767,13 +835,25 @@ async fn acp_namespaced_status_extensions_return_clean_unavailable_errors() {
         .write_all(format!("{prompt_req}\n").as_bytes())
         .await
         .unwrap();
-    let prompt_line = reader.next_line().await.unwrap().unwrap();
-    let prompt_val: Value = serde_json::from_str(&prompt_line).unwrap();
-    assert_eq!(prompt_val["result"]["stopReason"], "accepted");
+    let prompt_sub = submit_rx.recv().await.unwrap();
+    assert_eq!(prompt_sub.session_id, session_id);
+    bus.publish(
+        &session_id,
+        0,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            usage: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let prompt_val = read_acp_response(&mut reader, &json!(7)).await;
+    assert_eq!(prompt_val["result"]["stopReason"], "end_turn");
 
     drop(client_out);
     cancel.cancel();
     serve_task.await.unwrap();
+    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -936,6 +1016,264 @@ async fn acp_answer_and_approval_methods_submit_control_ops() {
     drop(client_out);
     cancel.cancel();
     serve_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_prompt_waits_for_turn_finished_and_maps_terminal_stop_reasons() {
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let (submit_tx, mut submit_rx) = mpsc::channel(32);
+    let handler = AcpHandler::new(submit_tx).with_event_bus(bus.clone());
+    let cancel = CancellationToken::new();
+
+    let (client_in, server_out) = tokio::io::duplex(16384);
+    let (server_in, mut client_out) = tokio::io::duplex(16384);
+    let loop_handler = handler.clone();
+    let loop_cancel = cancel.clone();
+    let loop_bus = bus.clone();
+    let serve_task = tokio::spawn(async move {
+        loop_handler
+            .serve_stdio_with_bus(server_in, server_out, loop_cancel, Some(loop_bus))
+            .await
+            .unwrap();
+    });
+    let mut reader = BufReader::new(client_in).lines();
+
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/tmp" }
+        }),
+    )
+    .await;
+    let new_val = read_acp_line(&mut reader).await;
+    let session_id = new_val["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    // A prompt stays pending until TurnFinished, then returns end_turn with usage.
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": "fix tests" }]
+            }
+        }),
+    )
+    .await;
+    let sub = submit_rx.recv().await.unwrap();
+    assert_eq!(sub.session_id, session_id);
+    assert_eq!(sub.epoch, 0);
+    assert_eq!(
+        sub.op,
+        Op::UserPrompt {
+            text: "fix tests".to_owned(),
+            delivery: DeliveryMode::Queue,
+        }
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), reader.next_line())
+            .await
+            .is_err(),
+        "session/prompt must not respond before TurnFinished"
+    );
+    bus.publish(
+        &session_id,
+        0,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            usage: TokenUsage {
+                input_tokens: 12,
+                output_tokens: 5,
+                reasoning_tokens: 3,
+                cache_read_tokens: 4,
+                cache_write_tokens: 1,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let completed = read_acp_response(&mut reader, &json!(10)).await;
+    assert_eq!(completed["result"]["stopReason"], "end_turn");
+    assert_eq!(completed["result"]["usage"]["inputTokens"], 12);
+    assert_eq!(completed["result"]["usage"]["outputTokens"], 5);
+    assert_eq!(completed["result"]["usage"]["thoughtTokens"], 3);
+    assert_eq!(completed["result"]["usage"]["cachedReadTokens"], 4);
+    assert_eq!(completed["result"]["usage"]["cachedWriteTokens"], 1);
+    assert_eq!(completed["result"]["usage"]["totalTokens"], 25);
+
+    // A second prompt on the same session is rejected while the first is pending,
+    // while session/cancel is still handled promptly.
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "text": "long task" }
+        }),
+    )
+    .await;
+    let pending_sub = submit_rx.recv().await.unwrap();
+    assert_eq!(pending_sub.epoch, 0);
+
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "text": "second prompt" }
+        }),
+    )
+    .await;
+    let rejected = read_acp_response(&mut reader, &json!(12)).await;
+    assert_eq!(rejected["error"]["code"], -32000);
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("session already has an active ACP prompt")
+    );
+
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "session/cancel",
+            "params": { "sessionId": session_id }
+        }),
+    )
+    .await;
+    let cancel_resp = read_acp_response(&mut reader, &json!(13)).await;
+    assert_eq!(cancel_resp["result"]["canceled"], true);
+    assert_eq!(cancel_resp["result"]["epoch"], 1);
+    let interrupt = submit_rx.recv().await.unwrap();
+    assert_eq!(interrupt.epoch, 1);
+    assert_eq!(interrupt.op, Op::Interrupt);
+
+    bus.publish(
+        &session_id,
+        1,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            usage: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let cancelled = read_acp_response(&mut reader, &json!(11)).await;
+    assert_eq!(cancelled["result"]["stopReason"], "cancelled");
+
+    for (id, outcome, expected) in [
+        (20u64, TurnOutcome::Refused, "refusal"),
+        (
+            21,
+            TurnOutcome::BudgetExhausted {
+                reason: "response truncated at max tokens".to_owned(),
+            },
+            "max_tokens",
+        ),
+        (
+            22,
+            TurnOutcome::BudgetExhausted {
+                reason: "max steps reached".to_owned(),
+            },
+            "max_turn_requests",
+        ),
+    ] {
+        send_acp_json(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": { "sessionId": session_id, "text": "mapping case" }
+            }),
+        )
+        .await;
+        let sub = submit_rx.recv().await.unwrap();
+        bus.publish(
+            &session_id,
+            sub.epoch,
+            EventMsg::TurnFinished {
+                outcome,
+                usage: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let resp = read_acp_response(&mut reader, &json!(id)).await;
+        assert_eq!(resp["result"]["stopReason"], expected, "case id {id}");
+    }
+
+    // Failed turns return a JSON-RPC error and still clear the active prompt marker.
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "text": "failing task" }
+        }),
+    )
+    .await;
+    let sub = submit_rx.recv().await.unwrap();
+    bus.publish(
+        &session_id,
+        sub.epoch,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Failed {
+                error: "provider unavailable".to_owned(),
+            },
+            usage: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let failed = read_acp_response(&mut reader, &json!(23)).await;
+    assert_eq!(failed["error"]["code"], -32000);
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("provider unavailable")
+    );
+
+    send_acp_json(
+        &mut client_out,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "session/prompt",
+            "params": { "sessionId": session_id, "text": "after failure" }
+        }),
+    )
+    .await;
+    let sub = submit_rx.recv().await.unwrap();
+    bus.publish(
+        &session_id,
+        sub.epoch,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            usage: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let after_failure = read_acp_response(&mut reader, &json!(24)).await;
+    assert_eq!(after_failure["result"]["stopReason"], "end_turn");
+
+    drop(client_out);
+    cancel.cancel();
+    serve_task.await.unwrap();
+    store.shutdown().await.unwrap();
 }
 
 #[test]
@@ -2291,7 +2629,11 @@ async fn web_ui_served_at_root_and_web_path() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::OK, "for {prefix}{asset_rel}");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "for {prefix}{asset_rel}"
+            );
         }
     }
 
@@ -2369,6 +2711,47 @@ async fn web_ui_served_at_root_and_web_path() {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert!(
+            !body.contains("web-ui-secret"),
+            "bearer token leaked into unauthenticated web UI at {path}"
+        );
+        assert!(
+            !body.contains("vikram.gateway.token"),
+            "token bootstrap script must not be injected at {path}"
+        );
+    }
+
+    // DNS rebinding: a foreign Host aimed at loopback must be rejected even
+    // for public/static GETs that require no bearer token.
+    for path in ["/", "/web", "/health", "/v2/status"] {
+        let mut stream = tokio::net::TcpStream::connect(authed_handle.local_addr())
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: attacker.example:4096\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut raw)
+            .await
+            .unwrap();
+        let status = raw.lines().next().unwrap_or("");
+        let rejected =
+            status.contains("403") || (path.starts_with("/v2/") && status.contains("401"));
+        assert!(
+            rejected,
+            "foreign Host to {path} should be rejected, got: {status}"
+        );
+        assert!(
+            !raw.contains("web-ui-secret"),
+            "foreign Host response leaked bearer token at {path}"
+        );
     }
 
     authed_handle.shutdown().await;
@@ -2757,7 +3140,19 @@ async fn live_state_endpoints_return_blackboard_tuples_and_enforce_bearer_auth()
             id: "cron-active".to_owned(),
             space: "cron_jobs".to_owned(),
             kind: "cron_job".to_owned(),
-            payload: json!({ "id": "cron-active", "schedule": "0 * * * *", "deleted": false }),
+            payload: json!({
+                "id": "cron-active",
+                "name": "Active job",
+                "schedule": "0 * * * *",
+                "prompt": "tick",
+                "enabled": true,
+                "one_shot": false,
+                "created_ms": now,
+                "last_run_ms": null,
+                "next_run_ms": null,
+                "run_count": 0,
+                "deleted": false,
+            }),
             owner: "gateway".to_owned(),
             expires_ms,
             created_ms: now,
@@ -2770,7 +3165,19 @@ async fn live_state_endpoints_return_blackboard_tuples_and_enforce_bearer_auth()
             id: "cron-deleted".to_owned(),
             space: "cron_jobs".to_owned(),
             kind: "cron_job".to_owned(),
-            payload: json!({ "id": "cron-deleted", "schedule": "*/5 * * * *", "deleted": true }),
+            payload: json!({
+                "id": "cron-deleted",
+                "name": "Deleted job",
+                "schedule": "*/5 * * * *",
+                "prompt": "tick",
+                "enabled": false,
+                "one_shot": false,
+                "created_ms": now,
+                "last_run_ms": null,
+                "next_run_ms": null,
+                "run_count": 0,
+                "deleted": true,
+            }),
             owner: "gateway".to_owned(),
             expires_ms,
             created_ms: now,
@@ -2860,10 +3267,11 @@ async fn live_state_endpoints_return_blackboard_tuples_and_enforce_bearer_auth()
         .unwrap();
     assert_eq!(cron_resp.status(), reqwest::StatusCode::OK);
     let cron_json: Value = cron_resp.json().await.unwrap();
-    assert_eq!(
-        cron_json["jobs"],
-        json!([{ "id": "cron-active", "schedule": "0 * * * *", "deleted": false }])
-    );
+    let cron_jobs = cron_json["jobs"].as_array().unwrap();
+    assert_eq!(cron_jobs.len(), 1);
+    assert_eq!(cron_jobs[0]["id"], "cron-active");
+    assert_eq!(cron_jobs[0]["schedule"], "0 * * * *");
+    assert_eq!(cron_jobs[0]["deleted"], Value::Bool(false));
 
     let approvals_resp = client
         .get(format!("{base}/v2/approvals"))
@@ -3686,6 +4094,192 @@ async fn gateway_guide_endpoint_requires_auth_and_manages_mode_and_overlays() {
 }
 
 #[tokio::test]
+async fn gateway_guide_endpoint_exposes_human_preemption_controls() {
+    use vikram_tools::ComputerController;
+
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let client = test_http_client();
+    let computer = Arc::new(ComputerController::new(None));
+
+    let authed_state = state
+        .clone()
+        .with_computer(Arc::clone(&computer))
+        .with_auth(GatewayAuth {
+            bearer_token: Some("guide-secret".to_owned()),
+            allow_unauthenticated_loopback: false,
+        });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", authed_handle.local_addr());
+
+    // Non-owner requests are rejected with 401.
+    let wrong_token = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("wrong-secret")
+        .json(&json!({ "action": "take_control" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Initial state: unpaused, no pilot, empty counters, existing fields intact.
+    let body: Value = client
+        .get(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["mode"], json!("drive"));
+    assert_eq!(body["overlays"], json!([]));
+    assert!(body["updated_ms"].is_u64());
+    assert_eq!(body["paused"], json!(false));
+    assert_eq!(body["preempt_reason"], json!(null));
+    assert_eq!(body["pilot"], json!(null));
+    assert_eq!(body["screenshot_count"], json!(0));
+    assert_eq!(body["audit_count"], json!(0));
+
+    // POST take_control pauses autonomous control with a preemption reason.
+    let taken: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "take_control" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(taken["paused"], json!(true));
+    assert_eq!(taken["preempt_reason"], json!("esc_or_manual"));
+    assert!(computer.is_control_paused());
+
+    // GET reflects the paused state.
+    let paused_get: Value = client
+        .get(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused_get["paused"], json!(true));
+    assert_eq!(paused_get["preempt_reason"], json!("esc_or_manual"));
+
+    // POST resume_control clears the pause and preemption reason.
+    let resumed: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "resume_control" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed["paused"], json!(false));
+    assert_eq!(resumed["preempt_reason"], json!(null));
+    assert!(!computer.is_control_paused());
+
+    // stop_pilot without an active pilot session -> 400 with error message.
+    let no_pilot = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "stop_pilot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pilot.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Start a pilot and an audit entry; GET reports the status snapshot and counts.
+    computer.start_pilot("open settings", Some(5)).unwrap();
+    computer.record_action_audit("computer.click", "clicked settings", true, "ok");
+    let pilot_get: Value = client
+        .get(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pilot_get["pilot"]["running"], json!(true));
+    assert_eq!(pilot_get["pilot"]["status"], json!("running"));
+    assert_eq!(pilot_get["pilot"]["goal"], json!("open settings"));
+    assert_eq!(pilot_get["pilot"]["steps_used"], json!(0));
+    assert_eq!(pilot_get["pilot"]["max_steps"], json!(5));
+    assert_eq!(pilot_get["audit_count"], json!(1));
+
+    // POST stop_pilot stops the running pilot.
+    let stopped: Value = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "stop_pilot" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped["pilot"]["running"], json!(false));
+    assert_eq!(stopped["pilot"]["status"], json!("stopped"));
+
+    // Unknown action -> 400 with a clear message.
+    let bad_resp = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({ "action": "unknown" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_body: Value = bad_resp.json().await.unwrap();
+    assert!(
+        bad_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported guide action `unknown`")
+    );
+
+    // Missing mode/action -> 400 mentioning the supported actions.
+    let empty_resp = client
+        .post(format!("{base}/v2/guide"))
+        .bearer_auth("guide-secret")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let empty_body: Value = empty_resp.json().await.unwrap();
+    assert!(
+        empty_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("take_control")
+    );
+
+    authed_handle.shutdown().await;
+    handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn gateway_inbox_endpoint_lists_untold_and_acknowledges_ids() {
     use tokio::sync::RwLock;
     use vikram_hive::{AgentInbox, AgentNewsItem, AgentNewsKind};
@@ -3987,7 +4581,8 @@ async fn permissions_endpoint_requires_owner_and_roundtrips_postures() {
     let persisted: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
             .unwrap();
-    assert_eq!(persisted["permissions"], json!("plan"));
+    assert_eq!(persisted["permission_posture"], json!("plan"));
+    assert!(persisted.get("permissions").is_none());
 
     // `mode` alias is accepted and canonicalized (yolo -> bypass).
     let bypass: Value = client
@@ -4018,7 +4613,8 @@ async fn permissions_endpoint_requires_owner_and_roundtrips_postures() {
         .json()
         .await
         .unwrap();
-    assert_eq!(updated["permissions"], json!("allow list"));
+    assert_eq!(updated["permission_posture"], json!("allow list"));
+    assert!(updated.get("permissions").is_none());
     let final_get: Value = client
         .get(format!("{base}/v2/permissions"))
         .bearer_auth("perm-secret")
@@ -4040,6 +4636,524 @@ async fn permissions_endpoint_requires_owner_and_roundtrips_postures() {
             "allow list".to_owned()
         ]
     );
+
+    // An OpenCode-style permissions rules array is stored as rules, not
+    // mistaken for a posture, and does not disturb the live posture.
+    let rules = json!([{ "action": "bash", "resource": "rm *", "effect": "deny" }]);
+    let updated_rules: Value = client
+        .post(format!("{base}/v2/config/update"))
+        .bearer_auth("perm-secret")
+        .json(&json!({ "permissions": rules }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_rules["permissions"], rules);
+    assert_eq!(updated_rules["permission_posture"], json!("allow list"));
+    assert_eq!(
+        applied.lock().unwrap().as_slice(),
+        &[
+            "plan".to_owned(),
+            "bypass".to_owned(),
+            "allow list".to_owned()
+        ]
+    );
+
+    // The gateway advertises the config blocks it can unset, and `unset`
+    // removes a named entry before the deep merge adds the rest of the patch.
+    let status: Value = client
+        .get(format!("{base}/v2/status"))
+        .bearer_auth("perm-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["config_unset"],
+        json!(["personalities", "agent.personalities"])
+    );
+    let seeded: Value = client
+        .post(format!("{base}/v2/config/update"))
+        .bearer_auth("perm-secret")
+        .json(&json!({
+            "patch": {
+                "display": { "personality": "poet" },
+                "personalities": {
+                    "poet": { "system_prompt": "rhyme" },
+                    "bard": "sing"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seeded["personalities"]["poet"]["system_prompt"], "rhyme");
+    let removed: Value = client
+        .post(format!("{base}/v2/config/update"))
+        .bearer_auth("perm-secret")
+        .json(&json!({
+            "patch": {
+                "display": { "personality": "" },
+                "personalities": { "bard": "sing" }
+            },
+            "unset": [["personalities", "poet"]]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["display"]["personality"], "");
+    assert!(removed["personalities"].get("poet").is_none());
+    assert_eq!(removed["personalities"]["bard"], "sing");
+    let rejected = client
+        .post(format!("{base}/v2/config/update"))
+        .bearer_auth("perm-secret")
+        .json(&json!({ "patch": { "model": "x" }, "unset": [["model"]] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn platforms_endpoints_list_catalog_and_reject_invalid_mutations() {
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let loopback_base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+
+    let unauth = client
+        .get(format!("{loopback_base}/v2/platforms"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    let (base, authed_handle) = bind_authed_handle(&state, "platforms-secret").await;
+
+    let list_resp = client
+        .get(format!("{base}/v2/platforms"))
+        .bearer_auth("platforms-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+    let body: Value = list_resp.json().await.unwrap();
+    let rows = body["platforms"].as_array().unwrap();
+    assert!(
+        rows.len() >= 25,
+        "expected at least the 25-platform catalog, got {}",
+        rows.len()
+    );
+    for id in ["telegram", "discord", "whatsapp", "slack"] {
+        assert!(
+            rows.iter().any(|r| r["id"] == id),
+            "missing expected platform `{id}`"
+        );
+    }
+    for row in rows {
+        for field in [
+            "id",
+            "name",
+            "configured",
+            "state",
+            "gateway_running",
+            "adapter_available",
+            "env_vars",
+        ] {
+            assert!(
+                row.get(field).is_some(),
+                "platform row missing `{field}`: {row}"
+            );
+        }
+        assert!(row["configured"].is_boolean(), "configured: {row}");
+        assert!(
+            row["gateway_running"].is_boolean(),
+            "gateway_running: {row}"
+        );
+        assert!(
+            row["adapter_available"].is_boolean(),
+            "adapter_available: {row}"
+        );
+        assert!(row["env_vars"].is_array(), "env_vars: {row}");
+        let state_str = row["state"].as_str().unwrap();
+        assert!(
+            ["not_configured", "configured", "pending_restart"].contains(&state_str),
+            "unexpected platform state `{state_str}` in row {row}"
+        );
+    }
+
+    // Catalog env-var metadata is exposed for a known platform (read-only check;
+    // the ambient environment is not mutated by this test).
+    let telegram = rows
+        .iter()
+        .find(|r| r["id"] == "telegram")
+        .expect("telegram row present");
+    let telegram_env = telegram["env_vars"].as_array().unwrap();
+    let bot_token = telegram_env
+        .iter()
+        .find(|v| v["key"] == "TELEGRAM_BOT_TOKEN")
+        .expect("telegram bot token env spec present");
+    assert_eq!(bot_token["name"], "TELEGRAM_BOT_TOKEN");
+    assert_eq!(bot_token["required"], Value::Bool(true));
+    assert!(bot_token["is_set"].is_boolean());
+
+    // Unknown platform credential is rejected.
+    let unknown_platform = client
+        .post(format!("{base}/v2/platforms/credential"))
+        .bearer_auth("platforms-secret")
+        .json(&json!({ "id": "nope", "field": "NOPE_TOKEN", "value": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_platform.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Known platform with an unknown credential field is rejected without writing
+    // config or env files.
+    let unknown_field = client
+        .post(format!("{base}/v2/platforms/credential"))
+        .bearer_auth("platforms-secret")
+        .json(&json!({ "id": "telegram", "key": "PATH", "value": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_field.status(), reqwest::StatusCode::BAD_REQUEST);
+    let unknown_field_body: Value = unknown_field.json().await.unwrap();
+    assert!(
+        unknown_field_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not a recognized credential"),
+        "unexpected error body: {unknown_field_body}"
+    );
+
+    // Unknown platform toggle is rejected (known toggles would write config).
+    let unknown_toggle = client
+        .post(format!("{base}/v2/platforms/toggle"))
+        .bearer_auth("platforms-secret")
+        .json(&json!({ "id": "nope", "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_toggle.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cron_http_lifecycle_create_list_update_toggle_run_history_delete() {
+    let (_dir, state, mut submit_rx, handle) = setup_test_gateway(None).await;
+    handle.shutdown().await;
+
+    let (base, authed_handle) = bind_authed_handle(&state, "cron-secret").await;
+    let client = test_http_client();
+
+    // Invalid schedule is rejected at create time.
+    let bad_schedule = client
+        .post(format!("{base}/v2/cron/create"))
+        .bearer_auth("cron-secret")
+        .json(&json!({
+            "name": "Broken job",
+            "schedule": "not a valid schedule",
+            "prompt": "should never be persisted",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_schedule.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let create_resp = client
+        .post(format!("{base}/v2/cron/create"))
+        .bearer_auth("cron-secret")
+        .json(&json!({
+            "name": "Cron smoke job",
+            "schedule": "@every 60s",
+            "prompt": "Run cron smoke check",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::OK);
+    let created: Value = create_resp.json().await.unwrap();
+    let job_id = created["id"].as_str().unwrap().to_owned();
+    assert!(job_id.starts_with("cron-"), "unexpected job id: {created}");
+    assert_eq!(created["enabled"], Value::Bool(true));
+    assert_eq!(created["one_shot"], Value::Bool(false));
+    assert_eq!(created["name"], "Cron smoke job");
+    assert_eq!(created["schedule"], "@every 60s");
+    assert_eq!(created["prompt"], "Run cron smoke check");
+    assert!(
+        created["next_run_ms"].as_u64().is_some(),
+        "expected next_run_ms on create: {created}"
+    );
+    assert_eq!(created["run_count"], 0);
+
+    let list_resp: Value = client
+        .get(format!("{base}/v2/cron"))
+        .bearer_auth("cron-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jobs = list_resp["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "expected one cron job: {list_resp}");
+    assert_eq!(jobs[0]["id"], job_id);
+
+    let update_resp: Value = client
+        .post(format!("{base}/v2/cron/update"))
+        .bearer_auth("cron-secret")
+        .json(&json!({
+            "id": job_id,
+            "name": "Renamed cron job",
+            "schedule": "@every 120s",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(update_resp["id"], job_id);
+    assert_eq!(update_resp["name"], "Renamed cron job");
+    assert_eq!(update_resp["schedule"], "@every 120s");
+
+    let toggle_resp: Value = client
+        .post(format!("{base}/v2/cron/toggle"))
+        .bearer_auth("cron-secret")
+        .json(&json!({ "id": job_id, "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggle_resp["id"], job_id);
+    assert_eq!(toggle_resp["enabled"], Value::Bool(false));
+    assert_eq!(toggle_resp["next_run_ms"], Value::Null);
+
+    let run_resp: Value = client
+        .post(format!("{base}/v2/cron/run"))
+        .bearer_auth("cron-secret")
+        .json(&json!({ "id": job_id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_resp["id"], job_id);
+    assert_eq!(run_resp["run_count"], 1);
+    assert!(
+        run_resp["last_run_ms"].as_u64().is_some(),
+        "expected last_run_ms after run: {run_resp}"
+    );
+
+    let dispatched = submit_rx.recv().await.unwrap();
+    assert_eq!(dispatched.epoch, 0);
+    match dispatched.op {
+        Op::UserPrompt { text, .. } => {
+            assert!(
+                text.contains("Run cron smoke check"),
+                "dispatched prompt missing cron prompt: {text}"
+            );
+            assert!(
+                text.contains("Renamed cron job"),
+                "dispatched prompt missing job name: {text}"
+            );
+        }
+        other => panic!("expected UserPrompt submission, got {other:?}"),
+    }
+
+    let history_resp: Value = client
+        .get(format!("{base}/v2/cron/history?needle={job_id}"))
+        .bearer_auth("cron-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let history = history_resp["history"].as_array().unwrap();
+    assert_eq!(history.len(), 1, "expected one run record: {history_resp}");
+    assert_eq!(history[0]["jobId"], job_id);
+    assert_eq!(history[0]["status"], "dispatched");
+
+    let delete_resp: Value = client
+        .post(format!("{base}/v2/cron/delete"))
+        .bearer_auth("cron-secret")
+        .json(&json!({ "id": job_id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(delete_resp["ok"], Value::Bool(true));
+
+    let get_after = client
+        .get(format!("{base}/v2/cron/get?needle={job_id}"))
+        .bearer_auth("cron-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_after.status(), reqwest::StatusCode::NOT_FOUND);
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_metadata_endpoint_merges_and_archives_sessions() {
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    handle.shutdown().await;
+
+    state
+        .bus
+        .publish(
+            "ses-meta-1",
+            1,
+            EventMsg::TextDelta {
+                text: "metadata session".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let (base, authed_handle) = bind_authed_handle(&state, "meta-secret").await;
+    let client = test_http_client();
+
+    let meta_resp: Value = client
+        .post(format!("{base}/v2/sessions/meta"))
+        .bearer_auth("meta-secret")
+        .json(&json!({
+            "sessionId": "ses-meta-1",
+            "title": "Renamed",
+            "pinned": true,
+            "unread": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta_resp["sessionId"], "ses-meta-1");
+    assert_eq!(meta_resp["title"], "Renamed");
+    assert_eq!(meta_resp["pinned"], Value::Bool(true));
+    assert_eq!(meta_resp["unread"], Value::Bool(true));
+
+    let sessions: Value = client
+        .get(format!("{base}/v2/sessions"))
+        .bearer_auth("meta-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == "ses-meta-1")
+        .expect("ses-meta-1 in session listing");
+    assert_eq!(listed["title"], "Renamed");
+    assert_eq!(listed["pinned"], Value::Bool(true));
+    assert_eq!(listed["unread"], Value::Bool(true));
+    assert_eq!(listed["archived"], Value::Null);
+
+    let detail: Value = client
+        .get(format!("{base}/v2/sessions/ses-meta-1"))
+        .bearer_auth("meta-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["sessionId"], "ses-meta-1");
+    assert_eq!(detail["title"], "Renamed");
+    assert_eq!(detail["pinned"], Value::Bool(true));
+    assert_eq!(detail["unread"], Value::Bool(true));
+
+    let archive_resp: Value = client
+        .post(format!("{base}/v2/sessions/meta"))
+        .bearer_auth("meta-secret")
+        .json(&json!({
+            "sessionId": "ses-meta-1",
+            "archived": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(archive_resp["sessionId"], "ses-meta-1");
+    assert_eq!(archive_resp["archived"], Value::Bool(true));
+    assert_eq!(archive_resp["pinned"], Value::Bool(false));
+    assert_eq!(archive_resp["title"], "Renamed");
+
+    let archived: Value = client
+        .get(format!("{base}/v2/sessions/archived"))
+        .bearer_auth("meta-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let archived_list = archived["sessions"].as_array().unwrap();
+    let entry = archived_list
+        .iter()
+        .find(|s| s["id"] == "ses-meta-1")
+        .unwrap_or_else(|| panic!("ses-meta-1 missing from archived list: {archived}"));
+    assert_eq!(entry["title"], "Renamed");
 
     authed_handle.shutdown().await;
     state.store.shutdown().await.unwrap();

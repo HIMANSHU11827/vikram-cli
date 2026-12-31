@@ -2,7 +2,7 @@
 
 use crate::LoopError;
 use crate::context::VolatileContext;
-use crate::permissions::PermissionPosture;
+use crate::permissions::{PermissionPolicy, PermissionPosture, SavedPermissionStore};
 use crate::provider::{ChatMessage, CompletionRequest, StopReason, ToolCall};
 use crate::streaming_executor::{ExecutedToolResult, canonical_json, sha256_hex};
 use crate::tool::ToolOutput;
@@ -950,15 +950,12 @@ impl Default for ReminderPolicy {
 
 #[derive(Clone)]
 pub struct TurnPolicyConfig {
-    pub max_steps: u32,
-    /// Extra step-budget windows granted automatically when a turn makes progress
-    /// but exhausts `max_steps`. Each continuation appends a continuation prompt and
-    /// extends the budget by another `max_steps`.
-    pub max_budget_continuations: u32,
+    /// Optional maximum number of normal steps before the loop runs a final
+    /// text-only wrap-up step with tools disabled. `None` means unlimited.
+    pub max_steps: Option<u32>,
     /// Consecutive blocks by stop hooks allowed in one turn before the loop lets the
     /// stop through (mirrors Claude Code's 8-block stop-hook cap).
     pub max_stop_hook_blocks: u32,
-    pub turn_timeout: Duration,
     pub stream_silence_timeout: Duration,
     pub max_overflow_retries: u32,
     pub max_truncation_continues: u32,
@@ -975,6 +972,16 @@ pub struct TurnPolicyConfig {
     /// Whether an action runs without a human. Independent of the confinement mode: one says
     /// *where* a command runs, this says *whether it is put to the operator first*.
     pub permissions: PermissionPosture,
+    /// Optional ordered permission rule policy layered over `permissions`. `None` (or an empty
+    /// policy) reproduces posture-only judging; rules can tighten or settle ordinary asks but
+    /// never lift the hardline/destructive floor or `plan`/`unattended` refusals.
+    pub permission_policy: Option<PermissionPolicy>,
+    /// Optional project-scoped store used to persist `AllowAlways` answers as saved rules. Only
+    /// installed for trusted workspaces; `None` keeps the existing kernel approval storage only.
+    pub saved_permission_store: Option<SavedPermissionStore>,
+    /// Whether the workspace is trusted for saving permission rules. When false the executor
+    /// never writes to `saved_permission_store`.
+    pub saved_permission_trusted: bool,
     /// Thinking / reasoning effort sent to the provider for each request.
     pub reasoning: crate::provider::ReasoningMode,
     pub hooks: Vec<Arc<dyn LoopHook>>,
@@ -989,9 +996,7 @@ impl std::fmt::Debug for TurnPolicyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnPolicyConfig")
             .field("max_steps", &self.max_steps)
-            .field("max_budget_continuations", &self.max_budget_continuations)
             .field("max_stop_hook_blocks", &self.max_stop_hook_blocks)
-            .field("turn_timeout", &self.turn_timeout)
             .field("stream_silence_timeout", &self.stream_silence_timeout)
             .field("max_overflow_retries", &self.max_overflow_retries)
             .field("max_truncation_continues", &self.max_truncation_continues)
@@ -1006,6 +1011,12 @@ impl std::fmt::Debug for TurnPolicyConfig {
             .field("monologue_threshold", &self.monologue_threshold)
             .field("proactive_compact_tokens", &self.proactive_compact_tokens)
             .field("permissions", &self.permissions)
+            .field("permission_policy", &self.permission_policy)
+            .field(
+                "saved_permission_store",
+                &self.saved_permission_store.is_some(),
+            )
+            .field("saved_permission_trusted", &self.saved_permission_trusted)
             .field("reasoning", &self.reasoning)
             .field("hooks_len", &self.hooks.len())
             .field("reminder_policy", &self.reminder_policy)
@@ -1018,10 +1029,8 @@ impl std::fmt::Debug for TurnPolicyConfig {
 impl Default for TurnPolicyConfig {
     fn default() -> Self {
         Self {
-            max_steps: 24,
-            max_budget_continuations: 2,
+            max_steps: None,
             max_stop_hook_blocks: 8,
-            turn_timeout: Duration::from_secs(300),
             stream_silence_timeout: Duration::from_secs(60),
             max_overflow_retries: 2,
             max_truncation_continues: 3,
@@ -1036,6 +1045,9 @@ impl Default for TurnPolicyConfig {
             monologue_threshold: 3,
             proactive_compact_tokens: Some(64_000),
             permissions: PermissionPosture::default(),
+            permission_policy: None,
+            saved_permission_store: None,
+            saved_permission_trusted: false,
             reasoning: crate::provider::ReasoningMode::default(),
             hooks: Vec::new(),
             reminder_policy: ReminderPolicy::default(),
@@ -1073,6 +1085,8 @@ pub struct TurnPolicyState {
     pub extra_notes: Vec<String>,
     pub resume_note: Option<String>,
     pub reminder_policy: ReminderPolicy,
+    /// Ordered permission rule policy carried from `TurnPolicyConfig` into every step.
+    pub permission_policy: PermissionPolicy,
     pub stuck_detector: StuckDetector,
     pub verification_provenance: Option<VerificationProvenance>,
 }
@@ -1106,6 +1120,10 @@ impl TurnPolicyState {
             extra_notes: Vec::new(),
             resume_note: None,
             reminder_policy: config.reminder_policy.clone(),
+            permission_policy: config
+                .permission_policy
+                .clone()
+                .unwrap_or_else(PermissionPolicy::empty),
             stuck_detector: StuckDetector::new(
                 config.repeat_threshold,
                 config.error_threshold,
@@ -1270,7 +1288,9 @@ pub enum ClaimGuardOutcome {
     UnverifiedActionClaim,
     /// One or more tool calls failed (`failed_tool_calls > 0`), and the assistant prose
     /// omits/hides the failure (`!admits_failure`).
-    HiddenFailure { failure_summary: String },
+    HiddenFailure {
+        failure_summary: String,
+    },
 }
 
 /// Returns `true` when `text` looks like a pure information/status question
@@ -1306,12 +1326,52 @@ pub fn claims_action(text: &str) -> bool {
         "commit", "push", "deploy", "modif", "appli", "patch", "refactor", "execut",
     ];
     const BARE_PAST_VERBS: &[&str] = &[
-        "set", "paused", "played", "opened", "closed", "lowered", "raised", "turned", "muted",
-        "added", "saved", "created", "scheduled", "reminded", "sent", "moved", "deleted",
-        "canceled", "cancelled", "marked", "removed", "minimized", "maximized", "arranged",
-        "started", "stopped", "updated", "woke", "notified", "made", "edited", "wrote", "ran",
-        "fixed", "built", "tested", "checked", "installed", "committed", "pushed", "deployed",
-        "modified", "applied", "patched", "refactored", "executed",
+        "set",
+        "paused",
+        "played",
+        "opened",
+        "closed",
+        "lowered",
+        "raised",
+        "turned",
+        "muted",
+        "added",
+        "saved",
+        "created",
+        "scheduled",
+        "reminded",
+        "sent",
+        "moved",
+        "deleted",
+        "canceled",
+        "cancelled",
+        "marked",
+        "removed",
+        "minimized",
+        "maximized",
+        "arranged",
+        "started",
+        "stopped",
+        "updated",
+        "woke",
+        "notified",
+        "made",
+        "edited",
+        "wrote",
+        "ran",
+        "fixed",
+        "built",
+        "tested",
+        "checked",
+        "installed",
+        "committed",
+        "pushed",
+        "deployed",
+        "modified",
+        "applied",
+        "patched",
+        "refactored",
+        "executed",
     ];
     const ADVERBS: &[&str] = &["now", "just", "already", "also"];
 
@@ -1392,7 +1452,10 @@ pub fn admits_failure(text: &str) -> bool {
 }
 
 /// Evaluates assistant prose against verified and failed tool execution counts.
-pub fn check_claim_vs_execution(assistant_text: &str, state: &TurnPolicyState) -> ClaimGuardOutcome {
+pub fn check_claim_vs_execution(
+    assistant_text: &str,
+    state: &TurnPolicyState,
+) -> ClaimGuardOutcome {
     if state.failed_tool_calls > 0
         && (!admits_failure(assistant_text)
             || (state.verified_tool_calls == 0 && claims_action(assistant_text)))
@@ -1424,6 +1487,14 @@ pub fn check_claim_vs_execution(assistant_text: &str, state: &TurnPolicyState) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gate_config() -> TurnPolicyConfig {
+        TurnPolicyConfig {
+            max_vetoes: 4,
+            strict_completion: true,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn reminder_policy_bounds_and_dedupes_extra_notes() {
@@ -1784,7 +1855,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_verification_records_provenance_and_remains_a_veto() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         state
             .unverified_edits
@@ -1815,14 +1886,10 @@ mod tests {
 
     #[tokio::test]
     async fn active_goal_vetoes_final_reply_until_verified_satisfied() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         let chain = StopChain::new(config.max_vetoes, config.strict_completion);
-        let mut goal = crate::goal::GoalState::new(
-            "goal-1",
-            "cargo test passes",
-            crate::goal::GoalBudget::new(4),
-        );
+        let mut goal = crate::goal::GoalState::new("goal-1", "cargo test passes");
         state.active_goal = Some(goal.clone());
 
         let decision = chain
@@ -1853,14 +1920,10 @@ mod tests {
 
     #[tokio::test]
     async fn abandoned_goal_does_not_block_final_reply() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         let chain = StopChain::new(config.max_vetoes, config.strict_completion);
-        let mut goal = crate::goal::GoalState::new(
-            "goal-1",
-            "cargo test passes",
-            crate::goal::GoalBudget::new(4),
-        );
+        let mut goal = crate::goal::GoalState::new("goal-1", "cargo test passes");
         let epoch = goal.epoch();
         goal.mark_abandoned(epoch).unwrap();
         state.active_goal = Some(goal);
@@ -1874,14 +1937,10 @@ mod tests {
 
     #[tokio::test]
     async fn failed_goal_does_not_block_final_reply() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         let chain = StopChain::new(config.max_vetoes, config.strict_completion);
-        let mut goal = crate::goal::GoalState::new(
-            "goal-1",
-            "cargo test passes",
-            crate::goal::GoalBudget::new(4),
-        );
+        let mut goal = crate::goal::GoalState::new("goal-1", "cargo test passes");
         let epoch = goal.epoch();
         goal.mark_failed(epoch).unwrap();
         state.active_goal = Some(goal);
@@ -1895,14 +1954,10 @@ mod tests {
 
     #[tokio::test]
     async fn veto_cap_does_not_release_an_active_goal() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         state.veto_count = config.max_vetoes;
-        state.active_goal = Some(crate::goal::GoalState::new(
-            "goal-1",
-            "cargo test passes",
-            crate::goal::GoalBudget::new(4),
-        ));
+        state.active_goal = Some(crate::goal::GoalState::new("goal-1", "cargo test passes"));
         let chain = StopChain::new(config.max_vetoes, config.strict_completion);
 
         let decision = chain
@@ -1920,7 +1975,7 @@ mod tests {
 
     #[tokio::test]
     async fn complex_task_without_a_plan_is_vetoed_until_plan_exists() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         state.apply_intent(crate::intent::classify_intent(
             "Refactor the sandbox gate across all crates",
@@ -1949,7 +2004,7 @@ mod tests {
 
     #[test]
     fn claim_vs_execution_detects_unverified_claims_and_hidden_failures() {
-        let config = TurnPolicyConfig::default();
+        let config = gate_config();
         let mut state = TurnPolicyState::from_config(&config);
         state.last_user_prompt = Some("Update the config file".to_owned());
 
@@ -1958,7 +2013,9 @@ mod tests {
         assert!(!claims_action("I think the config is in src/."));
         assert!(is_question_prompt("Did you update the config?"));
         assert!(!is_question_prompt("Update the config."));
-        assert!(admits_failure("I couldn't update the file because permission was denied."));
+        assert!(admits_failure(
+            "I couldn't update the file because permission was denied."
+        ));
         assert!(!admits_failure("Everything is updated and ready!"));
 
         // Claim with 0 verified tool calls -> UnverifiedActionClaim

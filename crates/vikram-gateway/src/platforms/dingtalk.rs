@@ -42,9 +42,9 @@
 //! WebSocket transport (`dingtalk-stream`), per-message `session_webhook` replies and their expiry
 //! cache, AI Cards (create/stream/finalize edits), emoji reactions (Thinking→Done), media
 //! download-code resolution, `_normalize_markdown` (it exists for the markdown/card renderers; this
-//! adapter writes plain `text`), message dedup, reconnect ladders, and the group gating knobs
-//! (`require_mention`, `free_response_chats`, `allowed_chats`, `allowed_users`,
-//! `mention_patterns`) which are access-control state owned by the caller.
+//! adapter writes plain `text`), message dedup, and reconnect ladders. The group gating knobs
+//! (`require_mention`, `free_response_chats`, `allowed_chats`, `mention_patterns`) share the
+//! Hermes-compatible [`DingTalkAdmissionPolicy`]; user authorization remains with the host.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -55,6 +55,7 @@ use crate::media_fetch::base64_encode;
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
+use crate::platforms::dingtalk_stream::{Credential, DingTalkAdmissionPolicy, DingTalkOpenApi};
 use crate::transport::{HttpRequest, SharedTransport};
 
 /// DingTalk OpenAPI origin. The robot webhook lives at `{base}/robot/send`.
@@ -88,6 +89,13 @@ pub struct DingTalkAdapter {
     access_token: String,
     secret: Option<String>,
     api_base: String,
+    /// Optional enterprise-app OpenAPI client (app key/secret) enabling AI Card edits and
+    /// text emotions (`adapter.py:217-222,624-688`). `None` keeps the custom-robot adapter
+    /// stateless and its old refusal behavior.
+    openapi: Option<DingTalkOpenApi>,
+    /// AI Card template id; required together with `openapi` for message editing to be enabled
+    /// (`SUPPORTS_MESSAGE_EDITING`, `adapter.py:217-222`).
+    card_template_id: Option<String>,
 }
 
 impl DingTalkAdapter {
@@ -103,6 +111,8 @@ impl DingTalkAdapter {
             access_token: access_token.into(),
             secret,
             api_base: DINGTALK_API_BASE.to_string(),
+            openapi: None,
+            card_template_id: None,
         }
     }
 
@@ -110,6 +120,117 @@ impl DingTalkAdapter {
     pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
         self.api_base = base.into().trim_end_matches('/').to_string();
         self
+    }
+
+    /// Attach an OpenAPI client (`https://api.dingtalk.com`) for AI Card streaming edits and
+    /// text-emotion reactions. Without it those operations keep refusing truthfully.
+    pub fn with_openapi_client(mut self, client: DingTalkOpenApi) -> Self {
+        self.openapi = Some(client);
+        self
+    }
+
+    /// Build an OpenAPI client from the enterprise app's `client_id`/`client_secret`
+    /// (`DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET`) over this adapter's transport.
+    ///
+    /// The OpenAPI base comes from `DINGTALK_OPENAPI_ENDPOINT` (default
+    /// `https://api.dingtalk.com`); robot code defaults to `client_id` (`adapter.py:232`).
+    pub fn with_openapi_credentials(
+        mut self,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Self {
+        self.openapi = Some(DingTalkOpenApi::new(
+            self.transport.clone(),
+            Credential::new(client_id, client_secret),
+        ));
+        self
+    }
+
+    /// Point the optional OpenAPI client at a mirror/test double.
+    pub fn with_openapi_base(mut self, base: impl Into<String>) -> Self {
+        if let Some(client) = self.openapi.take() {
+            self.openapi = Some(client.with_api_base(base));
+        }
+        self
+    }
+
+    /// Override the OpenAPI robot code used for card delivery and emotions (defaults to
+    /// `client_id`, `adapter.py:232`).
+    pub fn with_robot_code(mut self, robot_code: impl Into<String>) -> Self {
+        if let Some(client) = self.openapi.take() {
+            self.openapi = Some(client.with_robot_code(robot_code));
+        }
+        self
+    }
+
+    /// Enable AI Card message editing with `card_template_id`. Editing still requires an
+    /// OpenAPI client via [`Self::with_openapi_client`] / [`Self::with_openapi_credentials`].
+    pub fn with_card_template_id(mut self, card_template_id: impl Into<String>) -> Self {
+        let template = card_template_id.into();
+        let template = template.trim();
+        if !template.is_empty() {
+            self.card_template_id = Some(template.to_string());
+        }
+        self
+    }
+
+    /// The optional OpenAPI client.
+    pub fn openapi(&self) -> Option<&DingTalkOpenApi> {
+        self.openapi.as_ref()
+    }
+
+    /// Reference `SUPPORTS_MESSAGE_EDITING`: an AI Card template **and** the OpenAPI/card client
+    /// (`adapter.py:217-222`).
+    pub fn supports_ai_cards(&self) -> bool {
+        self.card_template_id.is_some() && self.openapi.is_some()
+    }
+
+    /// Create, deliver and stream one AI Card (`_create_and_stream_card`,
+    /// `adapter.py:595-622`). `out_track_id` is caller-supplied so the caller can track and later
+    /// edit it; `conversation_type == "2"` targets a group, otherwise the DM target
+    /// `sender_staff_id` is required (`adapter.py:598-619`). Refuses when AI Cards are unconfigured
+    /// or the required ids are empty.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_ai_card(
+        &self,
+        out_track_id: &str,
+        conversation_id: &str,
+        conversation_type: &str,
+        sender_staff_id: &str,
+        content: &str,
+        finalize: bool,
+    ) -> SendResult {
+        let Some(template) = self.card_template_id.as_deref() else {
+            return SendResult::failed(
+                "AI Cards are not configured for message editing",
+                Some("bad_format"),
+            );
+        };
+        let Some(openapi) = self.openapi.as_ref() else {
+            return SendResult::failed(
+                "AI Cards are not configured for message editing",
+                Some("bad_format"),
+            );
+        };
+        let out_track_id = out_track_id.trim();
+        if out_track_id.is_empty() {
+            return SendResult::failed("AI Card send needs an out track id", Some("bad_format"));
+        }
+        match openapi
+            .create_and_stream_card(
+                template,
+                out_track_id,
+                conversation_id,
+                conversation_type,
+                sender_staff_id,
+                content,
+                finalize,
+            )
+            .await
+        {
+            Ok(()) => SendResult::ok(out_track_id.to_string()),
+            Err(err) => err.into_send_result(),
+        }
     }
 
     /// The signed (or unsigned) `/robot/send` URL for a call made "now".
@@ -227,6 +348,17 @@ impl DingTalkAdapter {
         // same single `== "2"` comparison.
         let conversation_type = root.get("conversationType").and_then(value_to_string);
         let is_group = conversation_type.as_deref() == Some("2");
+        if is_group {
+            let is_in_at_list = root
+                .get("isInAtList")
+                .or_else(|| root.get("is_in_at_list"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !DingTalkAdmissionPolicy::from_env().admits_group(&chat_id, is_in_at_list, &content)
+            {
+                return Ok(Vec::new());
+            }
+        }
         let user_id = field("senderStaffId").or_else(|| field("senderId"));
         let user_name = field("senderNick").or_else(|| user_id.clone());
         let message_id = field("msgId");
@@ -410,18 +542,75 @@ impl PlatformAdapter for DingTalkAdapter {
     async fn edit_message(
         &self,
         _chat_id: &str,
-        _message_id: &str,
-        _content: &str,
-        _finalize: bool,
+        message_id: &str,
+        content: &str,
+        finalize: bool,
     ) -> SendResult {
-        SendResult::failed(
-            "dingtalk custom robots cannot edit a sent message: the robot webhook has no edit endpoint and /robot/recall needs an enterprise app token",
-            Some("bad_format"),
-        )
+        if !self.supports_ai_cards() {
+            let message = if self.card_template_id.is_some() && self.openapi.is_none() {
+                "AI Cards are not configured for message editing"
+            } else {
+                "dingtalk custom robots cannot edit a sent message: the robot webhook has no edit endpoint and /robot/recall needs an enterprise app token"
+            };
+            return SendResult::failed(message, Some("bad_format"));
+        }
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            return SendResult::failed("message_id required", Some("bad_format"));
+        }
+        let Some(openapi) = self.openapi.as_ref() else {
+            return SendResult::failed(
+                "AI Cards are not configured for message editing",
+                Some("bad_format"),
+            );
+        };
+        match openapi
+            .streaming_update(message_id, content, finalize)
+            .await
+        {
+            Ok(()) => SendResult::ok(message_id.to_string()),
+            Err(err) => err.into_send_result(),
+        }
     }
 
-    /// Same limitation as [`Self::edit_message`]: recall requires an enterprise app token. The trait
-    /// returns `()`, so there is nothing to report — the message simply stays in the group.
+    /// Reference `SUPPORTS_MESSAGE_EDITING` / `REQUIRES_EDIT_FINALIZE`: AI Cards need an explicit
+    /// `finalize=true` edit to close the streaming indicator (`adapter.py:217-222`).
+    fn requires_edit_finalize(&self) -> bool {
+        self.supports_ai_cards()
+    }
+
+    /// Text emotions need an enterprise app access token; only advertise reactions when an
+    /// OpenAPI client is configured.
+    fn supports_reactions(&self) -> bool {
+        self.openapi.is_some()
+    }
+
+    /// Add a text emotion (`POST /v1.0/robot/emotion/reply`, `adapter.py:672-685`). The trait's
+    /// `chat_id` is sent as `openConversationId` and `message_id` as `openMsgId`.
+    async fn add_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> bool {
+        let Some(openapi) = self.openapi.as_ref() else {
+            return false;
+        };
+        openapi
+            .add_reaction(chat_id, message_id, emoji)
+            .await
+            .is_ok()
+    }
+
+    /// Recall a text emotion (`POST /v1.0/robot/emotion/recall`, `adapter.py:672-685`).
+    async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> bool {
+        let Some(openapi) = self.openapi.as_ref() else {
+            return false;
+        };
+        openapi
+            .remove_reaction(chat_id, message_id, emoji)
+            .await
+            .is_ok()
+    }
+
+    /// Same limitation as [`Self::edit_message`] without a message-recall OpenAPI path in the
+    /// reference: text-emotion recall exists, message deletion does not. The trait returns `()`,
+    /// so there is nothing to report — the message simply stays in the group.
     async fn delete_message(&self, _chat_id: &str, _message_id: &str) {}
 }
 
@@ -1179,6 +1368,90 @@ mod tests {
             .send_media("cid", &OutboundMedia::image_url("   "), None)
             .await;
         assert!(!result.success);
+        assert!(mock.requests().is_empty());
+    }
+    #[tokio::test]
+    async fn openapi_is_opt_in_for_adapter_cards_and_reactions() {
+        let mock = MockTransport::new(Vec::new());
+        let adapter = adapter(&mock);
+        assert!(!adapter.supports_reactions());
+        assert!(!adapter.supports_ai_cards());
+        assert!(!adapter.requires_edit_finalize());
+        assert!(!adapter.add_reaction("cid", "mid", "👍").await);
+        assert!(!adapter.remove_reaction("cid", "mid", "👍").await);
+        let refused = adapter.edit_message("cid", "track-1", "hi", true).await;
+        assert!(!refused.success);
+        // An edit without AI Cards refuses before touching any endpoint.
+        assert!(mock.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn configured_adapter_edits_cards_and_replies_or_recalls_emotions() {
+        let mock = MockTransport::new(vec![
+            response(
+                200,
+                json!({ "accessToken": "tok-adapter", "expireIn": 7200 }),
+            ),
+            response(200, json!({ "success": true })),
+            response(200, json!({ "success": true })),
+            response(200, json!({ "success": true })),
+        ]);
+        let adapter = DingTalkAdapter::new(mock.clone(), TOKEN, None)
+            .with_openapi_credentials("app-key", "app-secret")
+            .with_openapi_base("https://openapi.test")
+            .with_card_template_id("tmpl-1");
+        assert!(adapter.supports_ai_cards());
+        assert!(adapter.requires_edit_finalize());
+        assert!(adapter.supports_reactions());
+
+        let edited = adapter
+            .edit_message("cid", "track-1", "partial", false)
+            .await;
+        assert!(edited.success);
+        assert_eq!(edited.message_id.as_deref(), Some("track-1"));
+        assert!(adapter.add_reaction("cid-1", "msg-1", "🤔Thinking").await);
+        assert!(
+            adapter
+                .remove_reaction("cid-1", "msg-1", "🤔Thinking")
+                .await
+        );
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[0].url,
+            "https://openapi.test/v1.0/oauth2/accessToken"
+        );
+        assert_eq!(requests[1].url, "https://openapi.test/v1.0/card/streaming");
+        assert_eq!(requests[1].method, HttpMethod::Put);
+        let stream_body = request_body(&requests[1]);
+        assert_eq!(stream_body["outTrackId"], json!("track-1"));
+        assert_eq!(stream_body["content"], json!("partial"));
+        assert_eq!(stream_body["isFinalize"], json!(false));
+        assert_eq!(
+            requests[2].url,
+            "https://openapi.test/v1.0/robot/emotion/reply"
+        );
+        assert_eq!(
+            requests[3].url,
+            "https://openapi.test/v1.0/robot/emotion/recall"
+        );
+        let emotion = request_body(&requests[2]);
+        assert_eq!(emotion["robotCode"], json!("app-key"));
+        assert_eq!(emotion["openMsgId"], json!("msg-1"));
+        assert_eq!(emotion["openConversationId"], json!("cid-1"));
+        assert_eq!(emotion["emotionName"], json!("🤔Thinking"));
+    }
+
+    #[tokio::test]
+    async fn adapter_send_ai_card_refuses_without_template_or_api_client() {
+        let mock = MockTransport::new(Vec::new());
+        let adapter = DingTalkAdapter::new(mock.clone(), TOKEN, None);
+        let result = adapter
+            .send_ai_card("track-1", "cid-1", "2", "", "hello", true)
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
         assert!(mock.requests().is_empty());
     }
 }

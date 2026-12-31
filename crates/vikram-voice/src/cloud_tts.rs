@@ -60,6 +60,16 @@ pub const OPENAI_MODEL: &str = "tts-1";
 /// The OpenAI preset's default voice, used when `tts_voice_id` is empty: the shape requires one.
 pub const OPENAI_VOICE: &str = "alloy";
 
+/// Cartesia's REST endpoint for synthesized audio bytes (raw PCM or a container chosen in the body).
+pub const CARTESIA_ENDPOINT: &str = "https://api.cartesia.ai/tts/bytes";
+/// Cartesia's current API version header value (the original `sonic` model was retired; `sonic-3`
+/// is the supported baseline).
+pub const CARTESIA_VERSION: &str = "2025-04-16";
+/// Cartesia's default model id, used when `tts_model` is empty.
+pub const CARTESIA_MODEL: &str = "sonic-3";
+/// Raw 16 kHz mono s16le for Cartesia, matching [`OUTPUT_FORMAT`].
+pub const CARTESIA_ENCODING: &str = "pcm_s16le";
+
 /// How the key travels on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloudAuth {
@@ -69,6 +79,9 @@ pub enum CloudAuth {
     Bearer,
     /// A named header, such as ElevenLabs' `xi-api-key`.
     Header(&'static str),
+    /// Two headers: the key in the first, a fixed name/value pair in the second, such as
+    /// Cartesia's `X-API-Key` plus `Cartesia-Version`.
+    HeaderPair(&'static str, &'static str, &'static str),
 }
 
 /// One spoken sentence is a few hundred KB of PCM; a minute is the point where the operator
@@ -147,6 +160,9 @@ impl CloudTransport for HttpTransport {
                 call.header("authorization", &format!("Bearer {}", request.api_key))
             }
             CloudAuth::Header(name) => call.header(name, request.api_key.as_str()),
+            CloudAuth::HeaderPair(name, extra_name, extra_value) => call
+                .header(name, request.api_key.as_str())
+                .header(extra_name, extra_value),
         };
         let mut response = call
             .send(request.body.as_str())
@@ -222,9 +238,23 @@ pub fn tts_base_of(config: &VoiceConfig) -> Result<String> {
             }
             Ok(configured.to_owned())
         }
+        Some(TtsProvider::Cartesia) => Ok(cartesia_endpoint(configured)),
         _ => Err(VoiceError::Config(
-            "tts_provider is vikram; there is no cloud endpoint to call".into(),
+            "tts_provider has no cloud endpoint to call (vikram and kokoro are local)".into(),
         )),
+    }
+}
+
+/// Cartesia's full `/tts/bytes` endpoint: the default, a configured base, or an explicit full
+/// endpoint.
+fn cartesia_endpoint(configured: &str) -> String {
+    let configured = configured.trim_end_matches('/');
+    if configured.is_empty() {
+        CARTESIA_ENDPOINT.to_owned()
+    } else if configured.ends_with("/tts/bytes") {
+        configured.to_owned()
+    } else {
+        format!("{configured}/tts/bytes")
     }
 }
 
@@ -237,6 +267,7 @@ pub fn tts_model_of(config: &VoiceConfig) -> String {
     }
     match TtsProvider::parse(&config.tts_provider) {
         Some(TtsProvider::OpenAi | TtsProvider::Custom) => OPENAI_MODEL.to_owned(),
+        Some(TtsProvider::Cartesia) => CARTESIA_MODEL.to_owned(),
         _ => ELEVENLABS_MODEL.to_owned(),
     }
 }
@@ -380,6 +411,166 @@ pub fn probe_cloud_tts(config: &VoiceConfig) -> StageStatus {
         (true, true) => StageStatus::Degraded(format!(
             "tts_backend is elevenlabs but {key_env} is not set and tts_voice_id is empty; the \
              local voice speaks instead"
+        )),
+    }
+}
+
+/// Cartesia's REST synthesizer: `POST {endpoint}` with `X-API-Key` and `Cartesia-Version`
+/// headers, asking for raw 16 kHz s16le PCM so the reply wraps into the same WAV the player
+/// already handles.
+pub struct CartesiaSynth {
+    voice_id: String,
+    model: String,
+    language: String,
+    speed: f32,
+    endpoint: String,
+    api_key_env: String,
+    api_key: Option<String>,
+    transport: Box<dyn CloudTransport>,
+    notes: Mutex<Vec<String>>,
+}
+
+impl CartesiaSynth {
+    pub fn new(config: &VoiceConfig) -> Self {
+        Self::with_parts(
+            config,
+            read_key(&config.tts_api_key_env),
+            Box::new(HttpTransport::new()),
+        )
+    }
+
+    /// The same synthesizer with the key and transport supplied by the caller, so tests never
+    /// touch the network.
+    pub(crate) fn with_parts(
+        config: &VoiceConfig,
+        api_key: Option<String>,
+        transport: Box<dyn CloudTransport>,
+    ) -> Self {
+        Self {
+            voice_id: tts_voice_of(config),
+            model: tts_model_of(config),
+            language: config
+                .tts_language
+                .as_deref()
+                .map(str::trim)
+                .filter(|language| !language.is_empty())
+                .unwrap_or("en")
+                .to_owned(),
+            speed: (config.rate as f32 / 175.0).clamp(0.5, 2.0),
+            endpoint: tts_base_of(config).unwrap_or_else(|_| CARTESIA_ENDPOINT.to_owned()),
+            api_key_env: config.tts_api_key_env.trim().to_owned(),
+            api_key,
+            transport,
+            notes: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn voice_id(&self) -> &str {
+        &self.voice_id
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub(crate) fn note_once(&self, prefix: &str, text: String) {
+        let mut notes = self.notes.lock().unwrap_or_else(|err| err.into_inner());
+        if !notes.iter().any(|note| note.starts_with(prefix)) {
+            notes.push(text);
+        }
+    }
+
+    fn request(&self, text: &str) -> Result<CloudRequest> {
+        let api_key = self.api_key.as_deref().ok_or_else(|| {
+            VoiceError::CloudUnconfigured(format!("{} is not set", self.api_key_env))
+        })?;
+        if self.voice_id.is_empty() {
+            return Err(VoiceError::CloudUnconfigured(
+                "tts_voice_id is empty; set one with `vikram voice config set tts_voice_id <id>`"
+                    .into(),
+            ));
+        }
+        let mut body = serde_json::json!({
+            "model_id": self.model,
+            "transcript": text,
+            "voice": { "mode": "id", "id": self.voice_id },
+            "output_format": {
+                "container": "raw",
+                "sample_rate": SAMPLE_RATE,
+                "encoding": CARTESIA_ENCODING,
+            },
+            "language": self.language,
+        });
+        if (self.speed - 1.0).abs() > 1e-3 {
+            body["generation_config"] = serde_json::json!({ "speed": self.speed });
+        }
+        Ok(CloudRequest {
+            url: self.endpoint.clone(),
+            api_key: api_key.to_owned(),
+            auth: CloudAuth::HeaderPair("X-API-Key", "Cartesia-Version", CARTESIA_VERSION),
+            body: body.to_string(),
+        })
+    }
+}
+
+impl Synthesizer for CartesiaSynth {
+    fn synthesize(&self, text: &str) -> Result<Vec<u8>> {
+        self.synthesize_cancellable(text, &CancelToken::new())
+    }
+
+    fn synthesize_cancellable(&self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>> {
+        cancel.check()?;
+        let request = self.request(text)?;
+        let bytes = self.transport.post(&request, cancel)?;
+        if bytes.is_empty() {
+            return Err(VoiceError::Cloud("the service returned no audio".into()));
+        }
+        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            return Ok(bytes);
+        }
+        let pcm = pcm_from_bytes(&bytes)?;
+        if pcm.is_empty() {
+            return Err(VoiceError::Cloud("the service returned no audio".into()));
+        }
+        Ok(wav_bytes(&pcm, SAMPLE_RATE))
+    }
+
+    fn notes(&mut self) -> Vec<String> {
+        self.notes
+            .lock()
+            .map(|notes| notes.clone())
+            .unwrap_or_else(|err| err.into_inner().clone())
+    }
+}
+
+/// What `voice status` says about Cartesia: ready only when both the key and a voice id are
+/// there (no voice id is baked in), and degraded with the exact fix otherwise.
+pub fn probe_cartesia_tts(config: &VoiceConfig) -> StageStatus {
+    let key_env = config.tts_api_key_env.trim();
+    let voice_id = config.tts_voice_id.trim();
+    let model = tts_model_of(config);
+    let endpoint = tts_base_of(config).unwrap_or_else(|_| CARTESIA_ENDPOINT.to_owned());
+    let key_missing = read_key(key_env).is_none();
+    let voice_missing = voice_id.is_empty();
+    match (key_missing, voice_missing) {
+        (false, false) => StageStatus::Ready(format!(
+            "cartesia (voice {voice_id}, model {model}, {endpoint})"
+        )),
+        (true, false) => StageStatus::Degraded(format!(
+            "tts_provider is cartesia but {key_env} is not set; the vikram voice speaks instead"
+        )),
+        (false, true) => StageStatus::Degraded(
+            "tts_provider is cartesia but tts_voice_id is empty; set one with \
+             `vikram voice config set tts_voice_id <id>`, or the vikram voice speaks instead"
+                .into(),
+        ),
+        (true, true) => StageStatus::Degraded(format!(
+            "tts_provider is cartesia but {key_env} is not set and tts_voice_id is empty; the \
+             vikram voice speaks instead"
         )),
     }
 }
@@ -879,6 +1070,137 @@ mod tests {
             other => panic!("expected an unconfigured error, got {other:?}"),
         }
         assert_eq!(calls.len(), 0);
+    }
+
+    fn cartesia() -> VoiceConfig {
+        VoiceConfig {
+            tts_provider: "cartesia".into(),
+            tts_voice_id: "voice-123".into(),
+            tts_api_key_env: "CARTESIA_API_KEY".into(),
+            ..Default::default()
+        }
+    }
+
+    fn cartesia_synth(config: &VoiceConfig, key: Option<&str>, transport: Fake) -> CartesiaSynth {
+        CartesiaSynth::with_parts(config, key.map(str::to_owned), Box::new(transport))
+    }
+
+    #[test]
+    fn the_cartesia_request_matches_the_rest_api_shape() {
+        let config = cartesia();
+        let calls = Calls::default();
+        let cloud = cartesia_synth(
+            &config,
+            Some("cartesia-key"),
+            Fake::answering(&calls, &[1, -2, 3]),
+        );
+        let wav = cloud.synthesize("turn on the lights").unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(wav.len(), 50, "raw 16 kHz PCM wrapped as WAV");
+
+        let sent = calls.all();
+        assert_eq!(sent.len(), 1);
+        let request = &sent[0];
+        assert_eq!(request.url, "https://api.cartesia.ai/tts/bytes");
+        assert_eq!(request.api_key, "cartesia-key");
+        assert_eq!(
+            request.auth,
+            CloudAuth::HeaderPair("X-API-Key", "Cartesia-Version", "2025-04-16")
+        );
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["model_id"], "sonic-3");
+        assert_eq!(body["transcript"], "turn on the lights");
+        assert_eq!(body["voice"]["mode"], "id");
+        assert_eq!(body["voice"]["id"], "voice-123");
+        assert_eq!(body["output_format"]["container"], "raw");
+        assert_eq!(body["output_format"]["sample_rate"], 16_000);
+        assert_eq!(body["output_format"]["encoding"], "pcm_s16le");
+        assert_eq!(body["language"], "en");
+        assert!(
+            body.get("generation_config").is_none(),
+            "default speed sends no generation_config: {body}"
+        );
+        assert_eq!(
+            CloudAuth::HeaderPair("X-API-Key", "Cartesia-Version", CARTESIA_VERSION),
+            request.auth
+        );
+    }
+
+    #[test]
+    fn cartesia_overrides_base_model_language_and_speed() {
+        let config = VoiceConfig {
+            tts_base_url: "https://cartesia.example.test".into(),
+            tts_model: "sonic-3-preview".into(),
+            tts_language: Some("fr".into()),
+            rate: 350,
+            ..cartesia()
+        };
+        let calls = Calls::default();
+        let cloud = cartesia_synth(&config, Some("k"), Fake::answering(&calls, &[1]));
+        cloud.synthesize("bonjour").unwrap();
+        let request = &calls.all()[0];
+        assert_eq!(request.url, "https://cartesia.example.test/tts/bytes");
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["model_id"], "sonic-3-preview");
+        assert_eq!(body["language"], "fr");
+        assert_eq!(body["generation_config"]["speed"], 2.0);
+    }
+
+    #[test]
+    fn cartesia_passes_through_a_wav_reply_and_refuses_missing_key_or_voice() {
+        let calls = Calls::default();
+        let wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        let cloud = cartesia_synth(&cartesia(), Some("k"), Fake::answering_bytes(&calls, &wav));
+        assert_eq!(cloud.synthesize("hi").unwrap(), wav);
+
+        let no_key = cartesia_synth(&cartesia(), None, Fake::answering(&calls, &[1]));
+        let err = no_key.synthesize("hi").unwrap_err().to_string();
+        assert!(err.contains("CARTESIA_API_KEY"), "{err}");
+        let no_voice_config = VoiceConfig {
+            tts_provider: "cartesia".into(),
+            ..Default::default()
+        };
+        let no_voice = cartesia_synth(&no_voice_config, Some("k"), Fake::answering(&calls, &[1]));
+        let err = no_voice.synthesize("hi").unwrap_err().to_string();
+        assert!(err.contains("tts_voice_id"), "{err}");
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the successful request reached transport"
+        );
+    }
+
+    #[test]
+    fn the_cartesia_status_is_honest_about_key_and_voice_id() {
+        let ready = VoiceConfig {
+            tts_api_key_env: "PATH".into(),
+            ..cartesia()
+        };
+        let label = probe_cartesia_tts(&ready).label();
+        assert!(label.starts_with("ready: cartesia"), "{label}");
+        assert!(label.contains("voice-123"), "{label}");
+        assert!(label.contains("sonic-3"), "{label}");
+        assert!(
+            !label.contains("PATH="),
+            "the key value never appears: {label}"
+        );
+
+        let missing_key = VoiceConfig {
+            tts_api_key_env: "VIKRAM_TEST_KEY_THAT_IS_NOT_SET".into(),
+            ..cartesia()
+        };
+        let label = probe_cartesia_tts(&missing_key).label();
+        assert!(label.starts_with("degraded:"), "{label}");
+        assert!(label.contains("VIKRAM_TEST_KEY_THAT_IS_NOT_SET"), "{label}");
+        assert!(label.contains("vikram voice"), "{label}");
+
+        let missing_voice = VoiceConfig {
+            tts_provider: "cartesia".into(),
+            tts_api_key_env: "PATH".into(),
+            ..Default::default()
+        };
+        let label = probe_cartesia_tts(&missing_voice).label();
+        assert!(label.contains("tts_voice_id"), "{label}");
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub trait SkillStore: Send + Sync {
     fn remove(&self, slug: &str) -> bool;
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct InMemorySkillStore {
     items: Mutex<Vec<Skill>>,
 }
@@ -181,7 +181,10 @@ mod tests {
         store.save(sk.clone());
         assert_eq!(store.list().len(), 1);
         assert!(store.read("a").is_some());
-        store.save(Skill { learned: true, ..sk });
+        store.save(Skill {
+            learned: true,
+            ..sk
+        });
         assert!(store.read("a").unwrap().learned);
         assert!(store.remove("a"));
         assert!(store.read("a").is_none());

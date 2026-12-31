@@ -9,8 +9,8 @@
 //! Helpers are spawned with an argv vector, never a shell, and every invocation is bounded.
 //! Model weights are operator-downloaded files, never bundled.
 
-mod asr;
 pub mod aec;
+mod asr;
 mod audio;
 pub mod barge_monitor;
 mod cancel;
@@ -23,18 +23,23 @@ mod echo;
 mod engines;
 mod eot;
 mod helpers;
-pub mod recovery;
+mod json_helper;
+mod kokoro;
 mod piper;
 mod piper_default;
 mod player;
 pub mod providers;
 pub mod realtime;
 pub mod realtime_session;
+pub mod recovery;
 pub mod reply;
 mod session;
 pub mod sfx;
 pub mod speech;
+mod tinyasr;
 mod vad;
+pub mod voice_id;
+pub mod wake;
 mod webspeech;
 
 pub use aec::{AecConfig, AecProcessor, DEFAULT_RENDER_REFERENCE_SECS, RenderReference};
@@ -47,15 +52,16 @@ pub use audio::{AudioStreamDiagnostics, InputTranscript, Transcript, Vad, VadSta
 pub use barge_monitor::{BargeMonitor, BargeMonitorState};
 pub use cancel::{CancelToken, TurnFirewall};
 pub use capture::{CpalSource, DeviceSource, input_devices, probe_capture};
-pub use dsp::condition_for_stt;
 pub use cloud_stt::{
-    CloudRecognizer, CloudSttRequest, GOOGLE_ENDPOINT, HttpSttTransport, SttTransport,
-    probe_cloud_stt, stt_endpoint_of, stt_model_of,
+    CloudRecognizer, CloudSttRequest, HttpSttTransport, SttTransport, probe_cloud_stt,
+    stt_endpoint_of, stt_model_of,
 };
 pub use cloud_tts::{
-    CloudAuth, CloudRequest, CloudSynth, CloudTransport, HttpTransport, OPENAI_PATH, OpenAiSynth,
+    CARTESIA_ENDPOINT, CARTESIA_MODEL, CARTESIA_VERSION, CartesiaSynth, CloudAuth, CloudRequest,
+    CloudSynth, CloudTransport, HttpTransport, OPENAI_PATH, OpenAiSynth, probe_cartesia_tts,
     probe_cloud_tts, probe_openai_tts, tts_base_of, tts_model_of, tts_voice_of,
 };
+pub use dsp::condition_for_stt;
 pub use duplex::{DuplexController, DuplexPhase, TtsChunker};
 pub use echo::{
     DEFAULT_MIN_AVG_LOGPROB, DEFAULT_TTS_ECHO_SIMILARITY_THRESHOLD, MIN_FRAGMENT_LENGTH_FOR_ECHO,
@@ -68,28 +74,28 @@ pub use engines::{
 };
 pub use eot::{EotConfig, EotEagerness, EotPredictor, EotVerdict};
 pub use helpers::{first_available, missing_tool_message, probe, which};
-pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
+pub use kokoro::{KokoroSettings, KokoroSynth, probe_kokoro_tts};
 pub use piper_default::{
     DEFAULT_PIPER_VOICE_CONFIG_FILE, DEFAULT_PIPER_VOICE_CONFIG_URL, DEFAULT_PIPER_VOICE_FILE,
     DEFAULT_PIPER_VOICE_URL, DefaultVoiceDownload, default_piper_voice_path,
     ensure_default_piper_voice,
 };
-pub use providers::{
-    RealtimeProviderConfig, RealtimeProviderKind, RealtimeProviderRegistry,
-};
-pub use realtime_session::{
-    ConnectionState, RealtimeProviderSession, SessionConfig,
-};
+pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
+pub use providers::{RealtimeProviderConfig, RealtimeProviderKind, RealtimeProviderRegistry};
+pub use realtime_session::{ConnectionState, RealtimeProviderSession, SessionConfig};
+pub use recovery::{RecoveryContext, RestoreRecentConversation, SessionJournal};
 pub use reply::{ReplyChunk, ReplyStream};
-pub use recovery::{
-    RecoveryContext, RestoreRecentConversation, SessionJournal,
-};
 pub use session::{
     AudioSource, Captioner, HelperPlayer, HelperSource, HelperSynth, Player, Recognizer,
     Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices, spoken_text,
 };
 pub use sfx::{SfxKind, play_chime, synthesize_chime};
 pub use speech::{SpeechSplitter, clean_for_speech};
+pub use tinyasr::{
+    TINYASR_FILES, TINYASR_HF_BASE, TINYASR_HF_REV, TINYASR_PULL_SLUGS, TinyAsrFileInfo,
+    TinyAsrSpeechEngine, ensure_tinyasr_models, probe_tinyasr, pull_tinyasr_models, tinyasr_dir,
+    tinyasr_installed, tinyasr_missing,
+};
 pub use vad::{
     BargeGate, NoiseEscapeConfig, NoiseEscapeEvent, NoiseEscapeVad, chunk_rms, detect_speech,
     is_silent, noise_floor, rms_to_db, speech_gate, speech_present, trim_silence,
@@ -167,17 +173,21 @@ pub enum TtsProvider {
     ElevenLabs,
     OpenAi,
     Custom,
+    Cartesia,
+    Kokoro,
 }
 
 impl TtsProvider {
-    /// `vikram` (or its older name `local`), `elevenlabs`, `openai` or `custom`; case and
-    /// surrounding spaces don't matter.
+    /// `vikram` (or its older name `local`), `elevenlabs`, `openai`, `custom`, `cartesia` or
+    /// `kokoro`; case and surrounding spaces don't matter.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "vikram" | "local" => Some(Self::Vikram),
             "elevenlabs" => Some(Self::ElevenLabs),
             "openai" => Some(Self::OpenAi),
             "custom" => Some(Self::Custom),
+            "cartesia" => Some(Self::Cartesia),
+            "kokoro" => Some(Self::Kokoro),
             _ => None,
         }
     }
@@ -190,11 +200,13 @@ impl TtsProvider {
             Self::ElevenLabs => "elevenlabs",
             Self::OpenAi => "openai",
             Self::Custom => "custom",
+            Self::Cartesia => "cartesia",
+            Self::Kokoro => "kokoro",
         }
     }
 
     /// Every name `parse` accepts, for an error that tells the operator what to type.
-    pub const NAMES: &'static str = "vikram, elevenlabs, openai, custom";
+    pub const NAMES: &'static str = "vikram, elevenlabs, openai, custom, cartesia, kokoro";
 
     /// `openai` and `custom` speak the same wire shape; `custom` only supplies its own base URL.
     pub fn is_compatible(self) -> bool {
@@ -202,29 +214,25 @@ impl TtsProvider {
     }
 }
 
-/// Which engine turns speech into text. `local` is the default: the built-in wavo model, no key,
-/// no network. `webspeech` is the optional free, keyless bridge to the browser's own Chrome
-/// speech engine (the audio goes to Google from the page, never from this process). The rest are
-/// opt-in cloud providers, and `custom` speaks the OpenAI-compatible shape against a
-/// `stt_base_url` the operator supplies.
+/// Which engine turns speech into text. `local` is the default: the built-in TinyASR engine, no
+/// key, no network. `webspeech` is the optional free, keyless bridge to the browser's own
+/// Chrome speech engine (the audio goes to Google from the page, never from this process).
+/// `custom` is the opt-in OpenAI-compatible shape against a `stt_base_url` the operator
+/// supplies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SttProvider {
     Local,
     WebSpeech,
-    Google,
-    OpenAi,
     Custom,
 }
 
 impl SttProvider {
-    /// `local`, `webspeech`, `google`, `openai` or `custom`; case and surrounding spaces don't
-    /// matter. `web-speech` is accepted as a spelling of `webspeech`.
+    /// `local`, `webspeech` or `custom`; case and surrounding spaces don't matter.
+    /// `web-speech` is accepted as a spelling of `webspeech`.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "local" => Some(Self::Local),
             "webspeech" | "web-speech" => Some(Self::WebSpeech),
-            "google" => Some(Self::Google),
-            "openai" => Some(Self::OpenAi),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -235,20 +243,18 @@ impl SttProvider {
         match self {
             Self::Local => "local",
             Self::WebSpeech => "webspeech",
-            Self::Google => "google",
-            Self::OpenAi => "openai",
             Self::Custom => "custom",
         }
     }
 
     /// Every name `parse` accepts, for an error that tells the operator what to type.
-    pub const NAMES: &'static str = "local, webspeech, google, openai, custom";
+    pub const NAMES: &'static str = "local, webspeech, custom";
 
     /// True for every provider whose audio is transcribed by a server this process talks to.
     /// `webspeech` is not one of them: its audio leaves from the browser, so it needs the
     /// bridge in [`crate::webspeech`], not the HTTP client in [`crate::cloud_stt`].
     pub fn is_cloud(self) -> bool {
-        matches!(self, Self::Google | Self::OpenAi | Self::Custom)
+        matches!(self, Self::Custom)
     }
 
     /// True for the optional keyless browser bridge.
@@ -256,30 +262,36 @@ impl SttProvider {
         matches!(self, Self::WebSpeech)
     }
 
-    /// `openai` and `custom` speak the same wire shape; `custom` only supplies its own base URL.
+    /// `custom` speaks the OpenAI-compatible transcription shape against its own base URL.
     pub fn is_compatible(self) -> bool {
-        matches!(self, Self::OpenAi | Self::Custom)
+        matches!(self, Self::Custom)
     }
 }
 
-/// Which local ASR engine transcribes. `cactus` (Whistle) is the default for a fresh install;
-/// `wavo` (the pure-Rust engine) is a fully first-class choice. Both need
-/// [`VoiceConfig::cactus_enabled`] for `cactus`. Only one of the two is ever resident: selecting
-/// the other releases the first.
+/// Which local ASR engine transcribes. `tinyasr` is the default for a fresh install: a built-in
+/// pure-Rust engine whose models auto-download on first use (or pre-download with
+/// `vikram voice model pull tinyasr`). `cactus`
+/// (Whistle) and `wavo` (the pure-Rust GGUF engine) are optional engines the operator selects
+/// explicitly; `cactus` also needs [`VoiceConfig::cactus_enabled`]. Only one engine is ever
+/// resident: selecting another releases the first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AsrEngineChoice {
-    #[default]
     Cactus,
     Wavo,
+    #[default]
+    #[serde(rename = "tinyasr", alias = "tiny_asr", alias = "tiny-asr")]
+    TinyAsr,
 }
 
 impl AsrEngineChoice {
-    /// `cactus` or `wavo`; case and surrounding spaces don't matter.
+    /// `cactus`, `wavo` or `tinyasr` (also `tiny_asr`, `tiny-asr`); case and surrounding spaces
+    /// don't matter.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "cactus" => Some(Self::Cactus),
             "wavo" => Some(Self::Wavo),
+            "tinyasr" | "tiny_asr" | "tiny-asr" => Some(Self::TinyAsr),
             _ => None,
         }
     }
@@ -289,18 +301,19 @@ impl AsrEngineChoice {
         match self {
             Self::Cactus => "cactus",
             Self::Wavo => "wavo",
+            Self::TinyAsr => "tinyasr",
         }
     }
 
     /// Every name `parse` accepts, for an error that tells the operator what to type.
-    pub const NAMES: &'static str = "cactus, wavo";
+    pub const NAMES: &'static str = "cactus, wavo, tinyasr";
 
-    /// Why this engine cannot run on this build, or `None` when it is implemented. Both engines
-    /// are: what can still stop one is a missing weight archive or engine library, which probing
-    /// and the first utterance report with the reason the engine itself gives.
+    /// Why this engine cannot run on this build, or `None` when it is implemented. Each engine
+    /// can still stop on a missing weight archive or model file, which probing and the first
+    /// utterance report with the reason the engine itself gives.
     pub fn unavailable(self) -> Option<&'static str> {
         match self {
-            Self::Cactus | Self::Wavo => None,
+            Self::Cactus | Self::Wavo | Self::TinyAsr => None,
         }
     }
 }
@@ -394,11 +407,13 @@ pub struct VoiceConfig {
     pub capture_helper: String,
     pub capture_fallback: String,
     pub asr_model: PathBuf,
-    /// Which local engine transcribes: `cactus` (the default — Whistle, usable once
-    /// `cactus_enabled` is on) or `wavo` (the pure-Rust engine that runs
-    /// Whisper/Moonshine/Parakeet GGUF models on the GPU). Exactly one engine is resident at a
-    /// time: selecting the other releases the first, and nothing loads until the first utterance.
-    /// Set it with `vikram voice config set asr_engine cactus|wavo`.
+    /// Which local engine transcribes: `tinyasr` (the default — the built-in pure-Rust engine,
+    /// with its models auto-downloading on first use or pre-downloaded with
+    /// `vikram voice model pull tinyasr`), or one of the optional
+    /// engines the operator selects explicitly: `cactus` (Whistle, usable once `cactus_enabled`
+    /// is on) or `wavo` (the pure-Rust GGUF engine). Exactly one engine is resident at a time:
+    /// selecting another releases the first, and nothing loads until the first utterance or
+    /// warm-up. Set it with `vikram voice config set asr_engine tinyasr|cactus|wavo`.
     pub asr_engine: AsrEngineChoice,
     /// Kept for config compatibility: `q8_0` (the default), `q4_k_m`, `q5_k_m`, `q6_k` or
     /// `f16` all still validate, but a hub download always takes the pinned Q8_0 file wavo
@@ -410,34 +425,36 @@ pub struct VoiceConfig {
     pub asr_backend: String,
     /// None resolves under `models_dir` (or `<vikram home>/models` when unset).
     pub models_dir: Option<PathBuf>,
-    /// None lets wavo auto-detect the spoken language.
+    /// Spoken language for local ASR. For TinyASR: `None`, empty, `auto` or `detect` lets
+    /// tinylid choose `en` or `hi` per utterance; an explicit `en` or `hi` selects that pack's
+    /// language (`en`, `hi`, `ru`, `uk`, `mr`, `ur`) and skips language detection. Wavo uses
+    /// its own auto-detection when unset and its model's language code when set.
     pub asr_language: Option<String>,
     /// Words and phrases the beam search should lean towards, separated by newlines (a comma
     /// also works). This is what rescues proper nouns: measured here, Whistle hears the name
-    /// "Vikram" as "Thecrem" until it is listed, and hears it correctly once it is. Only the
-    /// Cactus engine consumes this; wavo ignores it.
+    /// "Vikram" as "Thecrem" until it is listed, and hears it correctly once it is. TinyASR and
+    /// Cactus consume this; wavo ignores it.
     pub asr_keywords: String,
     pub asr_timeout_secs: u64,
-    /// Which engine transcribes: `local` (the default — the built-in wavo model, no key, no
+    /// Which engine transcribes: `local` (the default — the built-in TinyASR model, no key, no
     /// network), `webspeech` (free and keyless: the browser's Chrome speech engine, with the
-    /// audio going to Google from the page), or a cloud provider: `google`, `openai`, `custom`.
+    /// audio going to Google from the page), or `custom` (an OpenAI-compatible endpoint the
+    /// operator points `stt_base_url` at).
     /// Any failure falls back to the local model with one note, never a dead turn.
     #[serde(alias = "stt_backend")]
     pub stt_provider: String,
-    /// The endpoint a cloud provider talks to. Empty means the preset's own endpoint; `custom`
-    /// has no preset, so it must be set. `google` takes the full `speech:recognize` URL,
-    /// `openai`/`custom` take the API base (`…/v1`), and `/audio/transcriptions` is appended.
+    /// The endpoint the `custom` cloud provider talks to. It has no preset, so it must be set:
+    /// the API base (`…/v1`), with `/audio/transcriptions` appended.
     pub stt_base_url: String,
-    /// The model a cloud provider names. Empty means the preset's default (`whisper-1` for
-    /// `openai`; Google auto-selects). Any name the endpoint accepts works.
+    /// The model the `custom` cloud provider names; required for that provider. Any name the
+    /// endpoint accepts works.
     pub stt_model: String,
     /// The environment variable the cloud key is read from. The key itself is never written to
     /// `voice.json` and never printed; only this name is stored.
     pub stt_api_key_env: String,
-    /// The language a cloud provider is told to expect: a BCP-47 tag for Google (`en-US`),
-    /// reduced to its ISO-639-1 subtag (`en`) for the OpenAI shape. `webspeech` passes it to the
-    /// page as `SpeechRecognition.lang`. Separate from `asr_language`, which is wavo's own
-    /// whisper field.
+    /// The language a cloud provider is told to expect: a BCP-47 tag reduced to its ISO-639-1
+    /// subtag (`en`) for the OpenAI-compatible shape. `webspeech` passes it to the page as
+    /// `SpeechRecognition.lang`. Separate from `asr_language`, which is the local engine's.
     pub stt_language: String,
     /// How long `webspeech` waits for the browser to post a transcript, in milliseconds. The
     /// listener is closed at the deadline and the local engine transcribes instead.
@@ -471,6 +488,19 @@ pub struct VoiceConfig {
     /// ElevenLabs, `tts-1` for the OpenAI shape. Any id the endpoint accepts works, so
     /// `eleven_flash_v2_5`, `gpt-4o-mini-tts` and the like are `config set tts_model`.
     pub tts_model: String,
+    /// Kokoro runs through a bundled Python helper (`kokoro-onnx` or `kokoro`); this names the
+    /// interpreter (`python3` by default).
+    pub kokoro_python: String,
+    /// Optional path to a custom Kokoro helper script; empty uses the bundled
+    /// `kokoro_helper.py` materialized under `<vikram home>/helpers/`.
+    pub kokoro_helper: Option<PathBuf>,
+    /// Optional local Kokoro ONNX model path; empty lets the helper cache `kokoro-v1.0.onnx`
+    /// under `<vikram home>/kokoro/`.
+    pub kokoro_model: String,
+    /// Optional local `voices-v1.0.bin` path for `kokoro-onnx`.
+    pub kokoro_voices: String,
+    /// How long one Kokoro synthesis may take before the helper is restarted.
+    pub kokoro_timeout_secs: u64,
     /// Speaking rate in words per minute (80..=450). 175 is espeak-ng's own default; piper gets
     /// the reciprocal as `--length_scale`.
     pub rate: u32,
@@ -509,6 +539,25 @@ pub struct VoiceConfig {
     /// utterance. `"vikram"` by default; may be a longer phrase such as
     /// `"assistant vikram"`. Must be non-blank while [`Self::wake_enabled`] is on.
     pub wake_word: String,
+    /// Acoustic wake-word detection: an energy-gated speech burst is decoded by a small
+    /// Whisper model and matched fuzzily against [`Self::wake_word`]. Off by default; enabling
+    /// it also engages the wake gate (the transcript gate remains the fallback either way).
+    pub wake_acoustic: bool,
+    /// Model used for the acoustic wake burst: a wavo hub name (`whisper-tiny.en` by default)
+    /// or a path to a local `.gguf` file.
+    pub wake_model: String,
+    /// Speaker identity (companion ears only): answer only the enrolled owner's voice.
+    /// Fail-open whenever the model or voiceprint is missing, and clips with under 0.8 s of
+    /// actual speech are not judged. Off by default.
+    pub voice_id_enabled: bool,
+    /// Cosine-similarity threshold for the owner voiceprint (0.0..=1.0, default 0.30).
+    /// `VIKRAM_VOICE_ID_THRESHOLD` overrides it at runtime.
+    pub voice_id_threshold: f32,
+    /// Optional explicit WeSpeaker ResNet34 ONNX model path; empty uses
+    /// `VIKRAM_VOICE_ID_MODEL` or `<vikram home>/voiceid/voxceleb_resnet34_LM.onnx`.
+    pub voice_id_model: Option<PathBuf>,
+    /// Optional explicit voiceprint path; empty uses `<vikram home>/voiceid/owner.json`.
+    pub voice_id_enrollment: Option<PathBuf>,
     /// Turn-taking eagerness: `patient`, `balanced` (default), or `responsive`. Controls how
     /// long the companion waits through pauses and hesitation before replying.
     pub eot_eagerness: String,
@@ -528,9 +577,9 @@ impl Default for VoiceConfig {
             capture_helper: "parecord".into(),
             capture_fallback: "arecord".into(),
             asr_model: PathBuf::new(),
-            // Cactus (Whistle) is the operator's chosen default. A missing `whistle.cact` is
-            // reported honestly at probe/first-utterance time; `wavo` stays first-class.
-            asr_engine: AsrEngineChoice::Cactus,
+            // TinyASR is the built-in default. Missing models are reported honestly at
+            // probe/first-utterance time; `cactus` and `wavo` remain explicit choices.
+            asr_engine: AsrEngineChoice::TinyAsr,
             asr_quant: "q8_0".into(),
             asr_backend: "vulkan".into(),
             models_dir: None,
@@ -556,6 +605,11 @@ impl Default for VoiceConfig {
             tts_api_key_env: "ELEVENLABS_API_KEY".into(),
             tts_voice_id: String::new(),
             tts_model: String::new(),
+            kokoro_python: "python3".into(),
+            kokoro_helper: None,
+            kokoro_model: String::new(),
+            kokoro_voices: String::new(),
+            kokoro_timeout_secs: 120,
             rate: 175,
             volume: 1.0,
             player_helper: "paplay".into(),
@@ -571,6 +625,12 @@ impl Default for VoiceConfig {
             barge_in: false,
             wake_enabled: false,
             wake_word: "vikram".into(),
+            wake_acoustic: false,
+            wake_model: wake::DEFAULT_WAKE_MODEL.into(),
+            voice_id_enabled: false,
+            voice_id_threshold: voice_id::DEFAULT_THRESHOLD,
+            voice_id_model: None,
+            voice_id_enrollment: None,
             eot_eagerness: "balanced".into(),
             input_device: None,
             output_device: None,
@@ -605,8 +665,9 @@ impl VoiceConfig {
         }
     }
 
-    /// Apply companion defaults: enables voice, sets `asr_language` to `"en"` when unset,
-    /// and resolves [`MicProfile::Auto`] to [`MicProfile::Laptop`] with tuned thresholds.
+    /// Apply companion defaults: enables voice, resolves [`MicProfile::Auto`] to
+    /// [`MicProfile::Laptop`] with tuned thresholds, and sets `asr_language` to `"en"` for
+    /// legacy engines when unset. TinyASR keeps `None` so tinylid auto-detects `en`/`hi`.
     pub fn apply_companion_defaults(&mut self) {
         self.enabled = true;
         self.stt_enabled = true;
@@ -614,12 +675,12 @@ impl VoiceConfig {
         // The companion is full-duplex: keep the mic monitor armed during reply playback so
         // user speech can interrupt (see barge_monitor::BargeMonitor).
         self.barge_in = true;
-        if self.asr_language.is_none() {
+        if self.asr_engine != AsrEngineChoice::TinyAsr && self.asr_language.is_none() {
             self.asr_language = Some("en".to_owned());
         }
-        if self.mic_profile == MicProfile::Auto {
-            self.apply_mic_profile(MicProfile::Laptop);
-        } else if self.mic_profile == MicProfile::Laptop && self.rms_threshold == 0.01 {
+        if self.mic_profile == MicProfile::Auto
+            || (self.mic_profile == MicProfile::Laptop && self.rms_threshold == 0.01)
+        {
             self.apply_mic_profile(MicProfile::Laptop);
         }
     }
@@ -751,6 +812,9 @@ impl VoiceConfig {
                 self.asr_backend.trim()
             )));
         }
+        if self.asr_engine == AsrEngineChoice::TinyAsr {
+            crate::tinyasr::validate_language(self.asr_language.as_deref())?;
+        }
         if let Some(language) = self.tts_language.as_deref() {
             let language = language.trim();
             if language.is_empty() {
@@ -776,6 +840,18 @@ impl VoiceConfig {
                 "wake_word is empty while wake_enabled is on; name the phrase that wakes \
                  the companion ears, or turn wake_enabled off"
                     .into(),
+            ));
+        }
+        if self.wake_acoustic && self.wake_word.trim().is_empty() {
+            return Err(VoiceError::Config(
+                "wake_word is empty while wake_acoustic is on; name the phrase the acoustic \
+                 detector listens for, or turn wake_acoustic off"
+                    .into(),
+            ));
+        }
+        if !self.voice_id_threshold.is_finite() || !(0.0..=1.0).contains(&self.voice_id_threshold) {
+            return Err(VoiceError::Config(
+                "voice_id_threshold must be between 0 and 1".into(),
             ));
         }
         Ok(())
@@ -841,6 +917,27 @@ fn voice_config_path(home: Option<&OsStr>, user_home: Option<&OsStr>) -> PathBuf
     }
 }
 
+/// `$VIKRAM_HOME` when set (the variable *is* the home), else `~/.vikram`. Mirrors the runtime's
+/// convention; helpers and the speaker-ID cache live under it.
+pub fn vikram_home() -> PathBuf {
+    vikram_home_in(
+        std::env::var_os("VIKRAM_HOME").as_deref(),
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .as_deref(),
+    )
+}
+
+fn vikram_home_in(home: Option<&OsStr>, user_home: Option<&OsStr>) -> PathBuf {
+    match home.filter(|home| !home.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => user_home
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".vikram"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageStatus {
     /// Usable on the built-in engine this stage prefers. The string names that engine.
@@ -879,6 +976,12 @@ pub struct VoiceStatus {
     pub asr: StageStatus,
     pub tts: StageStatus,
     pub playback: StageStatus,
+    /// Optional acoustic wake-word path; reported when enabled, omitted from the default
+    /// status lines while disabled.
+    pub wake: StageStatus,
+    /// Optional speaker-ID path; reported when enabled, omitted from the default status lines
+    /// while disabled.
+    pub voice_id: StageStatus,
     /// True when any stage is not running on its built-in engine: a reportable degradation,
     /// not a silent substitution.
     pub degraded: bool,
@@ -904,6 +1007,12 @@ impl VoiceStatus {
             format!("tts:      {}", self.tts.label()),
             format!("playback: {}", self.playback.label()),
         ];
+        if !matches!(self.wake, StageStatus::Disabled(_)) {
+            lines.push(format!("wake:     {}", self.wake.label()));
+        }
+        if !matches!(self.voice_id, StageStatus::Disabled(_)) {
+            lines.push(format!("voice_id: {}", self.voice_id.label()));
+        }
         if self.degraded {
             lines.push("degraded: true (some stage is off its built-in engine)".into());
         }
@@ -1081,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_install_defaults_to_the_cactus_engine() {
+    fn a_fresh_install_defaults_to_the_tinyasr_engine() {
         let config = VoiceConfig::default();
         assert!(
             config.cactus_enabled,
@@ -1089,12 +1198,25 @@ mod tests {
         );
         assert_eq!(
             config.asr_engine,
-            AsrEngineChoice::Cactus,
-            "a fresh install transcribes with cactus; a missing model is reported honestly"
+            AsrEngineChoice::TinyAsr,
+            "a fresh install transcribes with tinyasr; missing models are reported honestly"
         );
         assert_eq!(
             serde_json::to_value(&config).unwrap()["asr_engine"],
-            serde_json::json!("cactus")
+            serde_json::json!("tinyasr")
+        );
+        assert_eq!(AsrEngineChoice::TinyAsr.to_string(), "tinyasr");
+        assert_eq!(
+            AsrEngineChoice::parse("  TINYASR "),
+            Some(AsrEngineChoice::TinyAsr)
+        );
+        assert_eq!(
+            AsrEngineChoice::parse("tiny_asr"),
+            Some(AsrEngineChoice::TinyAsr)
+        );
+        assert_eq!(
+            AsrEngineChoice::parse("tiny-asr"),
+            Some(AsrEngineChoice::TinyAsr)
         );
         assert_eq!(AsrEngineChoice::Wavo.to_string(), "wavo");
         assert_eq!(
@@ -1106,16 +1228,16 @@ mod tests {
             Some(AsrEngineChoice::Cactus)
         );
         assert_eq!(AsrEngineChoice::parse("whistle"), None);
-        assert!(
-            AsrEngineChoice::Cactus.unavailable().is_none(),
-            "cactus stays first-class once the switch is on"
-        );
+        assert!(AsrEngineChoice::TinyAsr.unavailable().is_none());
+        assert!(AsrEngineChoice::Cactus.unavailable().is_none());
         assert!(AsrEngineChoice::Wavo.unavailable().is_none());
+        assert_eq!(AsrEngineChoice::NAMES, "cactus, wavo, tinyasr");
     }
 
     #[test]
-    fn both_engine_names_round_trip_through_the_config_file() {
+    fn all_engine_names_round_trip_through_the_config_file() {
         for (name, choice) in [
+            ("tinyasr", AsrEngineChoice::TinyAsr),
             ("cactus", AsrEngineChoice::Cactus),
             ("wavo", AsrEngineChoice::Wavo),
         ] {
@@ -1128,11 +1250,16 @@ mod tests {
                 "{written}"
             );
         }
+        for alias in ["tiny_asr", "tiny-asr"] {
+            let config: VoiceConfig =
+                serde_json::from_str(&format!(r#"{{"asr_engine": "{alias}"}}"#)).unwrap();
+            assert_eq!(config.asr_engine, AsrEngineChoice::TinyAsr, "{alias}");
+        }
         let older: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert_eq!(
             older.asr_engine,
-            AsrEngineChoice::Cactus,
-            "an older voice.json inherits the cactus default"
+            AsrEngineChoice::TinyAsr,
+            "an older voice.json inherits the tinyasr default"
         );
         assert!(
             older.cactus_enabled,
@@ -1220,6 +1347,8 @@ mod tests {
             asr: StageStatus::Ready("built-in wavo".into()),
             tts: StageStatus::Degraded("no piper voice; using espeak-ng".into()),
             playback: StageStatus::Ready("built-in cpal".into()),
+            wake: StageStatus::Disabled("off".into()),
+            voice_id: StageStatus::Disabled("off".into()),
             degraded: true,
             notes: vec!["cloud stt failed; used local wavo".into()],
         };
@@ -1411,19 +1540,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_stt_provider_is_refused_and_names_both_choices() {
+    fn an_unknown_stt_provider_is_refused_and_names_all_choices() {
         let config = VoiceConfig {
             stt_provider: "azure".into(),
             ..Default::default()
         };
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("stt_provider"), "{err}");
-        assert!(
-            err.contains("local, webspeech, google, openai, custom"),
-            "{err}"
-        );
+        assert!(err.contains("local, webspeech, custom"), "{err}");
 
-        for provider in ["local", "webspeech", "google", "openai", "custom"] {
+        for provider in ["local", "webspeech", "custom"] {
             let mut config = VoiceConfig {
                 stt_provider: provider.into(),
                 ..Default::default()
@@ -1435,6 +1561,9 @@ mod tests {
             config
                 .validate()
                 .unwrap_or_else(|err| panic!("{provider}: {err}"));
+        }
+        for removed in ["google", "openai"] {
+            assert_eq!(SttProvider::parse(removed), None, "{removed}");
         }
     }
 
@@ -1503,9 +1632,9 @@ mod tests {
     #[test]
     fn the_old_key_names_are_read_as_the_new_ones() {
         let config: VoiceConfig =
-            serde_json::from_str(r#"{"stt_backend": "google", "tts_backend": "elevenlabs"}"#)
+            serde_json::from_str(r#"{"stt_backend": "webspeech", "tts_backend": "elevenlabs"}"#)
                 .unwrap();
-        assert_eq!(config.stt_provider, "google");
+        assert_eq!(config.stt_provider, "webspeech");
         assert_eq!(config.tts_provider, "elevenlabs");
         config.validate().expect("both names validate");
     }
@@ -1515,7 +1644,7 @@ mod tests {
         let config = VoiceConfig {
             tts_provider: "elevenlabs".into(),
             tts_voice_id: "abc".into(),
-            stt_provider: "google".into(),
+            stt_provider: "custom".into(),
             ..Default::default()
         };
         let json = serde_json::to_string_pretty(&config).unwrap();
@@ -1554,7 +1683,9 @@ mod tests {
             !SttProvider::WebSpeech.is_cloud(),
             "its audio leaves from the browser, not from this process"
         );
-        assert!(SttProvider::Google.is_cloud());
+        assert!(SttProvider::Custom.is_cloud());
+        assert!(!SttProvider::Local.is_cloud());
+        assert!(SttProvider::Custom.is_compatible());
 
         let config = VoiceConfig {
             stt_provider: "webspeech".into(),
@@ -1670,6 +1801,143 @@ mod tests {
     }
 
     #[test]
+    fn cartesia_and_kokoro_parse_and_round_trip_as_tts_providers() {
+        for (name, provider) in [
+            ("cartesia", TtsProvider::Cartesia),
+            ("kokoro", TtsProvider::Kokoro),
+        ] {
+            assert_eq!(TtsProvider::parse(name), Some(provider));
+            assert_eq!(provider.as_str(), name);
+            assert!(TtsProvider::NAMES.contains(name));
+            let config: VoiceConfig =
+                serde_json::from_str(&format!(r#"{{"tts_provider":"{name}"}}"#)).unwrap();
+            assert_eq!(config.tts_provider, name);
+            config
+                .validate()
+                .expect("cartesia and kokoro need no base url to validate");
+        }
+        let err = VoiceConfig {
+            tts_provider: "nope".into(),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("vikram, elevenlabs, openai, custom"),
+            "the old list stays a prefix of the error: {err}"
+        );
+    }
+
+    #[test]
+    fn tinyasr_engine_parses_and_serializes_with_aliases() {
+        assert_eq!(
+            AsrEngineChoice::parse("tinyasr"),
+            Some(AsrEngineChoice::TinyAsr)
+        );
+        assert_eq!(
+            AsrEngineChoice::parse("tiny_asr"),
+            Some(AsrEngineChoice::TinyAsr)
+        );
+        assert_eq!(
+            AsrEngineChoice::parse("tiny-asr"),
+            Some(AsrEngineChoice::TinyAsr)
+        );
+        assert_eq!(
+            AsrEngineChoice::parse("  TINYASR "),
+            Some(AsrEngineChoice::TinyAsr)
+        );
+        assert_eq!(AsrEngineChoice::TinyAsr.as_str(), "tinyasr");
+        assert!(AsrEngineChoice::TinyAsr.unavailable().is_none());
+        let config: VoiceConfig = serde_json::from_str(r#"{"asr_engine": "tinyasr"}"#).unwrap();
+        assert_eq!(config.asr_engine, AsrEngineChoice::TinyAsr);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"asr_engine\":\"tinyasr\""), "{json}");
+        for alias in ["tiny_asr", "tiny-asr"] {
+            let parsed: VoiceConfig =
+                serde_json::from_str(&format!(r#"{{"asr_engine": "{alias}"}}"#)).unwrap();
+            assert_eq!(parsed.asr_engine, AsrEngineChoice::TinyAsr, "{alias}");
+        }
+    }
+
+    #[test]
+    fn tinyasr_language_override_is_validated_by_config() {
+        for language in [
+            "auto", "detect", "en", "en-IN", "ru", "uk", "hi", "mr", "ur",
+        ] {
+            let config = VoiceConfig {
+                asr_language: Some(language.into()),
+                ..Default::default()
+            };
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{language}: {err}"));
+        }
+        let bad = VoiceConfig {
+            asr_language: Some("de".into()),
+            ..Default::default()
+        };
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("unsupported tinyasr asr_language"), "{err}");
+        assert!(err.contains("en, hi, ru, uk, mr, ur"), "{err}");
+        // The legacy engines keep their own language rules.
+        let wavo = VoiceConfig {
+            asr_engine: AsrEngineChoice::Wavo,
+            asr_language: Some("de".into()),
+            ..Default::default()
+        };
+        wavo.validate()
+            .expect("tinyasr's language list is not wavo's");
+    }
+
+    #[test]
+    fn acoustic_wake_voice_id_and_helper_knobs_default_off_and_validate() {
+        let config = VoiceConfig::default();
+        assert!(!config.wake_acoustic);
+        assert_eq!(config.wake_model, "whisper-tiny.en");
+        assert!(!config.voice_id_enabled);
+        assert_eq!(config.voice_id_threshold, 0.30);
+        assert!(config.voice_id_model.is_none());
+        assert!(config.voice_id_enrollment.is_none());
+        assert_eq!(config.kokoro_python, "python3");
+        assert_eq!(config.kokoro_model, "");
+        config.validate().expect("the defaults are valid");
+
+        let older: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(!older.wake_acoustic && !older.voice_id_enabled);
+        assert_eq!(older.voice_id_threshold, 0.30);
+
+        let configured = VoiceConfig {
+            wake_acoustic: true,
+            wake_model: "whisper-base.en".into(),
+            voice_id_enabled: true,
+            voice_id_threshold: 0.42,
+            voice_id_model: Some("/models/speaker.onnx".into()),
+            voice_id_enrollment: Some("/data/owner.json".into()),
+            kokoro_model: "/models/kokoro.onnx".into(),
+            ..Default::default()
+        };
+        configured.validate().unwrap();
+        let json = serde_json::to_string(&configured).unwrap();
+        let round: VoiceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(round, configured);
+
+        let blank_wake = VoiceConfig {
+            wake_acoustic: true,
+            wake_word: " ".into(),
+            ..Default::default()
+        };
+        let err = blank_wake.validate().unwrap_err().to_string();
+        assert!(err.contains("wake_word"), "{err}");
+        let bad_threshold = VoiceConfig {
+            voice_id_threshold: 1.2,
+            ..Default::default()
+        };
+        let err = bad_threshold.validate().unwrap_err().to_string();
+        assert!(err.contains("voice_id_threshold"), "{err}");
+    }
+
+    #[test]
     fn saving_to_a_path_creates_it_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("voice.json");
@@ -1699,8 +1967,23 @@ mod tests {
         assert_eq!(cfg.floor_ratio, 2.2);
         assert_eq!(cfg.hangover_ms, 300);
         assert_eq!(cfg.min_speech_ms, 180);
-        assert_eq!(cfg.asr_language.as_deref(), Some("en"));
+        assert_eq!(
+            cfg.asr_language, None,
+            "tinyasr keeps auto-detect when the companion starts"
+        );
         assert_eq!(cfg.asr_keywords, "Vikram");
+
+        let mut legacy = VoiceConfig {
+            asr_engine: AsrEngineChoice::Wavo,
+            asr_language: None,
+            ..Default::default()
+        };
+        legacy.apply_companion_defaults();
+        assert_eq!(
+            legacy.asr_language.as_deref(),
+            Some("en"),
+            "legacy engines keep the companion's explicit en default"
+        );
 
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"mic_profile\":\"laptop\""), "{json}");

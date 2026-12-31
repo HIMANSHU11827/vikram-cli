@@ -75,18 +75,137 @@ pub fn canonical_permission(value: &Value) -> std::result::Result<String, String
         })
 }
 
+/// Config blocks whose named entries `config_update_with_unset` may remove. Mirrors
+/// Hermes' `UNSETTABLE_CONFIG_BLOCKS`: everything else is a setting cleared by value.
+const UNSETTABLE_CONFIG_BLOCKS: &[&[&str]] = &[&["personalities"], &["agent", "personalities"]];
+
+/// Status advertisement for the blocks above, matching Hermes' `config_unset`.
+pub fn config_unset_blocks() -> Vec<String> {
+    UNSETTABLE_CONFIG_BLOCKS
+        .iter()
+        .map(|block| block.join("."))
+        .collect()
+}
+
+fn validate_config_unset_paths(paths: &[Vec<String>]) -> std::result::Result<(), String> {
+    for path in paths {
+        let Some((last, parents)) = path.split_last() else {
+            return Err(format!(
+                "cannot unset (empty path): only an entry of {}",
+                config_unset_blocks().join(", ")
+            ));
+        };
+        let allowed = UNSETTABLE_CONFIG_BLOCKS.iter().any(|block| {
+            block.len() == parents.len() && block.iter().zip(parents).all(|(a, b)| *a == b)
+        });
+        if !allowed || last.trim().is_empty() {
+            return Err(format!(
+                "cannot unset {}: only an entry of {}",
+                path.join("."),
+                config_unset_blocks().join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses the request's `unset` field: each entry is a key path such as
+/// `["personalities", "poet"]`, restricted to [`UNSETTABLE_CONFIG_BLOCKS`].
+pub fn validate_config_unset(
+    value: Option<&Value>,
+) -> std::result::Result<Vec<Vec<String>>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err("`unset` must be an array of key paths".to_owned());
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(segments) = item.as_array() else {
+            return Err("each `unset` entry must be an array of key segments".to_owned());
+        };
+        let mut path = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let Some(segment) = segment.as_str() else {
+                return Err("each `unset` segment must be a string".to_owned());
+            };
+            path.push(segment.to_owned());
+        }
+        paths.push(path);
+    }
+    validate_config_unset_paths(&paths)?;
+    Ok(paths)
+}
+
+fn remove_config_path(doc: &mut Map<String, Value>, path: &[String]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut node = doc;
+    for segment in parents {
+        match node.get_mut(segment) {
+            Some(Value::Object(child)) => node = child,
+            _ => return,
+        }
+    }
+    node.remove(last);
+}
+
 pub fn config_update_patch(patch: &Value) -> std::result::Result<Value, String> {
+    config_update_with_unset(patch, &[])
+}
+
+/// Applies a deep-merge config patch, first removing any `unset` entry paths
+/// from the existing document (so a removed personality is not kept by the
+/// merge). Only entries of [`UNSETTABLE_CONFIG_BLOCKS`] may be unset.
+pub fn config_update_with_unset(
+    patch: &Value,
+    unset: &[Vec<String>],
+) -> std::result::Result<Value, String> {
+    validate_config_unset_paths(unset)?;
     let Some(patch_obj) = patch.as_object() else {
         return Err("config patch must be a JSON object".to_owned());
     };
     let mut normalized = patch_obj.clone();
-    if let Some(value) = normalized.get("permissions").cloned() {
-        let canonical = canonical_permission(&value)?;
-        normalized.insert("permissions".to_owned(), Value::String(canonical));
+    if let Some(value) = normalized.remove("permissions") {
+        match value {
+            Value::String(_) => {
+                let canonical = canonical_permission(&value)?;
+                normalized
+                    .entry("permission_posture".to_owned())
+                    .or_insert_with(|| Value::String(canonical));
+            }
+            Value::Array(_) => {
+                normalized.insert("permissions".to_owned(), value);
+            }
+            other => {
+                return Err(format!(
+                    "`permissions` must be an array of permission rules or a posture string, \
+                     found {other}"
+                ));
+            }
+        }
     }
+    if let Some(value) = normalized.get("permission_posture").cloned() {
+        let raw = value
+            .as_str()
+            .ok_or_else(|| "`permission_posture` must be a string".to_owned())?;
+        let canonical = canonical_permission(&Value::String(raw.to_owned()))?;
+        normalized.insert("permission_posture".to_owned(), Value::String(canonical));
+    }
+    vikram_runtime::config_schema::validate_known_fields(&normalized)?;
     let path = vikram_home_dir().join("config.json");
     let mut current = read_json_object(&path);
+    for keys in unset {
+        remove_config_path(&mut current, keys);
+    }
     merge_json(&mut current, &normalized);
+    if normalized.contains_key("permission_posture")
+        && current.get("permissions").is_some_and(Value::is_string)
+    {
+        current.remove("permissions");
+    }
     let out = Value::Object(current);
     write_json_private(&path, &out)?;
     Ok(out)
@@ -94,17 +213,329 @@ pub fn config_update_patch(patch: &Value) -> std::result::Result<Value, String> 
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_permission;
+    use super::{
+        canonical_permission, config_unset_blocks, config_update_with_unset, mcp_config_list,
+        mcp_config_remove, mcp_config_save, mcp_config_set_enabled, validate_config_unset,
+    };
     use serde_json::json;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HomeGuard {
+        previous: Option<OsString>,
+    }
+
+    impl HomeGuard {
+        fn new(home: &Path) -> Self {
+            let previous = std::env::var_os("VIKRAM_HOME");
+            unsafe { std::env::set_var("VIKRAM_HOME", home) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("VIKRAM_HOME", value) },
+                None => unsafe { std::env::remove_var("VIKRAM_HOME") },
+            }
+        }
+    }
+
+    fn read_home_mcp(home: &Path) -> serde_json::Value {
+        let raw = std::fs::read_to_string(home.join("mcp.json")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
 
     #[test]
     fn canonical_permission_accepts_aliases_and_rejects_unknown() {
-        assert_eq!(canonical_permission(&json!("Accept-Edit")).unwrap(), "accept edit");
-        assert_eq!(canonical_permission(&json!("allow_list")).unwrap(), "allow list");
+        assert_eq!(
+            canonical_permission(&json!("Accept-Edit")).unwrap(),
+            "accept edit"
+        );
+        assert_eq!(
+            canonical_permission(&json!("allow_list")).unwrap(),
+            "allow list"
+        );
         assert_eq!(canonical_permission(&json!("yolo")).unwrap(), "bypass");
         assert!(canonical_permission(&json!("auto safe")).is_err());
         assert!(canonical_permission(&json!("bogus")).is_err());
         assert!(canonical_permission(&json!(1)).is_err());
+    }
+
+    #[test]
+    fn config_update_migrates_legacy_posture_and_keeps_rule_arrays_separate() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+
+        let updated = config_update_with_unset(&json!({ "permissions": "Plan" }), &[]).unwrap();
+        assert_eq!(updated["permission_posture"], json!("plan"));
+        assert!(updated.get("permissions").is_none());
+
+        let rules = json!([{ "action": "bash", "resource": "rm *", "effect": "deny" }]);
+        let updated =
+            config_update_with_unset(&json!({ "permissions": rules.clone() }), &[]).unwrap();
+        assert_eq!(updated["permissions"], rules);
+        assert_eq!(updated["permission_posture"], json!("plan"));
+
+        let bad_rules =
+            json!({ "permissions": [{ "action": "bash", "resource": "*", "effect": "maybe" }] });
+        let err = config_update_with_unset(&bad_rules, &[]).unwrap_err();
+        assert!(err.contains("permissions[0].effect"), "{err}");
+
+        let legacy_doc = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+        assert!(legacy_doc.contains("\"permission_posture\""));
+        assert!(legacy_doc.contains("\"permissions\""));
+    }
+
+    #[test]
+    fn mcp_config_list_preserves_legacy_and_additive_fields() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        let doc = json!({
+            "mcpServers": {
+                "legacy": {
+                    "command": "node",
+                    "args": ["server.js"],
+                    "env": { "TOKEN": "x" },
+                    "codemode": false,
+                    "pool": true,
+                    "enabled": true
+                },
+                "arraycmd": {
+                    "command": ["bun", "run", "server.ts"],
+                    "args": ["--stdio"],
+                    "disabled": true,
+                    "timeout": { "startup": 5000 },
+                    "protocol": "legacy"
+                },
+                "remote": {
+                    "url": "https://example.test/mcp",
+                    "headers": { "Authorization": "Bearer t" },
+                    "enabled": false
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join("mcp.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        let items = mcp_config_list();
+        assert_eq!(items.len(), 3);
+        let legacy = items.iter().find(|item| item["name"] == "legacy").unwrap();
+        assert_eq!(legacy["command"], "node");
+        assert_eq!(legacy["args"], json!(["server.js"]));
+        assert_eq!(legacy["env"], json!({ "TOKEN": "x" }));
+        assert_eq!(legacy["codemode"], false);
+        assert_eq!(legacy["pool"], true);
+        assert_eq!(legacy["enabled"], true);
+        let arraycmd = items
+            .iter()
+            .find(|item| item["name"] == "arraycmd")
+            .unwrap();
+        assert_eq!(arraycmd["command"], "bun");
+        assert_eq!(arraycmd["args"], json!(["run", "server.ts", "--stdio"]));
+        assert_eq!(arraycmd["enabled"], false);
+        assert_eq!(arraycmd["timeout"], json!({ "startup": 5000 }));
+        assert_eq!(arraycmd["protocol"], "legacy");
+        assert!(arraycmd.get("codemode").is_none());
+        assert!(arraycmd.get("pool").is_none());
+        let remote = items.iter().find(|item| item["name"] == "remote").unwrap();
+        assert_eq!(remote["command"], "");
+        assert_eq!(remote["url"], "https://example.test/mcp");
+        assert_eq!(remote["headers"], json!({ "Authorization": "Bearer t" }));
+        assert_eq!(remote["enabled"], false);
+    }
+
+    #[test]
+    fn mcp_config_save_handles_local_remote_and_validation() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+
+        let saved_remote = mcp_config_save(&json!({
+            "name": "remote",
+            "url": " https://example.test/mcp ",
+            "headers": { "Authorization": "Bearer t" },
+            "timeout": { "startup": 1000, "execution": 2000, "ignored": 9 },
+            "protocol": "auto",
+            "codemode": false,
+            "pool": true,
+            "enabled": true
+        }))
+        .unwrap();
+        assert_eq!(saved_remote["url"], "https://example.test/mcp");
+        assert_eq!(saved_remote["codemode"], false);
+        assert_eq!(saved_remote["pool"], true);
+        assert_eq!(saved_remote["enabled"], true);
+
+        let saved_local = mcp_config_save(&json!({
+            "name": "local",
+            "command": ["bun", "run", "server.ts"],
+            "args": ["--stdio"],
+            "environment": { "A": "1" },
+            "env": { "B": "2" },
+            "cwd": "sub",
+            "timeout": 3000,
+            "disabled": true
+        }))
+        .unwrap();
+        assert_eq!(saved_local["command"], "bun");
+        assert_eq!(saved_local["args"], json!(["run", "server.ts", "--stdio"]));
+        assert_eq!(saved_local["env"], json!({ "A": "1", "B": "2" }));
+        assert_eq!(saved_local["cwd"], "sub");
+        assert_eq!(saved_local["timeout"], 3000);
+        assert_eq!(saved_local["enabled"], false);
+
+        let doc = read_home_mcp(dir.path());
+        let local_entry = &doc["mcpServers"]["local"];
+        assert_eq!(local_entry["command"], "bun");
+        assert!(local_entry.get("disabled").is_none());
+        assert!(local_entry.get("codemode").is_none());
+        assert!(local_entry.get("pool").is_none());
+        assert_eq!(local_entry["enabled"], false);
+        let remote_entry = &doc["mcpServers"]["remote"];
+        assert_eq!(
+            remote_entry["timeout"],
+            json!({ "startup": 1000, "execution": 2000 })
+        );
+        assert_eq!(remote_entry["codemode"], false);
+        assert_eq!(remote_entry["pool"], true);
+        assert!(remote_entry.get("command").is_none());
+        assert!(remote_entry.get("env").is_none());
+
+        mcp_config_set_enabled("local", true).unwrap();
+        let doc = read_home_mcp(dir.path());
+        assert_eq!(doc["mcpServers"]["local"]["enabled"], true);
+        assert!(doc["mcpServers"]["local"].get("disabled").is_none());
+
+        let invalid = [
+            json!({ "name": "x" }),
+            json!({ "name": "x", "command": "node", "url": "https://e.test/mcp" }),
+            json!({ "name": "x", "command": "" }),
+            json!({ "name": "x", "command": 1 }),
+            json!({ "name": "x", "command": ["node", 1] }),
+            json!({ "name": "x", "command": "node", "args": [1] }),
+            json!({ "name": "x", "command": "node", "headers": { "A": "b" } }),
+            json!({ "name": "x", "url": "https://e.test/mcp", "env": { "A": "b" } }),
+            json!({ "name": "x", "url": "https://e.test/mcp", "args": ["a"] }),
+            json!({ "name": "x", "url": "https://e.test/mcp", "cwd": "a" }),
+            json!({ "name": "x", "command": "node", "timeout": 0 }),
+            json!({ "name": "x", "command": "node", "timeout": { "other": 1 } }),
+            json!({ "name": "x", "command": "node", "timeout": { "startup": 0 } }),
+            json!({ "name": "x", "command": "node", "protocol": "future" }),
+            json!({ "name": "x", "command": "node", "codemode": "no" }),
+            json!({ "name": "x", "command": "node", "pool": 1 }),
+            json!({ "name": "x", "command": "node", "enabled": "yes" }),
+            json!({ "name": "x", "command": "node", "disabled": "no" }),
+            json!({ "name": "x", "command": "node", "env": { "A": 1 } }),
+        ];
+        for input in invalid {
+            assert!(
+                mcp_config_save(&input).is_err(),
+                "expected rejection for {input}"
+            );
+        }
+        assert!(
+            mcp_config_save(&json!({ "name": "empty-timeout", "command": "node", "timeout": {} }))
+                .is_ok()
+        );
+        assert!(
+            mcp_config_save(&json!({
+                "name": "remote-empty-env",
+                "url": "https://e.test/mcp",
+                "env": {},
+                "args": [],
+                "disabled": true
+            }))
+            .is_ok()
+        );
+        let doc = read_home_mcp(dir.path());
+        assert_eq!(doc["mcpServers"]["remote-empty-env"]["enabled"], false);
+    }
+
+    #[test]
+    fn mcp_config_remove_deletes_entry() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        mcp_config_save(&json!({ "name": "keep", "command": "node" })).unwrap();
+        mcp_config_save(&json!({ "name": "drop", "command": "node" })).unwrap();
+        mcp_config_remove("drop").unwrap();
+        let doc = read_home_mcp(dir.path());
+        assert!(doc["mcpServers"].get("keep").is_some());
+        assert!(doc["mcpServers"].get("drop").is_none());
+    }
+
+    #[test]
+    fn config_update_unset_removes_personality_before_merge() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"display":{"personality":"poet"},"personalities":{"poet":{"system_prompt":"rhyme"},"bard":"sing"},"model":"keep"}"#,
+        )
+        .unwrap();
+
+        let unset = validate_config_unset(Some(&json!([["personalities", "poet"]]))).unwrap();
+        let out = config_update_with_unset(
+            &json!({ "display": { "personality": "" }, "personalities": { "bard": "sing" } }),
+            &unset,
+        )
+        .unwrap();
+        assert_eq!(out["display"]["personality"], "");
+        assert!(out["personalities"].get("poet").is_none());
+        assert_eq!(out["personalities"]["bard"], "sing");
+        assert_eq!(out["model"], "keep");
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(on_disk["personalities"].get("poet").is_none());
+        assert_eq!(on_disk["model"], "keep");
+
+        // Removal happens before merge, so the same save may recreate the entry.
+        let recreated = config_update_with_unset(
+            &json!({ "personalities": { "poet": { "system_prompt": "new" } } }),
+            &unset,
+        )
+        .unwrap();
+        assert_eq!(recreated["personalities"]["poet"]["system_prompt"], "new");
+    }
+
+    #[test]
+    fn config_update_unset_rejects_settings_and_whole_sections() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        for bad in [
+            json!("personalities"),
+            json!([["model"]]),
+            json!([["personalities"]]),
+            json!([["personalities", ""]]),
+            json!([["display", "personality"]]),
+            json!([["personalities", 7]]),
+        ] {
+            assert!(
+                validate_config_unset(Some(&bad)).is_err(),
+                "should reject {bad}"
+            );
+        }
+        assert_eq!(
+            config_unset_blocks(),
+            vec!["personalities", "agent.personalities"]
+        );
+        let out = config_update_with_unset(
+            &json!({ "display": { "personality": "" } }),
+            &[vec!["agent".into(), "personalities".into(), "poet".into()]],
+        )
+        .unwrap();
+        assert_eq!(out["display"]["personality"], "");
     }
 }
 
@@ -221,6 +652,76 @@ pub fn env_set_key(name: &str, value: &str) -> std::result::Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
+fn mcp_entry_command_and_args(obj: &Map<String, Value>) -> (String, Vec<Value>) {
+    let args = obj
+        .get("args")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match obj.get("command") {
+        Some(Value::String(command)) => (command.clone(), args),
+        Some(Value::Array(parts)) => {
+            let mut parts = parts.clone();
+            let command = if parts.is_empty() {
+                String::new()
+            } else {
+                parts.remove(0).as_str().unwrap_or_default().to_owned()
+            };
+            parts.extend(args);
+            (command, parts)
+        }
+        _ => (String::new(), args),
+    }
+}
+
+fn mcp_config_entry_value(name: &str, cfg: &Value) -> Value {
+    let obj = cfg.as_object();
+    let (command, args) = obj
+        .map(mcp_entry_command_and_args)
+        .unwrap_or_else(|| (String::new(), Vec::new()));
+    let disabled = obj
+        .and_then(|o| o.get("disabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enabled_flag = obj
+        .and_then(|o| o.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enabled = !disabled && enabled_flag;
+    let mut out = Map::new();
+    out.insert("name".to_owned(), Value::String(name.to_owned()));
+    out.insert("command".to_owned(), Value::String(command));
+    out.insert("args".to_owned(), Value::Array(args));
+    out.insert("enabled".to_owned(), Value::Bool(enabled));
+    if let Some(obj) = obj {
+        if let Some(url) = obj.get("url") {
+            out.insert("url".to_owned(), url.clone());
+        }
+        if let Some(env) = obj.get("env").or_else(|| obj.get("environment")) {
+            out.insert("env".to_owned(), env.clone());
+        }
+        if let Some(headers) = obj.get("headers") {
+            out.insert("headers".to_owned(), headers.clone());
+        }
+        if let Some(cwd) = obj.get("cwd") {
+            out.insert("cwd".to_owned(), cwd.clone());
+        }
+        if let Some(timeout) = obj.get("timeout") {
+            out.insert("timeout".to_owned(), timeout.clone());
+        }
+        if let Some(protocol) = obj.get("protocol") {
+            out.insert("protocol".to_owned(), protocol.clone());
+        }
+        if let Some(codemode) = obj.get("codemode") {
+            out.insert("codemode".to_owned(), codemode.clone());
+        }
+        if let Some(pool) = obj.get("pool") {
+            out.insert("pool".to_owned(), pool.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 pub fn mcp_config_list() -> Vec<Value> {
     let path = vikram_home_dir().join("mcp.json");
     let raw = read_json_object(&path);
@@ -229,31 +730,74 @@ pub fn mcp_config_list() -> Vec<Value> {
     };
     servers
         .iter()
-        .map(|(name, cfg)| {
-            let obj = cfg.as_object();
-            let command = obj
-                .and_then(|o| o.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let args = obj
-                .and_then(|o| o.get("args"))
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let enabled = obj
-                .and_then(|o| o.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            json!({
-                "name": name,
-                "command": command,
-                "args": args,
-                "enabled": enabled,
-            })
-        })
+        .map(|(name, cfg)| mcp_config_entry_value(name, cfg))
         .collect()
 }
 
+fn mcp_input_string_map(
+    input: &Map<String, Value>,
+    keys: &[&str],
+) -> std::result::Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for key in keys {
+        let Some(value) = input.get(*key) else {
+            continue;
+        };
+        let map = value
+            .as_object()
+            .ok_or_else(|| format!("`{key}` must be an object of string values"))?;
+        for (k, v) in map {
+            if !v.is_string() {
+                return Err(format!("`{key}` must be an object of string values"));
+            }
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn validate_mcp_timeout(value: &Value) -> std::result::Result<Value, String> {
+    if let Some(ms) = value.as_u64() {
+        if ms == 0 {
+            return Err("`timeout` must be a positive number of milliseconds".to_owned());
+        }
+        return Ok(json!(ms));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(
+            "`timeout` must be a positive number or an object with startup/catalog/execution"
+                .to_owned(),
+        );
+    };
+    if obj.is_empty() {
+        return Ok(json!({}));
+    }
+    let mut normalized = Map::new();
+    let mut recognized = false;
+    for key in ["startup", "catalog", "execution"] {
+        let Some(raw) = obj.get(key) else {
+            continue;
+        };
+        recognized = true;
+        let ms = raw
+            .as_u64()
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| format!("`timeout.{key}` must be a positive number of milliseconds"))?;
+        normalized.insert(key.to_owned(), json!(ms));
+    }
+    if !recognized {
+        return Err(
+            "`timeout` object must contain at least one of startup, catalog, or execution"
+                .to_owned(),
+        );
+    }
+    Ok(Value::Object(normalized))
+}
+
 pub fn mcp_config_save(input: &Value) -> std::result::Result<Value, String> {
+    let Some(input_obj) = input.as_object() else {
+        return Err("MCP server config must be a JSON object".to_owned());
+    };
     let name = input
         .get("name")
         .and_then(Value::as_str)
@@ -263,6 +807,161 @@ pub fn mcp_config_save(input: &Value) -> std::result::Result<Value, String> {
     if name.is_empty() {
         return Err("MCP server name is required".to_owned());
     }
+    let mut args: Vec<Value> = match input_obj.get("args") {
+        None => Vec::new(),
+        Some(Value::Array(values)) => {
+            for value in values {
+                if !value.is_string() {
+                    return Err("`args` must be an array of strings".to_owned());
+                }
+            }
+            values.clone()
+        }
+        Some(_) => return Err("`args` must be an array of strings".to_owned()),
+    };
+    let command = match input_obj.get("command") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(Value::Array(parts)) => {
+            let mut strings = Vec::with_capacity(parts.len());
+            for part in parts {
+                let Some(s) = part.as_str() else {
+                    return Err("`command` must be a string or an array of strings".to_owned());
+                };
+                strings.push(s.trim().to_owned());
+            }
+            if strings.is_empty() || strings[0].is_empty() {
+                return Err("`command` must not be empty".to_owned());
+            }
+            let first = strings.remove(0);
+            let existing = std::mem::take(&mut args);
+            args = strings
+                .into_iter()
+                .map(Value::String)
+                .chain(existing)
+                .collect();
+            Some(first)
+        }
+        Some(_) => return Err("`command` must be a string or an array of strings".to_owned()),
+    };
+    let url = match input_obj.get("url") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err("`url` must be a string".to_owned()),
+    };
+    if command.is_some() && url.is_some() {
+        return Err("specify either `command` or `url`, not both".to_owned());
+    }
+    if command.is_none() && url.is_none() {
+        return Err("specify either `command` or `url`".to_owned());
+    }
+    let env = mcp_input_string_map(input_obj, &["environment", "env"])?;
+    let headers = mcp_input_string_map(input_obj, &["headers"])?;
+    let cwd = match input_obj.get("cwd") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err("`cwd` must be a string".to_owned()),
+    };
+    let enabled_flag = match input_obj.get("enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`enabled` must be a boolean".to_owned()),
+    };
+    let disabled_flag = match input_obj.get("disabled") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`disabled` must be a boolean".to_owned()),
+    };
+    let enabled = enabled_flag && !disabled_flag;
+    let timeout = match input_obj.get("timeout") {
+        None => None,
+        Some(value) => Some(validate_mcp_timeout(value)?),
+    };
+    let protocol = match input_obj.get("protocol") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if !matches!(trimmed, "auto" | "legacy" | "2026-07-28") {
+                return Err(format!(
+                    "invalid `protocol` `{trimmed}`: expected auto, legacy, or 2026-07-28"
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return Err("`protocol` must be a string".to_owned()),
+    };
+    let codemode = match input_obj.get("codemode") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("`codemode` must be a boolean".to_owned()),
+    };
+    let pool = match input_obj.get("pool") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("`pool` must be a boolean".to_owned()),
+    };
+
+    let is_remote = url.is_some();
+    if is_remote {
+        if !args.is_empty() {
+            return Err("`args` is not valid for a remote MCP server".to_owned());
+        }
+        if !env.is_empty() {
+            return Err("`env` is not valid for a remote MCP server".to_owned());
+        }
+        if cwd.is_some() {
+            return Err("`cwd` is not valid for a remote MCP server".to_owned());
+        }
+    } else if !headers.is_empty() {
+        return Err("`headers` is not valid for a local MCP server".to_owned());
+    }
+
+    let mut entry = Map::new();
+    if is_remote {
+        entry.insert("url".to_owned(), Value::String(url.expect("remote url")));
+        if !headers.is_empty() {
+            entry.insert("headers".to_owned(), Value::Object(headers));
+        }
+    } else {
+        entry.insert(
+            "command".to_owned(),
+            Value::String(command.expect("local command")),
+        );
+        entry.insert("args".to_owned(), Value::Array(args));
+        if !env.is_empty() {
+            entry.insert("env".to_owned(), Value::Object(env));
+        }
+        if let Some(cwd) = cwd {
+            entry.insert("cwd".to_owned(), Value::String(cwd));
+        }
+    }
+    if let Some(timeout) = timeout {
+        entry.insert("timeout".to_owned(), timeout);
+    }
+    if let Some(protocol) = protocol {
+        entry.insert("protocol".to_owned(), Value::String(protocol));
+    }
+    if let Some(codemode) = codemode {
+        entry.insert("codemode".to_owned(), Value::Bool(codemode));
+    }
+    if let Some(pool) = pool {
+        entry.insert("pool".to_owned(), Value::Bool(pool));
+    }
+    entry.insert("enabled".to_owned(), Value::Bool(enabled));
+
     let path = vikram_home_dir().join("mcp.json");
     let mut raw = read_json_object(&path);
     let servers = raw
@@ -270,20 +969,10 @@ pub fn mcp_config_save(input: &Value) -> std::result::Result<Value, String> {
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| "invalid mcpServers object".to_owned())?;
-    let entry = json!({
-        "command": input.get("command").and_then(Value::as_str).unwrap_or(""),
-        "args": input.get("args").cloned().unwrap_or_else(|| json!([])),
-        "env": input.get("env").cloned().unwrap_or_else(|| json!({})),
-        "enabled": input.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-    });
+    let entry = Value::Object(entry);
     servers.insert(name.clone(), entry.clone());
     write_json_private(&path, &Value::Object(raw))?;
-    Ok(json!({
-        "name": name,
-        "command": entry["command"],
-        "args": entry["args"],
-        "enabled": entry["enabled"],
-    }))
+    Ok(mcp_config_entry_value(&name, &entry))
 }
 
 pub fn mcp_config_set_enabled(name: &str, enabled: bool) -> std::result::Result<(), String> {
@@ -293,6 +982,7 @@ pub fn mcp_config_set_enabled(name: &str, enabled: bool) -> std::result::Result<
         && let Some(entry) = servers.get_mut(name.trim()).and_then(Value::as_object_mut)
     {
         entry.insert("enabled".to_owned(), Value::Bool(enabled));
+        entry.remove("disabled");
         write_json_private(&path, &Value::Object(raw))?;
     }
     Ok(())
@@ -314,11 +1004,7 @@ fn skills_dir() -> PathBuf {
 
 fn safe_name(name: &str) -> std::result::Result<String, String> {
     let clean = name.trim();
-    if clean.is_empty()
-        || clean.contains('/')
-        || clean.contains('\\')
-        || clean.contains("..")
-    {
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
         return Err("invalid name".to_owned());
     }
     Ok(clean.to_owned())
@@ -330,7 +1016,12 @@ pub fn disk_skills_list() -> Vec<Value> {
     let disabled: Vec<String> = cfg
         .get("disabled_skills")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -488,7 +1179,10 @@ pub fn disk_plugin_install(path_str: &str) -> std::result::Result<String, String
         let file_name = src.file_name().unwrap_or_default();
         std::fs::copy(&src, dst.join(file_name)).map_err(|e| e.to_string())?;
     } else if src.is_dir() {
-        for entry in std::fs::read_dir(&src).map_err(|e| e.to_string())?.flatten() {
+        for entry in std::fs::read_dir(&src)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
             if entry.path().is_file() {
                 let _ = std::fs::copy(entry.path(), dst.join(entry.file_name()));
             }
@@ -547,7 +1241,12 @@ pub fn disk_plugins_list() -> Vec<Value> {
     let disabled: Vec<String> = cfg
         .get("disabled_plugins")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     let mut out = Vec::new();
     for entry in rd.flatten() {
@@ -565,53 +1264,68 @@ pub fn disk_plugins_list() -> Vec<Value> {
     out
 }
 
-pub fn toggle_disabled_list(key: &str, item: &str, enabled: bool) -> std::result::Result<(), String> {
+pub fn toggle_disabled_list(
+    key: &str,
+    item: &str,
+    enabled: bool,
+) -> std::result::Result<(), String> {
     let path = vikram_home_dir().join("config.json");
     let mut cfg = read_json_object(&path);
     let mut list: Vec<String> = cfg
         .get(key)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     list.retain(|x| x != item);
     if !enabled {
         list.push(item.to_owned());
     }
-    cfg.insert(key.to_owned(), Value::Array(list.into_iter().map(Value::String).collect()));
+    cfg.insert(
+        key.to_owned(),
+        Value::Array(list.into_iter().map(Value::String).collect()),
+    );
     write_json_private(&path, &Value::Object(cfg))
 }
 
 pub fn gateway_platforms_list() -> Vec<Value> {
     let cfg = config_get_value();
-    let platforms_cfg = cfg.get("gateways").and_then(Value::as_object);
-    let env_keys = env_list_keys();
-    let has_env = |k: &str| {
-        env_keys
-            .iter()
-            .any(|e| e.get("name").and_then(Value::as_str) == Some(k) && e.get("present").and_then(Value::as_bool) == Some(true))
-    };
-    [
-        ("telegram", "Telegram", "TELEGRAM_BOT_TOKEN"),
-        ("slack", "Slack", "SLACK_BOT_TOKEN"),
-        ("discord", "Discord", "DISCORD_BOT_TOKEN"),
-        ("whatsapp", "WhatsApp", "WHATSAPP_TOKEN"),
-        ("matrix", "Matrix", "MATRIX_ACCESS_TOKEN"),
-        ("signal", "Signal", "SIGNAL_TOKEN"),
-        ("webhook", "Generic Webhook", "VIKRAM_WEBHOOK_SECRET"),
-    ]
-    .into_iter()
-    .map(|(id, label, env_key)| {
-        let p_obj = platforms_cfg.and_then(|m| m.get(id)).and_then(Value::as_object);
-        let enabled = p_obj.and_then(|o| o.get("enabled")).and_then(Value::as_bool).unwrap_or(false);
-        json!({
-            "id": id,
-            "name": label,
-            "enabled": enabled,
-            "configured": has_env(env_key),
-            "envKey": env_key,
-        })
-    })
-    .collect()
+    let gateways_cfg = cfg.get("gateways").and_then(Value::as_object);
+    let present_env: std::collections::HashSet<String> = env_list_keys()
+        .into_iter()
+        .filter(|e| e.get("present").and_then(Value::as_bool) == Some(true))
+        .filter_map(|e| e.get("name").and_then(Value::as_str).map(str::to_owned))
+        .chain(
+            crate::platforms::CATALOG
+                .iter()
+                .flat_map(|p| p.env.iter())
+                .filter(|e| {
+                    std::env::var(e.name)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty())
+                })
+                .map(|e| e.name.to_owned()),
+        )
+        .collect();
+    crate::platforms::catalog_rows(gateways_cfg, &present_env)
+}
+
+/// Updates `gateways.<platform>.enabled` in the user's config.json.
+pub fn gateway_platform_set_enabled(
+    platform_id: &str,
+    enabled: bool,
+) -> std::result::Result<Value, String> {
+    let mut gateways = Map::new();
+    let mut entry = Map::new();
+    entry.insert("enabled".to_owned(), Value::Bool(enabled));
+    gateways.insert(platform_id.to_owned(), Value::Object(entry));
+    let mut patch = Map::new();
+    patch.insert("gateways".to_owned(), Value::Object(gateways));
+    config_update_patch(&Value::Object(patch))
 }
 
 pub async fn upsert_tuple(

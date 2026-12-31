@@ -426,6 +426,8 @@ struct AnthropicStreamState {
     saw_any_tool_call: bool,
     stop_reason: Option<StopReason>,
     usage: TokenUsage,
+    raw_output_tokens: u64,
+    raw_reasoning_tokens: u64,
     finished_emitted: bool,
 }
 
@@ -621,11 +623,15 @@ impl AnthropicStreamState {
     }
 
     fn apply_usage(&mut self, usage_val: &Value) {
+        // Anthropic reports fresh input natively (cache fields are separate), while
+        // output_tokens includes extended thinking. Newer responses expose the
+        // thinking subset as `output_tokens_details.thinking_tokens`; older ones
+        // leave it absent and report zero reasoning.
         if let Some(v) = usage_val.get("input_tokens").and_then(Value::as_u64) {
             self.usage.input_tokens = v;
         }
         if let Some(v) = usage_val.get("output_tokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = v;
+            self.raw_output_tokens = v;
         }
         if let Some(v) = usage_val
             .get("cache_read_input_tokens")
@@ -639,6 +645,15 @@ impl AnthropicStreamState {
         {
             self.usage.cache_write_tokens = v;
         }
+        if let Some(v) = usage_val
+            .pointer("/output_tokens_details/thinking_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.raw_reasoning_tokens = v;
+        }
+        let reasoning = self.raw_reasoning_tokens.min(self.raw_output_tokens);
+        self.usage.reasoning_tokens = reasoning;
+        self.usage.output_tokens = self.raw_output_tokens.saturating_sub(reasoning);
     }
 
     fn flush_remaining_tools(&mut self, out: &mut Vec<Result<ProviderEvent, ProviderError>>) {

@@ -74,7 +74,11 @@ pub struct Task {
 }
 
 impl Task {
-    pub fn new(title: impl Into<String>, kind: impl Into<String>, session_id: Option<SessionId>) -> Self {
+    pub fn new(
+        title: impl Into<String>,
+        kind: impl Into<String>,
+        session_id: Option<SessionId>,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             session_id,
@@ -155,7 +159,12 @@ impl TaskManager {
         }
     }
 
-    pub async fn create(&self, title: impl Into<String>, kind: impl Into<String>, session_id: Option<SessionId>) -> Task {
+    pub async fn create(
+        &self,
+        title: impl Into<String>,
+        kind: impl Into<String>,
+        session_id: Option<SessionId>,
+    ) -> Task {
         let t = Task::new(title, kind, session_id);
         let id = t.id;
         self.tasks.write().await.insert(id, t.clone());
@@ -593,19 +602,37 @@ mod restart_recovery_tests {
         let changed = tm2.recover_after_restart().await;
         assert_eq!(changed.len(), 3, "running, queued and delegated must fail");
 
-        for (id, expected) in [(running.id, "interrupted by restart"), (queued.id, "interrupted by restart"), (delegated.id, "delegated work could not be reattached after restart")] {
+        for (id, expected) in [
+            (running.id, "interrupted by restart"),
+            (queued.id, "interrupted by restart"),
+            (
+                delegated.id,
+                "delegated work could not be reattached after restart",
+            ),
+        ] {
             let t = tm2.get(id).await.unwrap();
             assert_eq!(t.state, TaskState::Failed);
             assert_eq!(t.error.as_deref(), Some(expected));
         }
         let finished = tm2.get(done.id).await.unwrap();
-        assert_eq!(finished.state, TaskState::Completed, "terminal tasks untouched");
-        assert!(tm2.recover_after_restart().await.is_empty(), "recovery is idempotent");
+        assert_eq!(
+            finished.state,
+            TaskState::Completed,
+            "terminal tasks untouched"
+        );
+        assert!(
+            tm2.recover_after_restart().await.is_empty(),
+            "recovery is idempotent"
+        );
         reopened.shutdown().await.unwrap();
 
         // The explicit failure is durable, not just in memory.
         let again = vikram_kernel::KernelStore::open(&db_path).await.unwrap();
-        let record = again.get_task(&running.id.to_string()).await.unwrap().unwrap();
+        let record = again
+            .get_task(&running.id.to_string())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(record.state, "failed");
         assert_eq!(record.error.as_deref(), Some("interrupted by restart"));
         again.shutdown().await.unwrap();
@@ -620,18 +647,29 @@ mod task_event_tests {
     async fn kernel_task_store_publishes_task_updated_on_the_bus() {
         let dir = std::env::temp_dir().join(format!("vikram-taskev-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let kernel = vikram_kernel::KernelStore::open(&dir.join("tasks.db")).await.unwrap();
+        let kernel = vikram_kernel::KernelStore::open(&dir.join("tasks.db"))
+            .await
+            .unwrap();
         let bus = vikram_kernel::EventBus::new(kernel.clone());
         let mut rx = bus.subscribe();
         let tm = TaskManager::new_with_store(
             EventBus::new(64),
-            Arc::new(KernelTaskStore::with_bus(kernel.clone(), bus.clone(), "ses-voice")),
+            Arc::new(KernelTaskStore::with_bus(
+                kernel.clone(),
+                bus.clone(),
+                "ses-voice",
+            )),
         );
         let task = tm.create("clean downloads", "computer", None).await;
         let created = rx.recv().await.unwrap();
         assert_eq!(created.session_id, "ses-voice");
         match created.msg {
-            vikram_kernel::EventMsg::TaskUpdated { task_id, title, state, .. } => {
+            vikram_kernel::EventMsg::TaskUpdated {
+                task_id,
+                title,
+                state,
+                ..
+            } => {
                 assert_eq!(task_id, task.id.to_string());
                 assert_eq!(title, "clean downloads");
                 assert_eq!(state, "queued");

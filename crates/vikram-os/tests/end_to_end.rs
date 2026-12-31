@@ -224,6 +224,9 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
     // about; this test has no approval surface, so give it an explicit hands-off posture.
     let policy = TurnPolicyConfig {
         permissions: PermissionPosture::Bypass,
+        // Stop gates are opt-in; this test exercises the UnverifiedEdits veto round.
+        max_vetoes: 4,
+        strict_completion: true,
         ..TurnPolicyConfig::default()
     };
     let app = VikramOsApp::open_with_options(
@@ -524,6 +527,7 @@ impl Provider for TestFourPlaneProvider {
                     usage: TokenUsage {
                         input_tokens: 40,
                         output_tokens: 12,
+                        reasoning_tokens: 0,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                     },
@@ -616,7 +620,7 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
                         allowed_tools: None,
                         writable_roots: vec![app.workspace_root.clone()],
                         use_worktree: true,
-                        max_steps: 6,
+                        max_steps: None,
                     },
                 },
             },

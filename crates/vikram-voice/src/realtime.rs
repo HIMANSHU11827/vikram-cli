@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
 use vikram_events::{EventBus, EventContext, EventKind, VikramEvent};
@@ -24,7 +24,11 @@ pub struct TurnCorrelation {
 }
 
 impl TurnCorrelation {
-    pub fn new() -> Self { Self { map: HashMap::new() } }
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
 
     pub fn insert(&mut self, item_id: impl Into<String>, turn_id: Uuid) {
         self.map.insert(item_id.into(), turn_id);
@@ -53,12 +57,19 @@ pub struct RealtimeTurnState {
 
 impl Default for RealtimeTurnState {
     fn default() -> Self {
-        Self { state: TurnState::Idle, turn_id: 0, boundary_advanced: 0, correlation: TurnCorrelation::default() }
+        Self {
+            state: TurnState::Idle,
+            turn_id: 0,
+            boundary_advanced: 0,
+            correlation: TurnCorrelation::default(),
+        }
     }
 }
 
 impl RealtimeTurnState {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn begin_voice(&mut self) {
         self.state = TurnState::Listening;
@@ -107,11 +118,17 @@ pub struct InputArbitration {
 }
 
 impl Default for InputArbitration {
-    fn default() -> Self { Self { status: Mutex::new(ArbitrationStatus::Active) } }
+    fn default() -> Self {
+        Self {
+            status: Mutex::new(ArbitrationStatus::Active),
+        }
+    }
 }
 
 impl InputArbitration {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn suspend(&self) {
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ArbitrationStatus::Suspended;
@@ -173,12 +190,19 @@ pub struct RecoveryContext {
 
 impl Default for RecoveryContext {
     fn default() -> Self {
-        Self { attempt: 0, base_delay: Duration::from_millis(100), cap: Duration::from_secs(30), current_delay: Duration::from_millis(100) }
+        Self {
+            attempt: 0,
+            base_delay: Duration::from_millis(100),
+            cap: Duration::from_secs(30),
+            current_delay: Duration::from_millis(100),
+        }
     }
 }
 
 impl RecoveryContext {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn next_backoff(&mut self) -> Duration {
         self.attempt = self.attempt.wrapping_add(1);
@@ -199,14 +223,26 @@ pub struct SleepController {
 }
 
 impl Default for SleepController {
-    fn default() -> Self { Self { sleeping: Mutex::new(false) } }
+    fn default() -> Self {
+        Self {
+            sleeping: Mutex::new(false),
+        }
+    }
 }
 
 impl SleepController {
-    pub fn new() -> Self { Self::default() }
-    pub fn sleep(&self) { *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = true; }
-    pub fn wake(&self) { *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = false; }
-    pub fn is_sleeping(&self) -> bool { *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn sleep(&self) {
+        *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+    pub fn wake(&self) {
+        *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+    pub fn is_sleeping(&self) -> bool {
+        *self.sleeping.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub struct RealtimeSessionRuntime {
@@ -245,10 +281,17 @@ impl RealtimeSessionRuntime {
         self.emit("session_closed");
     }
 
-    pub fn is_active(&self) -> bool { *self.active.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn is_active(&self) -> bool {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn emit(&self, name: &str) {
-        let ev = VikramEvent::new(EventKind::Voice, name, EventContext::empty(), serde_json::json!({}));
+        let ev = VikramEvent::new(
+            EventKind::Voice,
+            name,
+            EventContext::empty(),
+            serde_json::json!({}),
+        );
         self.event_bus.publish(ev);
     }
 }

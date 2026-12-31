@@ -145,7 +145,15 @@ mod tests {
     #[test]
     fn touch_increments() {
         let s = InMemoryFactStore::new();
-        s.add(Fact { id: "1".into(), text: "t".into(), confidence: 1.0, created_ms: 1, last_accessed_ms: 1, access_count: 0, tags: vec![] });
+        s.add(Fact {
+            id: "1".into(),
+            text: "t".into(),
+            confidence: 1.0,
+            created_ms: 1,
+            last_accessed_ms: 1,
+            access_count: 0,
+            tags: vec![],
+        });
         s.touch("1");
         assert_eq!(s.list()[0].access_count, 1);
     }
@@ -153,10 +161,26 @@ mod tests {
     #[test]
     fn forget_and_clear() {
         let s = InMemoryFactStore::new();
-        s.add(Fact { id: "1".into(), text: "t".into(), confidence: 1.0, created_ms: 1, last_accessed_ms: 1, access_count: 0, tags: vec![] });
+        s.add(Fact {
+            id: "1".into(),
+            text: "t".into(),
+            confidence: 1.0,
+            created_ms: 1,
+            last_accessed_ms: 1,
+            access_count: 0,
+            tags: vec![],
+        });
         s.forget("1");
         assert_eq!(s.count(), 0);
-        s.add(Fact { id: "2".into(), text: "t".into(), confidence: 1.0, created_ms: 1, last_accessed_ms: 1, access_count: 0, tags: vec![] });
+        s.add(Fact {
+            id: "2".into(),
+            text: "t".into(),
+            confidence: 1.0,
+            created_ms: 1,
+            last_accessed_ms: 1,
+            access_count: 0,
+            tags: vec![],
+        });
         s.clear();
         assert_eq!(s.count(), 0);
     }

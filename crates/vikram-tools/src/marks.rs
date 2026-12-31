@@ -150,7 +150,10 @@ mod tests {
 
     #[test]
     fn classifies_dot_underline_and_circle() {
-        assert_eq!(shape_of(&[[10.0, 10.0], [12.0, 12.0]]), Some(MarkShape::Dot));
+        assert_eq!(
+            shape_of(&[[10.0, 10.0], [12.0, 12.0]]),
+            Some(MarkShape::Dot)
+        );
         assert_eq!(
             shape_of(&[[0.0, 0.0], [100.0, 2.0], [200.0, 0.0]]),
             Some(MarkShape::Underline)

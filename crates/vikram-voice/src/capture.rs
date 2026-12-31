@@ -1291,7 +1291,9 @@ mod tests {
         pcm.extend(vec![10_000i16; (rate as usize * 200) / 1000]);
         pcm.extend(vec![0i16; (rate as usize * 400) / 1000]);
         assert!(stop.speech_started(&pcm, rate));
-        let keep = stop.keep(&pcm, rate).expect("speech end should be detected at 96 kHz");
+        let keep = stop
+            .keep(&pcm, rate)
+            .expect("speech end should be detected at 96 kHz");
         assert!(keep < pcm.len() && keep > (rate as usize * 350) / 1000);
     }
 }

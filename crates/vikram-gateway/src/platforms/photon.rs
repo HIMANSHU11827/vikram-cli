@@ -9,21 +9,26 @@
 //! **Outbound media** is one `POST /send-attachment` per file ([`PhotonAdapter::send_media`]). The
 //! sidecar takes a **local path**, not uploaded bytes — `spectrum-ts` reads the file from disk
 //! itself (`sidecar/index.mjs:1100-1119`, `_attachment_body` at `adapter.py:557-564`) — so bytes
-//! handed to this adapter are written to a uniquely named, sanitised temp file for the duration of
-//! the call and removed afterwards. Audio goes out as an iMessage voice note (`kind="voice"`).
+//! handed to this adapter (or downloaded from a [`MediaSource::Url`]) are written to a uniquely
+//! named, sanitised temp file for the duration of the call and removed afterwards. A URL that
+//! cannot be safely downloaded falls back to posting the link as text, matching Hermes. Audio goes
+//! out as an iMessage voice note (`kind="voice"`).
 //!
 //! Not ported: inbound attachments beyond a marker, polls and rich links, and process supervision
 //! of the sidecar itself.
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::event::{MessageEvent, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{codepoint_len, guess_mime_for_filename, truncate_message, url_path_basename};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes, sniff_image};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -31,6 +36,10 @@ use crate::transport::SharedTransport;
 
 /// iMessage caps practical message size around 16 KB; stay well under it.
 pub const PHOTON_MAX_MESSAGE_LENGTH: usize = 8000;
+
+/// Hermes' default inbound/outbound media cap (`gateway.max_inbound_media_bytes`, 128 MiB):
+/// `cache_image_from_url` downloads under this ceiling before the sidecar reads the staged file.
+pub const PHOTON_MAX_REMOTE_MEDIA_BYTES: usize = 128 * 1024 * 1024;
 
 /// Ceiling for the `/send-attachment` control body, mirroring the sidecar's own `MAX_BODY_BYTES`
 /// (`sidecar/index.mjs:826-848`): above it the sidecar destroys the request instead of answering,
@@ -51,7 +60,49 @@ pub struct PhotonAdapter {
     transport: SharedTransport,
     sidecar_base: String,
     token: String,
+    seen: StdMutex<PhotonDedup>,
+    /// Per-chat timestamp of the last typing start (hermes `_typing_last_sent`).
+    typing_last_sent: StdMutex<HashMap<String, Instant>>,
 }
+
+/// Bounded, TTL-based inbound message-id set (`MessageDeduplicator`, matching the other adapters).
+struct PhotonDedup {
+    seen: HashMap<String, Instant>,
+    ttl: Duration,
+    capacity: usize,
+}
+
+impl PhotonDedup {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            ttl,
+            capacity,
+        }
+    }
+
+    fn first_seen(&mut self, id: &str) -> bool {
+        let now = Instant::now();
+        self.seen.retain(|_, at| now.duration_since(*at) < self.ttl);
+        if self.seen.contains_key(id) {
+            return false;
+        }
+        if self.seen.len() >= self.capacity
+            && let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(id.to_string(), now);
+        true
+    }
+}
+
+const PHOTON_DEDUP_TTL: Duration = Duration::from_secs(300);
+const PHOTON_DEDUP_CAPACITY: usize = 1024;
 
 impl PhotonAdapter {
     pub fn new(
@@ -63,6 +114,8 @@ impl PhotonAdapter {
             transport,
             sidecar_base: sidecar_base.into().trim_end_matches('/').to_string(),
             token: token.into(),
+            seen: StdMutex::new(PhotonDedup::new(PHOTON_DEDUP_TTL, PHOTON_DEDUP_CAPACITY)),
+            typing_last_sent: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -125,6 +178,21 @@ impl PhotonAdapter {
             }
             Err(err) => SendResult::failed(format!("photon sidecar reply: {err}"), Some("unknown")),
         }
+    }
+
+    /// Hermes base `send_image` fallback: an unsafe or undownloadable URL is posted as text.
+    async fn send_url_text_fallback(
+        &self,
+        chat_id: &str,
+        caption: Option<&str>,
+        url: &str,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let content = match caption.filter(|value| !value.is_empty()) {
+            Some(caption) => format!("{caption}\n{url}"),
+            None => url.to_string(),
+        };
+        self.send(chat_id, &content, reply_to, None).await
     }
 
     /// One `POST /send-attachment` for bytes already in hand.
@@ -259,10 +327,12 @@ impl PlatformAdapter for PhotonAdapter {
     ///   body carries a path, never inline base64 (`_attachment_body`, `adapter.py:557-564`;
     ///   `_sidecar_send_attachment`, `adapter.py:1534-1545`), and the sidecar's handler reads the file
     ///   from disk (`sidecar/index.mjs:1100-1119`), so no `data` field is available to send instead.
-    /// - [`MediaSource::Url`]: refused with zero requests. hermes downloads URL media into a local
-    ///   file before sending it (`cache_image_from_url`, `adapter.py:1300-1307`; the file-based
-    ///   helpers at `adapter.py:1309-1327` take a path), and this adapter owns no binary fetcher, so
-    ///   a fetch-through is impossible — the refusal names [`MediaSource::Bytes`].
+    /// - [`MediaSource::Url`]: downloaded through [`fetch_media_bytes`] under Hermes'
+    ///   `cache_image_from_url` cap ([`PHOTON_MAX_REMOTE_MEDIA_BYTES`]) and staged to a temp file
+    ///   for `/send-attachment`. Image URLs must have image magic bytes (Hermes
+    ///   `cache_image_from_bytes` rejects HTML/error pages). Any refusal, download failure, empty
+    ///   body or non-image payload falls back to base `send_image`: the URL as text (with caption),
+    ///   matching Hermes' `send_image` catch path. The sidecar token is never sent to the URL host.
     /// - `kind`: [`MediaKind::Audio`] → `"voice"`, an iMessage voice note (the reference's
     ///   `send_voice` passes `kind="voice"`, `adapter.py:1314-1317`, and `_attachment_body` keeps
     ///   only that value, `adapter.py:562`); every other kind → `"attachment"`.
@@ -275,24 +345,55 @@ impl PlatformAdapter for PhotonAdapter {
         &self,
         chat_id: &str,
         media: &OutboundMedia,
-        _reply_to: Option<&str>,
+        reply_to: Option<&str>,
     ) -> SendResult {
         if chat_id.trim().is_empty() {
             return SendResult::failed("photon needs a space id", Some("bad_format"));
         }
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
+            MediaSource::Url(url) => {
+                let limits = MediaFetchLimits {
+                    max_bytes: PHOTON_MAX_REMOTE_MEDIA_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                let bytes = match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes)
+                        if media.kind != MediaKind::Image || sniff_image(&bytes).is_some() =>
+                    {
+                        bytes
+                    }
+                    Ok(_) | Err(_) => {
+                        return self
+                            .send_url_text_fallback(
+                                chat_id,
+                                media.caption.as_deref(),
+                                url,
+                                reply_to,
+                            )
+                            .await;
+                    }
+                };
+                resolved_media = media.clone();
+                resolved_media.source = MediaSource::Bytes(bytes);
+                if resolved_media.filename.is_none()
+                    && let Some(name) = url_path_basename(url)
+                {
+                    resolved_media.filename = Some(name);
+                }
+                if resolved_media.mime.is_none()
+                    && let Some(name) = resolved_media.filename.as_deref()
+                    && let Some(mime) = guess_mime_for_filename(name)
+                {
+                    resolved_media.mime = Some(mime.to_string());
+                }
+                &resolved_media
+            }
+        };
         let bytes = match &media.source {
             MediaSource::Bytes(bytes) => bytes,
-            MediaSource::Url(url) => {
-                return SendResult::failed(
-                    format!(
-                        "photon media send needs bytes: refusing MediaSource::Url({url}) because \
-                         the reference downloads URL media into a local file before sending it \
-                         (`cache_image_from_url`, adapter.py:1300-1307) and this adapter has no \
-                         binary fetcher — pass MediaSource::Bytes"
-                    ),
-                    Some("bad_format"),
-                );
-            }
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         if bytes.is_empty() {
             // `spectrum-ts` has nothing to upload for a zero-byte file; refuse instead of asking
@@ -323,7 +424,54 @@ impl PlatformAdapter for PhotonAdapter {
         }
     }
 
-    async fn send_typing(&self, _chat_id: &str, _metadata: Option<Value>) {}
+    /// Start the sidecar's typing state, rate-limited to one start per five seconds per chat
+    /// (hermes `_TYPING_COOLDOWN_SECONDS` / `send_typing`). Best-effort: errors are swallowed.
+    async fn send_typing(&self, chat_id: &str, _metadata: Option<Value>) {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self
+                .typing_last_sent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last
+                .get(chat_id)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(5))
+            {
+                return;
+            }
+            last.insert(chat_id.to_string(), now);
+        }
+        let _ = self
+            .post_json(
+                "/typing",
+                &json!({ "spaceId": chat_id, "state": "start" }),
+                classify_failure,
+            )
+            .await;
+    }
+
+    /// Clear the cooldown and tell the sidecar to stop typing (hermes `stop_typing`).
+    async fn stop_typing(&self, chat_id: &str) {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() {
+            return;
+        }
+        self.typing_last_sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(chat_id);
+        let _ = self
+            .post_json(
+                "/typing",
+                &json!({ "spaceId": chat_id, "state": "stop" }),
+                classify_failure,
+            )
+            .await;
+    }
 }
 
 fn classify_failure(response: &crate::transport::HttpResponse) -> SendResult {
@@ -593,7 +741,7 @@ pub struct ReqwestSse {
     url: String,
     token: String,
     response: AsyncMutex<Option<reqwest::Response>>,
-    buffer: StdMutex<String>,
+    buffer: StdMutex<Vec<u8>>,
 }
 
 impl ReqwestSse {
@@ -608,7 +756,7 @@ impl ReqwestSse {
             url: url.into(),
             token: token.into(),
             response: AsyncMutex::new(None),
-            buffer: StdMutex::new(String::new()),
+            buffer: StdMutex::new(Vec::new()),
         })
     }
 
@@ -635,13 +783,17 @@ impl ReqwestSse {
 /// Take one line off the buffer. Photon's sidecar streams **NDJSON** on `/inbound` (one JSON
 /// object per line); the same reader also tolerates SSE `data:` framing so a sidecar that switches
 /// to SSE does not break the adapter.
-fn take_payload(buffer: &StdMutex<String>) -> Option<String> {
+fn take_payload(buffer: &StdMutex<Vec<u8>>) -> Option<String> {
     let mut buffer = buffer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let boundary = buffer.find('\n')?;
-    let line = buffer[..boundary].trim_end_matches('\r').to_string();
+    let boundary = buffer.iter().position(|byte| *byte == b'\n')?;
+    let mut line_bytes = buffer[..boundary].to_vec();
     buffer.drain(..boundary + 1);
+    while line_bytes.last() == Some(&b'\r') {
+        line_bytes.pop();
+    }
+    let line = String::from_utf8_lossy(&line_bytes).into_owned();
     if line.is_empty()
         || line.starts_with(':')
         || line.starts_with("event:")
@@ -670,11 +822,13 @@ impl SseSource for ReqwestSse {
             };
             match response.chunk().await {
                 Ok(Some(bytes)) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    // Keep raw bytes until a full line arrives: decoding each transport chunk
+                    // independently turns a multi-byte UTF-8 character split across chunks into
+                    // U+FFFD replacement characters.
                     self.buffer
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push_str(&text);
+                        .extend_from_slice(&bytes);
                 }
                 Ok(None) => {
                     *slot = None;
@@ -777,6 +931,17 @@ impl PhotonAdapter {
             return Ok(Vec::new());
         }
 
+        if let Some(id) = message_id.as_deref().filter(|id| !id.is_empty()) {
+            let fresh = self
+                .seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .first_seen(id);
+            if !fresh {
+                return Ok(Vec::new());
+            }
+        }
+
         let platform = Platform::new("photon").expect("valid platform");
         let mut source = SessionSource::new(platform, space_id.to_string());
         source.chat_type = chat_type.to_string();
@@ -789,8 +954,30 @@ impl PhotonAdapter {
         message.message_id = message_id;
         message.reply_to_message_id = reply_to;
         message.raw_message = Some(event.clone());
-        if let Some(mime) = content.get("mime").and_then(Value::as_str) {
-            message.media_types.push(mime.to_string());
+        let mime = content
+            .get("mime")
+            .or_else(|| content.get("mimeType"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !mime.is_empty() {
+            message.media_types.push(mime.clone());
+        }
+        // Inline binary payloads arrive base64-encoded in `data`; expose them as a data URL so
+        // the host's bounded media fetch can inline/validate the bytes like any other attachment.
+        if let Some(data) = content
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+        {
+            let declared = if mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                mime.as_str()
+            };
+            message
+                .media_urls
+                .push(format!("data:{declared};base64,{data}"));
         }
         if kind == "voice" {
             message.message_type = crate::event::MessageType::Voice;
@@ -825,6 +1012,8 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         responses: Mutex<VecDeque<HttpResponse>>,
+        byte_responses: Mutex<VecDeque<Result<Vec<u8>, TransportError>>>,
+        byte_caps: Mutex<Vec<usize>>,
         /// `(path, existed)` for every request whose body carried a `/send-attachment` `path`,
         /// sampled at request time: proves the temp file was on disk for the call and is gone after.
         attachment_paths: Mutex<Vec<(String, bool)>>,
@@ -835,6 +1024,8 @@ mod tests {
             Arc::new(Self {
                 requests: Mutex::new(Vec::new()),
                 responses: Mutex::new(responses.into()),
+                byte_responses: Mutex::new(VecDeque::new()),
+                byte_caps: Mutex::new(Vec::new()),
                 attachment_paths: Mutex::new(Vec::new()),
             })
         }
@@ -843,6 +1034,12 @@ mod tests {
         }
         fn attachment_paths(&self) -> Vec<(String, bool)> {
             self.attachment_paths.lock().unwrap().clone()
+        }
+        fn queue_bytes(&self, result: Result<Vec<u8>, TransportError>) {
+            self.byte_responses.lock().unwrap().push_back(result);
+        }
+        fn byte_caps(&self) -> Vec<usize> {
+            self.byte_caps.lock().unwrap().clone()
         }
     }
 
@@ -864,6 +1061,20 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .ok_or_else(|| TransportError::Request("no scripted response".into()))
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            self.requests.lock().unwrap().push(request);
+            self.byte_caps.lock().unwrap().push(max_bytes);
+            self.byte_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(TransportError::Request("no scripted bytes".into())))
         }
     }
 
@@ -984,12 +1195,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_info_and_typing_are_local() {
+    async fn chat_info_is_local() {
         let (adapter, mock) = build(vec![]);
         let info = adapter.get_chat_info("space-1").await;
         assert_eq!(info.chat_type, "dm");
-        adapter.send_typing("space-1", None).await;
         assert!(mock.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn typing_posts_start_with_cooldown_and_stop_clears_it() {
+        let (adapter, mock) = build(vec![sent("t"), sent("t"), sent("t")]);
+        adapter.send_typing("space-1", None).await;
+        // Within the five-second cooldown the second start is skipped.
+        adapter.send_typing("space-1", None).await;
+        assert_eq!(mock.requests().len(), 1);
+        adapter.stop_typing("space-1").await;
+        adapter.send_typing("space-1", None).await;
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_eq!(request.method, crate::transport::HttpMethod::Post);
+            assert_eq!(request.url, "http://127.0.0.1:8789/typing");
+        }
+        let first: Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(first, json!({"spaceId": "space-1", "state": "start"}));
+        let stop: Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(stop, json!({"spaceId": "space-1", "state": "stop"}));
+        let restart: Value =
+            serde_json::from_slice(requests[2].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(restart, json!({"spaceId": "space-1", "state": "start"}));
     }
 
     // ----- outbound media (`supports_media` / `send_media`) -----
@@ -1205,16 +1441,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url_media_is_refused_truthfully_with_zero_requests() {
-        let (adapter, mock) = build(vec![]);
-        let media = OutboundMedia::image_url("https://example.test/a.png").with_caption("remote");
+    async fn url_image_downloads_stages_a_temp_file_and_posts_attachment() {
+        let png = b"\x89PNG\r\n\x1a\nPHOTONPNG";
+        let (adapter, mock) = build(vec![sent("att-1")]);
+        mock.queue_bytes(Ok(png.to_vec()));
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
+        let media = OutboundMedia::image_url(url).with_caption("remote");
         let result = adapter.send_media("space-1", &media, None).await;
-        assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        let error = result.error.unwrap_or_default();
-        assert!(error.contains("MediaSource::Bytes"), "{error}");
-        assert!(error.contains("https://example.test/a.png"), "{error}");
-        assert!(mock.requests().is_empty(), "no fetch-through is attempted");
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("att-1"));
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "download then send-attachment");
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert!(
+            !requests[0]
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("X-Hermes-Sidecar-Token")),
+            "the sidecar token must not leak to the media host"
+        );
+        assert_eq!(mock.byte_caps(), vec![PHOTON_MAX_REMOTE_MEDIA_BYTES]);
+
+        let body = body_of(&requests[1]);
+        assert_eq!(body["spaceId"], "space-1");
+        assert_eq!(body["name"], "cat.png");
+        assert_eq!(body["mimeType"], "image/png");
+        assert_eq!(body["caption"], "remote");
+        let path = body["path"].as_str().expect("staged path");
+        assert!(
+            mock.attachment_paths()
+                .iter()
+                .any(|(recorded, existed)| recorded == path && *existed),
+            "staged temp file must exist while the sidecar reads it"
+        );
+        assert!(!Path::new(path).exists(), "staged temp file leaked: {path}");
+    }
+
+    #[tokio::test]
+    async fn url_fetch_failures_and_unsafe_targets_fall_back_to_text() {
+        for (url, scripted) in [
+            ("http://127.0.0.1/secret.png", None),
+            ("file:///etc/passwd", None),
+            (
+                "https://cdn.example.test/missing.png?token=secret",
+                Some(Err(TransportError::Request("reset".to_string()))),
+            ),
+            (
+                "https://cdn.example.test/not-image.png",
+                Some(Ok(b"<html>nope</html>".to_vec())),
+            ),
+        ] {
+            let (adapter, mock) = build(vec![sent("fallback-1")]);
+            if let Some(scripted) = scripted {
+                mock.queue_bytes(scripted);
+            }
+            let media = OutboundMedia::image_url(url).with_caption("look");
+            let result = adapter.send_media("space-1", &media, None).await;
+            assert!(result.success, "{url}: {:?}", result.error);
+            let requests = mock.requests();
+            let expected_fetch = !url.starts_with("http://127.0.0.1") && !url.starts_with("file:");
+            assert_eq!(requests.len(), if expected_fetch { 2 } else { 1 }, "{url}");
+            if expected_fetch {
+                assert_eq!(requests[0].method, HttpMethod::Get, "{url}");
+            }
+            let text_request = requests.last().expect("text fallback");
+            assert_eq!(text_request.method, HttpMethod::Post, "{url}");
+            assert_eq!(text_request.url, "http://127.0.0.1:8789/send");
+            let body = body_of(text_request);
+            assert_eq!(body["text"], format!("look\n{url}"));
+        }
     }
 
     #[tokio::test]
@@ -1418,14 +1716,14 @@ mod sse_tests {
 
     #[test]
     fn ndjson_and_sse_lines_are_read_one_at_a_time() {
-        let buffer = StdMutex::new(String::new());
+        let buffer = StdMutex::new(Vec::new());
         {
             let mut text = buffer.lock().unwrap();
-            text.push_str(": keepalive\n");
-            text.push_str("event: message\n");
-            text.push_str("data: {\"a\":1}\n");
-            text.push_str("{\"b\":2}\n");
-            text.push_str("partial");
+            text.extend_from_slice(b": keepalive\n");
+            text.extend_from_slice(b"event: message\n");
+            text.extend_from_slice(b"data: {\"a\":1}\n");
+            text.extend_from_slice(b"{\"b\":2}\n");
+            text.extend_from_slice(b"partial");
         }
         // Metadata lines and comments produce no payload; the caller skips them.
         assert_eq!(take_payload(&buffer).as_deref(), Some(""));
@@ -1435,7 +1733,7 @@ mod sse_tests {
         assert_eq!(take_payload(&buffer).as_deref(), Some("{\"b\":2}"));
         // An unterminated line is held until its newline arrives.
         assert!(take_payload(&buffer).is_none());
-        buffer.lock().unwrap().push('\n');
+        buffer.lock().unwrap().push(b'\n');
         assert_eq!(take_payload(&buffer).as_deref(), Some("partial"));
         assert!(take_payload(&buffer).is_none());
     }
@@ -1480,6 +1778,59 @@ mod sse_tests {
         assert_eq!(event.reply_to_message_id.as_deref(), Some("m1"));
         assert_eq!(event.text, "[attachment]");
         assert_eq!(event.media_types, vec!["image/png"]);
+    }
+
+    #[test]
+    fn duplicate_message_ids_are_suppressed() {
+        let adapter = adapter();
+        let payload = json!({
+            "messageId": "dup-1",
+            "space": {"id": "space-1", "type": "dm"},
+            "sender": {"id": "u1"},
+            "content": {"type": "text", "text": "hello"}
+        })
+        .to_string();
+        assert_eq!(adapter.parse_sidecar_event(&payload).unwrap().len(), 1);
+        assert!(adapter.parse_sidecar_event(&payload).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inline_base64_attachment_becomes_a_data_url() {
+        let adapter = adapter();
+        let payload = json!({
+            "messageId": "att-1",
+            "space": {"id": "space-1", "type": "dm"},
+            "sender": {"id": "u1"},
+            "content": {
+                "type": "attachment",
+                "name": "photo.png",
+                "mimeType": "image/png",
+                "data": "aGVsbG8="
+            }
+        })
+        .to_string();
+        let events = adapter.parse_sidecar_event(&payload).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].media_types, vec!["image/png".to_string()]);
+        assert_eq!(
+            events[0].media_urls,
+            vec!["data:image/png;base64,aGVsbG8=".to_string()]
+        );
+    }
+
+    /// A multi-byte codepoint split across two transport chunks must not be corrupted: bytes are
+    /// buffered until the newline, then decoded once as a complete line.
+    #[test]
+    fn split_utf8_line_bytes_survive_until_newline() {
+        let buffer = StdMutex::new(Vec::new());
+        let payload = "{\"text\":\"héllo 🚀\"}";
+        let bytes = payload.as_bytes();
+        let split = bytes.iter().position(|b| *b >= 0x80).unwrap() + 1;
+        buffer.lock().unwrap().extend_from_slice(&bytes[..split]);
+        assert!(take_payload(&buffer).is_none());
+        buffer.lock().unwrap().extend_from_slice(&bytes[split..]);
+        buffer.lock().unwrap().push(b'\n');
+        assert_eq!(take_payload(&buffer).as_deref(), Some(payload));
     }
 
     #[test]

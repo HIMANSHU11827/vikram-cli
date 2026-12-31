@@ -2,8 +2,11 @@
 //!
 //! Google offers two outbound modes: an **incoming webhook** (a URL that accepts a Message resource,
 //! e.g. `{"text": …}`) and the **Chat API** with a service-account JWT. Only the webhook is
-//! implemented: the API mode needs RSA signing, which this dependency-free crate does not have. That
-//! is a documented gap, not a silent one.
+//! implemented: the Chat API needs a service-account OAuth token (RS256 signing with the account's
+//! private key) plus targeted `spaces.messages` calls for `chat_id`, edit/delete/media and typing.
+//! That is a documented gap, not a silent one: [`GoogleChatAdapter::send`] ignores `chat_id` and
+//! posts to the single configured webhook; `edit_message`, `delete_message` and `send_media` keep
+//! the trait's honest refusals.
 //!
 //! Rich cards go out through that same webhook. The webhook endpoint takes the very Message body the
 //! Chat API's `spaces.messages.create` takes, so the reference's card payload — `{"cardsV2": [card]}`,
@@ -12,12 +15,22 @@
 //! reference only ACKs card clicks (module docstring, adapter.py:7) and this adapter's inbound parser
 //! handles `MESSAGE` events alone, so a card is display-only here.
 //!
+//! Inbound attachment limitation: parsing surfaces only attachment `downloadUri` values that are
+//! https on Google-owned hosts (see [`GOOGLE_CHAT_TRUSTED_ATTACHMENT_HOSTS`]); it does not download
+//! bytes through the Chat API's authenticated `media.download`, because that needs the same
+//! service-account OAuth token the outbound path lacks. Attachments that carry only an
+//! `attachmentDataRef.resourceName` (or an untrusted URL) are skipped rather than exposed as raw
+//! arbitrary-host links.
+//!
 //! Inbound events arrive as HTTP POSTs carrying a Google-signed JWT. [`GoogleChatAdapter::verify_request`]
 //! validates the `Authorization: Bearer <jwt>` header: RS256/ES256 signature against Google's
 //! published OAuth2 certificates (`https://www.googleapis.com/oauth2/v3/certs`), `iss` exactly
 //! `https://accounts.google.com`, and `aud` equal to the Cloud project number configured through
-//! [`GoogleChatAdapter::with_project_number`]. It fails closed — no project number, no header, no
-//! token, any verification error ⇒ `false`.
+//! [`GoogleChatAdapter::with_project_number`]. When a service-account email is configured through
+//! `GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL` (or `GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL`), or
+//! [`GoogleChatAdapter::with_service_account_email`], the token's `email` claim must match it
+//! case-insensitively; a missing or mismatched email is rejected. It fails closed — no project
+//! number, no header, no token, any verification error ⇒ `false`.
 //!
 //! The host owns the listener and **must** call `verify_request` before
 //! [`GoogleChatAdapter::parse_webhook`]: parsing itself does no verification at all, so an
@@ -41,6 +54,29 @@ pub const GOOGLE_CHAT_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/cer
 /// The only `iss` a Google-signed callback token carries.
 pub const GOOGLE_CHAT_ISSUER: &str = "https://accounts.google.com";
 
+/// Environment variable naming the Google service-account email callback tokens must carry in their
+/// `email` claim. `GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL` (the reference's name) is also
+/// consulted when this one is unset.
+pub const GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL_ENV: &str = "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL";
+
+/// Environment variable used by the hermes reference for the same service-account email pin.
+pub const GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL_ENV: &str =
+    "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL";
+
+/// Google-owned hosts allowed to receive an inbound attachment fetch (matching the reference's
+/// `_TRUSTED_ATTACHMENT_HOSTS`). An entry matches that host or any of its subdomains, over https
+/// only.
+pub const GOOGLE_CHAT_TRUSTED_ATTACHMENT_HOSTS: &[&str] = &[
+    "googleapis.com",
+    "chat.google.com",
+    "drive.google.com",
+    "docs.google.com",
+    "lh3.googleusercontent.com",
+    "lh4.googleusercontent.com",
+    "lh5.googleusercontent.com",
+    "lh6.googleusercontent.com",
+];
+
 /// Google Chat adapter (incoming webhook out, HTTP-event webhooks in).
 pub struct GoogleChatAdapter {
     transport: SharedTransport,
@@ -49,6 +85,10 @@ pub struct GoogleChatAdapter {
     /// The Cloud project number Google stamps into a callback token's `aud`; unset means
     /// [`GoogleChatAdapter::verify_request`] rejects everything.
     project_number: Option<String>,
+    /// Optional service-account email the token's `email` claim must match; read from the
+    /// environment at construction and overridable through
+    /// [`GoogleChatAdapter::with_service_account_email`].
+    service_account_email: Option<String>,
 }
 
 impl GoogleChatAdapter {
@@ -59,6 +99,7 @@ impl GoogleChatAdapter {
             webhook_url: webhook_url.into(),
             verifier,
             project_number: None,
+            service_account_email: service_account_email_from_env(),
         }
     }
 
@@ -76,19 +117,34 @@ impl GoogleChatAdapter {
         self
     }
 
+    /// Set the service-account email a callback token's `email` claim must name (case-insensitive).
+    /// A blank value clears it, disabling the email pin while keeping the project-number check.
+    ///
+    /// When not called, the constructor reads `GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL` (falling back to
+    /// `GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL`).
+    pub fn with_service_account_email(mut self, email: impl Into<String>) -> Self {
+        let email = email.into();
+        let trimmed = email.trim().to_ascii_lowercase();
+        self.service_account_email = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
     /// Whether `authorization` proves the request really came from Google Chat for this project.
     ///
     /// Strips the `Bearer ` scheme, then verifies the token against [`GOOGLE_CHAT_JWKS_URL`] with
-    /// `iss` = [`GOOGLE_CHAT_ISSUER`] and `aud` = the configured project number. Every failure —
-    /// no project number, no header, a malformed token, a bad signature, an expired token, the
-    /// wrong issuer or audience, an unreachable JWKS — is `false`, because a webhook endpoint may
-    /// only ever fail closed.
+    /// `iss` = [`GOOGLE_CHAT_ISSUER`] and `aud` = the configured project number. When a
+    /// service-account email is configured (see
+    /// [`GoogleChatAdapter::with_service_account_email`]), the token's `email` claim must match it
+    /// case-insensitively; a token without an `email` claim is refused. Every failure — no project
+    /// number, no header, a malformed token, a bad signature, an expired token, the wrong issuer,
+    /// audience or email, an unreachable JWKS — is `false`, because a webhook endpoint may only
+    /// ever fail closed.
     ///
     /// Call this before [`GoogleChatAdapter::parse_webhook`]; parsing does no verification.
-    ///
-    /// Google additionally sends `email`/`azp` claims naming the calling identity, and hermes pins
-    /// that email to a configured service account. This adapter does not: there is no configured
-    /// service-account email to pin against, so the project-number audience is the whole check.
     pub async fn verify_request(&self, authorization: &str) -> bool {
         let Some(project_number) = self.project_number.as_deref() else {
             return false;
@@ -96,7 +152,8 @@ impl GoogleChatAdapter {
         let Some(token) = bearer_token(authorization) else {
             return false;
         };
-        self.verifier
+        let Ok(claims) = self
+            .verifier
             .verify(
                 token,
                 GOOGLE_CHAT_JWKS_URL,
@@ -104,7 +161,18 @@ impl GoogleChatAdapter {
                 project_number,
             )
             .await
-            .is_ok()
+        else {
+            return false;
+        };
+        let Some(expected_email) = self.service_account_email.as_deref() else {
+            return true;
+        };
+        claims
+            .raw
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected_email))
     }
 
     fn webhook_configured(&self) -> bool {
@@ -115,6 +183,17 @@ impl GoogleChatAdapter {
     /// Parse one Google Chat event body. **This does not authenticate anything**: it only decodes.
     /// Call [`GoogleChatAdapter::verify_request`] on the request's `Authorization` header first —
     /// an unverified body is arbitrary text from whoever can reach the endpoint.
+    ///
+    /// Mapping choices mirror the reference's `_build_message_event`:
+    /// - prefer `argumentText` (mentions already rendered out) over `text`;
+    /// - `space.type` / `space.spaceType` equal to `DIRECT_MESSAGE` or `DM` (case-insensitive) is a
+    ///   DM, anything else a group;
+    /// - sender identity prefers `sender.email`, then an explicit `user_id_alt`, then the
+    ///   `users/{id}` resource name, which is also exposed as `source.user_id_alt` when present;
+    /// - attachments are surfaced only when `downloadUri` is https on a Google-owned host (see
+    ///   [`GOOGLE_CHAT_TRUSTED_ATTACHMENT_HOSTS`]); untrusted or missing URIs are skipped instead of
+    ///   handing arbitrary-host links downstream. Chat API `attachmentDataRef` downloads are not
+    ///   performed (see the module docs).
     pub fn parse_webhook(&self, body: &str) -> Result<Vec<MessageEvent>, String> {
         let root: Value =
             serde_json::from_str(body).map_err(|err| format!("invalid json: {err}"))?;
@@ -128,103 +207,174 @@ impl GoogleChatAdapter {
         if sender.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("BOT") {
             return Ok(Vec::new());
         }
-        let text = message
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let attachments = message
-            .get("attachment")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if text.trim().is_empty() && attachments.is_empty() {
+        // `argumentText` has the bot mention stripped; fall back to `text` when it is absent/empty.
+        let raw_text = match message.get("argumentText") {
+            Some(Value::String(value)) if !value.is_empty() => value.as_str(),
+            _ => message
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        };
+        let text = raw_text.trim().to_string();
+
+        let mut media: Vec<(String, String, String)> = Vec::new();
+        if let Some(attachments) = message.get("attachment").and_then(Value::as_array) {
+            for attachment in attachments {
+                let Some(uri) = text_field(Some(attachment), "downloadUri") else {
+                    continue;
+                };
+                if !is_google_owned_attachment_url(&uri) {
+                    continue;
+                }
+                // `media_types`/`media_filenames` are index-parallel to `media_urls`, so missing
+                // fields pad with `""` rather than shifting the next attachment's metadata.
+                media.push((
+                    uri.trim().to_string(),
+                    text_field(Some(attachment), "contentType").unwrap_or_default(),
+                    text_field(Some(attachment), "contentName").unwrap_or_default(),
+                ));
+            }
+        }
+        if text.is_empty() && media.is_empty() {
             return Ok(Vec::new());
         }
 
-        let space = root.get("space");
-        let chat_id = space
-            .and_then(|s| s.get("name"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                message
-                    .get("space")
-                    .and_then(|s| s.get("name"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or_default()
-            .to_string();
+        let space = root.get("space").or_else(|| message.get("space"));
+        let chat_id = text_field(space, "name").unwrap_or_default();
         if chat_id.is_empty() {
             return Ok(Vec::new());
         }
-        let chat_type = if space.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("DM") {
+        let space_type = space
+            .and_then(|s| s.get("type").or_else(|| s.get("spaceType")))
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let chat_type = if matches!(space_type.as_str(), "DM" | "DIRECT_MESSAGE") {
             "dm"
         } else {
             "group"
         };
 
+        let sender_email = text_field(sender, "email");
+        let sender_alt =
+            text_field(sender, "user_id_alt").or_else(|| text_field(sender, "userIdAlt"));
+        let sender_name = text_field(sender, "name");
+        let user_id = sender_email
+            .clone()
+            .or_else(|| sender_alt.clone())
+            .or_else(|| sender_name.clone());
+        let user_id_alt = sender_name.or(sender_alt);
+        let user_name = text_field(sender, "displayName")
+            .or_else(|| sender_email.clone())
+            .or_else(|| user_id_alt.clone())
+            .or_else(|| user_id.clone());
+
         let platform = Platform::new("google_chat").expect("valid platform");
-        let mut source = SessionSource::new(platform, chat_id.clone());
+        let mut source = SessionSource::new(platform, chat_id);
         source.chat_type = chat_type.to_string();
-        source.user_id = sender
-            .and_then(|s| s.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        source.user_name = sender
-            .and_then(|s| s.get("displayName"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        source.message_id = message
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        source.chat_name = text_field(space, "displayName").or_else(|| text_field(space, "name"));
+        source.user_id = user_id.clone();
+        source.user_id_alt = user_id_alt;
+        source.user_name = user_name.clone();
+        source.message_id = text_field(Some(message), "name");
         source.thread_id = message
             .get("thread")
-            .and_then(|t| t.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+            .and_then(|t| text_field(Some(t), "name"));
 
         let mut event = MessageEvent::new(text, source);
-        event.user_id = event.source.user_id.clone();
-        event.user_name = event.source.user_name.clone();
+        event.user_id = user_id;
+        event.user_name = user_name;
         event.message_id = event.source.message_id.clone();
         event.reply_to_message_id = message
             .get("quotedMessageMetadata")
-            .and_then(|quoted| quoted.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+            .and_then(|quoted| text_field(Some(quoted), "name"));
         // `createTime` is RFC-3339 (`2024-01-02T03:04:05.678Z`), not a unix stamp.
         event.platform_update_id = message
             .get("createTime")
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_epoch_ms);
         event.raw_message = Some(root);
-        for attachment in attachments {
-            // `media_types`/`media_filenames` are index-parallel to `media_urls`, so a missing
-            // field pads with `""` rather than shifting the next attachment's metadata.
-            if let Some(uri) = attachment.get("downloadUri").and_then(Value::as_str) {
-                event.media_urls.push(uri.to_string());
-                event.media_types.push(
-                    attachment
-                        .get("contentType")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                );
-                event.media_filenames.push(
-                    attachment
-                        .get("contentName")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                );
-            }
+        for (url, media_type, filename) in media {
+            event.media_urls.push(url);
+            event.media_types.push(media_type);
+            event.media_filenames.push(filename);
         }
         if event.message_type == MessageType::Text && !event.media_urls.is_empty() {
             event.message_type = MessageType::Document;
         }
         Ok(vec![event])
     }
+}
+
+/// Trimmed non-empty string field.
+fn text_field(container: Option<&Value>, key: &str) -> Option<String> {
+    container
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Read the configured service-account email from the environment, lowercased. Blank or absent
+/// values leave email pinning disabled.
+fn service_account_email_from_env() -> Option<String> {
+    [
+        GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL_ENV,
+        GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL_ENV,
+    ]
+    .iter()
+    .find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// Whether `url` is an https URL whose host is owned by Google (or a subdomain of a trusted host).
+///
+/// Rejects userinfo, non-443 ports, whitespace/control characters and wildcard lookalikes so the
+/// Bot/SA bearer token could never be pointed at the metadata service or an attacker host.
+fn is_google_owned_attachment_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') || port != "443" {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    GOOGLE_CHAT_TRUSTED_ATTACHMENT_HOSTS.iter().any(|trusted| {
+        host == *trusted
+            || host
+                .strip_suffix(*trusted)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 #[async_trait]
@@ -802,6 +952,64 @@ mod tests {
     }
 
     #[test]
+    fn webhook_prefers_argument_text_detects_direct_messages_and_resolves_identity() {
+        let (adapter, _) = build(vec![]);
+        let body = json!({
+            "type": "MESSAGE",
+            "message": {
+                "name": "spaces/X/messages/M1",
+                "text": "@Vikram hello",
+                "argumentText": " hello ",
+                "sender": {
+                    "name": "users/42",
+                    "email": "Asha@Example.com",
+                    "displayName": "Asha",
+                    "type": "HUMAN"
+                }
+            },
+            "space": {"name": "spaces/X", "type": "DIRECT_MESSAGE", "displayName": "Asha DM"}
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&body).unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.text, "hello");
+        assert_eq!(event.source.chat_type, "dm");
+        assert_eq!(event.source.chat_name.as_deref(), Some("Asha DM"));
+        assert_eq!(event.user_id.as_deref(), Some("Asha@Example.com"));
+        assert_eq!(event.source.user_id.as_deref(), Some("Asha@Example.com"));
+        assert_eq!(event.source.user_id_alt.as_deref(), Some("users/42"));
+        assert_eq!(event.user_name.as_deref(), Some("Asha"));
+
+        // Legacy DM spelling and `spaceType` still classify as a DM; an explicit user_id_alt wins
+        // over the resource-name fallback when no email is present.
+        let legacy = json!({
+            "type": "MESSAGE",
+            "message": {
+                "text": "hi",
+                "sender": {"name": "users/7", "user_id_alt": "alt-7", "displayName": "Bo"}
+            },
+            "space": {"name": "spaces/Y", "spaceType": "DM"}
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&legacy).unwrap();
+        assert_eq!(events[0].source.chat_type, "dm");
+        assert_eq!(events[0].user_id.as_deref(), Some("alt-7"));
+        assert_eq!(events[0].source.user_id_alt.as_deref(), Some("users/7"));
+
+        // A resource name remains the final fallback, and a group space stays a group.
+        let group = json!({
+            "type": "MESSAGE",
+            "message": {"text": "hi", "sender": {"name": "users/9"}},
+            "space": {"name": "spaces/Z", "type": "SPACE"}
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&group).unwrap();
+        assert_eq!(events[0].source.chat_type, "group");
+        assert_eq!(events[0].user_id.as_deref(), Some("users/9"));
+    }
+
+    #[test]
     fn attachments_surface_as_media() {
         let (adapter, _) = build(vec![]);
         let body = json!({
@@ -810,21 +1018,29 @@ mod tests {
                 "name": "m",
                 "text": "see file",
                 "sender": {"name": "u"},
-                "attachment": [{"contentType": "image/png", "downloadUri": "https://x/y.png", "contentName": "y.png"}]
+                "attachment": [{
+                    "contentType": "image/png",
+                    "downloadUri": "https://chat.googleapis.com/y.png",
+                    "contentName": "y.png"
+                }]
             },
             "space": {"name": "spaces/X"}
         })
         .to_string();
         let events = adapter.parse_webhook(&body).unwrap();
         assert_eq!(events[0].media_types, vec!["image/png"]);
-        assert_eq!(events[0].media_urls, vec!["https://x/y.png"]);
+        assert_eq!(
+            events[0].media_urls,
+            vec!["https://chat.googleapis.com/y.png"]
+        );
         assert_eq!(events[0].media_filenames, vec!["y.png"]);
     }
 
     #[test]
     fn attachment_metadata_stays_index_parallel_and_unfetchable_ones_are_skipped() {
-        // An attachment with no `downloadUri` cannot be fetched, so it takes no slot; a missing
-        // `contentType`/`contentName` pads with `""` rather than shifting the next attachment.
+        // An attachment with no `downloadUri`, or one outside the Google-owned https allowlist,
+        // cannot be fetched safely, so it takes no slot; a missing `contentType`/`contentName`
+        // pads with `""` rather than shifting the next attachment.
         let (adapter, _) = build(vec![]);
         let body = json!({
             "type": "MESSAGE",
@@ -834,8 +1050,13 @@ mod tests {
                 "sender": {"name": "u"},
                 "attachment": [
                     {"contentType": "image/png"},
-                    {"downloadUri": "https://x/a.bin", "contentType": "application/pdf", "contentName": "a.pdf"},
-                    {"downloadUri": "https://x/b.png"}
+                    {"downloadUri": "https://drive.google.com/a.bin", "contentType": "application/pdf", "contentName": "a.pdf"},
+                    {"downloadUri": "https://x/b.png"},
+                    {"downloadUri": "https://evilgoogleapis.com/c.png"},
+                    {"downloadUri": "https://drive.google.com.evil.test/d.png"},
+                    {"downloadUri": "https://drive.google.com@evil.test/e.png"},
+                    {"downloadUri": "http://drive.google.com/f.png"},
+                    {"downloadUri": "https://lh3.googleusercontent.com/b.png"}
                 ]
             },
             "space": {"name": "spaces/X"}
@@ -844,11 +1065,27 @@ mod tests {
         let events = adapter.parse_webhook(&body).unwrap();
         assert_eq!(
             events[0].media_urls,
-            vec!["https://x/a.bin", "https://x/b.png"]
+            vec![
+                "https://drive.google.com/a.bin",
+                "https://lh3.googleusercontent.com/b.png"
+            ]
         );
         assert_eq!(events[0].media_types, vec!["application/pdf", ""]);
         assert_eq!(events[0].media_filenames, vec!["a.pdf", ""]);
         assert_eq!(events[0].message_type, crate::event::MessageType::Document);
+
+        // Attachment-only message whose only URI is untrusted yields no event at all.
+        let rejected_only = json!({
+            "type": "MESSAGE",
+            "message": {
+                "name": "m",
+                "sender": {"name": "u"},
+                "attachment": [{"downloadUri": "https://attacker.test/x.png"}]
+            },
+            "space": {"name": "spaces/X"}
+        })
+        .to_string();
+        assert!(adapter.parse_webhook(&rejected_only).unwrap().is_empty());
     }
 
     #[test]
@@ -1323,5 +1560,32 @@ mod tests {
         let token = sign_rs256(RSA_KID, &google_claims(PROJECT_NUMBER));
         assert!(!adapter.verify_request(&format!("Bearer {token}")).await);
         assert_eq!(mock.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn service_account_email_pins_the_token_identity() {
+        let (adapter, _) = verifying_adapter(PROJECT_NUMBER);
+        let adapter = adapter.with_service_account_email("Chat@System.GServiceAccount.com");
+        let token = sign_rs256(RSA_KID, &google_claims(PROJECT_NUMBER));
+        assert!(adapter.verify_request(&format!("Bearer {token}")).await);
+
+        let mut wrong_email = google_claims(PROJECT_NUMBER);
+        wrong_email["email"] = json!("other@system.gserviceaccount.com");
+        let wrong = sign_rs256(RSA_KID, &wrong_email);
+        assert!(!adapter.verify_request(&format!("Bearer {wrong}")).await);
+
+        let mut missing_email = google_claims(PROJECT_NUMBER);
+        missing_email
+            .as_object_mut()
+            .expect("claims object")
+            .remove("email");
+        let missing = sign_rs256(RSA_KID, &missing_email);
+        assert!(!adapter.verify_request(&format!("Bearer {missing}")).await);
+
+        // A blank override clears the pin, falling back to the project-number check alone.
+        let (unpinned, _) = verifying_adapter(PROJECT_NUMBER);
+        let unpinned = unpinned.with_service_account_email("   ");
+        let wrong = sign_rs256(RSA_KID, &wrong_email);
+        assert!(unpinned.verify_request(&format!("Bearer {wrong}")).await);
     }
 }

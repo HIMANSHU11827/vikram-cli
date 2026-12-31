@@ -56,6 +56,7 @@ pub enum KeyAction {
     ScrollUp(usize),
     ScrollDown(usize),
     SubmitPrompt,
+    ClearPrompt,
     InsertNewline,
     EnterShellMode,
     ExitShellMode,
@@ -80,6 +81,7 @@ pub enum KeyAction {
     PermissionNextPill,
     PermissionQuickPick(usize),
     PermissionConfirm,
+    PermissionRejectCancel,
     PermissionRejectChar(char),
     PermissionRejectBackspace,
 }
@@ -93,13 +95,6 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
-    // Global quit bindings.
-    if ctrl
-        && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') || c.eq_ignore_ascii_case(&'d'))
-    {
-        return KeyAction::Quit;
-    }
 
     // Leader chord resolution (`Ctrl+X` followed by the listed action keys).
     if ctx.leader_active {
@@ -225,6 +220,13 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
             KeyCode::PageDown => KeyAction::ScrollDown(5),
             KeyCode::Enter => KeyAction::SubmitPrompt,
             KeyCode::Backspace => KeyAction::Backspace,
+            KeyCode::Char(c)
+                if ctrl
+                    && !alt
+                    && (c.eq_ignore_ascii_case(&'c') || c.eq_ignore_ascii_case(&'d')) =>
+            {
+                KeyAction::CloseOverlay
+            }
             KeyCode::Char(c) if !ctrl && !alt => KeyAction::InsertChar(c),
             _ => KeyAction::None,
         };
@@ -237,11 +239,24 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
                 KeyCode::Esc => KeyAction::CloseOverlay,
                 KeyCode::Enter => KeyAction::PermissionConfirm,
                 KeyCode::Backspace => KeyAction::PermissionRejectBackspace,
+                KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'c') => {
+                    KeyAction::PermissionRejectCancel
+                }
+                KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'d') => {
+                    KeyAction::CloseOverlay
+                }
                 KeyCode::Char(c) if !ctrl && !alt => KeyAction::PermissionRejectChar(c),
                 _ => KeyAction::None,
             };
         }
         return match key.code {
+            KeyCode::Char(c)
+                if ctrl
+                    && !alt
+                    && (c.eq_ignore_ascii_case(&'c') || c.eq_ignore_ascii_case(&'d')) =>
+            {
+                KeyAction::PermissionQuickPick(2)
+            }
             KeyCode::Left | KeyCode::BackTab => KeyAction::PermissionPrevPill,
             KeyCode::Right | KeyCode::Tab => KeyAction::PermissionNextPill,
             KeyCode::Char('h') if !ctrl && !alt => KeyAction::PermissionPrevPill,
@@ -268,6 +283,9 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
     if ctx.autocomplete_open {
         match key.code {
             KeyCode::Esc => return KeyAction::CloseOverlay,
+            KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'c') => {
+                return KeyAction::CloseOverlay;
+            }
             KeyCode::Up => return KeyAction::MoveUp,
             KeyCode::Down => return KeyAction::MoveDown,
             KeyCode::Tab | KeyCode::Enter if !shift && !alt && !ctrl => {
@@ -286,6 +304,20 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         KeyCode::Esc => KeyAction::EscPressed,
         KeyCode::PageUp => KeyAction::ScrollUp(10),
         KeyCode::PageDown => KeyAction::ScrollDown(10),
+        KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'c') => {
+            if ctx.prompt_empty {
+                KeyAction::Quit
+            } else {
+                KeyAction::ClearPrompt
+            }
+        }
+        KeyCode::Char(c) if ctrl && !alt && c.eq_ignore_ascii_case(&'d') => {
+            if ctx.prompt_empty {
+                KeyAction::Quit
+            } else {
+                KeyAction::Delete
+            }
+        }
         KeyCode::Enter if shift || alt => KeyAction::InsertNewline,
         KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'j') => KeyAction::InsertNewline,
         KeyCode::Enter => KeyAction::SubmitPrompt,
@@ -328,5 +360,99 @@ pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
         }
         KeyCode::Char(c) if !ctrl && !alt => KeyAction::InsertChar(c),
         _ => KeyAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn plain(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn dialog_ctrl_c_and_ctrl_d_dismiss_instead_of_quitting() {
+        let ctx = KeyContext {
+            dialog_open: true,
+            prompt_empty: true,
+            ..Default::default()
+        };
+        assert_eq!(map_key_event(ctrl('c'), &ctx), KeyAction::CloseOverlay);
+        assert_eq!(map_key_event(ctrl('d'), &ctx), KeyAction::CloseOverlay);
+    }
+
+    #[test]
+    fn permission_pills_ctrl_c_and_ctrl_d_reject_instead_of_quitting() {
+        let ctx = KeyContext {
+            permission_open: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            map_key_event(ctrl('c'), &ctx),
+            KeyAction::PermissionQuickPick(2)
+        );
+        assert_eq!(
+            map_key_event(ctrl('d'), &ctx),
+            KeyAction::PermissionQuickPick(2)
+        );
+    }
+
+    #[test]
+    fn permission_reject_input_ctrl_c_cancels_and_ctrl_d_closes() {
+        let ctx = KeyContext {
+            permission_open: true,
+            permission_reject_input: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            map_key_event(ctrl('c'), &ctx),
+            KeyAction::PermissionRejectCancel
+        );
+        assert_eq!(map_key_event(ctrl('d'), &ctx), KeyAction::CloseOverlay);
+    }
+
+    #[test]
+    fn autocomplete_ctrl_c_closes_and_ctrl_d_falls_through() {
+        let ctx = KeyContext {
+            autocomplete_open: true,
+            prompt_empty: false,
+            ..Default::default()
+        };
+        assert_eq!(map_key_event(ctrl('c'), &ctx), KeyAction::CloseOverlay);
+        assert_eq!(map_key_event(ctrl('d'), &ctx), KeyAction::Delete);
+    }
+
+    #[test]
+    fn composer_quit_clear_and_delete_bindings() {
+        let empty = KeyContext {
+            prompt_empty: true,
+            ..Default::default()
+        };
+        assert_eq!(map_key_event(ctrl('c'), &empty), KeyAction::Quit);
+        assert_eq!(map_key_event(ctrl('d'), &empty), KeyAction::Quit);
+
+        let non_empty = KeyContext {
+            prompt_empty: false,
+            ..Default::default()
+        };
+        assert_eq!(map_key_event(ctrl('c'), &non_empty), KeyAction::ClearPrompt);
+        assert_eq!(map_key_event(ctrl('d'), &non_empty), KeyAction::Delete);
+    }
+
+    #[test]
+    fn leader_ctrl_c_and_ctrl_d_do_not_bypass_leader_handling() {
+        let ctx = KeyContext {
+            leader_active: true,
+            prompt_empty: true,
+            ..Default::default()
+        };
+        assert_eq!(map_key_event(ctrl('c'), &ctx), KeyAction::CancelLeader);
+        assert_eq!(map_key_event(ctrl('d'), &ctx), KeyAction::CancelLeader);
+        assert_eq!(map_key_event(plain('q'), &ctx), KeyAction::Quit);
     }
 }

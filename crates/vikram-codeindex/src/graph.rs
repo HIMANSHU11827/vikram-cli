@@ -109,19 +109,20 @@ pub fn traverse_bfs(
          ORDER BY file, start_line
          LIMIT ?2",
     )?;
-    let root_rows = root_stmt.query_map(params![name, (AMBIGUOUS_NAME_CEILING + 1) as i64], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            Symbol {
-                file: PathBuf::from(r.get::<_, String>(1)?),
-                name: r.get(2)?,
-                kind: parse_kind(&r.get::<_, String>(3)?),
-                start_line: r.get::<_, i64>(4)? as usize,
-                end_line: r.get::<_, i64>(5)? as usize,
-                signature: r.get(6)?,
-            },
-        ))
-    })?;
+    let root_rows =
+        root_stmt.query_map(params![name, (AMBIGUOUS_NAME_CEILING + 1) as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                Symbol {
+                    file: PathBuf::from(r.get::<_, String>(1)?),
+                    name: r.get(2)?,
+                    kind: parse_kind(&r.get::<_, String>(3)?),
+                    start_line: r.get::<_, i64>(4)? as usize,
+                    end_line: r.get::<_, i64>(5)? as usize,
+                    signature: r.get(6)?,
+                },
+            ))
+        })?;
     let mut root_pairs: Vec<(i64, Symbol)> = root_rows.filter_map(|r| r.ok()).collect();
     if root_pairs.len() > AMBIGUOUS_NAME_CEILING {
         let total_count: i64 = conn.query_row(

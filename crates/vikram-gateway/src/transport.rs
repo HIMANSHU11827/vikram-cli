@@ -137,6 +137,14 @@ pub struct HttpResponse {
     pub retry_after: Option<f64>,
 }
 
+/// Raw bytes from a binary response plus the response metadata a caller may need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BytesResponse {
+    pub body: Vec<u8>,
+    /// The server's `Content-Type` header value, when present and valid UTF-8.
+    pub content_type: Option<String>,
+}
+
 impl HttpResponse {
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
@@ -194,6 +202,37 @@ pub trait Transport: Send + Sync {
             "binary bodies are not supported by this transport".to_string(),
         ))
     }
+
+    /// Perform a binary request and return the body together with response metadata.
+    ///
+    /// This is the same guarded fetch as [`Transport::execute_bytes`], but it preserves the
+    /// server's `Content-Type` for callers such as outbound media uploads that need it. Simple
+    /// transports and test doubles that only implement `execute_bytes` keep working: the default
+    /// delegates to `execute_bytes` and reports no metadata.
+    async fn execute_bytes_response(
+        &self,
+        request: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<BytesResponse, TransportError> {
+        Ok(BytesResponse {
+            body: self.execute_bytes(request, max_bytes).await?,
+            content_type: None,
+        })
+    }
+
+    /// Fetch bytes from an operator-configured origin (for example a self-hosted Matrix
+    /// homeserver) that may legitimately resolve to a private or loopback address.
+    ///
+    /// Callers MUST validate the URL against their configured origin first, and the URL must not
+    /// come from untrusted user text. Redirects remain refused. The default delegates to
+    /// [`Transport::execute_bytes`], so test transports behave identically.
+    async fn execute_bytes_trusted(
+        &self,
+        request: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.execute_bytes(request, max_bytes).await
+    }
 }
 
 pub type SharedTransport = Arc<dyn Transport>;
@@ -207,6 +246,9 @@ pub struct ReqwestTransport {
     /// refuses private answers, and dials only the vetted addresses — so a public name cannot
     /// rebind to a private address between the guard's check and the connect.
     bytes_client: reqwest::Client,
+    /// Only for URLs validated against an operator-configured origin (for example a Matrix
+    /// homeserver on the local network). Refuses redirects but allows private addresses.
+    trusted_bytes_client: reqwest::Client,
 }
 
 /// DNS resolver for the bytes client. Every answer is checked against the same private-address
@@ -253,6 +295,7 @@ impl ReqwestTransport {
         Ok(Self {
             client: Self::build_client(true, false)?,
             bytes_client: Self::build_client(false, false)?,
+            trusted_bytes_client: Self::build_client(false, true)?,
         })
     }
 
@@ -282,6 +325,48 @@ impl ReqwestTransport {
         builder
             .build()
             .map_err(|err| TransportError::Request(err.to_string()))
+    }
+
+    async fn fetch_bytes(
+        &self,
+        client: &reqwest::Client,
+        request: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<BytesResponse, TransportError> {
+        let mut response = self.send(client, request).await?;
+        // Redirects are not followed for binary downloads: a 3xx would move the fetch somewhere
+        // the caller's URL validation never approved.
+        if response.status().is_redirection() {
+            return Err(TransportError::Request(
+                "the server answered with a redirect, which is not followed".to_string(),
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(length) = response.content_length()
+            && length > max_bytes as u64
+        {
+            return Err(TransportError::TooLarge(max_bytes));
+        }
+        // Stream the body and stop the moment it crosses the cap: `bytes()` would buffer the
+        // whole response first, letting a hostile server force an oversized allocation.
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| TransportError::Request(err.without_url().to_string()))?
+        {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(TransportError::TooLarge(max_bytes));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(BytesResponse { body, content_type })
     }
 
     pub fn into_shared(self) -> SharedTransport {
@@ -342,33 +427,30 @@ impl Transport for ReqwestTransport {
         request: HttpRequest,
         max_bytes: usize,
     ) -> Result<Vec<u8>, TransportError> {
-        let mut response = self.send(&self.bytes_client, request).await?;
-        // Redirects are not followed for binary downloads; a 3xx here means the attachment URL
-        // tried to move the fetch somewhere the caller's SSRF guard never vetted.
-        if response.status().is_redirection() {
-            return Err(TransportError::Request(
-                "the server answered with a redirect, which is not followed".to_string(),
-            ));
-        }
-        if let Some(length) = response.content_length()
-            && length > max_bytes as u64
-        {
-            return Err(TransportError::TooLarge(max_bytes));
-        }
-        // Stream the body and stop the moment it crosses the cap: `bytes()` would buffer the
-        // whole response first, letting a hostile server force an oversized allocation.
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        Ok(self
+            .fetch_bytes(&self.bytes_client, request, max_bytes)
+            .await?
+            .body)
+    }
+
+    async fn execute_bytes_response(
+        &self,
+        request: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<BytesResponse, TransportError> {
+        self.fetch_bytes(&self.bytes_client, request, max_bytes)
             .await
-            .map_err(|err| TransportError::Request(err.without_url().to_string()))?
-        {
-            if body.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(TransportError::TooLarge(max_bytes));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+    }
+
+    async fn execute_bytes_trusted(
+        &self,
+        request: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, TransportError> {
+        Ok(self
+            .fetch_bytes(&self.trusted_bytes_client, request, max_bytes)
+            .await?
+            .body)
     }
 }
 
@@ -430,6 +512,28 @@ mod tests {
             )
             .await;
         assert_eq!(fetched.ok(), Some(png));
+    }
+
+    #[tokio::test]
+    async fn execute_bytes_response_returns_the_content_type_header() {
+        let png = raw_png();
+        let addr = serve_once("image/png; charset=binary", &png).await;
+        let transport = match ReqwestTransport::new() {
+            Ok(transport) => transport,
+            Err(err) => unreachable!("a client builds without a network: {err}"),
+        };
+        let fetched = transport
+            .execute_bytes_response(HttpRequest::get(format!("http://{addr}/a.png")), 1024)
+            .await;
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(err) => unreachable!("the local test server must answer: {err}"),
+        };
+        assert_eq!(fetched.body, png);
+        assert_eq!(
+            fetched.content_type.as_deref(),
+            Some("image/png; charset=binary")
+        );
     }
 
     #[tokio::test]

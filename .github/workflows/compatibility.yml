@@ -50,7 +50,7 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee logs/clippy.log
           cargo test --workspace --locked 2>&1 | tee logs/test.log
           cargo test --locked -p vikram-acp 2>&1 | tee logs/acp-test.log
-          cargo test --locked -p vikram-cli acp 2>&1 | tee logs/acp-cli-test.log
+          cargo test --locked -p vikram-os acp 2>&1 | tee logs/acp-cli-test.log
           sh ./install.sh --help 2>&1 | tee logs/install-help.log
           sh ./install.sh --dry-run --version v0.0.0 --no-service --prefix "$RUNNER_TEMP/vikram" 2>&1 | tee logs/install-dry-run.log
 
@@ -69,8 +69,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo test exited $LASTEXITCODE" }
           cargo test --locked -p vikram-acp *>&1 | Tee-Object -FilePath logs/acp-test.log
           if ($LASTEXITCODE -ne 0) { throw "cargo test -p vikram-acp exited $LASTEXITCODE" }
-          cargo test --locked -p vikram-cli acp *>&1 | Tee-Object -FilePath logs/acp-cli-test.log
-          if ($LASTEXITCODE -ne 0) { throw "cargo test -p vikram-cli acp exited $LASTEXITCODE" }
+          cargo test --locked -p vikram-os acp *>&1 | Tee-Object -FilePath logs/acp-cli-test.log
+          if ($LASTEXITCODE -ne 0) { throw "cargo test -p vikram-os acp exited $LASTEXITCODE" }
 
           & sh ./install.sh --help *>&1 | Tee-Object -FilePath logs/install-help.log
           if ($LASTEXITCODE -ne 0) { throw "install.sh --help exited $LASTEXITCODE" }

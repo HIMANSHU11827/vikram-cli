@@ -30,35 +30,11 @@ pub struct GoalVerificationProvenance {
     pub checked_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalBudget {
-    max_steps: u32,
-    steps_used: u32,
-}
-
-impl GoalBudget {
-    pub fn new(max_steps: u32) -> Self {
-        Self {
-            max_steps,
-            steps_used: 0,
-        }
-    }
-
-    pub fn max_steps(&self) -> u32 {
-        self.max_steps
-    }
-
-    pub fn steps_used(&self) -> u32 {
-        self.steps_used
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalState {
     goal_id: String,
     completion_condition: String,
     status: GoalStatus,
-    budget: GoalBudget,
     epoch: u64,
     verification: Option<GoalVerification>,
     #[serde(default)]
@@ -68,16 +44,11 @@ pub struct GoalState {
 }
 
 impl GoalState {
-    pub fn new(
-        goal_id: impl Into<String>,
-        completion_condition: impl Into<String>,
-        budget: GoalBudget,
-    ) -> Self {
+    pub fn new(goal_id: impl Into<String>, completion_condition: impl Into<String>) -> Self {
         Self {
             goal_id: goal_id.into(),
             completion_condition: completion_condition.into(),
             status: GoalStatus::Active,
-            budget,
             epoch: 0,
             verification: None,
             check: None,
@@ -110,10 +81,6 @@ impl GoalState {
         self.status
     }
 
-    pub fn budget(&self) -> &GoalBudget {
-        &self.budget
-    }
-
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -127,21 +94,6 @@ impl GoalState {
         let next_epoch = self.next_epoch()?;
         self.epoch = next_epoch;
         Ok(next_epoch)
-    }
-
-    pub fn consume_step(&mut self, expected_epoch: u64) -> Result<(), GoalError> {
-        self.ensure_epoch(expected_epoch)?;
-        self.ensure_active()?;
-        if self.budget.steps_used >= self.budget.max_steps {
-            return Err(GoalError::BudgetExhausted {
-                limit: self.budget.max_steps,
-                used: self.budget.steps_used,
-            });
-        }
-        let next_epoch = self.next_epoch()?;
-        self.budget.steps_used += 1;
-        self.epoch = next_epoch;
-        Ok(())
     }
 
     pub fn record_verification(
@@ -241,8 +193,6 @@ impl GoalState {
 pub enum GoalError {
     #[error("stale goal epoch: expected {expected}, current {current}")]
     StaleEpoch { expected: u64, current: u64 },
-    #[error("goal step budget exhausted: {used}/{limit}")]
-    BudgetExhausted { limit: u32, used: u32 },
     #[error("goal verification has not passed: {0:?}")]
     VerificationNotPassed(GoalVerification),
     #[error("goal verification has not run")]
@@ -306,9 +256,6 @@ impl GoalCompletionGate {
 pub const GOALS_SPACE: &str = "goals";
 /// Blackboard tuple kind for session goals.
 pub const GOAL_KIND: &str = "goal";
-/// Default step budget for a newly declared goal.
-pub const DEFAULT_GOAL_MAX_STEPS: u32 = 20;
-
 fn goal_tuple_id(session_id: &str) -> String {
     format!("goal-{session_id}")
 }
@@ -406,12 +353,10 @@ fn parse_replace(input: &Value) -> Result<bool, ToolError> {
 /// Formats a compact volatile-context view of the active goal.
 pub fn format_goal_summary(goal: &GoalState) -> String {
     format!(
-        "id={} status={:?} verification={:?} steps={}/{} condition={}",
+        "id={} status={:?} verification={:?} condition={}",
         goal.goal_id(),
         goal.status(),
         goal.verification(),
-        goal.budget().steps_used(),
-        goal.budget().max_steps(),
         goal.completion_condition()
     )
 }
@@ -437,13 +382,6 @@ impl Tool for GoalSetTool {
                 "condition": {
                     "type": "string",
                     "description": "Verifiable completion condition, e.g. 'cargo test --workspace passes'"
-                },
-                "max_steps": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 200,
-                    "default": DEFAULT_GOAL_MAX_STEPS,
-                    "description": "Step budget before the goal fails"
                 },
                 "replace": {
                     "type": "boolean",
@@ -484,11 +422,6 @@ impl Tool for GoalSetTool {
             .ok_or_else(|| {
                 ToolError::InvalidArguments("missing non-empty string field `condition`".to_owned())
             })?;
-        let max_steps = input
-            .get("max_steps")
-            .and_then(Value::as_u64)
-            .map(|n| n.clamp(1, 200) as u32)
-            .unwrap_or(DEFAULT_GOAL_MAX_STEPS);
         let replace = parse_replace(&input)?;
         let expected_epoch = parse_optional_epoch(&input)?;
         if let Some(existing) = load_session_goal(&ctx.store, &ctx.session_id).await?
@@ -515,18 +448,13 @@ impl Tool for GoalSetTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let goal = GoalState::new(
-            format!("goal-{}-{}", ctx.session_id, now_ms()),
-            condition,
-            GoalBudget::new(max_steps),
-        )
-        .with_check(check);
+        let goal = GoalState::new(format!("goal-{}-{}", ctx.session_id, now_ms()), condition)
+            .with_check(check);
         save_session_goal(&ctx.store, &ctx.session_id, &goal).await?;
         Ok(ToolOutput::ok(format!(
-            "goal {} set: {} (max_steps={})",
+            "goal {} set: {}",
             goal.goal_id(),
-            goal.completion_condition(),
-            goal.budget().max_steps()
+            goal.completion_condition()
         )))
     }
 }
@@ -671,13 +599,10 @@ mod tests {
         let ctx = test_ctx(store.clone(), "ses-goal");
 
         let created = GoalSetTool
-            .execute(
-                json!({"condition": "cargo test passes", "max_steps": 3}),
-                ctx.clone(),
-            )
+            .execute(json!({"condition": "cargo test passes"}), ctx.clone())
             .await
             .expect("goal.set succeeds");
-        assert!(created.text.contains("max_steps=3"));
+        assert!(created.text.contains("cargo test passes"));
 
         let stored = load_session_goal(&store, "ses-goal")
             .await
@@ -724,26 +649,8 @@ mod tests {
     }
 
     #[test]
-    fn budget_exhaustion_stops_progress() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(1));
-
-        assert_eq!(goal.goal_id(), "goal-1");
-        assert_eq!(goal.completion_condition(), "tests pass");
-        assert_eq!(goal.budget().max_steps(), 1);
-        goal.consume_step(goal.epoch())
-            .expect("first step is within budget");
-        let error = goal
-            .consume_step(goal.epoch())
-            .expect_err("the second step must exhaust the goal budget");
-
-        assert!(matches!(error, GoalError::BudgetExhausted { .. }));
-        assert_eq!(goal.budget().steps_used(), 1);
-        assert_eq!(goal.status(), GoalStatus::Active);
-    }
-
-    #[test]
     fn stale_epoch_is_rejected() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut goal = GoalState::new("goal-1", "tests pass");
         let stale_epoch = goal.epoch();
 
         goal.advance_epoch(stale_epoch)
@@ -764,7 +671,7 @@ mod tests {
 
     #[test]
     fn skipped_verification_cannot_satisfy_goal() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut goal = GoalState::new("goal-1", "tests pass");
         goal.record_verification(goal.epoch(), GoalVerification::Skipped)
             .expect("verification outcome is recorded");
 
@@ -781,7 +688,7 @@ mod tests {
 
     #[test]
     fn failed_verification_cannot_satisfy_goal() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut goal = GoalState::new("goal-1", "tests pass");
         goal.record_verification(goal.epoch(), GoalVerification::Failed)
             .expect("verification outcome is recorded");
 
@@ -798,7 +705,7 @@ mod tests {
 
     #[test]
     fn passed_verification_satisfies_goal_exactly_once() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut goal = GoalState::new("goal-1", "tests pass");
         goal.record_verification(goal.epoch(), GoalVerification::Passed)
             .expect("verification outcome is recorded");
         let satisfied_epoch = goal.epoch();
@@ -817,7 +724,7 @@ mod tests {
 
     #[test]
     fn final_reply_gate_honors_goal_state() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut goal = GoalState::new("goal-1", "tests pass");
 
         let active_decision = GoalCompletionGate::evaluate_final_reply(&goal, goal.epoch())
             .expect("the current epoch is accepted");
@@ -838,7 +745,7 @@ mod tests {
 
     #[test]
     fn failed_and_abandoned_statuses_are_terminal() {
-        let mut failed = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut failed = GoalState::new("goal-1", "tests pass");
         failed
             .mark_failed(failed.epoch())
             .expect("an active goal may fail");
@@ -852,7 +759,7 @@ mod tests {
             .expect("the current epoch is accepted");
         assert_eq!(decision, GoalFinalReplyDecision::Allow);
 
-        let mut abandoned = GoalState::new("goal-2", "tests pass", GoalBudget::new(2));
+        let mut abandoned = GoalState::new("goal-2", "tests pass");
         abandoned
             .mark_abandoned(abandoned.epoch())
             .expect("an active goal may be abandoned");
@@ -974,19 +881,16 @@ mod tests {
 
     #[test]
     fn accepted_mutations_advance_epoch_monotonically() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2));
+        let mut goal = GoalState::new("goal-1", "tests pass");
         let initial_epoch = goal.epoch();
 
-        goal.consume_step(initial_epoch).expect("step is recorded");
-        let step_epoch = goal.epoch();
-        goal.record_verification(step_epoch, GoalVerification::Passed)
+        goal.record_verification(initial_epoch, GoalVerification::Passed)
             .expect("verification is recorded");
         let verification_epoch = goal.epoch();
         goal.mark_satisfied(verification_epoch)
             .expect("goal is satisfied");
 
-        assert!(initial_epoch < step_epoch);
-        assert!(step_epoch < verification_epoch);
+        assert!(initial_epoch < verification_epoch);
         assert!(verification_epoch < goal.epoch());
     }
 
@@ -1044,8 +948,7 @@ mod tests {
 
     #[test]
     fn checked_goal_gate_rejects_unattested_satisfied_state() {
-        let mut goal = GoalState::new("goal-1", "tests pass", GoalBudget::new(2))
-            .with_check(Some("cargo test".into()));
+        let mut goal = GoalState::new("goal-1", "tests pass").with_check(Some("cargo test".into()));
         let mut raw = serde_json::to_value(&goal).unwrap();
         raw["status"] = json!("Satisfied");
         raw["verification"] = json!("Passed");

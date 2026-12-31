@@ -99,9 +99,9 @@ enum Command {
         #[arg(long = "image")]
         images: Vec<PathBuf>,
 
-        /// Maximum LLM steps before the turn is stopped.
-        #[arg(long, default_value_t = 24)]
-        max_steps: u32,
+        /// Maximum LLM steps before the turn is stopped (default: unlimited).
+        #[arg(long)]
+        max_steps: Option<u32>,
 
         /// Skip the verification gate entirely.
         #[arg(long, conflicts_with = "verify_command")]
@@ -136,9 +136,9 @@ enum Command {
 
     /// Interactive REPL with live streaming, /steer, /interrupt, /compact, /approve, /status.
     Chat {
-        /// Maximum LLM steps per turn.
-        #[arg(long, default_value_t = 24)]
-        max_steps: u32,
+        /// Maximum LLM steps per turn (default: unlimited).
+        #[arg(long)]
+        max_steps: Option<u32>,
     },
 
     /// Run one ephemeral subagent on an isolated objective.
@@ -154,9 +154,9 @@ enum Command {
         #[arg(long)]
         worktree: bool,
 
-        /// Maximum LLM steps.
-        #[arg(long, default_value_t = 16)]
-        max_steps: u32,
+        /// Maximum LLM steps (default: unlimited).
+        #[arg(long)]
+        max_steps: Option<u32>,
     },
 
     /// Manage permanent, reusable specialist bots.
@@ -224,6 +224,13 @@ enum Command {
         open: bool,
     },
 
+    /// Run the messaging gateway for configured chat platforms, or manage platform
+    /// credentials and on/off toggles.
+    Gateway {
+        #[command(subcommand)]
+        action: Option<vikram_gateway_host::GatewayAction>,
+    },
+
     /// Launch the Vikram Desktop GUI (or open the Web App with `--web`, or compile with `--build`).
     Desktop {
         /// Compile `vikram-desktop` release binary on demand before launching.
@@ -234,17 +241,19 @@ enum Command {
         web: bool,
     },
 
-    /// Launch the desktop companion overlay with live voice capture and TTS.
+    /// Launch the desktop companion UI with live voice capture and TTS.
     Companion {
-        /// Placement mode (`docked`, `cursor`, `notch`, or `both`).
+        /// Placement mode (`docked`, `float`, `rail`, or `paired`).
+        /// Legacy `cursor` maps to `float`, `notch` to `rail`, `both` to `paired`.
         #[arg(long, default_value = "docked")]
         mode: String,
 
-        /// Drawn body form (`companion`, `sphere`, `blob`, or `cursor`).
+        /// Presence form (`knot`/`companion`, `spindle`, or `reed`; legacy aliases accepted).
         #[arg(long, default_value = "companion")]
         form: String,
 
-        /// Companion look/skin: classic, jarvis, glayos, ultren, anime, sarah, adrian, or rita. Omit to reuse the picked look.
+        /// Companion look/skin: `weft` (default), `kiln`, `orchard`, `dusk`, `carbon`, or
+        /// `newsprint`. Legacy look names are accepted. Omit to reuse the picked look.
         #[arg(long)]
         look: Option<String>,
 
@@ -383,7 +392,7 @@ enum Command {
         cmd: SandboxCommand,
     },
 
-    /// Inspect voice readiness or listen for a single voice utterance.
+    /// Inspect voice readiness, enroll the owner's voiceprint, or listen for one utterance.
     Voice {
         #[command(subcommand)]
         action: VoiceAction,
@@ -447,6 +456,22 @@ enum VoiceAction {
         #[arg(long)]
         run: bool,
     },
+    /// Record your voice samples and save an owner voiceprint for speaker ID.
+    Enroll {
+        /// Number of valid utterances to record (1-20).
+        #[arg(long, default_value_t = 3)]
+        samples: usize,
+        /// Maximum recording duration per sample in milliseconds (1000-60000).
+        #[arg(long, default_value_t = 4000)]
+        max_ms: u64,
+        /// Where to write the voiceprint JSON (defaults to voice_id_enrollment or
+        /// <vikram home>/voiceid/owner.json).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Overwrite an existing voiceprint.
+        #[arg(long)]
+        force: bool,
+    },
     /// Inspect or change voice.json settings (eagerness, engine, language, barge, wake, ...).
     Config {
         #[command(subcommand)]
@@ -461,9 +486,11 @@ enum VoiceAction {
 
 #[derive(Debug, Subcommand)]
 enum VoiceModelAction {
-    /// Pull a wavo hub model by name (e.g. `whisper-base`, multilingual).
+    /// Pull TinyASR model files (`tinyasr` or `tinyasr-all` for all five files, or
+    /// `tinyasr-en`, `tinyasr-hi`, `tinyasr-vad`, `tinyasr-lid`, `tinyasr-par`), or an
+    /// optional wavo hub model by name (e.g. `whisper-base`, multilingual).
     Pull { name: String },
-    /// List models already downloaded in the wavo cache.
+    /// List installed TinyASR model files and models already downloaded in the optional wavo cache.
     List,
 }
 
@@ -644,16 +671,42 @@ enum PluginsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Scaffold and Ed25519-sign a sandboxed Wasm LoopHook plugin.
+    /// Scaffold and Ed25519-sign a sandboxed Wasm plugin (v1 hooks or v2 ABI).
     Init {
         name: String,
         #[arg(long, default_value = "PreToolUse,PostToolUse")]
         hooks: String,
         #[arg(long)]
         global: bool,
+        /// Plugin ABI version: 1 (legacy hooks) or 2 (registration/capability ABI).
+        #[arg(long, default_value_t = 1)]
+        api_version: u32,
     },
-    /// Verify and execute a signed Wasm plugin's first declared hook.
+    /// Verify and execute a signed Wasm plugin's first declared hook/event.
     Verify { name: String },
+    /// Reload plugins from disk into the live catalog without restarting.
+    Reload,
+    /// Sign a built Wasm plugin artifact and write manifest.json + public key.
+    Sign {
+        name: String,
+        /// Path to the built .wasm module.
+        #[arg(long)]
+        wasm: std::path::PathBuf,
+        /// Ed25519 signing key hex (32 bytes). Generated and stored when omitted.
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        api_version: u32,
+        /// Comma-separated capabilities: tools,skills,commands,agents,config,events
+        #[arg(long, default_value = "tools,skills,commands,agents,config,events")]
+        capabilities: String,
+        /// Comma-separated host capabilities (fs.read, fs.list, fs.write, host.info)
+        #[arg(long, default_value = "")]
+        host_capabilities: String,
+        /// Installed under $VIKRAM_HOME/plugins instead of the workspace.
+        #[arg(long)]
+        global: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -674,6 +727,30 @@ enum McpCommand {
         url: Option<String>,
         #[arg(long)]
         global: bool,
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        #[arg(long = "header", value_name = "KEY=VALUE")]
+        headers: Vec<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long = "startup-timeout")]
+        startup_timeout: Option<u64>,
+        #[arg(long = "catalog-timeout")]
+        catalog_timeout: Option<u64>,
+        #[arg(long = "execution-timeout")]
+        execution_timeout: Option<u64>,
+        #[arg(long)]
+        protocol: Option<String>,
+        #[arg(long = "no-codemode")]
+        no_codemode: bool,
+        /// Accepted for config parity; no-op because pooled connections require the
+        /// modern `2026-07-28` protocol, which this runtime does not support.
+        #[arg(long)]
+        pool: bool,
+        #[arg(long = "type", value_name = "local|remote|stdio|http")]
+        transport_type: Option<String>,
     },
     /// Remove an MCP server entry from mcp.json.
     Remove {
@@ -681,6 +758,10 @@ enum McpCommand {
         #[arg(long)]
         global: bool,
     },
+    /// Trust this (or the given) workspace's `.vikram/mcp.json` for loading.
+    Trust { path: Option<String> },
+    /// Revoke trust for this (or the given) workspace's `.vikram/mcp.json`.
+    Untrust { path: Option<String> },
     /// Invoke a tool on a configured external MCP server (`tools/call`).
     Call {
         server: String,
@@ -773,9 +854,9 @@ enum BotCommand {
         #[arg(long)]
         worktree: bool,
 
-        /// Maximum LLM steps.
-        #[arg(long, default_value_t = 16)]
-        max_steps: u32,
+        /// Maximum LLM steps (default: unlimited).
+        #[arg(long)]
+        max_steps: Option<u32>,
     },
 
     /// Delete a bot.
@@ -1445,9 +1526,7 @@ async fn async_main(cli: Cli) {
             let res = match action {
                 VoiceConfigAction::List => commands::voice_config_list(),
                 VoiceConfigAction::Get { key } => commands::voice_config_get(&key),
-                VoiceConfigAction::Set { key, value } => {
-                    commands::voice_config_set(&key, &value)
-                }
+                VoiceConfigAction::Set { key, value } => commands::voice_config_set(&key, &value),
             };
             if let Err(err) = res {
                 exit_with(err);
@@ -1461,6 +1540,21 @@ async fn async_main(cli: Cli) {
                 VoiceModelAction::List => commands::voice_model_list(),
             };
             if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Voice {
+            action:
+                VoiceAction::Enroll {
+                    samples,
+                    max_ms,
+                    output,
+                    force,
+                },
+        } => {
+            if let Err(err) =
+                commands::voice_enroll(samples, max_ms, output.as_deref(), force).await
+            {
                 exit_with(err);
             }
         }
@@ -1543,6 +1637,36 @@ async fn async_main(cli: Cli) {
             };
             if let Err(err) = res {
                 exit_with(err);
+            }
+        }
+        Command::Gateway { action } => {
+            if let Some(action) = action {
+                if let Err(err) = vikram_gateway_host::gateway_config::run(action) {
+                    exit_with(vikram_os::OsError::Config(err));
+                }
+            } else {
+                let mut config = match vikram_runtime::Config::load_in_workspace(&cli.workspace) {
+                    Ok(config) => config,
+                    Err(err) => {
+                        eprintln!("vikram: using default runtime config: {err}");
+                        vikram_runtime::Config::default()
+                    }
+                };
+                config.workspace_root = Some(cli.workspace.clone());
+                config.mode = vikram_contracts::PermissionMode::parse(permissions.as_str())
+                    .unwrap_or_default();
+                if let Some(model) = cli.model.clone() {
+                    config.model = model;
+                }
+                if let Some(base_url) = cli.base_url.clone() {
+                    config.base_url = base_url;
+                }
+                if let Some(provider) = cli.provider.clone() {
+                    config.provider = provider;
+                }
+                if let Err(err) = vikram_gateway_host::run(config).await {
+                    exit_with(vikram_os::OsError::Config(err));
+                }
             }
         }
         other_cmd => {
@@ -1835,8 +1959,28 @@ async fn async_main(cli: Cli) {
                             name,
                             hooks,
                             global,
-                        } => commands::plugins_init(&app, &name, &hooks, global),
+                            api_version,
+                        } => commands::plugins_init(&app, &name, &hooks, global, api_version),
                         PluginsCommand::Verify { name } => commands::plugins_verify(&app, &name),
+                        PluginsCommand::Reload => commands::plugins_reload(&app),
+                        PluginsCommand::Sign {
+                            name,
+                            wasm,
+                            key,
+                            api_version,
+                            capabilities,
+                            host_capabilities,
+                            global,
+                        } => commands::plugins_sign(
+                            &app,
+                            &name,
+                            &wasm,
+                            key.as_deref(),
+                            api_version,
+                            &capabilities,
+                            &host_capabilities,
+                            global,
+                        ),
                     },
                     Command::Mcp { cmd } => match cmd {
                         McpCommand::List { json } => commands::mcp_list(&app, json).await,
@@ -1846,16 +1990,44 @@ async fn async_main(cli: Cli) {
                             args,
                             url,
                             global,
+                            env,
+                            headers,
+                            cwd,
+                            timeout,
+                            startup_timeout,
+                            catalog_timeout,
+                            execution_timeout,
+                            protocol,
+                            no_codemode,
+                            pool,
+                            transport_type,
                         } => commands::mcp_add(
                             &app,
                             &name,
-                            command.as_deref(),
-                            &args,
-                            url.as_deref(),
-                            global,
+                            &commands::McpAddOptions {
+                                command,
+                                args,
+                                url,
+                                global,
+                                env,
+                                headers,
+                                cwd,
+                                timeout_ms: timeout,
+                                startup_timeout_ms: startup_timeout,
+                                catalog_timeout_ms: catalog_timeout,
+                                execution_timeout_ms: execution_timeout,
+                                protocol,
+                                no_codemode,
+                                pool,
+                                transport_type,
+                            },
                         ),
                         McpCommand::Remove { name, global } => {
                             commands::mcp_remove(&app, &name, global)
+                        }
+                        McpCommand::Trust { path } => commands::mcp_trust(&app, path.as_deref()),
+                        McpCommand::Untrust { path } => {
+                            commands::mcp_untrust(&app, path.as_deref())
                         }
                         McpCommand::Call {
                             server,
@@ -1921,6 +2093,9 @@ async fn async_main(cli: Cli) {
                     | Command::Voice {
                         action: VoiceAction::Model { .. },
                     }
+                    | Command::Voice {
+                        action: VoiceAction::Enroll { .. },
+                    }
                     | Command::Subagent { .. }
                     | Command::Provider { .. }
                     | Command::Init { .. }
@@ -1937,7 +2112,8 @@ async fn async_main(cli: Cli) {
                     | Command::Desktop { .. }
                     | Command::Companion { .. }
                     | Command::Acp
-                    | Command::Cactus { .. } => unreachable!(),
+                    | Command::Cactus { .. }
+                    | Command::Gateway { .. } => unreachable!(),
                 };
                 app.shutdown().await;
                 if let Err(err) = result {
@@ -1965,6 +2141,7 @@ fn runs_agent_commands(command: &Command) -> bool {
             | Command::Dream { .. }
             | Command::Serve { .. }
             | Command::Web { .. }
+            | Command::Gateway { action: None }
             | Command::Companion { .. }
             | Command::Acp
             | Command::Voice {
@@ -2522,7 +2699,12 @@ mod tests {
         }
 
         let config_set = Cli::try_parse_from([
-            "vikram-os", "voice", "config", "set", "eot_eagerness", "patient",
+            "vikram-os",
+            "voice",
+            "config",
+            "set",
+            "eot_eagerness",
+            "patient",
         ])
         .expect("voice config set parse");
         assert!(matches!(
@@ -2533,10 +2715,9 @@ mod tests {
                 }
             }) if key == "eot_eagerness" && value == "patient"
         ));
-        let model_pull = Cli::try_parse_from([
-            "vikram-os", "voice", "model", "pull", "whisper-base",
-        ])
-        .expect("voice model pull parse");
+        let model_pull =
+            Cli::try_parse_from(["vikram-os", "voice", "model", "pull", "whisper-base"])
+                .expect("voice model pull parse");
         assert!(matches!(
             model_pull.command,
             Some(Command::Voice {
@@ -2566,6 +2747,57 @@ mod tests {
             }) => {
                 assert_eq!(max_ms, 5_000);
                 assert!(run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let enroll_default = Cli::try_parse_from(["vikram-os", "voice", "enroll"])
+            .expect("voice enroll default parse");
+        match enroll_default.command {
+            Some(Command::Voice {
+                action:
+                    VoiceAction::Enroll {
+                        samples,
+                        max_ms,
+                        output,
+                        force,
+                    },
+            }) => {
+                assert_eq!(samples, 3);
+                assert_eq!(max_ms, 4_000);
+                assert_eq!(output, None);
+                assert!(!force);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let enroll_opts = Cli::try_parse_from([
+            "vikram-os",
+            "voice",
+            "enroll",
+            "--samples",
+            "5",
+            "--max-ms",
+            "6000",
+            "--output",
+            "/tmp/owner.json",
+            "--force",
+        ])
+        .expect("voice enroll options parse");
+        match enroll_opts.command {
+            Some(Command::Voice {
+                action:
+                    VoiceAction::Enroll {
+                        samples,
+                        max_ms,
+                        output,
+                        force,
+                    },
+            }) => {
+                assert_eq!(samples, 5);
+                assert_eq!(max_ms, 6_000);
+                assert_eq!(output, Some(PathBuf::from("/tmp/owner.json")));
+                assert!(force);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -2599,9 +2831,9 @@ mod tests {
             "--mode",
             "cursor",
             "--form",
-            "sphere",
+            "spindle",
             "--look",
-            "ember",
+            "kiln",
         ])
         .expect("companion cursor");
         match cursor.command {
@@ -2613,8 +2845,8 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(mode, "cursor");
-                assert_eq!(form, "sphere");
-                assert_eq!(look.as_deref(), Some("ember"));
+                assert_eq!(form, "spindle");
+                assert_eq!(look.as_deref(), Some("kiln"));
                 assert!(!no_voice);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -2627,6 +2859,21 @@ mod tests {
                 assert!(no_voice);
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+
+        for flag in [
+            vec!["--renderer", "v2"],
+            vec!["--renderer", "v1"],
+            vec!["--companion", "v2"],
+            vec!["--v1"],
+            vec!["--v2"],
+        ] {
+            let mut args = vec!["vikram-os", "companion"];
+            args.extend(flag.iter().copied());
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "removed renderer flag {flag:?} must fail clap parsing"
+            );
         }
     }
 }

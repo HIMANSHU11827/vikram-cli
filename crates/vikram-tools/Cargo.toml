@@ -10,6 +10,7 @@ rust-version.workspace = true
 vikram-codeindex = { path = "../vikram-codeindex" }
 vikram-kernel.workspace = true
 vikram-loop.workspace = true
+vikram-runtime.workspace = true
 vikram-sandbox.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -32,6 +33,7 @@ tracing.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
+atspi = { version = "0.30.0", default-features = false, features = ["connection", "proxies", "wrappers", "tokio"] }
 
 [dev-dependencies]
 tempfile.workspace = true

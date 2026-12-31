@@ -11,9 +11,10 @@
 //! exactly once — the first call after a server starts usually lands while it is still indexing and
 //! answers too late — while every other failure is returned as it arrived.
 
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use crate::config_schema::LspConfig;
+use serde_json::{Map, Value, json};
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -64,6 +65,10 @@ pub enum LspError {
         code: i64,
         message: String,
     },
+    /// LSP is disabled by configuration (`lsp: false` or a `disabled: true` entry).
+    Disabled { reason: String },
+    /// The workspace config could not be loaded or a configured server is invalid.
+    Config { reason: String },
 }
 
 impl fmt::Display for LspError {
@@ -97,6 +102,8 @@ impl fmt::Display for LspError {
                 code,
                 message,
             } => write!(f, "language server rejected `{method}` ({code}): {message}"),
+            Self::Disabled { reason } => write!(f, "{reason}"),
+            Self::Config { reason } => write!(f, "LSP configuration error: {reason}"),
         }
     }
 }
@@ -122,6 +129,10 @@ pub struct ServerCommand {
     pub ext: String,
     /// The package or binary the user must install to provide this server.
     pub install: String,
+    /// Declared environment variables from `lsp.<name>.env` (never ambient values).
+    pub env: BTreeMap<String, String>,
+    /// `lsp.<name>.initialization`, deep-merged into the `initialize` request params.
+    pub initialization: BTreeMap<String, Value>,
 }
 
 impl ServerCommand {
@@ -130,13 +141,23 @@ impl ServerCommand {
     /// Deliberately simpler than a shell: quotes and escapes are not interpreted. An override that
     /// needs them should be wrapped in a small script instead.
     pub fn parse(line: &str, ext: &str, install: &str) -> Option<Self> {
-        let mut parts = line.split_whitespace();
-        let program = parts.next()?.to_string();
+        let parts: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        Self::from_args(&parts, ext, install)
+    }
+
+    /// Build a command from an argument vector such as `config.lsp.<name>.command`.
+    pub fn from_args(args: &[String], ext: &str, install: &str) -> Option<Self> {
+        let program = args.first()?.trim();
+        if program.is_empty() {
+            return None;
+        }
         Some(Self {
-            program,
-            args: parts.map(str::to_owned).collect(),
+            program: program.to_owned(),
+            args: args[1..].to_vec(),
             ext: ext.to_string(),
             install: install.to_string(),
+            env: BTreeMap::new(),
+            initialization: BTreeMap::new(),
         })
     }
 
@@ -186,7 +207,227 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
         "typescript-language-server",
     ),
     ("go", "gopls", "gopls"),
+    ("c", "clangd", "clangd"),
+    ("cc", "clangd", "clangd"),
+    ("cpp", "clangd", "clangd"),
+    ("h", "clangd", "clangd"),
+    ("hpp", "clangd", "clangd"),
 ];
+
+fn normalize_extension(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+/// The canonical built-in language id for an extension.
+pub fn builtin_language_for_extension(ext: &str) -> Option<&'static str> {
+    match normalize_extension(ext).as_str() {
+        "rs" => Some("rust"),
+        "py" | "pyi" => Some("python"),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some("typescript"),
+        "go" => Some("go"),
+        "c" | "cpp" | "cc" | "h" | "hpp" => Some("cpp"),
+        _ => None,
+    }
+}
+
+/// Names accepted in `lsp.<name>` for a built-in server.
+pub fn builtin_language_aliases(language: &str) -> &'static [&'static str] {
+    match language {
+        "rust" => &["rust", "rust-analyzer"],
+        "python" => &[
+            "python",
+            "pyright",
+            "basedpyright",
+            "basedpyright-langserver",
+            "pyright-langserver",
+            "pylsp",
+        ],
+        "typescript" => &[
+            "typescript",
+            "typescript-language-server",
+            "ts",
+            "javascript",
+        ],
+        "go" => &["go", "gopls"],
+        "cpp" => &["cpp", "c", "c++", "clangd"],
+        _ => &[],
+    }
+}
+
+/// Map an OpenCode-style server name to a built-in language id.
+pub fn builtin_language_for_server_name(name: &str) -> Option<&'static str> {
+    let lowered = name.trim().to_ascii_lowercase();
+    for language in ["rust", "python", "typescript", "go", "cpp"] {
+        if builtin_language_aliases(language).contains(&lowered.as_str()) {
+            return Some(language);
+        }
+    }
+    None
+}
+
+/// The effect of `Config.lsp` on one file extension.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LspConfigResolution {
+    pub disabled: bool,
+    pub disabled_reason: Option<String>,
+    pub server_name: Option<String>,
+    pub command: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    pub initialization: BTreeMap<String, Value>,
+}
+
+/// Apply `Config.lsp` for a single extension.
+///
+/// Precedence: explicit enabled entries claiming the extension (by `extensions`, or by a
+/// built-in name when `command` is set) win over built-in defaults; a disabled built-in entry
+/// disables that built-in; a disabled entry claiming an otherwise unsupported extension
+/// disables it too. `lsp: true` and `lsp: null` leave built-ins enabled.
+pub fn resolve_lsp_config(config: Option<&LspConfig>, ext: &str) -> LspConfigResolution {
+    let ext = normalize_extension(ext);
+    match config {
+        None | Some(LspConfig::Enabled(true)) => LspConfigResolution::default(),
+        Some(LspConfig::Enabled(false)) => LspConfigResolution {
+            disabled: true,
+            disabled_reason: Some("LSP is disabled by config (`lsp: false`)".to_owned()),
+            ..Default::default()
+        },
+        Some(LspConfig::Servers(servers)) => resolve_server_map(servers, &ext),
+    }
+}
+
+fn resolve_server_map(
+    servers: &BTreeMap<String, crate::config_schema::LspServerConfig>,
+    ext: &str,
+) -> LspConfigResolution {
+    let language = builtin_language_for_extension(ext);
+    let aliases = language.map(builtin_language_aliases).unwrap_or(&[]);
+
+    let mut explicit_enabled: Vec<(&str, &crate::config_schema::LspServerConfig, bool)> =
+        Vec::new();
+    let mut explicit_disabled: Vec<(&str, &crate::config_schema::LspServerConfig)> = Vec::new();
+    let mut builtin_enabled: Vec<(&str, &crate::config_schema::LspServerConfig)> = Vec::new();
+    let mut builtin_disabled: Vec<(&str, &crate::config_schema::LspServerConfig)> = Vec::new();
+
+    for (name, cfg) in servers {
+        let lowered = name.trim().to_ascii_lowercase();
+        let is_builtin = aliases.contains(&lowered.as_str());
+        let claims_ext = cfg.extensions.as_ref().is_some_and(|extensions| {
+            extensions.iter().any(|candidate| {
+                let normalized = normalize_extension(candidate);
+                !normalized.is_empty() && normalized == ext
+            })
+        });
+        if cfg.disabled.unwrap_or(false) {
+            if claims_ext {
+                explicit_disabled.push((name, cfg));
+            }
+            if is_builtin {
+                builtin_disabled.push((name, cfg));
+            }
+            continue;
+        }
+        if claims_ext {
+            explicit_enabled.push((name, cfg, is_builtin));
+        }
+        if is_builtin {
+            builtin_enabled.push((name, cfg));
+        }
+    }
+
+    // Explicit extension claims win, preferring a built-in-named entry, then lexicographic name.
+    explicit_enabled.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    if let Some((name, cfg, _)) = explicit_enabled.first() {
+        return resolution_from_entry(name, cfg);
+    }
+
+    if let Some((name, _)) = builtin_disabled.first() {
+        return LspConfigResolution {
+            disabled: true,
+            disabled_reason: Some(format!(
+                "LSP is disabled by config for .{ext} (server `{name}` sets `disabled: true`)"
+            )),
+            ..Default::default()
+        };
+    }
+
+    if let Some(language) = language {
+        if let Some((name, cfg)) = builtin_enabled
+            .iter()
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case(language))
+        {
+            return resolution_from_entry(name, cfg);
+        }
+        if let Some((name, cfg)) = builtin_enabled.first() {
+            return resolution_from_entry(name, cfg);
+        }
+    }
+
+    if let Some((name, _)) = explicit_disabled.first() {
+        return LspConfigResolution {
+            disabled: true,
+            disabled_reason: Some(format!(
+                "LSP is disabled by config for .{ext} (server `{name}` sets `disabled: true`)"
+            )),
+            ..Default::default()
+        };
+    }
+
+    LspConfigResolution::default()
+}
+
+fn resolution_from_entry(
+    name: &str,
+    cfg: &crate::config_schema::LspServerConfig,
+) -> LspConfigResolution {
+    LspConfigResolution {
+        disabled: false,
+        disabled_reason: None,
+        server_name: Some(name.to_owned()),
+        command: cfg.command.clone(),
+        env: cfg.env.clone().unwrap_or_default(),
+        initialization: cfg.initialization.clone().unwrap_or_default(),
+    }
+}
+
+/// Deep-merge `initialization` into LSP `initialize` params.
+///
+/// Objects merge recursively; arrays and scalars replace the existing value. Keys such as
+/// `initializationOptions` are merged in place when already present and inserted otherwise.
+pub fn merge_initialization(params: &mut Value, initialization: &BTreeMap<String, Value>) {
+    let Some(target) = params.as_object_mut() else {
+        return;
+    };
+    for (key, value) in initialization {
+        merge_json_value(target.entry(key.clone()).or_insert(Value::Null), value);
+    }
+}
+
+fn merge_json_value(target: &mut Value, overlay: &Value) {
+    match (target, overlay) {
+        (Value::Object(target_map), Value::Object(overlay_map)) => {
+            merge_json_maps(target_map, overlay_map);
+        }
+        (target, overlay) => *target = overlay.clone(),
+    }
+}
+
+fn merge_json_maps(target: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, value) in overlay {
+        merge_json_value(target.entry(key.clone()).or_insert(Value::Null), value);
+    }
+}
+
+/// Load `Config.lsp` for `workspace`, failing closed on configuration errors.
+pub fn load_lsp_config_for_workspace(workspace: &Path) -> Result<Option<LspConfig>, LspError> {
+    crate::config::Config::load_in_workspace(workspace)
+        .map(|config| config.lsp)
+        .map_err(|err| LspError::Config {
+            reason: format!(
+                "cannot load workspace config for `{}`: {err}",
+                workspace.display()
+            ),
+        })
+}
 
 /// The lower-cased extension of a path, without the dot.
 pub fn extension_of(path: &Path) -> Option<String> {
@@ -223,20 +464,80 @@ pub fn resolve_server(
     path: &Path,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<ServerCommand, LspError> {
+    resolve_server_with_config(path, env, None)
+}
+
+/// Resolve the server for a path with workspace `Config.lsp`.
+///
+/// Precedence: `lsp: false` disables everything; an enabled config server claiming the extension
+/// (explicit `extensions` or built-in name with `command`) wins over both built-in defaults and
+/// `VIKRAM_LSP_<EXT>`; a disabled entry forbids the extension/built-in (env cannot revive it);
+/// otherwise the env override replaces the built-in command when present.
+pub fn resolve_server_with_config(
+    path: &Path,
+    env: impl Fn(&str) -> Option<String>,
+    config: Option<&LspConfig>,
+) -> Result<ServerCommand, LspError> {
     let ext = extension_of(path).ok_or_else(|| LspError::NoExtension {
         path: path.display().to_string(),
     })?;
-    let env_key = format!("VIKRAM_LSP_{}", ext.to_uppercase());
-    if let Some(line) = env(&env_key)
-        && let Some(command) =
-            ServerCommand::parse(line.trim(), &ext, "the server named in the override")
-    {
+    let resolution = resolve_lsp_config(config, &ext);
+    if resolution.disabled {
+        return Err(LspError::Disabled {
+            reason: resolution
+                .disabled_reason
+                .unwrap_or_else(|| format!("LSP is disabled by config for .{ext}")),
+        });
+    }
+
+    if let Some(parts) = &resolution.command {
+        let Some(mut command) =
+            ServerCommand::from_args(parts, &ext, "the server configured in workspace lsp config")
+        else {
+            return Err(LspError::Config {
+                reason: format!(
+                    "configured LSP server `{}` for .{ext} has an empty command",
+                    resolution.server_name.as_deref().unwrap_or("unnamed")
+                ),
+            });
+        };
+        command.env = resolution.env;
+        command.initialization = resolution.initialization;
         return Ok(command);
     }
+
+    let env_key = format!("VIKRAM_LSP_{}", ext.to_uppercase());
+    if let Some(line) = env(&env_key)
+        && let Some(mut command) =
+            ServerCommand::parse(line.trim(), &ext, "the server named in the override")
+    {
+        command.env = resolution.env;
+        command.initialization = resolution.initialization;
+        return Ok(command);
+    }
+
     let Some((_, line, install)) = DEFAULTS.iter().find(|(known, _, _)| *known == ext) else {
+        if let Some(name) = &resolution.server_name {
+            return Err(LspError::Config {
+                reason: format!("configured LSP server `{name}` for .{ext} has no `command`"),
+            });
+        }
         return Err(LspError::Unsupported { ext });
     };
-    ServerCommand::parse(line, &ext, install).ok_or(LspError::Unsupported { ext })
+    let mut command = ServerCommand::parse(line, &ext, install)
+        .ok_or_else(|| LspError::Unsupported { ext: ext.clone() })?;
+    command.env = resolution.env;
+    command.initialization = resolution.initialization;
+    Ok(command)
+}
+
+/// Resolve the server for a path using layered workspace config and the process environment.
+pub fn server_for_path_in_workspace(
+    path: &Path,
+    workspace: &Path,
+) -> Result<ServerCommand, LspError> {
+    let config = load_lsp_config_for_workspace(workspace)?;
+    resolve_server_with_config(path, |key| std::env::var(key).ok(), config.as_ref())
 }
 
 /// How long to wait for a response; `VIKRAM_LSP_TIMEOUT_MS` overrides [`DEFAULT_TIMEOUT`].
@@ -375,6 +676,7 @@ impl LspClient {
         command
             .args(&server.args)
             .current_dir(root)
+            .envs(&server.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Drained on its own thread: a server that logs heavily must not fill a pipe we never
@@ -492,7 +794,7 @@ impl LspClient {
     /// `initialize` + `initialized`. Kept separate so a failed handshake drops the child.
     fn initialize(&mut self, root: &Path) -> Result<(), LspError> {
         let root_uri = path_to_uri(root);
-        let params = json!({
+        let mut params = json!({
             "processId": std::process::id(),
             "clientInfo": {"name": "vikram", "version": env!("CARGO_PKG_VERSION")},
             "rootUri": root_uri,
@@ -510,6 +812,7 @@ impl LspClient {
                 "workspace": {"workspaceFolders": true, "configuration": true}
             }
         });
+        merge_initialization(&mut params, &self.server.initialization);
         let result = self.request_once("initialize", &params)?;
         self.capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);
         self.pull_diagnostics = self
@@ -955,6 +1258,8 @@ fn forget<V>(clients: &Mutex<HashMap<String, Arc<Mutex<V>>>>, key: &str) {
 /// requires — one server is one peer, and its answers arrive on one stream.
 pub struct LspPool {
     clients: Mutex<HashMap<String, Arc<Mutex<LspClient>>>>,
+    #[cfg(test)]
+    config_override: Option<Option<LspConfig>>,
 }
 
 static POOL: LazyLock<LspPool> = LazyLock::new(LspPool::new);
@@ -969,7 +1274,61 @@ impl LspPool {
     pub fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            config_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_config(mut self, config: Option<LspConfig>) -> Self {
+        self.config_override = Some(config);
+        self
+    }
+
+    fn load_config(&self, root: &Path) -> Result<Option<LspConfig>, LspError> {
+        #[cfg(test)]
+        if let Some(config) = &self.config_override {
+            return Ok(config.clone());
+        }
+        load_lsp_config_for_workspace(root)
+    }
+
+    /// Apply workspace `Config.lsp` to a server passed directly to [`LspPool::get`].
+    fn apply_config(
+        mut server: ServerCommand,
+        config: Option<&LspConfig>,
+    ) -> Result<ServerCommand, LspError> {
+        let resolution = resolve_lsp_config(config, &server.ext);
+        if resolution.disabled {
+            return Err(LspError::Disabled {
+                reason: resolution
+                    .disabled_reason
+                    .unwrap_or_else(|| format!("LSP is disabled by config for .{}", server.ext)),
+            });
+        }
+        if let Some(parts) = &resolution.command {
+            let Some(configured) = ServerCommand::from_args(
+                parts,
+                &server.ext,
+                "the server configured in workspace lsp config",
+            ) else {
+                return Err(LspError::Config {
+                    reason: format!(
+                        "configured LSP server `{}` for .{} has an empty command",
+                        resolution.server_name.as_deref().unwrap_or("unnamed"),
+                        server.ext
+                    ),
+                });
+            };
+            server.program = configured.program;
+            server.args = configured.args;
+            server.install = configured.install;
+        }
+        server.env.extend(resolution.env);
+        if !resolution.initialization.is_empty() {
+            server.initialization.extend(resolution.initialization);
+        }
+        Ok(server)
     }
 
     /// The process-wide pool used by the `lsp.*` tools.
@@ -989,10 +1348,21 @@ impl LspPool {
         file: &Path,
         action: impl FnOnce(&mut LspClient) -> Result<T, LspError>,
     ) -> Result<T, LspError> {
-        let server = server_for_path(file)?;
+        let config = self.load_config(root)?;
+        let server =
+            resolve_server_with_config(file, |key| std::env::var(key).ok(), config.as_ref())?;
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let key = pool_key(&server, &root);
-        let client = self.get(&server, &root)?;
+        self.call_resolved(&root, &server, action)
+    }
+
+    fn call_resolved<T>(
+        &self,
+        root: &Path,
+        server: &ServerCommand,
+        action: impl FnOnce(&mut LspClient) -> Result<T, LspError>,
+    ) -> Result<T, LspError> {
+        let key = pool_key(server, root);
+        let client = self.get_resolved(server, root)?;
         // Recorded before locking: `get` already replaces a poisoned client, so this only catches a
         // panic that landed in the gap between the two, and such a client must not be reused.
         let poisoned = client.is_poisoned();
@@ -1014,6 +1384,16 @@ impl LspPool {
     /// A dead or poisoned client is dropped from the map here, so a server that died between calls
     /// is respawned by the call that discovers it rather than poisoning every later one.
     pub fn get(
+        &self,
+        server: &ServerCommand,
+        root: &Path,
+    ) -> Result<Arc<Mutex<LspClient>>, LspError> {
+        let config = self.load_config(root)?;
+        let server = Self::apply_config(server.clone(), config.as_ref())?;
+        self.get_resolved(&server, root)
+    }
+
+    fn get_resolved(
         &self,
         server: &ServerCommand,
         root: &Path,
@@ -1178,6 +1558,8 @@ mod tests {
             args: Vec::new(),
             ext: "rs".into(),
             install: "rust-analyzer".into(),
+            env: BTreeMap::new(),
+            initialization: BTreeMap::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let err =
@@ -1204,6 +1586,8 @@ mod tests {
             ],
             ext: "rs".into(),
             install: "rust-analyzer".into(),
+            env: BTreeMap::new(),
+            initialization: BTreeMap::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let err = LspClient::start_with_timeout(&server, dir.path(), Duration::from_millis(500))
@@ -1359,5 +1743,153 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         // The pool is a process-global: a client that could not cross threads would not compile.
         assert_send_sync::<LspPool>();
+    }
+
+    fn lsp_config(value: Value) -> LspConfig {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn lsp_false_disables_every_extension() {
+        let config = lsp_config(json!(false));
+        let err =
+            resolve_server_with_config(Path::new("/w/main.rs"), no_env, Some(&config)).unwrap_err();
+        assert!(matches!(err, LspError::Disabled { .. }), "{err:?}");
+        assert!(err.to_string().contains("disabled by config"), "{err}");
+    }
+
+    #[test]
+    fn configured_server_claims_an_extension_case_insensitively() {
+        let config = lsp_config(json!({
+            "lua": {
+                "command": ["lua-ls", "--stdio"],
+                "extensions": [".LUA"]
+            }
+        }));
+        let server =
+            resolve_server_with_config(Path::new("/w/init.lua"), no_env, Some(&config)).unwrap();
+        assert_eq!(server.program, "lua-ls");
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+        assert_eq!(server.ext, "lua");
+    }
+
+    #[test]
+    fn disabled_builtin_and_disabled_custom_extension_fail_closed() {
+        let config = lsp_config(json!({
+            "rust": {"disabled": true},
+            "other": {"disabled": true, "extensions": ["lua"]}
+        }));
+        let env = |key: &str| (key == "VIKRAM_LSP_RS").then(|| "env-ra".to_string());
+        let rust =
+            resolve_server_with_config(Path::new("/w/main.rs"), env, Some(&config)).unwrap_err();
+        assert!(matches!(rust, LspError::Disabled { .. }), "{rust:?}");
+        assert!(rust.to_string().contains("disabled by config"), "{rust}");
+        let lua =
+            resolve_server_with_config(Path::new("/w/init.lua"), env, Some(&config)).unwrap_err();
+        assert!(matches!(lua, LspError::Disabled { .. }), "{lua:?}");
+    }
+
+    #[test]
+    fn builtin_names_override_commands_and_beat_env_overrides() {
+        let config = lsp_config(json!({
+            "rust-analyzer": {"command": ["configured-ra", "--stdio"]}
+        }));
+        let env = |key: &str| (key == "VIKRAM_LSP_RS").then(|| "env-ra".to_string());
+        let server =
+            resolve_server_with_config(Path::new("/w/main.rs"), env, Some(&config)).unwrap();
+        assert_eq!(server.program, "configured-ra");
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+
+        for (name, ext) in [
+            ("python", "py"),
+            ("pyright", "py"),
+            ("typescript", "ts"),
+            ("go", "go"),
+            ("cpp", "cpp"),
+            ("clangd", "cpp"),
+        ] {
+            let mut servers = Map::new();
+            servers.insert(
+                name.to_owned(),
+                json!({"command": [format!("{name}-custom")]}),
+            );
+            let config = lsp_config(Value::Object(servers));
+            let server = resolve_server_with_config(
+                Path::new(&format!("/w/a.{ext}")),
+                no_env,
+                Some(&config),
+            )
+            .unwrap();
+            assert_eq!(server.program, format!("{name}-custom"), "{name}");
+        }
+    }
+
+    #[test]
+    fn env_override_still_applies_to_unmatched_builtin() {
+        let config = lsp_config(json!({
+            "lua": {"command": ["lua-ls"], "extensions": ["lua"]}
+        }));
+        let env = |key: &str| (key == "VIKRAM_LSP_RS").then(|| "env-ra --stdio".to_string());
+        let server =
+            resolve_server_with_config(Path::new("/w/main.rs"), env, Some(&config)).unwrap();
+        assert_eq!(server.program, "env-ra");
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+    }
+
+    #[test]
+    fn config_env_and_initialization_attach_and_merge_into_initialize_params() {
+        let config = lsp_config(json!({
+            "lua": {
+                "command": ["lua-ls"],
+                "extensions": ["lua"],
+                "env": {"LUA_LOG": "debug"},
+                "initialization": {
+                    "initializationOptions": {"setting": true, "nested": {"a": 1}},
+                    "rootExtra": "yes"
+                }
+            }
+        }));
+        let server =
+            resolve_server_with_config(Path::new("/w/init.lua"), no_env, Some(&config)).unwrap();
+        assert_eq!(server.env.get("LUA_LOG").map(String::as_str), Some("debug"));
+        assert_eq!(server.initialization.get("rootExtra"), Some(&json!("yes")));
+
+        let mut params = json!({
+            "capabilities": {"textDocument": {"hover": {"contentFormat": ["markdown"]}}},
+            "initializationOptions": {"existing": 1, "nested": {"b": 2}}
+        });
+        merge_initialization(&mut params, &server.initialization);
+        assert_eq!(params["initializationOptions"]["existing"], json!(1));
+        assert_eq!(params["initializationOptions"]["setting"], json!(true));
+        assert_eq!(params["initializationOptions"]["nested"]["a"], json!(1));
+        assert_eq!(params["initializationOptions"]["nested"]["b"], json!(2));
+        assert_eq!(params["rootExtra"], json!("yes"));
+        assert_eq!(
+            params["capabilities"]["textDocument"]["hover"]["contentFormat"][0],
+            json!("markdown")
+        );
+    }
+
+    #[test]
+    fn custom_server_without_a_command_fails_closed() {
+        let config = lsp_config(json!({
+            "lua": {"extensions": ["lua"], "env": {"A": "B"}}
+        }));
+        let err = resolve_server_with_config(Path::new("/w/init.lua"), no_env, Some(&config))
+            .unwrap_err();
+        assert!(matches!(err, LspError::Config { .. }), "{err:?}");
+        assert!(err.to_string().contains("no `command`"), "{err}");
+    }
+
+    #[test]
+    fn pool_refuses_to_spawn_when_config_disables_lsp() {
+        let pool = LspPool::new().with_config(Some(lsp_config(json!(false))));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.rs");
+        let err = pool
+            .call(dir.path(), &file, |_| Ok(()))
+            .expect_err("disabled lsp must fail before spawning");
+        assert!(matches!(err, LspError::Disabled { .. }), "{err:?}");
+        assert!(pool.is_empty());
     }
 }

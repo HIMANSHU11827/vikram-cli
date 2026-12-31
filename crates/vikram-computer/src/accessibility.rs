@@ -16,12 +16,20 @@ pub struct Element {
 }
 
 impl Element {
-    pub fn bounds(&self) -> (i32, i32, u32, u32) { (self.x, self.y, self.width, self.height) }
+    pub fn bounds(&self) -> (i32, i32, u32, u32) {
+        (self.x, self.y, self.width, self.height)
+    }
     pub fn contains_point(&self, px: i32, py: i32) -> bool {
-        px >= self.x && py >= self.y && px < self.x + self.width as i32 && py < self.y + self.height as i32
+        px >= self.x
+            && py >= self.y
+            && px < self.x + self.width as i32
+            && py < self.y + self.height as i32
     }
     pub fn center(&self) -> (i32, i32) {
-        (self.x + self.width as i32 / 2, self.y + self.height as i32 / 2)
+        (
+            self.x + self.width as i32 / 2,
+            self.y + self.height as i32 / 2,
+        )
     }
 }
 
@@ -40,9 +48,13 @@ impl ElementResolver {
             }
         }
         let lower = s.to_lowercase();
-        table.elements.iter().find(|e| {
-            e.name.to_lowercase().contains(&lower) || e.role.to_lowercase().contains(&lower)
-        }).cloned()
+        table
+            .elements
+            .iter()
+            .find(|e| {
+                e.name.to_lowercase().contains(&lower) || e.role.to_lowercase().contains(&lower)
+            })
+            .cloned()
     }
 }
 
@@ -52,9 +64,15 @@ pub struct ElementTable {
 }
 
 impl ElementTable {
-    pub fn new() -> Self { Self { elements: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            elements: Vec::new(),
+        }
+    }
     pub fn insert(&mut self, el: Element) {
-        if self.elements.len() < MAX_ELEMENTS { self.elements.push(el); }
+        if self.elements.len() < MAX_ELEMENTS {
+            self.elements.push(el);
+        }
     }
     pub fn find_by_role(&self, role: &str) -> Vec<&Element> {
         self.elements.iter().filter(|e| e.role == role).collect()
@@ -72,7 +90,9 @@ impl ElementTable {
         // Try JSON array of objects first
         if let Ok(v) = serde_json::from_str::<Vec<Element>>(input) {
             let mut t = Self::new();
-            for el in v { t.insert(el); }
+            for el in v {
+                t.insert(el);
+            }
             return t;
         }
         // Fallback: lines "id|role|name|x|y|w|h"
@@ -80,8 +100,21 @@ impl ElementTable {
         for line in input.lines() {
             let parts: Vec<&str> = line.split('|').collect();
             if parts.len() >= 7 {
-                if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (parts[3].parse(), parts[4].parse(), parts[5].parse(), parts[6].parse()) {
-                    t.insert(Element { id: parts[0].into(), role: parts[1].into(), name: parts[2].into(), x, y, width: w, height: h });
+                if let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                    parts[3].parse(),
+                    parts[4].parse(),
+                    parts[5].parse(),
+                    parts[6].parse(),
+                ) {
+                    t.insert(Element {
+                        id: parts[0].into(),
+                        role: parts[1].into(),
+                        name: parts[2].into(),
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    });
                 }
             }
         }
@@ -105,7 +138,11 @@ impl ElementIdentity {
 
     /// Builds a normalized [`ElementIdentity`] from raw `role` and `name` strings.
     pub fn from_role_name(role: &str, name: &str) -> Self {
-        let norm_role = role.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let norm_role = role
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         let head = name
             .split(", Value: ")
             .next()
@@ -116,7 +153,11 @@ impl ElementIdentity {
             .split(" Selected text: ")
             .next()
             .unwrap_or(name);
-        let norm_name = head.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let norm_name = head
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         Self {
             role: norm_role,
             name: norm_name,
@@ -423,9 +464,7 @@ impl SameControlGuard {
             let sim = jaccard_token_similarity(&before.window_text, &after.window_text);
             if sim < SAME_CONTROL_MIN_JACCARD {
                 return SameControlVerdict::Failed {
-                    reason: format!(
-                        "window text Jaccard {sim:.3} < {SAME_CONTROL_MIN_JACCARD:.2}"
-                    ),
+                    reason: format!("window text Jaccard {sim:.3} < {SAME_CONTROL_MIN_JACCARD:.2}"),
                 };
             }
         }
@@ -440,21 +479,45 @@ mod tests {
     #[test]
     fn resolver_numeric() {
         let mut t = ElementTable::new();
-        t.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x:0,y:0,width:10,height:10 });
+        t.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let e = ElementResolver::resolve("#1", &t).unwrap();
         assert_eq!(e.name, "OK");
     }
     #[test]
     fn bounds_helpers() {
-        let e = Element { id: "1".into(), role: "button".into(), name: "OK".into(), x:5,y:5,width:10,height:10 };
-        assert!(e.contains_point(6,6));
-        assert!(!e.contains_point(0,0));
-        assert_eq!(e.center(), (10,10));
+        let e = Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 5,
+            y: 5,
+            width: 10,
+            height: 10,
+        };
+        assert!(e.contains_point(6, 6));
+        assert!(!e.contains_point(0, 0));
+        assert_eq!(e.center(), (10, 10));
     }
     #[test]
     fn visible_and_count() {
         let mut t = ElementTable::new();
-        t.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x:0,y:0,width:10,height:10 });
+        t.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         assert_eq!(t.visible_elements().len(), 1);
         assert_eq!(t.count(), 1);
     }
@@ -609,7 +672,11 @@ mod tests {
         // Top-left 72x36 corner
         let mut tl = base_control_snapshot();
         tl.box_rect = ControlBox::new(10, 6, 24, 24);
-        assert!(is_in_window_corner_zone(&tl.box_rect, tl.screen_w, tl.screen_h));
+        assert!(is_in_window_corner_zone(
+            &tl.box_rect,
+            tl.screen_w,
+            tl.screen_h
+        ));
         assert!(matches!(
             SameControlGuard::verify(&tl, &tl),
             SameControlVerdict::Failed { .. }
@@ -618,7 +685,11 @@ mod tests {
         // Top-right 72x36 corner (1280 - 72 = 1208)
         let mut tr = base_control_snapshot();
         tr.box_rect = ControlBox::new(1240, 6, 24, 24);
-        assert!(is_in_window_corner_zone(&tr.box_rect, tr.screen_w, tr.screen_h));
+        assert!(is_in_window_corner_zone(
+            &tr.box_rect,
+            tr.screen_w,
+            tr.screen_h
+        ));
         assert!(matches!(
             SameControlGuard::verify(&tr, &tr),
             SameControlVerdict::Failed { .. }

@@ -194,9 +194,7 @@ impl Provider for CactusProvider {
                     max_tokens,
                     threads,
                 )
-                .map_err(|err| {
-                    ProviderError::Stream(format!("cactus complete failed: {err}"))
-                })?;
+                .map_err(|err| ProviderError::Stream(format!("cactus complete failed: {err}")))?;
                 Ok(raw)
             })
             .await;
@@ -404,9 +402,10 @@ fn describe_request_images(
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
-            let desc = cactus_plugin::describe_rgb(&rgb, width, height, threads).map_err(|err| {
-                ProviderError::Stream(format!("cactus mirage describe failed: {err}"))
-            })?;
+            let desc =
+                cactus_plugin::describe_rgb(&rgb, width, height, threads).map_err(|err| {
+                    ProviderError::Stream(format!("cactus mirage describe failed: {err}"))
+                })?;
             msg_descs.push(desc.trim().to_owned());
         }
         descriptions.push(msg_descs);

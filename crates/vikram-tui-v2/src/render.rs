@@ -1,5 +1,6 @@
 //! OpenCode v2 pixel-faithful rendering in `ratatui 0.30`.
 
+use crate::error_display::format_error;
 use crate::plasma::PlasmaIndicator;
 use crate::spinner::ClaudeSpinner;
 use crate::state::{
@@ -20,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vikram_kernel::{
     ActivityState, EntityType, SessionBelief, SessionState, activity_for_tool,
-    classify_session_entity,
+    classify_session_entity, estimate_cost_usd,
 };
 
 /// 6-row pixel-art bitmap for `VIKRAM` (`0`=bg, `1`=foreground, `2`=tinted shadow).
@@ -1608,17 +1609,15 @@ fn build_transcript_lines(
                 }
 
                 if let Some(err) = error {
-                    for wrapped in wrap_text(err, inner_width.saturating_sub(2).max(8)) {
-                        push_owned(
-                            &mut lines,
-                            &mut owners,
-                            Line::from(vec![
-                                Span::raw("    "),
-                                Span::styled(wrapped, Style::default().fg(theme.error)),
-                            ]),
-                            Some(idx),
-                        );
-                    }
+                    push_error_notice(
+                        &mut lines,
+                        &mut owners,
+                        err,
+                        theme,
+                        inner_width,
+                        "    ",
+                        Some(idx),
+                    );
                 }
             }
             TranscriptRow::CompactionDivider {
@@ -1644,48 +1643,74 @@ fn build_transcript_lines(
                 );
             }
             TranscriptRow::StopGateNotice { gate, reason } => {
-                push_owned(
-                    &mut lines,
-                    &mut owners,
-                    Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(
+                let reason_width = inner_width.saturating_sub(4).max(8);
+                let mut first = true;
+                for wrapped in wrap_text(reason, reason_width) {
+                    let mut spans = vec![Span::raw("  ")];
+                    if first {
+                        first = false;
+                        spans.push(Span::styled(
                             format!("△ Stop gate [{gate}]: "),
                             Style::default()
                                 .fg(theme.warning)
                                 .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(reason.clone(), Style::default().fg(theme.text)),
-                    ]),
-                    None,
+                        ));
+                    } else {
+                        spans.push(Span::raw("    "));
+                    }
+                    spans.push(Span::styled(wrapped, Style::default().fg(theme.text)));
+                    push_owned(&mut lines, &mut owners, Line::from(spans), None);
+                }
+            }
+            TranscriptRow::QuestionNotice {
+                question,
+                choices,
+                answer,
+            } => {
+                push_question_notice(
+                    &mut lines,
+                    &mut owners,
+                    question,
+                    choices,
+                    answer.as_deref(),
+                    theme,
+                    inner_width,
                 );
             }
             TranscriptRow::SystemNotice { text, is_error } => {
-                let color = if *is_error {
-                    theme.error
+                if *is_error {
+                    push_error_notice(
+                        &mut lines,
+                        &mut owners,
+                        text,
+                        theme,
+                        inner_width,
+                        "  ",
+                        None,
+                    );
                 } else {
-                    theme.text_muted
-                };
-                let notice_width = inner_width.saturating_sub(2).max(8);
-                let mut first_line = true;
-                for raw_line in text.split('\n') {
-                    for wrapped in wrap_text(raw_line, notice_width) {
-                        let prefix = if first_line {
-                            first_line = false;
-                            Span::styled("● ", Style::default().fg(color))
-                        } else {
-                            Span::raw("  ")
-                        };
-                        push_owned(
-                            &mut lines,
-                            &mut owners,
-                            Line::from(vec![
-                                Span::raw("  "),
-                                prefix,
-                                Span::styled(wrapped, Style::default().fg(color)),
-                            ]),
-                            None,
-                        );
+                    let color = theme.text_muted;
+                    let notice_width = inner_width.saturating_sub(2).max(8);
+                    let mut first_line = true;
+                    for raw_line in text.split('\n') {
+                        for wrapped in wrap_text(raw_line, notice_width) {
+                            let prefix = if first_line {
+                                first_line = false;
+                                Span::styled("● ", Style::default().fg(color))
+                            } else {
+                                Span::raw("  ")
+                            };
+                            push_owned(
+                                &mut lines,
+                                &mut owners,
+                                Line::from(vec![
+                                    Span::raw("  "),
+                                    prefix,
+                                    Span::styled(wrapped, Style::default().fg(color)),
+                                ]),
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -1693,6 +1718,190 @@ fn build_transcript_lines(
     }
 
     (lines, owners)
+}
+
+/// Render an error as a compact card: a short red headline, plain body text, an optional next
+/// step, and the provider's own message in muted text. Raw JSON stays out of the transcript.
+fn push_error_notice(
+    lines: &mut Vec<Line<'static>>,
+    owners: &mut Vec<Option<usize>>,
+    raw: &str,
+    theme: &ThemePalette,
+    inner_width: usize,
+    indent: &'static str,
+    owner: Option<usize>,
+) {
+    let error = format_error(raw);
+    let base_width = inner_width.saturating_sub(indent.width() + 2).max(8);
+    let icon_style = Style::default().fg(theme.error);
+    let title_style = Style::default()
+        .fg(theme.error)
+        .add_modifier(Modifier::BOLD);
+    let rail_style = Style::default().fg(theme.text_muted);
+    let body_style = Style::default().fg(theme.text);
+    let detail_style = Style::default().fg(theme.text_muted);
+    let hint_arrow_style = Style::default()
+        .fg(theme.warning)
+        .add_modifier(Modifier::BOLD);
+
+    let mut push_line = |spans: Vec<Span<'static>>| {
+        lines.push(Line::from(spans));
+        owners.push(owner);
+    };
+
+    let mut first = true;
+    for wrapped in wrap_text(&error.title, base_width) {
+        let prefix = if first {
+            first = false;
+            Span::styled("✖ ", icon_style)
+        } else {
+            Span::raw("  ")
+        };
+        push_line(vec![
+            Span::raw(indent),
+            prefix,
+            Span::styled(wrapped, title_style),
+        ]);
+    }
+    if !error.message.is_empty() {
+        for wrapped in wrap_text(&error.message, base_width) {
+            push_line(vec![
+                Span::raw(indent),
+                Span::styled("┃ ", rail_style),
+                Span::styled(wrapped, body_style),
+            ]);
+        }
+    }
+    if let Some(hint) = error.hint.as_deref().filter(|hint| !hint.is_empty()) {
+        let hint_width = base_width.saturating_sub(2).max(4);
+        for (idx, wrapped) in wrap_text(hint, hint_width).into_iter().enumerate() {
+            let prefix = if idx == 0 {
+                Span::styled("→ ", hint_arrow_style)
+            } else {
+                Span::raw("  ")
+            };
+            push_line(vec![
+                Span::raw(indent),
+                Span::styled("┃ ", rail_style),
+                prefix,
+                Span::styled(wrapped, body_style),
+            ]);
+        }
+    }
+    if let Some(detail) = error.detail.as_deref().filter(|detail| !detail.is_empty()) {
+        let text = format!("Provider said: {detail}");
+        for (idx, wrapped) in wrap_text(&text, base_width).into_iter().enumerate() {
+            let prefix = if idx == 0 {
+                Span::styled("↳ ", Style::default().fg(theme.text_muted))
+            } else {
+                Span::raw("  ")
+            };
+            push_line(vec![
+                Span::raw(indent),
+                Span::styled("┃ ", rail_style),
+                prefix,
+                Span::styled(wrapped, detail_style),
+            ]);
+        }
+    }
+}
+
+/// Render a question asked by the assistant in the conversation flow, with its choices and,
+/// once answered, the operator's reply.
+fn push_question_notice(
+    lines: &mut Vec<Line<'static>>,
+    owners: &mut Vec<Option<usize>>,
+    question: &str,
+    choices: &[String],
+    answer: Option<&str>,
+    theme: &ThemePalette,
+    inner_width: usize,
+) {
+    let content_width = inner_width.saturating_sub(6).max(8);
+    let question_lines: Vec<String> = if question.trim().is_empty() {
+        vec!["(no question text)".to_owned()]
+    } else {
+        question
+            .lines()
+            .flat_map(|line| wrap_text(line, content_width))
+            .collect()
+    };
+    let mut first = true;
+    for wrapped in question_lines {
+        let prefix = if first {
+            first = false;
+            Span::styled(
+                "? ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("  ")
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            prefix,
+            Span::styled(
+                wrapped,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        owners.push(None);
+    }
+    let choice_width = inner_width.saturating_sub(8).max(8);
+    for (idx, choice) in choices.iter().enumerate() {
+        for (line_idx, wrapped) in wrap_text(&format!("{}. {choice}", idx + 1), choice_width)
+            .into_iter()
+            .enumerate()
+        {
+            let pad = if line_idx == 0 { "      " } else { "         " };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::raw(pad),
+                Span::styled(wrapped, Style::default().fg(theme.text_muted)),
+            ]));
+            owners.push(None);
+        }
+    }
+    if let Some(answer) = answer {
+        let shown = if answer == "cancelled" {
+            "Skipped"
+        } else {
+            answer
+        };
+        let answer_width = inner_width.saturating_sub(8).max(8);
+        for (idx, wrapped) in wrap_text(&format!("Answer: {shown}"), answer_width)
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if idx == 0 {
+                Span::styled(
+                    "↳ ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("  ")
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                prefix,
+                Span::styled(wrapped, Style::default().fg(theme.text)),
+            ]));
+            owners.push(None);
+        }
+    } else {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "  … waiting for your answer",
+                Style::default().fg(theme.text_muted),
+            ),
+        ]));
+        owners.push(None);
+    }
 }
 
 fn user_card_line(
@@ -2817,16 +3026,31 @@ pub(crate) fn build_sidebar_content(
     // 4. Session Summary & Context (secondary, below AGENTS / BOTS / HIVES)
     let my_belief = state.belief_snapshot.active_sessions.get(&state.session_id);
 
-    let total_context_tokens = state
-        .usage
-        .input_tokens
-        .saturating_add(state.usage.cache_read_tokens);
-    let context_window = 200_000u64;
-    let pct = ((total_context_tokens as f64 / context_window as f64) * 100.0).min(100.0);
-    let est_cost = estimate_cost_usd(
-        state.usage.input_tokens,
-        state.usage.output_tokens,
-        state.usage.cache_read_tokens,
+    let total_context_tokens = state.usage.prompt_tokens();
+    let context_window = state.context_window.max(1);
+    let pct = (total_context_tokens as f64 / context_window as f64) * 100.0;
+    let cost_text = match estimate_cost_usd(&state.pricing, &state.model_label, &state.usage) {
+        Some(cost) => format!("${cost:.4}"),
+        None => "unpriced".to_owned(),
+    };
+    let stat_line = |label: &'static str, value: String, suffix: String| {
+        Line::from(vec![
+            Span::styled(label, Style::default().fg(theme.text_muted)),
+            Span::styled(value, Style::default().fg(theme.text)),
+            Span::styled(suffix, Style::default().fg(theme.text_muted)),
+        ])
+    };
+    push(
+        &mut rows,
+        stat_line(
+            "Context ",
+            format!(
+                "{}/{}",
+                format_tokens(total_context_tokens),
+                format_tokens(context_window)
+            ),
+            format!(" ({pct:.1}%)"),
+        ),
     );
     push(
         &mut rows,
@@ -2841,12 +3065,25 @@ pub(crate) fn build_sidebar_content(
                 format_tokens(state.usage.output_tokens),
                 Style::default().fg(theme.text),
             ),
-            Span::styled(
-                format!("  {pct:.0}% ${est_cost:.4}"),
-                Style::default().fg(theme.text_muted),
-            ),
         ]),
     );
+    push(
+        &mut rows,
+        stat_line(
+            "Rsn ",
+            format_tokens(state.usage.reasoning_tokens),
+            format!("  Cache {:.1}%", state.usage.cache_read_rate_pct()),
+        ),
+    );
+    push(
+        &mut rows,
+        stat_line(
+            "Total ",
+            format_tokens(state.usage.total_tokens()),
+            format!("  Steps {}", state.steps),
+        ),
+    );
+    push(&mut rows, stat_line("Cost ", cost_text, String::new()));
     let mut active_tools: Vec<String> = my_belief
         .map(|b| b.active_tools.clone())
         .unwrap_or_default();
@@ -5563,10 +5800,6 @@ fn format_tokens(n: u64) -> String {
     } else {
         n.to_string()
     }
-}
-
-pub(crate) fn estimate_cost_usd(input: u64, output: u64, cache_read: u64) -> f64 {
-    (input as f64 * 3.0 + output as f64 * 15.0 + cache_read as f64 * 0.3) / 1_000_000.0
 }
 
 fn render_live_viewport_lines(

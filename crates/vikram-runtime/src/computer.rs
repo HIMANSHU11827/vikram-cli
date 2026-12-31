@@ -825,7 +825,8 @@ fn mirage_weights() -> Result<PathBuf, String> {
         push(home.join(".cache").join("cactus").join("models"));
     }
 
-    let override_file = std::env::var_os(cactus_plugin::ModelKind::Mirage.weights_env()).map(PathBuf::from);
+    let override_file =
+        std::env::var_os(cactus_plugin::ModelKind::Mirage.weights_env()).map(PathBuf::from);
     mirage_weights_in(&dirs, override_file.as_deref())
 }
 
@@ -2903,7 +2904,9 @@ mod tests {
 
     #[test]
     fn a_full_buffer_is_reported_as_the_wrapper_limit_not_a_model_failure() {
-        let text = describe_failure("cactus_describe failed with -1: output buffer is too small: 5708 bytes needed");
+        let text = describe_failure(
+            "cactus_describe failed with -1: output buffer is too small: 5708 bytes needed",
+        );
 
         assert!(text.contains("5708"), "{text}");
         assert!(text.contains("INITIAL_CAPACITY"), "{text}");

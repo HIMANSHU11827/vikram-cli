@@ -4,6 +4,8 @@
 pub mod belief;
 pub mod bus;
 pub mod capability;
+pub mod command_template;
+pub mod pricing;
 pub mod protocol;
 pub mod redact;
 pub mod store;
@@ -14,6 +16,11 @@ pub use belief::{
 };
 pub use bus::EventBus;
 pub use capability::{CapabilityLease, ToolReceipt};
+pub use command_template::{
+    CommandModelSelection, expand_command_template, has_shell_interpolation,
+    parse_command_arguments,
+};
+pub use pricing::{TokenPrice, estimate_cost_usd, parse_pricing_map};
 pub use protocol::{
     ActivityState, ApprovalDecision, DeliveryMode, EntityActivityEvent, EntityType, Event,
     EventMsg, ImageAttachment, Op, RegistryChangeKind, Submission, TokenUsage, TurnOutcome,
@@ -22,8 +29,7 @@ pub use protocol::{
 pub use redact::{redact_json_value, redact_secrets};
 pub use store::{
     AwakeableRecord, BlackboardTuple, InboxItem, KernelStore, LcmNodeRecord, SessionSummary,
-    TaskRecord,
-    TranscriptEntry, TranscriptEntryKind,
+    TaskRecord, TranscriptEntry, TranscriptEntryKind,
 };
 pub use vikram_contracts::journal::{EffectEntry, EffectRegistration, EffectState};
 

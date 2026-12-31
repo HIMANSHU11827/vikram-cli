@@ -289,7 +289,7 @@ async fn subagent_runs_on_loop_in_isolated_worktree_and_returns_cas_artifact() {
         allowed_tools: Some(HashSet::from(["fs.read".to_owned(), "fs.write".to_owned()])),
         writable_roots: vec![PathBuf::from("src")],
         use_worktree: true,
-        max_steps: 4,
+        max_steps: None,
     };
 
     let result = SubagentRunner
@@ -471,7 +471,7 @@ async fn bot_persists_in_store_and_executes_reusably_with_scoped_lease() {
             "grok-auditor",
             "Audit README.md",
             false,
-            6,
+            None,
             &parent_lease,
             repo_root,
             &provider,
@@ -769,7 +769,7 @@ async fn hive_connects_bots_and_subagents_merges_parallel_worktrees_rolls_back_b
                         ])),
                         writable_roots: vec![PathBuf::from("good_module.rs")],
                         use_worktree: true,
-                        max_steps: 4,
+                        max_steps: None,
                     },
                 },
             },
@@ -787,7 +787,7 @@ async fn hive_connects_bots_and_subagents_merges_parallel_worktrees_rolls_back_b
                         ])),
                         writable_roots: vec![PathBuf::from("bad_module.rs")],
                         use_worktree: true,
-                        max_steps: 4,
+                        max_steps: None,
                     },
                 },
             },
@@ -1212,7 +1212,7 @@ async fn hive_rejects_worktree_task_that_produces_no_changes() {
                     ])),
                     writable_roots: vec![PathBuf::from("noop.txt")],
                     use_worktree: true,
-                    max_steps: 2,
+                    max_steps: None,
                 },
             },
         }],
@@ -1385,7 +1385,7 @@ async fn hive_rolls_back_target_branch_on_verifier_reject_and_skips_empty_diff()
                     ])),
                     writable_roots: vec![PathBuf::from("rejected.txt")],
                     use_worktree: true,
-                    max_steps: 4,
+                    max_steps: None,
                 },
             },
         }],
@@ -1517,7 +1517,7 @@ async fn hive_rolls_back_target_branch_on_verifier_reject_and_skips_empty_diff()
                     allowed_tools: Some(HashSet::from(["fs.read".to_owned()])),
                     writable_roots: Vec::new(),
                     use_worktree: false,
-                    max_steps: 2,
+                    max_steps: None,
                 },
             },
         }],
@@ -1875,7 +1875,7 @@ async fn subagent_worktree_maps_subdir_parent_lease_and_lives_outside_dot_git() 
         allowed_tools: Some(HashSet::from(["fs.read".to_owned(), "fs.write".to_owned()])),
         writable_roots: vec![PathBuf::from("src/sub.rs")],
         use_worktree: true,
-        max_steps: 4,
+        max_steps: None,
     };
 
     let res = SubagentRunner
@@ -1906,7 +1906,7 @@ async fn subagent_worktree_maps_subdir_parent_lease_and_lives_outside_dot_git() 
         allowed_tools: Some(HashSet::from(["fs.write".to_owned()])),
         writable_roots: vec![PathBuf::from("other/escape.rs")],
         use_worktree: true,
-        max_steps: 2,
+        max_steps: None,
     };
     let escape_err = SubagentRunner
         .run(
@@ -1954,7 +1954,7 @@ async fn subagent_rejects_zero_delegation_depth() {
         allowed_tools: None,
         writable_roots: vec![],
         use_worktree: false,
-        max_steps: 2,
+        max_steps: None,
     };
 
     let err = SubagentRunner
@@ -2011,7 +2011,7 @@ async fn subagent_with_parent_prefix_uses_fork_cache_aligned_prefix() {
         allowed_tools: Some(HashSet::from(["fs.read".to_owned()])),
         writable_roots: vec![],
         use_worktree: false,
-        max_steps: 2,
+        max_steps: None,
     };
 
     let res = SubagentRunner

@@ -76,12 +76,12 @@ impl KernelCommitmentStore {
     }
 
     /// Persist one commitment as a scheduled `commitment:` awakeable.
-    pub async fn add_commitment(
-        &self,
-        c: &Commitment,
-    ) -> Result<(), vikram_kernel::KernelError> {
+    pub async fn add_commitment(&self, c: &Commitment) -> Result<(), vikram_kernel::KernelError> {
         self.persist_commitment_awakeable(c).await?;
-        self.mirror.lock().unwrap_or_else(|e| e.into_inner()).push(c.clone());
+        self.mirror
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(c.clone());
         Ok(())
     }
 
@@ -251,7 +251,12 @@ impl CommitmentStore for KernelCommitmentStore {
         }
     }
     async fn get(&self, id: &str) -> Option<Commitment> {
-        self.mirror.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.id == id).cloned()
+        self.mirror
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|x| x.id == id)
+            .cloned()
     }
     async fn list_open(&self) -> Vec<Commitment> {
         self.mirror
@@ -343,7 +348,10 @@ impl CommitmentStore for InMemoryCommitmentStore {
     }
     async fn list_open(&self) -> Vec<Commitment> {
         let g = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        g.iter().filter(|x| x.state == CommitmentState::Open).cloned().collect()
+        g.iter()
+            .filter(|x| x.state == CommitmentState::Open)
+            .cloned()
+            .collect()
     }
     async fn take_due(&self, now_ms: i64) -> Vec<Commitment> {
         let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,7 +364,10 @@ impl CommitmentStore for InMemoryCommitmentStore {
         out
     }
     async fn clear_finished(&self) {
-        self.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.state == CommitmentState::Open);
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|x| x.state == CommitmentState::Open);
     }
 }
 
@@ -500,7 +511,7 @@ mod tests {
         assert_eq!(parse_repeat("daily reminder"), RepeatRule::Daily);
         assert_eq!(parse_repeat("weekdays"), RepeatRule::Weekdays);
         assert_eq!(parse_repeat("every 2 hours"), RepeatRule::EveryHours(2));
-        assert_eq!(parse_repeat("days 1,3,5"), RepeatRule::Days(vec![1,3,5]));
+        assert_eq!(parse_repeat("days 1,3,5"), RepeatRule::Days(vec![1, 3, 5]));
     }
 
     #[test]
@@ -511,7 +522,14 @@ mod tests {
     #[tokio::test]
     async fn store_basic() {
         let s = InMemoryCommitmentStore::new();
-        let c = Commitment { id: "1".into(), kind: CommitmentKind::Reminder, text: "t".into(), due_at: 100, repeat: RepeatRule::None, state: CommitmentState::Open };
+        let c = Commitment {
+            id: "1".into(),
+            kind: CommitmentKind::Reminder,
+            text: "t".into(),
+            due_at: 100,
+            repeat: RepeatRule::None,
+            state: CommitmentState::Open,
+        };
         s.add(c.clone()).await;
         assert!(s.get("1").await.is_some());
         assert_eq!(s.list_open().await.len(), 1);
@@ -538,19 +556,26 @@ mod tests {
         };
         {
             let kernel = vikram_kernel::KernelStore::open(&db).await.unwrap();
-            let store = KernelCommitmentStore::open(kernel.clone(), "ses-a").await.unwrap();
+            let store = KernelCommitmentStore::open(kernel.clone(), "ses-a")
+                .await
+                .unwrap();
             store.add(c.clone()).await;
             let open = store.list_open().await;
             assert_eq!(open.len(), 1);
             assert_eq!(open[0].text, "send the weekly report");
-            let draft = kernel.list_due_awakeables(500, Some("ses-a"), Some("commitment:")).await.unwrap();
+            let draft = kernel
+                .list_due_awakeables(500, Some("ses-a"), Some("commitment:"))
+                .await
+                .unwrap();
             assert_eq!(draft.len(), 1);
             assert_eq!(draft[0].label, "commitment:send-report");
             kernel.shutdown().await.unwrap();
         }
         // Reopen: the commitment comes back from the kernel WAL.
         let kernel = vikram_kernel::KernelStore::open(&db).await.unwrap();
-        let store = KernelCommitmentStore::open(kernel.clone(), "ses-a").await.unwrap();
+        let store = KernelCommitmentStore::open(kernel.clone(), "ses-a")
+            .await
+            .unwrap();
         let open = store.list_open().await;
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, "send-report");
@@ -560,7 +585,11 @@ mod tests {
         assert!(due.is_empty(), "not due before 500");
         let due = store.take_due(500).await;
         assert_eq!(due.len(), 1);
-        assert_eq!(store.list_open().await.len(), 0, "one-shot commitment finishes after delivery");
+        assert_eq!(
+            store.list_open().await.len(),
+            0,
+            "one-shot commitment finishes after delivery"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -570,7 +599,9 @@ mod tests {
         let db = dir.path().join("commitments-persist.db");
 
         let kernel = vikram_kernel::KernelStore::open(&db).await.unwrap();
-        let store = KernelCommitmentStore::open(kernel.clone(), "ses-p").await.unwrap();
+        let store = KernelCommitmentStore::open(kernel.clone(), "ses-p")
+            .await
+            .unwrap();
 
         let one_shot = Commitment {
             id: "c-once".into(),
@@ -614,15 +645,26 @@ mod tests {
 
         // Reload on the same store and across a fresh KernelStore reopen.
         store.reload().await.unwrap();
-        assert!(store.get("c-once").await.is_none(), "done commitment must not resurrect");
-        assert!(store.get("c-drop").await.is_none(), "dropped commitment must not resurrect");
-        let rep = store.get("c-repeat").await.expect("repeating commitment stays open");
+        assert!(
+            store.get("c-once").await.is_none(),
+            "done commitment must not resurrect"
+        );
+        assert!(
+            store.get("c-drop").await.is_none(),
+            "dropped commitment must not resurrect"
+        );
+        let rep = store
+            .get("c-repeat")
+            .await
+            .expect("repeating commitment stays open");
         assert_eq!(rep.due_at, 100 + 86_400_000);
 
         kernel.shutdown().await.unwrap();
 
         let kernel2 = vikram_kernel::KernelStore::open(&db).await.unwrap();
-        let store2 = KernelCommitmentStore::open(kernel2.clone(), "ses-p").await.unwrap();
+        let store2 = KernelCommitmentStore::open(kernel2.clone(), "ses-p")
+            .await
+            .unwrap();
         let open = store2.list_open().await;
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, "c-repeat");

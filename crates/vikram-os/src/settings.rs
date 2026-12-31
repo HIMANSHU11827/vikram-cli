@@ -24,6 +24,12 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use vikram_loop::{PermissionPosture, ReasoningMode};
+use vikram_runtime::config::normalize_config_document;
+use vikram_runtime::config_jsonc::parse_jsonc;
+use vikram_runtime::config_layers::{
+    ConfigSource, DiscoveryOptions, discover_sources, load_merged_document,
+};
+use vikram_runtime::config_schema::validate_known_fields;
 use vikram_sandbox::ConfinementMode;
 
 /// Key holding the confinement mode in `config.json`.
@@ -36,7 +42,11 @@ pub const SANDBOX_KEY: &str = "sandbox";
 pub const CONFINEMENT_ENV: &str = "VIKRAM_CONFINEMENT";
 
 /// Key holding the permission posture in `config.json`.
-pub const PERMISSIONS_KEY: &str = "permissions";
+pub const PERMISSIONS_KEY: &str = "permission_posture";
+
+/// Legacy key that used to hold the posture string; now OpenCode's ordered
+/// permission rules array. Kept for read/write compatibility.
+const LEGACY_PERMISSIONS_KEY: &str = "permissions";
 
 /// Key holding the thinking / reasoning effort in `config.json`.
 pub const THINKING_KEY: &str = "thinking";
@@ -45,7 +55,96 @@ pub const THINKING_KEY: &str = "thinking";
 pub const PERMISSIONS_ENV: &str = "VIKRAM_PERMISSIONS";
 
 /// The keys `vikram config set` will write. Anything else is a typo, not an extension point.
-pub const KNOWN_KEYS: &[&str] = &[CONFINEMENT_KEY, SANDBOX_KEY, PERMISSIONS_KEY, THINKING_KEY];
+pub const KNOWN_KEYS: &[&str] = &[
+    CONFINEMENT_KEY,
+    SANDBOX_KEY,
+    PERMISSIONS_KEY,
+    THINKING_KEY,
+    LEGACY_PERMISSIONS_KEY,
+    "permission",
+    "agents",
+    "commands",
+    "instructions",
+    "skills",
+    "formatter",
+    "lsp",
+    "snapshots",
+    "watcher",
+    "worktree",
+    "websearch",
+    "compaction",
+    "provider",
+    "provider_id",
+    "base_url",
+    "api_key_env",
+    "model",
+    "pricing",
+    "context_window",
+];
+
+/// String-valued settings accepted as a raw command-line string.
+const STRING_KEYS: &[&str] = &[
+    "provider",
+    "provider_id",
+    "base_url",
+    "api_key_env",
+    "model",
+    PERMISSIONS_KEY,
+];
+
+/// Structured settings that must be valid JSON and pass runtime schema validation.
+const JSON_KEYS: &[&str] = &[
+    "permission",
+    LEGACY_PERMISSIONS_KEY,
+    "agents",
+    "commands",
+    "instructions",
+    "skills",
+    "formatter",
+    "lsp",
+    "snapshots",
+    "watcher",
+    "worktree",
+    "websearch",
+    "compaction",
+    "pricing",
+    "context_window",
+];
+
+/// Default context window shown by TUI/sidebar when `context_window` is not configured.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+
+/// Reads the normalized `pricing` map from `config.json`.
+///
+/// Malformed or negative entries are skipped by [`vikram_kernel::parse_pricing_map`] so a bad
+/// entry leaves its model unpriced rather than silently free.
+pub fn pricing(
+    home: &Path,
+) -> Result<std::collections::HashMap<String, vikram_kernel::TokenPrice>, String> {
+    let doc = read_document(home)?;
+    Ok(vikram_kernel::parse_pricing_map(doc.get("pricing")))
+}
+
+/// Reads the configured active model name, if one is stored in `config.json`.
+pub fn configured_model(home: &Path) -> Result<Option<String>, String> {
+    let doc = read_document(home)?;
+    Ok(doc
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned))
+}
+
+/// Reads the configured context window in tokens (default [`DEFAULT_CONTEXT_WINDOW`]).
+pub fn context_window(home: &Path) -> Result<u64, String> {
+    let doc = read_document(home)?;
+    Ok(doc
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|window| *window > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW))
+}
 
 /// Every posture name, for error messages.
 const POSTURE_NAMES: &str = "ask|accept edit|plan|auto|unattended|bypass|allow list";
@@ -97,11 +196,78 @@ pub fn config_path(home: &Path) -> PathBuf {
     home.join("config.json")
 }
 
-/// Reads `config.json` as a flat object. A missing or empty file is an empty object.
+fn merge_sources(sources: &[ConfigSource]) -> Result<Map<String, Value>, String> {
+    let value = load_merged_document(sources).map_err(|err| err.to_string())?;
+    match value {
+        Value::Object(map) => Ok(map),
+        other => Err(format!(
+            "configuration must be a JSON object, found {other}"
+        )),
+    }
+}
+
+fn read_home_layers(home: &Path) -> Result<Map<String, Value>, String> {
+    let sources = [
+        ConfigSource::global(config_path(home)),
+        ConfigSource::global(home.join("config.jsonc")),
+    ];
+    merge_sources(&sources)
+}
+
+/// Discovers, substitutes, validates, and merges the layers described by `options`.
+pub fn read_document_with_options(
+    options: &DiscoveryOptions,
+) -> Result<Map<String, Value>, String> {
+    let sources = discover_sources(options);
+    merge_sources(&sources)
+}
+
+/// Reads the merged config for `workspace`: system native, global `$VIKRAM_HOME`,
+/// explicit `VIKRAM_CONFIG`, then project `.vikram/config.json[c]` ancestors.
 ///
-/// A corrupt file is an error rather than an empty object: silently discarding it would
-/// also silently reset the confinement mode and the provider.
+/// A missing file yields an empty map; malformed JSONC, substitution errors, or
+/// invalid known field types are hard errors with the offending path (and
+/// line/column when available).
+pub fn read_document_in_workspace(
+    home: &Path,
+    workspace: &Path,
+) -> Result<Map<String, Value>, String> {
+    #[cfg(test)]
+    let options = DiscoveryOptions {
+        workspace: workspace.to_path_buf(),
+        home: home.to_path_buf(),
+        user_home: home.to_path_buf(),
+        explicit: None,
+        include_system: false,
+        include_opencode: false,
+    };
+    #[cfg(not(test))]
+    let options = DiscoveryOptions::for_workspace_with_home(workspace, home);
+    read_document_with_options(&options)
+}
+
+/// Reads the effective config document for the current directory's workspace,
+/// overlaying `$VIKRAM_HOME` layers. Falls back to the home layers alone when the
+/// current directory is unavailable.
+#[cfg(not(test))]
 pub fn read_document(home: &Path) -> Result<Map<String, Value>, String> {
+    match std::env::current_dir() {
+        Ok(workspace) => read_document_in_workspace(home, &workspace),
+        Err(_) => read_home_layers(home),
+    }
+}
+
+/// Unit tests read only the supplied temporary home so they never pick up a
+/// developer's project config, `VIKRAM_CONFIG`, or `/etc/vikram`.
+#[cfg(test)]
+pub fn read_document(home: &Path) -> Result<Map<String, Value>, String> {
+    read_home_layers(home)
+}
+
+/// Reads `$VIKRAM_HOME/config.json` itself (JSONC-aware, without substitution
+/// or merged layers) for read-modify-write updates, so project overrides are
+/// never copied into the user's home config.
+fn read_home_document(home: &Path) -> Result<Map<String, Value>, String> {
     let path = config_path(home);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -109,16 +275,22 @@ pub fn read_document(home: &Path) -> Result<Map<String, Value>, String> {
         Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
     };
     if raw.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(map)) => Ok(map),
-        Ok(other) => Err(format!(
-            "{} must contain a JSON object, found {other}",
+        return Err(format!(
+            "configuration at `{}` is invalid: empty config file",
             path.display()
-        )),
-        Err(err) => Err(format!("failed parsing {}: {err}", path.display())),
+        ));
     }
+    let value =
+        parse_jsonc(&raw).map_err(|err| format!("failed parsing {}: {err}", path.display()))?;
+    let Value::Object(map) = value else {
+        return Err(format!(
+            "{} must contain a JSON object, found {value}",
+            path.display()
+        ));
+    };
+    validate_known_fields(&map)
+        .map_err(|reason| format!("configuration at `{}` is invalid: {reason}", path.display()))?;
+    Ok(map)
 }
 
 /// Writes `config.json` atomically: temp file, `0600`, then rename.
@@ -178,25 +350,49 @@ pub fn configured_confinement(home: &Path) -> Result<Option<ConfinementMode>, St
     }
 }
 
+fn parse_posture_setting(
+    home: &Path,
+    key: &str,
+    raw: &str,
+) -> Result<Option<PermissionPosture>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    PermissionPosture::parse(raw).map(Some).ok_or_else(|| {
+        format!(
+            "invalid `{key}` value `{raw}` in {} (expected one of {POSTURE_NAMES}). Fix it \
+             with `vikram config set permission_posture <{POSTURE_NAMES}>` (legacy alias: \
+             `vikram config set permissions <{POSTURE_NAMES}>`).",
+            config_path(home).display()
+        )
+    })
+}
+
 /// The persisted permission posture, if one was chosen.
 ///
-/// Same rule as confinement: an invalid persisted value is a hard error with the fix
-/// named, never a silent fallback to the default posture.
+/// Reads canonical `permission_posture` first and falls back to the legacy
+/// `permissions` key only when that value is a posture string. An ordered
+/// `permissions` rules array is OpenCode permission rules, not a posture, and
+/// is left for the runtime policy loader. An invalid persisted value is a
+/// hard error with the fix named, never a silent fallback.
 pub fn configured_permissions(home: &Path) -> Result<Option<PermissionPosture>, String> {
     let doc = read_document(home)?;
     match doc.get(PERMISSIONS_KEY) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(None),
-        Some(Value::String(raw)) => PermissionPosture::parse(raw).map(Some).ok_or_else(|| {
-            format!(
-                "invalid `{PERMISSIONS_KEY}` value `{raw}` in {} (expected one of \
-                 {POSTURE_NAMES}). Fix it with `vikram config set permissions \
-                 <{POSTURE_NAMES}>`.",
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) => return parse_posture_setting(home, PERMISSIONS_KEY, raw),
+        Some(other) => {
+            return Err(format!(
+                "`{PERMISSIONS_KEY}` in {} must be a string, found {other}",
                 config_path(home).display()
-            )
-        }),
+            ));
+        }
+    }
+    match doc.get(LEGACY_PERMISSIONS_KEY) {
+        None | Some(Value::Null) | Some(Value::Array(_)) => Ok(None),
+        Some(Value::String(raw)) => parse_posture_setting(home, LEGACY_PERMISSIONS_KEY, raw),
         Some(other) => Err(format!(
-            "`{PERMISSIONS_KEY}` in {} must be a string, found {other}",
+            "`{LEGACY_PERMISSIONS_KEY}` in {} must be an array of permission rules or a \
+             posture string, found {other}",
             config_path(home).display()
         )),
     }
@@ -228,7 +424,7 @@ pub fn configured_thinking(home: &Path) -> Result<ReasoningMode, String> {
 
 /// Saves a thinking / reasoning choice, preserving unrelated keys.
 pub fn persist_thinking(home: &Path, mode: ReasoningMode) -> Result<(), String> {
-    let mut doc = read_document(home)?;
+    let mut doc = read_home_document(home)?;
     doc.insert(THINKING_KEY.to_owned(), json!(mode.as_str()));
     write_document(home, &doc)
 }
@@ -249,21 +445,50 @@ fn ensure_supported(mode: ConfinementMode) -> Result<(), String> {
 /// Persists one known setting, preserving every key this module does not own.
 pub fn set(home: &Path, key: &str, raw_value: &str) -> Result<Value, String> {
     let key = key.trim();
-    let value = match key {
+    let (storage_key, value) = match key {
         CONFINEMENT_KEY => {
             let mode = parse_confinement(raw_value.trim()).map_err(|err| err.to_string())?;
             ensure_supported(mode)?;
-            json!(mode.as_str())
+            (key, json!(mode.as_str()))
         }
         SANDBOX_KEY => {
             let profile = parse_sandbox_profile(raw_value.trim()).map_err(|err| err.to_string())?;
-            json!(profile.as_str())
+            (key, json!(profile.as_str()))
         }
         PERMISSIONS_KEY => {
             let posture = PermissionPosture::parse(raw_value).ok_or_else(|| {
-                format!("invalid permissions value `{raw_value}` (expected one of {POSTURE_NAMES})")
+                format!(
+                    "invalid permission_posture value `{raw_value}` (expected one of \
+                     {POSTURE_NAMES})"
+                )
             })?;
-            json!(posture.as_str())
+            (PERMISSIONS_KEY, json!(posture.as_str()))
+        }
+        LEGACY_PERMISSIONS_KEY => {
+            if raw_value.trim_start().starts_with('[') {
+                let value = serde_json::from_str::<Value>(raw_value).map_err(|err| {
+                    format!(
+                        "invalid JSON value for `{LEGACY_PERMISSIONS_KEY}` in {}: {err}",
+                        config_path(home).display()
+                    )
+                })?;
+                if !value.is_array() {
+                    return Err(format!(
+                        "invalid `{LEGACY_PERMISSIONS_KEY}` for {}: expected a JSON array \
+                         of permission rules",
+                        config_path(home).display()
+                    ));
+                }
+                (LEGACY_PERMISSIONS_KEY, value)
+            } else {
+                let posture = PermissionPosture::parse(raw_value).ok_or_else(|| {
+                    format!(
+                        "invalid permissions value `{raw_value}` (expected one of \
+                         {POSTURE_NAMES})"
+                    )
+                })?;
+                (PERMISSIONS_KEY, json!(posture.as_str()))
+            }
         }
         THINKING_KEY => {
             let mode = ReasoningMode::parse(raw_value).ok_or_else(|| {
@@ -272,7 +497,17 @@ pub fn set(home: &Path, key: &str, raw_value: &str) -> Result<Value, String> {
                      default|off|low|medium|high|max)"
                 )
             })?;
-            json!(mode.as_str())
+            (key, json!(mode.as_str()))
+        }
+        key if STRING_KEYS.contains(&key) => (key, json!(raw_value)),
+        key if JSON_KEYS.contains(&key) => {
+            let value = serde_json::from_str::<Value>(raw_value).map_err(|err| {
+                format!(
+                    "invalid JSON value for `{key}` in {}: {err}",
+                    config_path(home).display()
+                )
+            })?;
+            (key, value)
         }
         other => {
             return Err(format!(
@@ -281,16 +516,60 @@ pub fn set(home: &Path, key: &str, raw_value: &str) -> Result<Value, String> {
             ));
         }
     };
-    let mut doc = read_document(home)?;
-    doc.insert(key.to_owned(), value.clone());
+    validate_setting_value(home, storage_key, &value)?;
+    let mut doc = read_home_document(home)?;
+    doc.insert(storage_key.to_owned(), value.clone());
+    if storage_key == PERMISSIONS_KEY
+        && doc
+            .get(LEGACY_PERMISSIONS_KEY)
+            .is_some_and(Value::is_string)
+    {
+        doc.remove(LEGACY_PERMISSIONS_KEY);
+    }
     write_document(home, &doc)?;
     Ok(value)
 }
 
+/// Validates one changed value the same way the runtime reads the shared key:
+/// first the known-field type check (clear field names), then typed
+/// deserialization for the individual key so nested schema errors fail at
+/// `config set` time instead of the next run.
+fn validate_setting_value(home: &Path, key: &str, value: &Value) -> Result<(), String> {
+    let mut single = Map::new();
+    single.insert(key.to_owned(), value.clone());
+    validate_known_fields(&single).map_err(|reason| {
+        format!(
+            "invalid `{key}` for {}: {reason}",
+            config_path(home).display()
+        )
+    })?;
+    if key == THINKING_KEY {
+        // The CLI stores the reasoning mode name here while the runtime's
+        // `thinking` field is a boolean switch; `set` already validated the
+        // mode name, so typed runtime deserialization does not apply.
+        return Ok(());
+    }
+    normalize_config_document(&mut single);
+    serde_json::from_value::<vikram_runtime::Config>(Value::Object(single))
+        .map_err(|err| format!("invalid `{key}` for {}: {err}", config_path(home).display()))?;
+    Ok(())
+}
+
 /// Reads one setting. Absent keys are `None`, not an error.
+///
+/// `permissions` keeps working as a read alias for legacy callers: it returns
+/// a stored rules array when present, or the canonical `permission_posture`
+/// value when only the posture is configured.
 pub fn get(home: &Path, key: &str) -> Result<Option<Value>, String> {
     let doc = read_document(home)?;
-    Ok(doc.get(key.trim()).filter(|v| !v.is_null()).cloned())
+    let key = key.trim();
+    if key == LEGACY_PERMISSIONS_KEY {
+        if let Some(value) = doc.get(LEGACY_PERMISSIONS_KEY).filter(|v| !v.is_null()) {
+            return Ok(Some(value.clone()));
+        }
+        return Ok(doc.get(PERMISSIONS_KEY).filter(|v| v.is_string()).cloned());
+    }
+    Ok(doc.get(key).filter(|v| !v.is_null()).cloned())
 }
 
 /// Every setting currently in `config.json`, sorted by key.
@@ -377,7 +656,7 @@ fn default_resolution() -> Resolution {
 
 /// Saves a mode the user just chose, preserving unrelated keys.
 pub fn persist(home: &Path, mode: ConfinementMode) -> Result<(), String> {
-    let mut doc = read_document(home)?;
+    let mut doc = read_home_document(home)?;
     doc.insert(CONFINEMENT_KEY.to_owned(), json!(mode.as_str()));
     write_document(home, &doc)
 }
@@ -479,9 +758,18 @@ pub fn resolve_permissions_with(
 }
 
 /// Saves a posture the user just chose, preserving unrelated keys.
+///
+/// Migrates a legacy `permissions` posture string to `permission_posture`, but
+/// leaves an OpenCode `permissions` rules array untouched.
 pub fn persist_permissions(home: &Path, posture: PermissionPosture) -> Result<(), String> {
-    let mut doc = read_document(home)?;
+    let mut doc = read_home_document(home)?;
     doc.insert(PERMISSIONS_KEY.to_owned(), json!(posture.as_str()));
+    if doc
+        .get(LEGACY_PERMISSIONS_KEY)
+        .is_some_and(Value::is_string)
+    {
+        doc.remove(LEGACY_PERMISSIONS_KEY);
+    }
     write_document(home, &doc)
 }
 
@@ -1195,6 +1483,40 @@ mod tests {
     }
 
     #[test]
+    fn jsonc_settings_parse_and_writes_preserve_foreign_keys() {
+        let dir = home_with(
+            r#"{
+                // shared runtime config is JSONC
+                "confinement": "sandbox", /* inline */
+                "permissions": "ask",
+                "provider": "anthropic",
+                "base_url": "https://example.test/v1", // keep foreign key
+                "note": "https://example.test/a//b",
+                "future_key": {"nested": [1, 2, 3],},
+            }"#,
+        );
+        assert_eq!(
+            configured_confinement(dir.path()).unwrap(),
+            Some(ConfinementMode::Sandbox)
+        );
+        set(dir.path(), SANDBOX_KEY, "off").unwrap();
+        set(dir.path(), THINKING_KEY, "high").unwrap();
+
+        let raw = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        // Writes stay plain strict JSON, and every key the settings module does
+        // not own survives the rewrite.
+        let doc: Value = serde_json::from_str(&raw).expect("written settings are strict JSON");
+        assert_eq!(doc["confinement"], json!("sandbox"));
+        assert_eq!(doc["permissions"], json!("ask"));
+        assert_eq!(doc["sandbox"], json!("off"));
+        assert_eq!(doc["thinking"], json!("high"));
+        assert_eq!(doc["provider"], json!("anthropic"));
+        assert_eq!(doc["base_url"], json!("https://example.test/v1"));
+        assert_eq!(doc["note"], json!("https://example.test/a//b"));
+        assert_eq!(doc["future_key"], json!({"nested": [1, 2, 3]}));
+    }
+
+    #[test]
     fn setting_a_second_key_preserves_the_first() {
         let dir = TempDir::new().unwrap();
         set(dir.path(), CONFINEMENT_KEY, "none").unwrap();
@@ -1389,7 +1711,8 @@ mod tests {
         assert_eq!(value, json!("accept edit"));
 
         let doc = read_document(dir.path()).unwrap();
-        assert_eq!(doc["permissions"], json!("accept edit"));
+        assert_eq!(doc["permission_posture"], json!("accept edit"));
+        assert!(doc.get("permissions").is_none());
         assert_eq!(doc["confinement"], json!("sandbox"));
         assert_eq!(doc["provider"], json!("anthropic"));
         assert_eq!(doc["model"], json!("claude-sonnet-4-20250514"));
@@ -1443,6 +1766,116 @@ mod tests {
 
         let err = resolve_permissions(None, Some(dir.path()), false).unwrap_err();
         assert!(err.contains("invalid `permissions`"), "{err}");
+    }
+
+    #[test]
+    fn permission_posture_is_canonical_and_legacy_string_still_resolves() {
+        let canonical = home_with(r#"{"permission_posture": "plan"}"#);
+        assert_eq!(
+            configured_permissions(canonical.path()).unwrap(),
+            Some(PermissionPosture::Plan)
+        );
+
+        let legacy = home_with(r#"{"permissions": "auto"}"#);
+        assert_eq!(
+            configured_permissions(legacy.path()).unwrap(),
+            Some(PermissionPosture::Auto)
+        );
+
+        let both = home_with(r#"{"permission_posture": "plan", "permissions": "auto"}"#);
+        assert_eq!(
+            configured_permissions(both.path()).unwrap(),
+            Some(PermissionPosture::Plan),
+            "canonical permission_posture wins over the legacy string"
+        );
+
+        let bad = home_with(r#"{"permission_posture": "yolo!"}"#);
+        let err = configured_permissions(bad.path()).unwrap_err();
+        assert!(err.contains("invalid `permission_posture`"), "{err}");
+        assert!(err.contains("config set permission_posture"), "{err}");
+
+        let non_string = home_with(r#"{"permission_posture": 42}"#);
+        let err = configured_permissions(non_string.path()).unwrap_err();
+        assert!(err.contains("`permission_posture`"), "{err}");
+        assert!(err.contains("string"), "{err}");
+    }
+
+    #[test]
+    fn permissions_rules_array_is_not_a_posture_and_persist_does_not_clobber_it() {
+        let rules = r#"[{"action":"bash","resource":"*","effect":"ask"}]"#;
+        let dir = home_with(&format!(r#"{{"permissions": {rules}}}"#));
+        assert_eq!(configured_permissions(dir.path()).unwrap(), None);
+
+        persist_permissions(dir.path(), PermissionPosture::Auto).unwrap();
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path(dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(doc["permission_posture"], json!("auto"));
+        assert_eq!(
+            doc["permissions"],
+            json!([{"action": "bash", "resource": "*", "effect": "ask"}])
+        );
+
+        let legacy = home_with(r#"{"permissions": "ask", "keep": true}"#);
+        persist_permissions(legacy.path(), PermissionPosture::Plan).unwrap();
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path(legacy.path())).unwrap())
+                .unwrap();
+        assert_eq!(doc["permission_posture"], json!("plan"));
+        assert!(doc.get("permissions").is_none());
+        assert_eq!(doc["keep"], json!(true));
+    }
+
+    #[test]
+    fn config_set_permissions_accepts_posture_words_and_rules_arrays() {
+        let dir = TempDir::new().unwrap();
+        let written = set(dir.path(), "permissions", "plan").unwrap();
+        assert_eq!(written, json!("plan"));
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc[PERMISSIONS_KEY], json!("plan"));
+        assert!(doc.get(LEGACY_PERMISSIONS_KEY).is_none());
+
+        let rules = r#"[{"action":"bash","resource":"git *","effect":"deny"}]"#;
+        let written = set(dir.path(), "permissions", rules).unwrap();
+        assert_eq!(
+            written,
+            json!([{"action": "bash", "resource": "git *", "effect": "deny"}])
+        );
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc[PERMISSIONS_KEY], json!("plan"));
+        assert_eq!(
+            doc[LEGACY_PERMISSIONS_KEY],
+            json!([{"action": "bash", "resource": "git *", "effect": "deny"}])
+        );
+
+        let written = set(dir.path(), PERMISSIONS_KEY, "auto").unwrap();
+        assert_eq!(written, json!("auto"));
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc[PERMISSIONS_KEY], json!("auto"));
+        assert_eq!(
+            doc[LEGACY_PERMISSIONS_KEY],
+            json!([{"action": "bash", "resource": "git *", "effect": "deny"}]),
+            "setting a posture preserves the rules array"
+        );
+
+        assert_eq!(
+            get(dir.path(), "permissions").unwrap(),
+            Some(json!([{"action": "bash", "resource": "git *", "effect": "deny"}]))
+        );
+        let posture_only = TempDir::new().unwrap();
+        set(posture_only.path(), "permissions", "plan").unwrap();
+        assert_eq!(
+            get(posture_only.path(), "permissions").unwrap(),
+            Some(json!("plan"))
+        );
+
+        let err = set(
+            dir.path(),
+            "permissions",
+            r#"[{"action":"bash","resource":"*","effect":"perhaps"}]"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("permissions[0]"), "{err}");
     }
 
     #[test]
@@ -1565,5 +1998,318 @@ mod tests {
             configured_permissions(dir.path()).unwrap(),
             Some(PermissionPosture::Plan)
         );
+    }
+
+    #[test]
+    fn read_document_applies_jsonc_file_substitution_and_validation() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("model.txt"), "claude-from-file\n").unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{
+                // comments and trailing commas are shared with the runtime layer
+                "model": "{file:model.txt}",
+                "instructions": ["AGENTS.md", "docs/rules.md",],
+                "snapshots": false,
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured_model(dir.path()).unwrap().as_deref(),
+            Some("claude-from-file")
+        );
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc["instructions"], json!(["AGENTS.md", "docs/rules.md"]));
+        assert_eq!(doc["snapshots"], json!(false));
+
+        let invalid = home_with(r#"{"snapshots": "yes"}"#);
+        let err = read_document(invalid.path()).unwrap_err();
+        assert!(err.contains("snapshots"), "{err}");
+        assert!(err.contains("boolean"), "{err}");
+        assert!(err.contains("config.json"), "{err}");
+
+        let malformed = home_with("{\n  \"model\": \"m\"\n  \"missing_comma\": true\n}");
+        let err = read_document(malformed.path()).unwrap_err();
+        assert!(err.contains("config.json"), "{err}");
+        assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn read_document_in_workspace_merges_global_and_project_layers() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let project = root.path().join("project");
+        let workspace = project.join("nested");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(project.join(".vikram")).unwrap();
+        std::fs::create_dir_all(workspace.join(".vikram")).unwrap();
+        vikram_runtime::config_layers::set_project_config_trusted(&workspace, &home, true).unwrap();
+        std::fs::write(
+            home.join("config.json"),
+            r#"{
+                "model": "global-model",
+                "instructions": ["global-a", "global-b"],
+                "search": {"backend": "bing", "api_key_env": "GLOBAL_KEY"},
+                "provider": "global-provider",
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".vikram").join("config.json"),
+            r#"{
+                "model": "parent-model",
+                "search": {"api_key_env": "PARENT_KEY"},
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".vikram").join("config.jsonc"),
+            r#"{
+                // closer project layer wins
+                "model": "project-model",
+                "instructions": ["project-only",],
+                "search": {"backend": "exa",},
+            }"#,
+        )
+        .unwrap();
+        let doc = read_document_in_workspace(&home, &workspace).unwrap();
+        assert_eq!(doc["model"], json!("project-model"));
+        assert_eq!(doc["provider"], json!("global-provider"));
+        assert_eq!(doc["instructions"], json!(["project-only"]));
+        assert_eq!(
+            doc["search"],
+            json!({"backend": "exa", "api_key_env": "PARENT_KEY"})
+        );
+
+        // The global home's own `.vikram` directory is never re-read as a
+        // project layer for a workspace below it.
+        let nested_workspace = home.join("workspace");
+        std::fs::create_dir_all(&nested_workspace).unwrap();
+        vikram_runtime::config_layers::set_project_config_trusted(&nested_workspace, &home, true)
+            .unwrap();
+        std::fs::create_dir_all(home.join(".vikram")).unwrap();
+        std::fs::write(
+            home.join(".vikram").join("config.json"),
+            r#"{"model": "nested-home-layer"}"#,
+        )
+        .unwrap();
+        let doc = read_document_in_workspace(&home, &nested_workspace).unwrap();
+        assert_eq!(doc["model"], json!("global-model"));
+    }
+
+    #[test]
+    fn writes_update_only_home_config_and_never_copy_project_overrides() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let workspace = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(workspace.join(".vikram")).unwrap();
+        vikram_runtime::config_layers::set_project_config_trusted(&workspace, &home, true).unwrap();
+        std::fs::write(
+            home.join("config.json"),
+            r#"{
+                // home JSONC is rewritten as strict JSON
+                "provider": "anthropic",
+                "base_url": "https://home.example/v1",
+                "permissions": "ask",
+                "future_key": {"keep": true},
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".vikram").join("config.json"),
+            r#"{
+                "model": "project-model",
+                "instructions": ["project-only"],
+                "permissions": "plan",
+                "confinement": "none",
+            }"#,
+        )
+        .unwrap();
+
+        set(&home, SANDBOX_KEY, "off").unwrap();
+        persist_thinking(&home, ReasoningMode::High).unwrap();
+        persist_permissions(&home, PermissionPosture::Auto).unwrap();
+
+        let raw = std::fs::read_to_string(config_path(&home)).unwrap();
+        let home_doc: Value = serde_json::from_str(&raw).expect("home write is strict JSON");
+        assert_eq!(home_doc["provider"], json!("anthropic"));
+        assert_eq!(home_doc["base_url"], json!("https://home.example/v1"));
+        assert_eq!(home_doc["future_key"], json!({"keep": true}));
+        assert_eq!(home_doc["sandbox"], json!("off"));
+        assert_eq!(home_doc["thinking"], json!("high"));
+        assert_eq!(home_doc["permission_posture"], json!("auto"));
+        assert!(home_doc.get("permissions").is_none());
+        assert!(home_doc.get("model").is_none());
+        assert!(home_doc.get("instructions").is_none());
+        assert!(home_doc.get("confinement").is_none());
+
+        let merged = read_document_in_workspace(&home, &workspace).unwrap();
+        assert_eq!(merged["model"], json!("project-model"));
+        assert_eq!(merged["instructions"], json!(["project-only"]));
+        assert_eq!(merged["permissions"], json!("plan"));
+        assert_eq!(merged["permission_posture"], json!("auto"));
+        assert_eq!(merged["confinement"], json!("none"));
+        assert_eq!(merged["sandbox"], json!("off"));
+    }
+
+    #[test]
+    fn config_set_round_trips_structured_and_provider_keys() {
+        let dir = TempDir::new().unwrap();
+        let permission = r#"[{"action":"bash","resource":"*","effect":"ask"}]"#;
+        assert_eq!(
+            set(dir.path(), "permission", permission).unwrap(),
+            json!([{"action": "bash", "resource": "*", "effect": "ask"}])
+        );
+        set(
+            dir.path(),
+            "instructions",
+            r#"["AGENTS.md","docs/rules.md"]"#,
+        )
+        .unwrap();
+        set(dir.path(), "skills", r#"["./skills"]"#).unwrap();
+        set(
+            dir.path(),
+            "agents",
+            r#"{"build":{"mode":"primary","steps":20},"review":{"mode":"subagent"}}"#,
+        )
+        .unwrap();
+        set(dir.path(), "snapshots", "false").unwrap();
+        set(dir.path(), "formatter", "false").unwrap();
+        set(
+            dir.path(),
+            "lsp",
+            r#"{"rust":{"command":["rust-analyzer"]}}"#,
+        )
+        .unwrap();
+        set(dir.path(), "watcher", r#"{"ignore":["target/"]}"#).unwrap();
+        set(dir.path(), "worktree", r#"{"directory":"../worktrees"}"#).unwrap();
+        set(
+            dir.path(),
+            "compaction",
+            r#"{"auto":true,"keep":{"tokens":4000},"buffer":"20%"}"#,
+        )
+        .unwrap();
+        set(dir.path(), "websearch", r#"{"provider":"exa"}"#).unwrap();
+        set(
+            dir.path(),
+            "pricing",
+            r#"{"gpt-4o":{"input_per_mtok":2.5,"output_per_mtok":10.0}}"#,
+        )
+        .unwrap();
+        set(dir.path(), "context_window", "200000").unwrap();
+        set(dir.path(), "provider", "openai").unwrap();
+        set(dir.path(), "model", "gpt-4o").unwrap();
+        set(dir.path(), "base_url", "https://example.test/v1").unwrap();
+        set(dir.path(), "api_key_env", "OPENAI_API_KEY").unwrap();
+
+        assert_eq!(
+            get(dir.path(), "instructions").unwrap(),
+            Some(json!(["AGENTS.md", "docs/rules.md"]))
+        );
+        assert_eq!(get(dir.path(), "snapshots").unwrap(), Some(json!(false)));
+        assert_eq!(context_window(dir.path()).unwrap(), 200_000);
+        assert_eq!(
+            configured_model(dir.path()).unwrap().as_deref(),
+            Some("gpt-4o")
+        );
+        assert!(pricing(dir.path()).unwrap().contains_key("gpt-4o"));
+        let entries = entries(dir.path()).unwrap();
+        let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+        for expected in [
+            "permission",
+            "instructions",
+            "skills",
+            "agents",
+            "formatter",
+            "lsp",
+            "snapshots",
+            "watcher",
+            "worktree",
+            "websearch",
+            "compaction",
+            "provider",
+            "model",
+            "pricing",
+            "context_window",
+        ] {
+            assert!(keys.contains(&expected), "missing {expected} in {keys:?}");
+        }
+
+        let before = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        let err = set(dir.path(), "instructions", "not-json").unwrap_err();
+        assert!(err.contains("instructions"), "{err}");
+        assert!(err.contains("JSON"), "{err}");
+        assert!(
+            err.contains(&config_path(dir.path()).display().to_string()),
+            "{err}"
+        );
+        for (key, raw, needle) in [
+            ("snapshots", r#""yes""#, "boolean"),
+            ("agents", "[]", "object"),
+            ("permission", r#"[{"action":"bash"}]"#, "permission"),
+            ("instructions", r#"["ok", 2]"#, "instructions[1]"),
+            ("websearch", "true", "websearch"),
+            ("compaction", r#"{"buffer":"100%"}"#, "compaction"),
+        ] {
+            let err = set(dir.path(), key, raw).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+            assert!(err.contains(needle), "{key}: {err}");
+            assert!(
+                err.contains(&config_path(dir.path()).display().to_string()),
+                "{key}: {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn known_keys_include_typed_schema_and_provider_keys() {
+        for key in [
+            "permission",
+            "agents",
+            "instructions",
+            "skills",
+            "formatter",
+            "lsp",
+            "snapshots",
+            "watcher",
+            "worktree",
+            "websearch",
+            "compaction",
+            "provider",
+            "provider_id",
+            "base_url",
+            "api_key_env",
+            "model",
+            "pricing",
+            "context_window",
+        ] {
+            assert!(KNOWN_KEYS.contains(&key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn missing_layers_are_empty_but_missing_explicit_config_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let options = DiscoveryOptions {
+            workspace: dir.path().join("workspace"),
+            home: dir.path().join("home"),
+            user_home: dir.path().join("user"),
+            explicit: Some(dir.path().join("missing.json")),
+            include_system: false,
+            include_opencode: false,
+        };
+        let err = read_document_with_options(&options).unwrap_err();
+        assert!(err.contains("missing.json"), "{err}");
+        let empty = read_document_with_options(&DiscoveryOptions {
+            explicit: None,
+            ..options
+        })
+        .unwrap();
+        assert!(empty.is_empty());
     }
 }

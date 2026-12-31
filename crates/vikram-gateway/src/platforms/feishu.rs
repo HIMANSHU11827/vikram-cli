@@ -54,11 +54,12 @@
 //!   `image`/`file`/`audio`/`media` message and reports that message's delivery. The trait
 //!   contract in [`crate::platform::OutboundMedia::caption`] leaves the follow-up text to the
 //!   caller when a platform cannot carry the caption with the media.
-//! - **`MediaSource::Url` is refused, with zero requests.** hermes downloads an http(s) URL itself
-//!   under an SSRF guard and uploads the bytes (`send_image` → `_download_remote_image`,
-//!   adapter.py:1953-1967 / 2779-2781; a download failure falls back to sending the URL as text
-//!   through `super().send_image`). It never forwards a URL as an `image_key`. This port has no
-//!   fetcher, so it tells the caller to supply bytes instead of pretending a URL went out.
+//! - **`MediaSource::Url` downloads and uploads the bytes.** Hermes fetches the http(s) URL under
+//!   an SSRF guard (`send_image` → `_download_remote_image`, adapter.py:1953-1967 / 2779-2781) and
+//!   uploads the bytes; it never forwards a URL as an `image_key`. This port uses the guarded
+//!   [`fetch_media_bytes`] path under the 128 MiB shared media cap, validates image magic bytes,
+//!   and falls back to sending the URL as text (with caption) when an image download fails,
+//!   matching `super().send_image`.
 //! - **No audio transcoding.** hermes re-encodes a voice note to Ogg/Opus with ffmpeg and, without
 //!   ffmpeg, sends the original file as an attachment (`send_voice`, adapter.py:1867-1895). The
 //!   routing table still applies here: `.ogg`/`.opus` bytes go out as an `audio` message, every
@@ -71,8 +72,11 @@
 //! process state this stateless wire adapter does not own):
 //! - the WebSocket client, its supervisor, reconnect ladders and the lark-WS multiplex shims —
 //!   the host owns ingest and calls [`FeishuAdapter::parse_webhook`];
-//! - the aiohttp webhook listener, its body limit, rate limiter and anomaly tracker — the host owns
-//!   the listener and calls [`FeishuAdapter::verify_webhook`] / [`FeishuAdapter::parse_webhook`];
+//! - the aiohttp webhook listener, its rate limiter and anomaly tracker — the host owns the
+//!   listener and calls [`FeishuAdapter::verify_and_decode_webhook`] before JSON parsing, then
+//!   [`FeishuAdapter::parse_webhook`] on the decoded body; the adapter enforces the 1 MiB raw and
+//!   decoded payload bounds, AES-256-CBC event decryption, signature/replay-window verification and
+//!   verification-token checks;
 //! - inbound media download (`GET /im/v1/messages/{message_id}/resources/{file_key}`), rich `post`
 //!   documents, inbound card (`interactive`) payload walking, approval buttons, the reaction
 //!   *events* (`im.message.reaction.created_v1` / `.deleted_v1`, adapter.py:2177-2194) as inbound
@@ -85,15 +89,18 @@
 //! - `edit_message`: the Open Platform's message-update endpoint is for app-sent cards, so an
 //!   already-sent text message cannot be rewritten — the adapter says so instead of pretending.
 
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{BlockDecrypt, KeyInit};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{codepoint_len, guess_mime_for_filename, truncate_message, url_path_basename};
+use crate::media_fetch::{MediaFetchLimits, base64_decode, fetch_media_bytes, sniff_image};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -135,6 +142,9 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Largest file this adapter uploads to `POST /im/v1/files`; Feishu's documented cap is 30 MB.
 /// See [`MAX_IMAGE_BYTES`] for why the gate is local.
 pub const MAX_FILE_BYTES: usize = 30 * 1024 * 1024;
+
+/// Hermes' default shared media-download ceiling (`gateway.max_inbound_media_bytes`, 128 MiB).
+pub const FEISHU_REMOTE_MEDIA_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Extensions Feishu accepts as an `audio` (in-app voice) upload — hermes
 /// `_FEISHU_OPUS_UPLOAD_EXTENSIONS` (adapter.py:139).
@@ -178,6 +188,125 @@ pub const REACTION_CACHE_CAPACITY: usize = 1024;
 /// Counter behind [`fresh_boundary`]; keeps two uploads in the same nanosecond apart.
 static MULTIPART_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum accepted clock skew for signed Feishu webhook requests: the signed timestamp must be
+/// within five minutes of the gateway clock (matches Hermes' `timestamp_fresh` replay window).
+const WEBHOOK_SIGNATURE_MAX_SKEW_SECS: u64 = 300;
+
+/// Maximum accepted webhook request body size (Hermes `_FEISHU_WEBHOOK_MAX_BODY_BYTES`, 1 MiB).
+pub const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum accepted plaintext webhook JSON size after decrypting an `encrypt` envelope.
+pub const MAX_WEBHOOK_DECODED_BYTES: usize = 1024 * 1024;
+
+/// Feishu encrypts webhook payloads with AES-256-CBC over 16-byte blocks.
+const FEISHU_AES_BLOCK_BYTES: usize = 16;
+
+/// An authenticated Feishu webhook request, decoded from a plaintext or encrypted body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeishuWebhookPayload {
+    /// A `url_verification` handshake: the caller responds with `challenge`.
+    Challenge { challenge: String },
+    /// Decrypted/verified plaintext JSON for [`FeishuAdapter::parse_webhook`].
+    Body { json: String },
+}
+
+/// Why a Feishu webhook request was rejected before event parsing.
+///
+/// Every variant intentionally carries no payload bytes and no key material, so error responses
+/// and logs can never echo either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeishuWebhookError {
+    BodyTooLarge { limit: usize },
+    DecodedBodyTooLarge { limit: usize },
+    InvalidJson,
+    AuthNotConfigured,
+    InvalidVerificationToken,
+    MissingSignature,
+    InvalidSignature,
+    StaleSignature,
+    EncryptKeyNotConfigured,
+    MalformedEncryptedPayload,
+    MalformedBase64,
+    CiphertextTooShort,
+    CiphertextNotBlockAligned,
+    InvalidPadding,
+    InvalidUtf8,
+    DecryptionFailed,
+}
+
+impl FeishuWebhookError {
+    /// HTTP status the host should return for this rejection.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::BodyTooLarge { .. } | Self::DecodedBodyTooLarge { .. } => 413,
+            Self::AuthNotConfigured
+            | Self::InvalidVerificationToken
+            | Self::MissingSignature
+            | Self::InvalidSignature
+            | Self::StaleSignature => 403,
+            Self::InvalidJson
+            | Self::EncryptKeyNotConfigured
+            | Self::MalformedEncryptedPayload
+            | Self::MalformedBase64
+            | Self::CiphertextTooShort
+            | Self::CiphertextNotBlockAligned
+            | Self::InvalidPadding
+            | Self::InvalidUtf8
+            | Self::DecryptionFailed => 400,
+        }
+    }
+}
+
+impl std::fmt::Display for FeishuWebhookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BodyTooLarge { limit } => {
+                write!(f, "webhook body exceeds the {limit}-byte limit")
+            }
+            Self::DecodedBodyTooLarge { limit } => {
+                write!(
+                    f,
+                    "decrypted webhook payload exceeds the {limit}-byte limit"
+                )
+            }
+            Self::InvalidJson => write!(f, "invalid json"),
+            Self::AuthNotConfigured => write!(
+                f,
+                "feishu webhook authentication is not configured (set FEISHU_VERIFICATION_TOKEN or FEISHU_ENCRYPT_KEY)"
+            ),
+            Self::InvalidVerificationToken => write!(f, "verification token mismatch"),
+            Self::MissingSignature => write!(f, "missing webhook signature headers"),
+            Self::InvalidSignature => write!(f, "invalid webhook signature"),
+            Self::StaleSignature => write!(
+                f,
+                "webhook signature timestamp is outside the replay window"
+            ),
+            Self::EncryptKeyNotConfigured => {
+                write!(
+                    f,
+                    "encrypted webhook payload received without a configured encrypt key"
+                )
+            }
+            Self::MalformedEncryptedPayload => write!(f, "malformed encrypted webhook payload"),
+            Self::MalformedBase64 => write!(f, "encrypted webhook payload is not valid base64"),
+            Self::CiphertextTooShort => write!(f, "encrypted webhook payload is too short"),
+            Self::CiphertextNotBlockAligned => {
+                write!(
+                    f,
+                    "encrypted webhook payload is not a multiple of the AES block size"
+                )
+            }
+            Self::InvalidPadding => {
+                write!(f, "encrypted webhook payload has invalid PKCS#7 padding")
+            }
+            Self::InvalidUtf8 => write!(f, "decrypted webhook payload is not valid UTF-8"),
+            Self::DecryptionFailed => write!(f, "encrypted webhook payload could not be decrypted"),
+        }
+    }
+}
+
+impl std::error::Error for FeishuWebhookError {}
+
 /// A tenant token is renewed this long before Feishu says it expires, so an in-flight send never
 /// races the deadline (hermes relies on the SDK cache, which applies the same margin).
 const TOKEN_SAFETY_MARGIN_SECS: i64 = 60;
@@ -218,6 +347,17 @@ pub struct FeishuAdapter {
     /// Webhook verification token; `None` means verification fails closed (see
     /// [`FeishuAdapter::verify_webhook`]).
     verification_token: Option<String>,
+    /// Feishu event encrypt/signing key (`FEISHU_ENCRYPT_KEY`). When set, non-handshake webhook
+    /// deliveries must carry a valid `x-lark-signature` over timestamp + nonce + key + body.
+    encrypt_key: Option<String>,
+    /// Bot open id used for mention/self admission (optional; mention payload still gates).
+    bot_open_id: Option<String>,
+    /// Require an @mention in group chats (Hermes default true).
+    require_mention: bool,
+    /// Chats exempt from the group mention requirement.
+    free_response_chats: HashSet<String>,
+    /// Bot-sender admission: `none`, `mentions`, or `all`.
+    allow_bots: String,
 }
 
 impl FeishuAdapter {
@@ -235,6 +375,14 @@ impl FeishuAdapter {
             token: Mutex::new(None),
             reactions: Mutex::new(ReactionCache::default()),
             verification_token: None,
+            encrypt_key: None,
+            bot_open_id: None,
+            require_mention: env_flag("FEISHU_REQUIRE_MENTION", true),
+            free_response_chats: env_csv_set("FEISHU_FREE_RESPONSE_CHATS"),
+            allow_bots: std::env::var("FEISHU_ALLOW_BOTS")
+                .unwrap_or_else(|_| "none".to_string())
+                .trim()
+                .to_ascii_lowercase(),
         }
     }
 
@@ -254,6 +402,98 @@ impl FeishuAdapter {
         self
     }
 
+    /// Configure the event encrypt/signing key used by Feishu's `x-lark-signature`.
+    pub fn with_encrypt_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into().trim().to_string();
+        self.encrypt_key = if key.is_empty() { None } else { Some(key) };
+        self
+    }
+
+    /// Configure the bot open id used to decide whether a mention targets this bot.
+    pub fn with_bot_open_id(mut self, open_id: impl Into<String>) -> Self {
+        let open_id = open_id.into().trim().to_string();
+        self.bot_open_id = if open_id.is_empty() {
+            None
+        } else {
+            Some(open_id)
+        };
+        self
+    }
+
+    /// Override whether group chats require an @mention of the bot.
+    pub fn with_require_mention(mut self, require: bool) -> Self {
+        self.require_mention = require;
+        self
+    }
+
+    /// Whether this adapter has any Feishu webhook authentication configured: a verification
+    /// token, an encrypt key, or both. Feishu's protocol accepts either method (Hermes requires
+    /// `FEISHU_VERIFICATION_TOKEN` or `FEISHU_ENCRYPT_KEY` in webhook mode); with neither, every
+    /// authenticated request is rejected.
+    pub fn webhook_auth_configured(&self) -> bool {
+        self.verification_token.is_some() || self.encrypt_key.is_some()
+    }
+
+    /// Verify the `x-lark-signature` header over the exact raw webhook body.
+    ///
+    /// Feishu only adds `X-Lark-Request-Timestamp`, `X-Lark-Request-Nonce` and `X-Lark-Signature`
+    /// when an Encrypt Key is configured (`SHA256(timestamp + nonce + encrypt_key + raw_body)`).
+    /// In token-only mode there is no signature to verify, so this returns `true`; callers must
+    /// still authenticate the payload with the verification token (or use
+    /// [`FeishuAdapter::verify_and_decode_webhook`], which enforces the configured method).
+    ///
+    /// With an encrypt key configured, timestamp, nonce and signature are mandatory, the signed
+    /// timestamp must be within [`WEBHOOK_SIGNATURE_MAX_SKEW_SECS`] of the current clock (the
+    /// replay window), and the signature is compared in constant time.
+    pub fn verify_webhook_signature(
+        &self,
+        raw_body: &str,
+        timestamp: Option<&str>,
+        nonce: Option<&str>,
+        signature: Option<&str>,
+    ) -> bool {
+        if self.encrypt_key.is_none() {
+            return true;
+        }
+        self.verify_signature_at(raw_body, timestamp, nonce, signature, current_unix_secs())
+            .is_ok()
+    }
+
+    /// Verify the signature against an explicit clock, so replay-window boundaries are testable.
+    fn verify_signature_at(
+        &self,
+        raw_body: &str,
+        timestamp: Option<&str>,
+        nonce: Option<&str>,
+        signature: Option<&str>,
+        now_secs: u64,
+    ) -> Result<(), FeishuWebhookError> {
+        let Some(key) = self.encrypt_key.as_deref() else {
+            return Ok(());
+        };
+        let (Some(timestamp), Some(nonce), Some(signature)) = (
+            timestamp.map(str::trim).filter(|value| !value.is_empty()),
+            nonce.map(str::trim).filter(|value| !value.is_empty()),
+            signature.map(str::trim).filter(|value| !value.is_empty()),
+        ) else {
+            return Err(FeishuWebhookError::MissingSignature);
+        };
+        let Ok(ts) = timestamp.parse::<u64>() else {
+            return Err(FeishuWebhookError::InvalidSignature);
+        };
+        if now_secs.abs_diff(ts) > WEBHOOK_SIGNATURE_MAX_SKEW_SECS {
+            return Err(FeishuWebhookError::StaleSignature);
+        }
+        let material = format!("{timestamp}{nonce}{key}{raw_body}");
+        let digest = crate::pairing::sha256::digest(material.as_bytes());
+        let computed: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if constant_time_eq(computed.as_bytes(), signature.as_bytes()) {
+            Ok(())
+        } else {
+            Err(FeishuWebhookError::InvalidSignature)
+        }
+    }
+
     /// The current tenant access token: the cached one while it is still live, otherwise a fresh
     /// one from `POST /auth/v3/tenant_access_token/internal`.
     ///
@@ -265,28 +505,192 @@ impl FeishuAdapter {
             .map_err(|failure| failure.message)
     }
 
-    /// Accept a webhook delivery only when it carries the configured verification token.
+    /// Accept a plaintext webhook payload only when it carries the configured verification token.
     ///
     /// Feishu puts the token in `header.token`; older payloads carry a top-level `token`. The check
     /// is constant-time and **fails closed**: no configured token ⇒ `false`, and a payload without
-    /// a token ⇒ `false`. That is deliberate — an unauthenticated webhook could otherwise inject
-    /// arbitrary prompt text, so the host must configure a token before forwarding payloads here.
+    /// a token ⇒ `false`. For encrypted payloads the token lives inside the decrypted JSON, and in
+    /// encrypt-key-only mode the signature is the authentication method; use
+    /// [`FeishuAdapter::verify_and_decode_webhook`] for the full token-or-signature contract.
     pub fn verify_webhook(&self, body: &Value) -> bool {
-        let Some(expected) = self.verification_token.as_deref() else {
+        if self.verification_token.is_none() {
             return false;
+        }
+        self.verify_token_value(body).is_ok()
+    }
+
+    /// Check the configured verification token against a decoded payload (when one is configured).
+    fn verify_token_value(&self, body: &Value) -> Result<(), FeishuWebhookError> {
+        let Some(expected) = self.verification_token.as_deref() else {
+            return Ok(());
         };
         let provided = body
             .pointer("/header/token")
             .and_then(Value::as_str)
             .or_else(|| body.get("token").and_then(Value::as_str));
         match provided {
-            Some(provided) => constant_time_eq(provided.trim().as_bytes(), expected.as_bytes()),
-            None => false,
+            Some(provided) if constant_time_eq(provided.trim().as_bytes(), expected.as_bytes()) => {
+                Ok(())
+            }
+            _ => Err(FeishuWebhookError::InvalidVerificationToken),
         }
+    }
+
+    /// Decode a webhook body (plaintext or an `{"encrypt": "..."}` envelope) into its JSON text.
+    ///
+    /// Bounds the raw body to [`MAX_WEBHOOK_BODY_BYTES`] and the decrypted JSON to
+    /// [`MAX_WEBHOOK_DECODED_BYTES`]. Decryption follows Feishu's protocol: base64-decode the
+    /// `encrypt` string, take the first 16 bytes as the IV, AES-256-CBC decrypt the rest with
+    /// SHA-256(encrypt_key), strip PKCS#7 padding and UTF-8 decode the JSON. This method only
+    /// decodes; authentication is [`FeishuAdapter::verify_and_decode_webhook`].
+    pub fn decode_webhook(&self, raw_body: &str) -> Result<String, FeishuWebhookError> {
+        self.decode_webhook_json(raw_body)
+            .map(|(decoded, _, _)| decoded)
+    }
+
+    fn decode_webhook_json(
+        &self,
+        raw_body: &str,
+    ) -> Result<(String, Value, bool), FeishuWebhookError> {
+        if raw_body.len() > MAX_WEBHOOK_BODY_BYTES {
+            return Err(FeishuWebhookError::BodyTooLarge {
+                limit: MAX_WEBHOOK_BODY_BYTES,
+            });
+        }
+        let outer: Value =
+            serde_json::from_str(raw_body).map_err(|_| FeishuWebhookError::InvalidJson)?;
+        let Some(encrypt) = outer.get("encrypt") else {
+            return Ok((raw_body.to_string(), outer, false));
+        };
+        let Some(encoded) = encrypt.as_str() else {
+            return Err(FeishuWebhookError::MalformedEncryptedPayload);
+        };
+        let Some(key) = self.encrypt_key.as_deref() else {
+            return Err(FeishuWebhookError::EncryptKeyNotConfigured);
+        };
+        let bytes = decrypt_feishu_payload(key, encoded)?;
+        if bytes.len() > MAX_WEBHOOK_DECODED_BYTES {
+            return Err(FeishuWebhookError::DecodedBodyTooLarge {
+                limit: MAX_WEBHOOK_DECODED_BYTES,
+            });
+        }
+        let decoded = String::from_utf8(bytes).map_err(|_| FeishuWebhookError::InvalidUtf8)?;
+        let value: Value =
+            serde_json::from_str(&decoded).map_err(|_| FeishuWebhookError::InvalidJson)?;
+        Ok((decoded, value, true))
+    }
+
+    /// Authenticate and decode a raw Feishu webhook request before any event parsing.
+    ///
+    /// Authentication follows Feishu's protocol and Hermes' webhook mode:
+    /// - with an encrypt key, non-challenge requests must carry a valid
+    ///   `X-Lark-Signature`/`X-Lark-Request-Timestamp`/`X-Lark-Request-Nonce` over the exact raw
+    ///   body, with the timestamp inside the five-minute replay window;
+    /// - with a verification token, the decoded payload's `header.token`/`token` must match;
+    /// - with both, both checks apply to event deliveries (defense in depth). With neither, the
+    ///   request fails closed with [`FeishuWebhookError::AuthNotConfigured`].
+    ///
+    /// Encrypted `{"encrypt": "..."}` bodies are decrypted before the token is checked and before
+    /// the challenge/event distinction is made. URL-verification challenges are exempt from
+    /// signature verification in Feishu's docs: a configured verification token is matched against
+    /// the decoded challenge; without a token, an encrypted challenge is authenticated by
+    /// successful decryption with the configured encrypt key and a plaintext challenge must still
+    /// be signed. Decryption failures on an otherwise-unauthenticated encrypted request are
+    /// reported as [`FeishuWebhookError::MissingSignature`] so they cannot be used as a padding
+    /// oracle; use [`FeishuAdapter::decode_webhook`] when decoding diagnostics are needed.
+    pub fn verify_and_decode_webhook(
+        &self,
+        raw_body: &str,
+        timestamp: Option<&str>,
+        nonce: Option<&str>,
+        signature: Option<&str>,
+    ) -> Result<FeishuWebhookPayload, FeishuWebhookError> {
+        self.verify_and_decode_webhook_at(
+            raw_body,
+            timestamp,
+            nonce,
+            signature,
+            current_unix_secs(),
+        )
+    }
+
+    fn verify_and_decode_webhook_at(
+        &self,
+        raw_body: &str,
+        timestamp: Option<&str>,
+        nonce: Option<&str>,
+        signature: Option<&str>,
+        now_secs: u64,
+    ) -> Result<FeishuWebhookPayload, FeishuWebhookError> {
+        if raw_body.len() > MAX_WEBHOOK_BODY_BYTES {
+            return Err(FeishuWebhookError::BodyTooLarge {
+                limit: MAX_WEBHOOK_BODY_BYTES,
+            });
+        }
+        if !self.webhook_auth_configured() {
+            return Err(FeishuWebhookError::AuthNotConfigured);
+        }
+        let outer: Value =
+            serde_json::from_str(raw_body).map_err(|_| FeishuWebhookError::InvalidJson)?;
+        let encrypted = outer.get("encrypt").is_some();
+        let outer_is_challenge =
+            outer.get("type").and_then(Value::as_str) == Some("url_verification");
+        let any_signature_header = has_any_signature_header(timestamp, nonce, signature);
+        let mut signature_verified = false;
+
+        // Verify before decrypting whenever the raw shape already identifies a request that must
+        // be signed. An encrypted envelope has no `type`, so its challenge/event distinction is
+        // only known after decryption.
+        if self.encrypt_key.is_some()
+            && any_signature_header
+            && (encrypted || !outer_is_challenge || self.verification_token.is_none())
+        {
+            self.verify_signature_at(raw_body, timestamp, nonce, signature, now_secs)?;
+            signature_verified = true;
+        }
+
+        let decoded = self.decode_webhook_json(raw_body);
+        let (decoded, value, encrypted) = match decoded {
+            Ok(decoded) => decoded,
+            Err(_) if encrypted && self.encrypt_key.is_some() && !signature_verified => {
+                // A missing signature is the real reason this request cannot be accepted; do not
+                // expose padding/base64/JSON distinctions to an unauthenticated caller.
+                return Err(FeishuWebhookError::MissingSignature);
+            }
+            Err(err) => return Err(err),
+        };
+        let is_challenge = value.get("type").and_then(Value::as_str) == Some("url_verification");
+        if is_challenge {
+            if self.verification_token.is_some() {
+                self.verify_token_value(&value)?;
+            } else if !encrypted {
+                // Token-less plaintext challenge: only a valid signature can authenticate it.
+                self.verify_signature_at(raw_body, timestamp, nonce, signature, now_secs)?;
+            }
+            // An encrypted token-less challenge was authenticated by decrypting with the secret
+            // encrypt key; any supplied signature headers were already verified above.
+            let challenge = value
+                .get("challenge")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            return Ok(FeishuWebhookPayload::Challenge { challenge });
+        }
+
+        if self.encrypt_key.is_some() && !signature_verified {
+            self.verify_signature_at(raw_body, timestamp, nonce, signature, now_secs)?;
+        }
+        if self.verification_token.is_some() {
+            self.verify_token_value(&value)?;
+        }
+        Ok(FeishuWebhookPayload::Body { json: decoded })
     }
 
     /// Normalize one webhook delivery into events.
     ///
+    /// Accepts plaintext JSON or Feishu's encrypted `{"encrypt": "..."}` envelope when an encrypt
+    /// key is configured (signature/token verification belongs to
+    /// [`FeishuAdapter::verify_and_decode_webhook`] and should run before this parser).
     /// Only `im.message.receive_v1` payloads produce events: `url_verification` handshakes, card
     /// actions, member churn, recalled messages and other event types are skipped (an empty
     /// vector, not an error). Message types this port has no shape for (`post`, `interactive`,
@@ -294,8 +698,9 @@ impl FeishuAdapter {
     /// are skipped too. Invalid JSON is an `Err`, because that means the host is not forwarding
     /// Feishu payloads at all.
     pub fn parse_webhook(&self, body: &str) -> Result<Vec<MessageEvent>, String> {
-        let root: Value =
-            serde_json::from_str(body).map_err(|err| format!("invalid json: {err}"))?;
+        let (_, root, _) = self
+            .decode_webhook_json(body)
+            .map_err(|err| err.to_string())?;
         let event_type = root
             .pointer("/header/event_type")
             .and_then(Value::as_str)
@@ -309,10 +714,46 @@ impl FeishuAdapter {
         let Some(message) = event.get("message") else {
             return Ok(Vec::new());
         };
+        if !self.admit_message(event, message) {
+            return Ok(Vec::new());
+        }
         match parse_message(&root, event, message) {
             Some(event) => Ok(vec![event]),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Feishu inbound admission: self-echo, bot policy, and group @mention gating.
+    fn admit_message(&self, event: &Value, message: &Value) -> bool {
+        let sender = event.get("sender");
+        let sender_id = sender.and_then(|sender| sender.get("sender_id"));
+        let sender_open_id = text_field(sender_id, "open_id");
+        let sender_type = sender
+            .and_then(|sender| sender.get("sender_type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let (Some(bot), Some(open_id)) = (self.bot_open_id.as_deref(), sender_open_id.as_deref())
+            && bot == open_id
+        {
+            return false;
+        }
+        let sender_is_bot =
+            sender_type.eq_ignore_ascii_case("bot") || sender_type.eq_ignore_ascii_case("app");
+        let chat_id = text_field(Some(message), "chat_id").unwrap_or_default();
+        let chat_type = text_field(Some(message), "chat_type").unwrap_or_else(|| "p2p".to_string());
+        let is_group = !chat_type.eq_ignore_ascii_case("p2p");
+        let mentions_self = mentions_self(message, self.bot_open_id.as_deref());
+        if sender_is_bot {
+            match self.allow_bots.as_str() {
+                "all" => {}
+                "mentions" if mentions_self => {}
+                _ => return false,
+            }
+        }
+        if is_group && self.require_mention && !self.free_response_chats.contains(&chat_id) {
+            return mentions_self;
+        }
+        true
     }
 
     /// `{base}/auth/v3/tenant_access_token/internal`.
@@ -844,9 +1285,16 @@ impl PlatformAdapter for FeishuAdapter {
     /// `{"file_key": …}` and whose `msg_type` is `image`, `file`, `audio` or `media`
     /// ([`resolve_file_routing`]) (adapter.py:1917-1947 / 3688-3743).
     ///
+    /// [`MediaSource::Url`] is downloaded through [`fetch_media_bytes`] under
+    /// [`FEISHU_REMOTE_MEDIA_MAX_BYTES`] (SSRF/scheme/redirect/size guarded); image URLs must have
+    /// image magic bytes. The URL basename/MIME fill absent filename/MIME fields. A download
+    /// refusal/failure/non-image payload falls back to sending caption + URL (or the bare URL) as
+    /// text, matching Hermes' `send_image` catch path; the `Byte` upload and size gates then run on
+    /// the downloaded payload.
+    ///
     /// Failures are never reported as deliveries:
-    /// - a local refusal (empty bytes, over [`MAX_IMAGE_BYTES`] / [`MAX_FILE_BYTES`],
-    ///   [`MediaSource::Url`]) makes no request at all;
+    /// - a local refusal (empty bytes, over [`MAX_IMAGE_BYTES`] / [`MAX_FILE_BYTES`]) makes no
+    ///   request at all;
     /// - an upload failure (`code != 0`, a 4xx/5xx status, a transport error, or a 2xx with no
     ///   `image_key`/`file_key`) ends the call with that failure and **no** message request;
     /// - a send failure after a successful upload is surfaced as a failure — the media is uploaded
@@ -861,9 +1309,47 @@ impl PlatformAdapter for FeishuAdapter {
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> SendResult {
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
+            MediaSource::Url(url) => {
+                let limits = MediaFetchLimits {
+                    max_bytes: FEISHU_REMOTE_MEDIA_MAX_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                let bytes = match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes)
+                        if media.kind != MediaKind::Image || sniff_image(&bytes).is_some() =>
+                    {
+                        bytes
+                    }
+                    Ok(_) | Err(_) => {
+                        let content = match media.caption.as_deref().filter(|c| !c.is_empty()) {
+                            Some(caption) => format!("{caption}\n{url}"),
+                            None => url.clone(),
+                        };
+                        return self.send(chat_id, &content, reply_to, None).await;
+                    }
+                };
+                resolved_media = media.clone();
+                resolved_media.source = MediaSource::Bytes(bytes);
+                if resolved_media.filename.is_none()
+                    && let Some(name) = url_path_basename(url)
+                {
+                    resolved_media.filename = Some(name);
+                }
+                if resolved_media.mime.is_none()
+                    && let Some(name) = resolved_media.filename.as_deref()
+                    && let Some(mime) = guess_mime_for_filename(name)
+                {
+                    resolved_media.mime = Some(mime.to_string());
+                }
+                &resolved_media
+            }
+        };
         let bytes = match &media.source {
             MediaSource::Bytes(bytes) => bytes,
-            MediaSource::Url(url) => return url_refusal(url),
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         if bytes.is_empty() {
             // Nothing to upload: a 0-byte attachment is a caller bug, not a platform problem.
@@ -876,6 +1362,22 @@ impl PlatformAdapter for FeishuAdapter {
             Ok(message_id) => SendResult::ok(message_id),
             Err(failure) => failure.into_send_result(),
         }
+    }
+
+    /// Download and upload an image URL, matching Hermes `send_image`: `send_media` handles the
+    /// guarded download, upload, and text-link fallback when the download itself fails.
+    async fn send_image(
+        &self,
+        chat_id: &str,
+        url: &str,
+        caption: Option<&str>,
+        _metadata: Option<Value>,
+    ) -> SendResult {
+        let mut media = OutboundMedia::image_url(url);
+        if let Some(caption) = caption {
+            media = media.with_caption(caption);
+        }
+        self.send_media(chat_id, &media, None).await
     }
 
     /// Feishu renders fenced code blocks.
@@ -1577,22 +2079,80 @@ fn size_failure(kind: MediaKind, size: usize) -> Option<SendResult> {
     ))
 }
 
-/// Why URL-sourced media cannot be sent here, and what to do instead.
+/// Seconds since the Unix epoch (a pre-1970 clock reads as zero).
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether any signature-related header value is present and non-blank.
+fn has_any_signature_header(
+    timestamp: Option<&str>,
+    nonce: Option<&str>,
+    signature: Option<&str>,
+) -> bool {
+    [timestamp, nonce, signature]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+}
+
+/// Decrypt Feishu's AES-256-CBC webhook payload.
 ///
-/// hermes never forwards a URL as an `image_key`: `send_image` downloads the http(s) URL through
-/// `_download_remote_image` (SSRF-guarded, adapter.py:1953-1967 / 2779-2781) and uploads the bytes,
-/// falling back to sending the URL as *text* only when the download itself fails. This port has no
-/// fetcher, so a URL is refused with the reason and no request at all, instead of pretending it
-/// went out.
-fn url_refusal(url: &str) -> SendResult {
-    SendResult::failed(
-        format!(
-            "feishu media from a URL is not supported: hermes downloads the URL itself and uploads \
-             the bytes, and this port has no fetcher. Pass MediaSource::Bytes instead of \
-             MediaSource::Url({url})."
-        ),
-        Some("bad_format"),
-    )
+/// The base64-decoded bytes are `IV (16 bytes) || ciphertext`; the key is SHA-256 of the configured
+/// Encrypt Key string and the plaintext is PKCS#7-padded. Matches the official Feishu example code
+/// and the Lark SDKs, with strict padding validation.
+fn decrypt_feishu_payload(encrypt_key: &str, encoded: &str) -> Result<Vec<u8>, FeishuWebhookError> {
+    let raw = base64_decode(encoded).map_err(|_| FeishuWebhookError::MalformedBase64)?;
+    if raw.len() < FEISHU_AES_BLOCK_BYTES {
+        return Err(FeishuWebhookError::CiphertextTooShort);
+    }
+    let (iv, ciphertext) = raw.split_at(FEISHU_AES_BLOCK_BYTES);
+    if ciphertext.is_empty() {
+        return Err(FeishuWebhookError::CiphertextTooShort);
+    }
+    if !ciphertext.len().is_multiple_of(FEISHU_AES_BLOCK_BYTES) {
+        return Err(FeishuWebhookError::CiphertextNotBlockAligned);
+    }
+    if ciphertext.len() > MAX_WEBHOOK_DECODED_BYTES + FEISHU_AES_BLOCK_BYTES {
+        return Err(FeishuWebhookError::DecodedBodyTooLarge {
+            limit: MAX_WEBHOOK_DECODED_BYTES,
+        });
+    }
+    let key_bytes = crate::pairing::sha256::digest(encrypt_key.as_bytes());
+    let cipher = aes::Aes256::new_from_slice(&key_bytes)
+        .map_err(|_| FeishuWebhookError::DecryptionFailed)?;
+    let mut previous = [0u8; FEISHU_AES_BLOCK_BYTES];
+    previous.copy_from_slice(iv);
+    let mut out = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.chunks(FEISHU_AES_BLOCK_BYTES) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for index in 0..FEISHU_AES_BLOCK_BYTES {
+            block[index] ^= previous[index];
+        }
+        out.extend_from_slice(block.as_slice());
+        previous.copy_from_slice(chunk);
+    }
+    let pad_len = usize::from(*out.last().unwrap_or(&0));
+    if pad_len == 0
+        || pad_len > FEISHU_AES_BLOCK_BYTES
+        || out.len() < pad_len
+        || out[out.len() - pad_len..]
+            .iter()
+            .any(|&byte| usize::from(byte) != pad_len)
+    {
+        return Err(FeishuWebhookError::InvalidPadding);
+    }
+    out.truncate(out.len() - pad_len);
+    if out.len() > MAX_WEBHOOK_DECODED_BYTES {
+        return Err(FeishuWebhookError::DecodedBodyTooLarge {
+            limit: MAX_WEBHOOK_DECODED_BYTES,
+        });
+    }
+    Ok(out)
 }
 
 /// Constant-time byte comparison, so a token check cannot be turned into a timing oracle.
@@ -1642,6 +2202,48 @@ fn attachment_text(content: &Value) -> String {
     text_field(Some(content), "text")
         .or_else(|| text_field(Some(content), "alt"))
         .unwrap_or_default()
+}
+
+/// True when the message's `mentions` array targets this bot (or, when the bot open id is not
+/// configured, at least mentions someone so chatter without any mention is still rejected).
+fn mentions_self(message: &Value, bot_open_id: Option<&str>) -> bool {
+    let Some(mentions) = message.get("mentions").and_then(Value::as_array) else {
+        return false;
+    };
+    if mentions.is_empty() {
+        return false;
+    }
+    let Some(bot_open_id) = bot_open_id else {
+        return true;
+    };
+    mentions.iter().any(|mention| {
+        mention
+            .pointer("/id/open_id")
+            .and_then(Value::as_str)
+            .is_some_and(|open_id| open_id == bot_open_id)
+    })
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }
+        _ => default,
+    }
+}
+
+fn env_csv_set(name: &str) -> HashSet<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Build the normalized [`MessageEvent`] from one `im.message.receive_v1` payload.
@@ -1698,10 +2300,13 @@ fn parse_message(root: &Value, event: &Value, message: &Value) -> Option<Message
         .unwrap_or_default();
 
     let mut source = SessionSource::new(feishu_platform(), chat_id);
-    // Feishu chats are groups. hermes refines this with `GET /im/v1/chats/{id}` (`chat_mode:
-    // "p2p"` ⇒ DM); webhook parsing is offline, so the group default stands here and a caller that
-    // needs the exact class asks `get_chat_info`.
-    source.chat_type = "group".to_string();
+    // Feishu's message payload carries `chat_type` (`p2p` for DMs, `group` otherwise). Missing
+    // values follow Hermes' default (`p2p`) instead of treating every DM as a group.
+    source.chat_type = match message.get("chat_type").and_then(Value::as_str) {
+        Some(kind) if kind.eq_ignore_ascii_case("p2p") => "dm".to_string(),
+        Some(_) => "group".to_string(),
+        None => "dm".to_string(),
+    };
     source.user_id = primary_id.clone();
     source.user_id_alt = union_id;
     source.is_bot =
@@ -1741,6 +2346,8 @@ mod tests {
     struct MockTransport {
         requests: StdMutex<Vec<HttpRequest>>,
         responses: StdMutex<VecDeque<Result<HttpResponse, TransportError>>>,
+        byte_responses: StdMutex<VecDeque<Result<Vec<u8>, TransportError>>>,
+        byte_caps: StdMutex<Vec<usize>>,
     }
 
     impl MockTransport {
@@ -1748,6 +2355,8 @@ mod tests {
             Arc::new(Self {
                 requests: StdMutex::new(Vec::new()),
                 responses: StdMutex::new(responses.into()),
+                byte_responses: StdMutex::new(VecDeque::new()),
+                byte_caps: StdMutex::new(Vec::new()),
             })
         }
 
@@ -1766,6 +2375,14 @@ mod tests {
         fn token_requests(&self) -> usize {
             self.requests().len() - self.api_requests().len()
         }
+
+        fn queue_bytes(&self, result: Result<Vec<u8>, TransportError>) {
+            lock(&self.byte_responses).push_back(result);
+        }
+
+        fn byte_caps(&self) -> Vec<usize> {
+            lock(&self.byte_caps).clone()
+        }
     }
 
     #[async_trait]
@@ -1778,6 +2395,18 @@ mod tests {
                     "mock transport ran out of scripted responses".to_string(),
                 )),
             }
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            lock(&self.requests).push(request);
+            lock(&self.byte_caps).push(max_bytes);
+            lock(&self.byte_responses)
+                .pop_front()
+                .unwrap_or_else(|| Err(TransportError::Request("no scripted bytes".to_string())))
         }
     }
 
@@ -1890,6 +2519,66 @@ mod tests {
             "event": event,
         })
         .to_string()
+    }
+
+    fn feishu_webhook_signature(
+        encrypt_key: &str,
+        timestamp: &str,
+        nonce: &str,
+        body: &str,
+    ) -> String {
+        let material = format!("{timestamp}{nonce}{encrypt_key}{body}");
+        let digest = crate::pairing::sha256::digest(material.as_bytes());
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn feishu_encrypt_blocks(encrypt_key: &str, iv: [u8; 16], padded_plaintext: &[u8]) -> String {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        assert_eq!(padded_plaintext.len() % 16, 0);
+        let key = crate::pairing::sha256::digest(encrypt_key.as_bytes());
+        let cipher = aes::Aes256::new_from_slice(&key).expect("AES-256 key");
+        let mut previous = aes::cipher::generic_array::GenericArray::clone_from_slice(&iv);
+        let mut out = iv.to_vec();
+        for chunk in padded_plaintext.chunks(16) {
+            let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
+            for index in 0..16 {
+                block[index] ^= previous[index];
+            }
+            cipher.encrypt_block(&mut block);
+            out.extend_from_slice(block.as_slice());
+            previous = block;
+        }
+        crate::media_fetch::base64_encode(&out)
+    }
+
+    fn feishu_encrypt_payload(encrypt_key: &str, plaintext: &[u8]) -> String {
+        let mut padded = plaintext.to_vec();
+        let pad_len = 16 - (padded.len() % 16);
+        padded.extend(std::iter::repeat_n(pad_len as u8, pad_len));
+        feishu_encrypt_blocks(encrypt_key, [0x11; 16], &padded)
+    }
+
+    fn feishu_encrypted_envelope(encrypt_key: &str, plaintext: &str) -> String {
+        json!({ "encrypt": feishu_encrypt_payload(encrypt_key, plaintext.as_bytes()) }).to_string()
+    }
+
+    fn webhook_text_event(text: &str) -> String {
+        webhook_body(
+            MESSAGE_RECEIVE_EVENT,
+            json!({
+                "sender": {
+                    "sender_id": { "open_id": "ou_sender" },
+                    "sender_type": "user",
+                },
+                "message": {
+                    "message_id": "om_encrypted",
+                    "chat_id": "oc_chat",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "content": json!({ "text": text }).to_string(),
+                },
+            }),
+        )
     }
 
     #[tokio::test]
@@ -2902,17 +3591,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url_media_is_refused_without_a_request() {
-        let mock = MockTransport::new(Vec::new());
-        let media = OutboundMedia::image_url("https://example.test/a.png");
+    async fn url_image_downloads_then_uploads_and_sends() {
+        let png = b"GIF89aFEISHUPNG";
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
+        let mock = MockTransport::new(vec![
+            token_ok(7200),
+            image_upload_ok("img_v2_url"),
+            message_ok("om_url_image"),
+        ]);
+        mock.queue_bytes(Ok(png.to_vec()));
+        let media = OutboundMedia::image_url(url);
         let result = adapter(&mock).send_media("oc_chat", &media, None).await;
 
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.message_id.as_deref(), Some("om_url_image"));
+        assert_eq!(mock.byte_caps(), vec![FEISHU_REMOTE_MEDIA_MAX_BYTES]);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4, "GET, token, upload, message");
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert!(
+            !requests[0]
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the tenant token must not leak to the media host"
+        );
+        let upload = &requests[2];
+        assert_eq!(upload.url, "https://open.feishu.cn/open-apis/im/v1/images");
+        let parts = multipart_parts(upload);
+        let image = part_named(&parts, "image").expect("image part");
+        assert_eq!(image.value, png);
+        assert_eq!(image.filename.as_deref(), Some("cat.png"));
+        assert_eq!(image.content_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            sent_content(&requests[3]),
+            json!({ "image_key": "img_v2_url" })
+        );
+    }
+
+    #[tokio::test]
+    async fn url_image_fetch_failures_and_unsafe_targets_fall_back_to_link_text() {
+        for (url, bytes) in [
+            ("http://127.0.0.1/secret.png", None),
+            ("file:///etc/passwd", None),
+            (
+                "https://cdn.example.test/missing.png?token=secret",
+                Some(Err(TransportError::Request("reset".to_string()))),
+            ),
+            (
+                "https://cdn.example.test/fake.png",
+                Some(Ok(b"<html>not an image</html>".to_vec())),
+            ),
+        ] {
+            let mock = MockTransport::new(vec![token_ok(7200), message_ok("om_text")]);
+            if let Some(bytes) = bytes {
+                mock.queue_bytes(bytes);
+            }
+            let result = adapter(&mock)
+                .send_image("oc_chat", url, Some("look"), None)
+                .await;
+            assert!(result.success, "{url}: {:?}", result.error);
+            assert_eq!(result.message_id.as_deref(), Some("om_text"));
+            let requests = mock.requests();
+            let expected_fetch = !url.starts_with("http://127.0.0.1") && !url.starts_with("file:");
+            assert_eq!(requests.len(), if expected_fetch { 3 } else { 2 }, "{url}");
+            if expected_fetch {
+                assert_eq!(requests[0].method, HttpMethod::Get, "{url}");
+            }
+            let text_request = requests.last().expect("text message");
+            assert_eq!(
+                text_request.url,
+                "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id"
+            );
+            assert_eq!(request_text(text_request), format!("look\n{url}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn url_non_image_document_uploads_and_upload_failure_is_not_text_fallback() {
+        let url = "https://cdn.example.test/report.pdf";
+        let pdf = b"%PDF-1.7 report".to_vec();
+        let mock = MockTransport::new(vec![
+            token_ok(7200),
+            file_upload_ok("file_v2_url"),
+            message_ok("om_doc"),
+        ]);
+        mock.queue_bytes(Ok(pdf.clone()));
+        let media = OutboundMedia::new(MediaKind::Document, MediaSource::Url(url.into()));
+        let result = adapter(&mock).send_media("oc_chat", &media, None).await;
+        assert!(result.success, "{:?}", result.error);
+        let requests = mock.requests();
+        let upload = requests
+            .iter()
+            .find(|request| request.url.ends_with("/im/v1/files"))
+            .expect("file upload");
+        let parts = multipart_parts(upload);
+        assert_eq!(
+            part_named(&parts, "file_name").map(|p| p.value.clone()),
+            Some(b"report.pdf".to_vec())
+        );
+        assert_eq!(
+            part_named(&parts, "file").map(|p| p.value.clone()),
+            Some(pdf)
+        );
+
+        let failing =
+            MockTransport::new(vec![token_ok(7200), feishu_error(500, 0, "upload failed")]);
+        failing.queue_bytes(Ok(b"%PDF-1.7 report".to_vec()));
+        let media = OutboundMedia::new(MediaKind::Document, MediaSource::Url(url.into()));
+        let result = adapter(&failing).send_media("oc_chat", &media, None).await;
         assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.contains("MediaSource::Bytes"), "{error}");
-        assert!(error.contains("https://example.test/a.png"), "{error}");
-        assert!(mock.requests().is_empty(), "no request may be made");
+        assert_eq!(result.error_kind.as_deref(), Some("transient"));
+        assert_eq!(
+            failing.api_requests().len(),
+            2,
+            "GET + failed upload only; no text fallback and no message send"
+        );
     }
 
     #[tokio::test]
@@ -3167,8 +3962,572 @@ mod tests {
     }
 
     #[test]
-    fn webhook_parses_a_text_message_event() {
+    fn decrypts_the_official_feishu_encryption_vector() {
+        // Official Feishu "Event decryption" example: AES-256-CBC, key=SHA-256("test key"),
+        // IV=first 16 decoded bytes, PKCS#7 padding → "hello world".
+        let plaintext =
+            decrypt_feishu_payload("test key", "P37w+VZImNgPEO1RBhJ6RtKl7n6zymIbEG1pReEzghk=")
+                .expect("official vector decrypts");
+        assert_eq!(plaintext, b"hello world");
+    }
+
+    #[test]
+    fn decrypts_encrypted_webhooks_and_parses_the_event() {
+        let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("enc-key")
+            .with_require_mention(false);
+        let body = webhook_text_event("encrypted hello from feishu");
+        let envelope = feishu_encrypted_envelope("enc-key", &body);
+
+        assert_eq!(client.decode_webhook(&envelope).unwrap(), body);
+        assert_eq!(client.decode_webhook(&body).unwrap(), body);
+
+        let events = client.parse_webhook(&envelope).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "encrypted hello from feishu");
+        assert_eq!(events[0].message_id.as_deref(), Some("om_encrypted"));
+        assert_eq!(events[0].source.chat_id, "oc_chat");
+
+        // Exact block-boundary padding lengths round-trip without truncating or over-stripping.
+        for length in [0usize, 1, 15, 16, 17, 31, 32, 33, 64] {
+            let plaintext: Vec<u8> = (0..length).map(|index| b'a' + (index % 26) as u8).collect();
+            let encrypted = feishu_encrypt_payload("enc-key", &plaintext);
+            assert_eq!(
+                decrypt_feishu_payload("enc-key", &encrypted).unwrap(),
+                plaintext,
+                "length {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_body_errors_are_explicit_and_do_not_echo_inputs() {
+        let keyed = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("super-secret-encrypt-key");
+        let unkeyed = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b");
+
+        let short = json!({ "encrypt": crate::media_fetch::base64_encode(&[0u8; 8]) }).to_string();
+        assert_eq!(
+            keyed.decode_webhook(&short).unwrap_err(),
+            FeishuWebhookError::CiphertextTooShort
+        );
+
+        let iv_only =
+            json!({ "encrypt": crate::media_fetch::base64_encode(&[0u8; 16]) }).to_string();
+        assert_eq!(
+            keyed.decode_webhook(&iv_only).unwrap_err(),
+            FeishuWebhookError::CiphertextTooShort
+        );
+
+        let mut unaligned = vec![0u8; 16];
+        unaligned.extend_from_slice(&[1u8; 17]);
+        let unaligned =
+            json!({ "encrypt": crate::media_fetch::base64_encode(&unaligned) }).to_string();
+        assert_eq!(
+            keyed.decode_webhook(&unaligned).unwrap_err(),
+            FeishuWebhookError::CiphertextNotBlockAligned
+        );
+
+        let malformed = r#"{"encrypt": 42}"#.to_string();
+        assert_eq!(
+            keyed.decode_webhook(&malformed).unwrap_err(),
+            FeishuWebhookError::MalformedEncryptedPayload
+        );
+
+        let bad_base64 = r#"{"encrypt":"c2VjcmV0LXBheWxvYWQhIQ=="}"#.to_string();
+        // Valid base64, but not long enough to hold an IV plus one cipher block.
+        assert_eq!(
+            keyed.decode_webhook(&bad_base64).unwrap_err(),
+            FeishuWebhookError::CiphertextTooShort
+        );
+        let actually_bad_base64 = r#"{"encrypt":"not base64!!!"}"#.to_string();
+        assert_eq!(
+            keyed.decode_webhook(&actually_bad_base64).unwrap_err(),
+            FeishuWebhookError::MalformedBase64
+        );
+
+        let mut bad_padding = [b'a'; 16];
+        bad_padding[15] = 0;
+        let bad_padding = json!({
+            "encrypt": feishu_encrypt_blocks(
+                "super-secret-encrypt-key",
+                [0x22; 16],
+                &bad_padding
+            )
+        })
+        .to_string();
+        assert_eq!(
+            keyed.decode_webhook(&bad_padding).unwrap_err(),
+            FeishuWebhookError::InvalidPadding
+        );
+
+        let invalid_utf8 = json!({
+            "encrypt": feishu_encrypt_payload("super-secret-encrypt-key", &[0xff, 0xfe])
+        })
+        .to_string();
+        assert_eq!(
+            keyed.decode_webhook(&invalid_utf8).unwrap_err(),
+            FeishuWebhookError::InvalidUtf8
+        );
+
+        let invalid_json = feishu_encrypted_envelope("super-secret-encrypt-key", "not json");
+        assert_eq!(
+            keyed.decode_webhook(&invalid_json).unwrap_err(),
+            FeishuWebhookError::InvalidJson
+        );
+
+        let missing_key = feishu_encrypted_envelope("super-secret-encrypt-key", "{}");
+        assert_eq!(
+            unkeyed.decode_webhook(&missing_key).unwrap_err(),
+            FeishuWebhookError::EncryptKeyNotConfigured
+        );
+
+        // Error text and status are static: the payload, key and token never appear.
+        for error in [
+            FeishuWebhookError::BodyTooLarge {
+                limit: MAX_WEBHOOK_BODY_BYTES,
+            },
+            FeishuWebhookError::DecodedBodyTooLarge {
+                limit: MAX_WEBHOOK_DECODED_BYTES,
+            },
+            FeishuWebhookError::InvalidJson,
+            FeishuWebhookError::AuthNotConfigured,
+            FeishuWebhookError::InvalidVerificationToken,
+            FeishuWebhookError::MissingSignature,
+            FeishuWebhookError::InvalidSignature,
+            FeishuWebhookError::StaleSignature,
+            FeishuWebhookError::EncryptKeyNotConfigured,
+            FeishuWebhookError::MalformedEncryptedPayload,
+            FeishuWebhookError::MalformedBase64,
+            FeishuWebhookError::CiphertextTooShort,
+            FeishuWebhookError::CiphertextNotBlockAligned,
+            FeishuWebhookError::InvalidPadding,
+            FeishuWebhookError::InvalidUtf8,
+            FeishuWebhookError::DecryptionFailed,
+        ] {
+            let text = error.to_string();
+            assert!(!text.is_empty());
+            assert!(!text.contains("super-secret-encrypt-key"));
+            assert!(!text.contains("vt-token"));
+            assert!(!text.contains("not base64"));
+            assert!((400..=413).contains(&error.http_status()));
+        }
+    }
+
+    #[test]
+    fn webhook_body_and_decoded_size_limits_are_enforced() {
+        let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("enc-key");
+
+        let oversized = "x".repeat(MAX_WEBHOOK_BODY_BYTES + 1);
+        assert_eq!(
+            client.decode_webhook(&oversized).unwrap_err(),
+            FeishuWebhookError::BodyTooLarge {
+                limit: MAX_WEBHOOK_BODY_BYTES
+            }
+        );
+
+        let oversized_plaintext = vec![b'a'; MAX_WEBHOOK_DECODED_BYTES + 1];
+        let encrypted = feishu_encrypt_payload("enc-key", &oversized_plaintext);
+        assert_eq!(
+            decrypt_feishu_payload("enc-key", &encrypted).unwrap_err(),
+            FeishuWebhookError::DecodedBodyTooLarge {
+                limit: MAX_WEBHOOK_DECODED_BYTES
+            }
+        );
+    }
+
+    #[test]
+    fn verify_and_decode_requires_authentication_configuration() {
         let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b");
+        let body = webhook_text_event("hello");
+        assert_eq!(
+            client
+                .verify_and_decode_webhook(&body, None, None, None)
+                .unwrap_err(),
+            FeishuWebhookError::AuthNotConfigured
+        );
+        assert!(!client.webhook_auth_configured());
+
+        let keyed = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("enc-key");
+        assert!(keyed.webhook_auth_configured());
+        let tokened = client.with_verification_token("vt-token");
+        assert!(tokened.webhook_auth_configured());
+    }
+
+    #[test]
+    fn token_only_webhook_checks_the_token_on_events_and_challenges() {
+        let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_verification_token("vt-token");
+        let body = webhook_text_event("token only");
+        let now = 1_700_000_000;
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&body, None, None, None, now)
+                .unwrap(),
+            FeishuWebhookPayload::Body { json: body.clone() }
+        );
+
+        let challenge = json!({
+            "type": "url_verification",
+            "challenge": "challenge-value",
+            "token": "vt-token",
+        })
+        .to_string();
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&challenge, None, None, None, now)
+                .unwrap(),
+            FeishuWebhookPayload::Challenge {
+                challenge: "challenge-value".to_string()
+            }
+        );
+
+        let bad_challenge = challenge.replace("vt-token", "wrong-token");
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&bad_challenge, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::InvalidVerificationToken
+        );
+
+        let bad_event = body.replace("vt-token", "wrong-token");
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&bad_event, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::InvalidVerificationToken
+        );
+
+        let missing_token = json!({
+            "type": "url_verification",
+            "challenge": "challenge-value",
+        })
+        .to_string();
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&missing_token, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::InvalidVerificationToken
+        );
+
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at("not json", None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::InvalidJson
+        );
+    }
+
+    #[test]
+    fn signed_webhook_verifies_signature_and_replay_window() {
+        let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("enc-key");
+        let body = webhook_text_event("signed hello");
+        let now = 1_700_000_000u64;
+
+        let timestamp = now.to_string();
+        let nonce = "nonce-1";
+        let signature = feishu_webhook_signature("enc-key", &timestamp, nonce, &body);
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &body,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&signature),
+                    now
+                )
+                .unwrap(),
+            FeishuWebhookPayload::Body { json: body.clone() }
+        );
+
+        // Both edges of the five-minute replay window are accepted.
+        for edge in [
+            now - WEBHOOK_SIGNATURE_MAX_SKEW_SECS,
+            now + WEBHOOK_SIGNATURE_MAX_SKEW_SECS,
+        ] {
+            let timestamp = edge.to_string();
+            let signature = feishu_webhook_signature("enc-key", &timestamp, nonce, &body);
+            assert!(
+                client
+                    .verify_and_decode_webhook_at(
+                        &body,
+                        Some(&timestamp),
+                        Some(nonce),
+                        Some(&signature),
+                        now
+                    )
+                    .is_ok(),
+                "timestamp {edge}"
+            );
+        }
+
+        for stale in [
+            now - WEBHOOK_SIGNATURE_MAX_SKEW_SECS - 1,
+            now + WEBHOOK_SIGNATURE_MAX_SKEW_SECS + 1,
+        ] {
+            let timestamp = stale.to_string();
+            let signature = feishu_webhook_signature("enc-key", &timestamp, nonce, &body);
+            assert_eq!(
+                client
+                    .verify_and_decode_webhook_at(
+                        &body,
+                        Some(&timestamp),
+                        Some(nonce),
+                        Some(&signature),
+                        now
+                    )
+                    .unwrap_err(),
+                FeishuWebhookError::StaleSignature,
+                "timestamp {stale}"
+            );
+        }
+
+        for (ts, nc, sig) in [
+            (None, Some(nonce), Some(signature.as_str())),
+            (Some(timestamp.as_str()), None, Some(signature.as_str())),
+            (Some(timestamp.as_str()), Some(nonce), None),
+            (Some("  "), Some(nonce), Some(signature.as_str())),
+            (Some(timestamp.as_str()), Some(""), Some(signature.as_str())),
+            (Some(timestamp.as_str()), Some(nonce), Some("  ")),
+        ] {
+            assert_eq!(
+                client
+                    .verify_and_decode_webhook_at(&body, ts, nc, sig, now)
+                    .unwrap_err(),
+                FeishuWebhookError::MissingSignature
+            );
+        }
+
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &body,
+                    Some("not-a-number"),
+                    Some(nonce),
+                    Some(&signature),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::InvalidSignature
+        );
+        let tampered = body.replace("signed hello", "tampered hello");
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &tampered,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&signature),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::InvalidSignature
+        );
+        let wrong_nonce_signature = feishu_webhook_signature("enc-key", &timestamp, "other", &body);
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &body,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&wrong_nonce_signature),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::InvalidSignature
+        );
+        let other_key = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("other-key");
+        assert_eq!(
+            other_key
+                .verify_and_decode_webhook_at(
+                    &body,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&signature),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::InvalidSignature
+        );
+        assert!(!client.verify_webhook_signature(
+            &body,
+            Some(&timestamp),
+            Some(nonce),
+            Some(&wrong_nonce_signature)
+        ));
+
+        // Token-only mode has no signature to check; the token check remains mandatory even when
+        // unexpected signature headers are present.
+        let token_only = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_verification_token("vt-token");
+        assert!(token_only.verify_webhook_signature(&body, None, None, None));
+        let wrong_token = body.replace("vt-token", "wrong-token");
+        assert_eq!(
+            token_only
+                .verify_and_decode_webhook_at(
+                    &wrong_token,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some("bad"),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::InvalidVerificationToken
+        );
+    }
+
+    #[test]
+    fn encrypted_webhook_authenticates_signature_token_and_challenge() {
+        let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("enc-key")
+            .with_verification_token("vt-token");
+        let now = 1_700_000_000u64;
+        let timestamp = now.to_string();
+        let nonce = "encrypted-nonce";
+        let plaintext = webhook_text_event("encrypted signed hello");
+        let envelope = feishu_encrypted_envelope("enc-key", &plaintext);
+        let signature = feishu_webhook_signature("enc-key", &timestamp, nonce, &envelope);
+
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &envelope,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&signature),
+                    now
+                )
+                .unwrap(),
+            FeishuWebhookPayload::Body {
+                json: plaintext.clone()
+            }
+        );
+
+        // The signature must cover the raw encrypted envelope, not the decrypted JSON.
+        let plaintext_signature =
+            feishu_webhook_signature("enc-key", &timestamp, nonce, &plaintext);
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &envelope,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&plaintext_signature),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::InvalidSignature
+        );
+
+        // With an encrypt key configured, a non-challenge delivery must be signed even when the
+        // token inside is valid.
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&envelope, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::MissingSignature
+        );
+
+        // Unsigned malformed ciphertext is rejected as missing signature (no padding oracle).
+        let malformed = r#"{"encrypt":"not base64!!!"}"#.to_string();
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&malformed, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::MissingSignature
+        );
+
+        // With a valid signature, malformed ciphertext yields the explicit decoding error.
+        let malformed_signature =
+            feishu_webhook_signature("enc-key", &timestamp, nonce, &malformed);
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(
+                    &malformed,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&malformed_signature),
+                    now
+                )
+                .unwrap_err(),
+            FeishuWebhookError::MalformedBase64
+        );
+
+        // Encrypted challenge is decrypted before token verification; signature is optional for
+        // URL verification (the official exception) and the token is checked on the plaintext.
+        let challenge = json!({
+            "type": "url_verification",
+            "challenge": "challenge-value",
+            "token": "vt-token",
+        })
+        .to_string();
+        let encrypted_challenge = feishu_encrypted_envelope("enc-key", &challenge);
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&encrypted_challenge, None, None, None, now)
+                .unwrap(),
+            FeishuWebhookPayload::Challenge {
+                challenge: "challenge-value".to_string()
+            }
+        );
+        let bad_token_challenge = challenge.replace("vt-token", "wrong-token");
+        let encrypted_bad_challenge = feishu_encrypted_envelope("enc-key", &bad_token_challenge);
+        assert_eq!(
+            client
+                .verify_and_decode_webhook_at(&encrypted_bad_challenge, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::InvalidVerificationToken
+        );
+
+        // Encrypt-key-only: an encrypted unsigned challenge is authenticated by decryption; a
+        // plaintext challenge still requires a valid signature.
+        let key_only = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_encrypt_key("enc-key");
+        assert_eq!(
+            key_only
+                .verify_and_decode_webhook_at(&encrypted_challenge, None, None, None, now)
+                .unwrap(),
+            FeishuWebhookPayload::Challenge {
+                challenge: "challenge-value".to_string()
+            }
+        );
+        let plaintext_challenge = json!({
+            "type": "url_verification",
+            "challenge": "plaintext-challenge",
+        })
+        .to_string();
+        assert_eq!(
+            key_only
+                .verify_and_decode_webhook_at(&plaintext_challenge, None, None, None, now)
+                .unwrap_err(),
+            FeishuWebhookError::MissingSignature
+        );
+        let challenge_signature =
+            feishu_webhook_signature("enc-key", &timestamp, nonce, &plaintext_challenge);
+        assert_eq!(
+            key_only
+                .verify_and_decode_webhook_at(
+                    &plaintext_challenge,
+                    Some(&timestamp),
+                    Some(nonce),
+                    Some(&challenge_signature),
+                    now
+                )
+                .unwrap(),
+            FeishuWebhookPayload::Challenge {
+                challenge: "plaintext-challenge".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn webhook_parses_a_text_message_event() {
+        let client = FeishuAdapter::new(MockTransport::new(Vec::new()), "a", "b")
+            .with_require_mention(false);
         let body = webhook_body(
             MESSAGE_RECEIVE_EVENT,
             json!({

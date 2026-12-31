@@ -8,11 +8,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 use vikram_kernel::{
-    ApprovalDecision, DeliveryMode, Event, EventBus, EventMsg, KernelStore, Op, Submission, now_ms,
+    ApprovalDecision, DeliveryMode, Event, EventBus, EventMsg, KernelStore, Op, Submission,
+    TokenUsage, TurnOutcome, now_ms,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +41,7 @@ struct JsonRpcRequest {
 pub struct AcpHandler {
     submit_tx: mpsc::Sender<Submission>,
     sessions: Arc<Mutex<HashMap<String, AcpSession>>>,
+    active_prompts: Arc<Mutex<HashMap<String, String>>>,
     event_bus: Option<EventBus>,
     goal_store: Option<KernelStore>,
 }
@@ -48,6 +51,7 @@ impl AcpHandler {
         Self {
             submit_tx,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_prompts: Arc::new(Mutex::new(HashMap::new())),
             event_bus: None,
             goal_store: None,
         }
@@ -80,7 +84,7 @@ impl AcpHandler {
         };
 
         let is_notification = req.id.is_none();
-        let id = req.id.unwrap_or(Value::Null);
+        let id = req.id.clone().unwrap_or(Value::Null);
 
         if req.jsonrpc.as_deref() != Some("2.0") {
             return serialize_error(id, -32600, "invalid request: jsonrpc must be \"2.0\"");
@@ -98,7 +102,10 @@ impl AcpHandler {
                 }
             })),
             "session/new" => self.handle_session_new(&req.params).await,
-            "session/prompt" => self.handle_session_prompt(&req.params).await,
+            "session/prompt" => {
+                self.handle_session_prompt(&req.params, CancellationToken::new())
+                    .await
+            }
             "session/cancel" => self.handle_session_cancel(&req.params).await,
             "session/answer" => self.handle_session_answer(&req.params).await,
             "session/approve" => self.handle_session_approve(&req.params).await,
@@ -121,10 +128,47 @@ impl AcpHandler {
         }
     }
 
+    async fn handle_prompt_request(
+        &self,
+        req: &JsonRpcRequest,
+        cancel: CancellationToken,
+    ) -> Option<String> {
+        let is_notification = req.id.is_none();
+        let id = req.id.clone().unwrap_or(Value::Null);
+        let response = self.handle_session_prompt(&req.params, cancel).await;
+        if is_notification {
+            return None;
+        }
+        Some(match response {
+            Ok(result) => serialize_result(id, result),
+            Err((code, message)) => serialize_error(id, code, &message),
+        })
+    }
+
     async fn handle_session_new(
         &self,
         params: &Value,
     ) -> std::result::Result<Value, (i64, String)> {
+        // ACP lets clients request per-session MCP servers; this server cannot
+        // launch them, so fail loudly instead of silently running without the
+        // tools the client asked for.
+        match params.get("mcpServers") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(servers)) if servers.is_empty() => {}
+            Some(Value::Array(_)) => {
+                return Err((
+                    -32602,
+                    "mcpServers are not supported by this ACP server; configure MCP servers in Vikram instead"
+                        .to_owned(),
+                ));
+            }
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "invalid `mcpServers`: expected an array of MCP server descriptors".to_owned(),
+                ));
+            }
+        }
         let cwd = params
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -145,6 +189,7 @@ impl AcpHandler {
     async fn handle_session_prompt(
         &self,
         params: &Value,
+        cancel: CancellationToken,
     ) -> std::result::Result<Value, (i64, String)> {
         let session_id = extract_session_id(params)
             .ok_or_else(|| (-32602, "missing string field `sessionId`".to_owned()))?;
@@ -163,10 +208,42 @@ impl AcpHandler {
             sess.epoch
         };
 
+        let Some(bus) = self.event_bus.clone() else {
+            return Err((-32000, "session/prompt requires an event bus".to_owned()));
+        };
+
         let submission_id = format!("sub-{}", Uuid::new_v4());
+        {
+            let mut active = self.active_prompts.lock().await;
+            if active.contains_key(&session_id) {
+                return Err((
+                    -32000,
+                    format!("session already has an active ACP prompt: {session_id}"),
+                ));
+            }
+            active.insert(session_id.clone(), submission_id.clone());
+        }
+
+        let result = self
+            .wait_for_prompt_turn(bus, session_id.clone(), text, epoch, submission_id, cancel)
+            .await;
+        self.active_prompts.lock().await.remove(&session_id);
+        result
+    }
+
+    async fn wait_for_prompt_turn(
+        &self,
+        bus: EventBus,
+        session_id: String,
+        text: String,
+        epoch: u64,
+        submission_id: String,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let mut rx = bus.subscribe();
         let sub = Submission {
-            id: submission_id.clone(),
-            session_id,
+            id: submission_id,
+            session_id: session_id.clone(),
             epoch,
             lease: None,
             op: Op::UserPrompt {
@@ -175,15 +252,38 @@ impl AcpHandler {
             },
         };
 
-        self.submit_tx
-            .send(sub)
-            .await
-            .map_err(|_| (-32000, "kernel submission channel closed".to_owned()))?;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err((-32000, "ACP prompt cancelled before submission".to_owned()));
+            }
+            sent = self.submit_tx.send(sub) => {
+                sent.map_err(|_| (-32000, "kernel submission channel closed".to_owned()))?;
+            }
+        }
 
-        Ok(json!({
-            "stopReason": "accepted",
-            "submissionId": submission_id,
-        }))
+        loop {
+            let event = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err((-32000, "ACP prompt cancelled".to_owned()));
+                }
+                recv = rx.recv() => match recv {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "ACP prompt event subscriber lagged behind EventBus");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err((-32000, "event bus closed before turn finished".to_owned()));
+                    }
+                },
+            };
+            if event.session_id != session_id || event.epoch < epoch {
+                continue;
+            }
+            if let EventMsg::TurnFinished { outcome, usage } = event.msg {
+                return prompt_result_from_outcome(outcome, usage);
+            }
+        }
     }
 
     async fn handle_session_cancel(
@@ -246,10 +346,6 @@ impl AcpHandler {
                 "goalId": goal.goal_id(),
                 "completionCondition": goal.completion_condition(),
                 "status": goal.status(),
-                "budget": {
-                    "maxSteps": goal.budget().max_steps(),
-                    "stepsUsed": goal.budget().steps_used(),
-                },
                 "epoch": goal.epoch(),
                 "verification": goal.verification(),
             }));
@@ -385,81 +481,174 @@ impl AcpHandler {
         W: AsyncWrite + Unpin,
     {
         let mut lines = BufReader::new(reader).lines();
-        let mut rx = bus.map(|b| b.subscribe());
+        let mut rx = bus.as_ref().map(EventBus::subscribe);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let task_cancel = cancel.child_token();
+        let mut prompt_tasks = JoinSet::new();
 
         enum LoopEvent {
             Line(std::io::Result<Option<String>>),
             Bus(std::result::Result<Event, broadcast::error::RecvError>),
+            Out(Option<String>),
         }
 
-        loop {
-            let next = match rx.as_mut() {
-                Some(bus_rx) => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            debug!("ACP stdio loop cancelled");
-                            break;
-                        }
-                        res = lines.next_line() => LoopEvent::Line(res),
-                        evt = bus_rx.recv() => LoopEvent::Bus(evt),
+        let serve_result: Result<()> = async {
+            loop {
+                let bus_event = async {
+                    match rx.as_mut() {
+                        Some(bus_rx) => LoopEvent::Bus(bus_rx.recv().await),
+                        None => std::future::pending::<LoopEvent>().await,
                     }
-                }
-                None => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            debug!("ACP stdio loop cancelled");
-                            break;
-                        }
-                        res = lines.next_line() => LoopEvent::Line(res),
-                    }
-                }
-            };
-
-            match next {
-                LoopEvent::Line(res) => {
-                    let Some(line) = res? else {
+                };
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        debug!("ACP stdio loop cancelled");
                         break;
-                    };
-                    if line.trim().is_empty() {
-                        continue;
                     }
+                    res = lines.next_line() => LoopEvent::Line(res),
+                    out = out_rx.recv() => LoopEvent::Out(out),
+                    evt = bus_event => evt,
+                };
 
-                    let reply = self.handle_line(&line).await;
-                    if reply.is_empty() {
-                        continue;
-                    }
+                match next {
+                    LoopEvent::Line(res) => {
+                        let Some(line) = res? else {
+                            break;
+                        };
+                        if line.trim().is_empty() {
+                            continue;
+                        }
 
-                    writer.write_all(reply.as_bytes()).await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
-                }
-                LoopEvent::Bus(Ok(event)) => {
-                    let known_session = {
-                        let guard = self.sessions.lock().await;
-                        guard.contains_key(&event.session_id)
-                    };
-                    if !known_session {
-                        continue;
+                        let prompt_req =
+                            serde_json::from_str::<JsonRpcRequest>(&line)
+                                .ok()
+                                .filter(|req| {
+                                    req.jsonrpc.as_deref() == Some("2.0")
+                                        && req.method == "session/prompt"
+                                });
+                        if let Some(req) = prompt_req {
+                            let handler = if self.event_bus.is_some() {
+                                self.clone()
+                            } else if let Some(bus) = bus.clone() {
+                                self.clone().with_event_bus(bus)
+                            } else {
+                                self.clone()
+                            };
+                            let out_tx = out_tx.clone();
+                            let task_cancel = task_cancel.clone();
+                            let _ = prompt_tasks.spawn(async move {
+                                let task_cancel_for_handler = task_cancel.clone();
+                                if let Some(reply) = handler
+                                    .handle_prompt_request(&req, task_cancel_for_handler)
+                                    .await
+                                    && !task_cancel.is_cancelled()
+                                {
+                                    let _ = out_tx.send(reply);
+                                }
+                            });
+                            continue;
+                        }
+
+                        let reply = self.handle_line(&line).await;
+                        if reply.is_empty() {
+                            continue;
+                        }
+                        write_json_line(&mut writer, &reply).await?;
                     }
-                    let Some(notification) = event_to_acp_notification(&event) else {
-                        continue;
-                    };
-                    let serialized = serde_json::to_string(&notification)?;
-                    writer.write_all(serialized.as_bytes()).await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
-                }
-                LoopEvent::Bus(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                    warn!(skipped, "ACP event subscriber lagged behind EventBus");
-                }
-                LoopEvent::Bus(Err(broadcast::error::RecvError::Closed)) => {
-                    rx = None;
+                    LoopEvent::Bus(Ok(event)) => {
+                        let known_session = {
+                            let guard = self.sessions.lock().await;
+                            guard.contains_key(&event.session_id)
+                        };
+                        if !known_session {
+                            continue;
+                        }
+                        let Some(notification) = event_to_acp_notification(&event) else {
+                            continue;
+                        };
+                        let serialized = serde_json::to_string(&notification)?;
+                        write_json_line(&mut writer, &serialized).await?;
+                    }
+                    LoopEvent::Bus(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                        warn!(skipped, "ACP event subscriber lagged behind EventBus");
+                    }
+                    LoopEvent::Bus(Err(broadcast::error::RecvError::Closed)) => {
+                        rx = None;
+                    }
+                    LoopEvent::Out(Some(line)) => {
+                        write_json_line(&mut writer, &line).await?;
+                    }
+                    LoopEvent::Out(None) => {}
                 }
             }
+            Ok(())
         }
+        .await;
 
-        Ok(())
+        task_cancel.cancel();
+        while prompt_tasks.join_next().await.is_some() {}
+        serve_result
     }
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<()> {
+    writer.write_all(line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn prompt_result_from_outcome(
+    outcome: TurnOutcome,
+    usage: TokenUsage,
+) -> std::result::Result<Value, (i64, String)> {
+    let stop_reason = match outcome {
+        TurnOutcome::Completed => "end_turn",
+        TurnOutcome::Cancelled => "cancelled",
+        TurnOutcome::Refused => "refusal",
+        TurnOutcome::BudgetExhausted { reason } => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("truncat")
+                || lower.contains("token")
+                || lower.contains("context overflow")
+            {
+                "max_tokens"
+            } else {
+                "max_turn_requests"
+            }
+        }
+        TurnOutcome::Failed { error } => {
+            return Err((-32000, format!("prompt failed: {error}")));
+        }
+    };
+    let mut result = json!({ "stopReason": stop_reason });
+    if usage.total_tokens() > 0 {
+        result["usage"] = usage_to_acp_json(usage);
+    }
+    Ok(result)
+}
+
+fn usage_to_acp_json(usage: TokenUsage) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("inputTokens".to_owned(), json!(usage.input_tokens));
+    map.insert("outputTokens".to_owned(), json!(usage.output_tokens));
+    map.insert("totalTokens".to_owned(), json!(usage.total_tokens()));
+    if usage.reasoning_tokens > 0 {
+        map.insert("thoughtTokens".to_owned(), json!(usage.reasoning_tokens));
+    }
+    if usage.cache_read_tokens > 0 {
+        map.insert(
+            "cachedReadTokens".to_owned(),
+            json!(usage.cache_read_tokens),
+        );
+    }
+    if usage.cache_write_tokens > 0 {
+        map.insert(
+            "cachedWriteTokens".to_owned(),
+            json!(usage.cache_write_tokens),
+        );
+    }
+    Value::Object(map)
 }
 
 fn event_to_acp_notification(event: &Event) -> Option<Value> {
@@ -649,5 +838,41 @@ mod task_updated_notification_tests {
         assert_eq!(update["title"], "Refactor inbox");
         assert_eq!(update["state"], "running");
         assert!(update["error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn session_new_rejects_unsupported_mcp_servers_but_accepts_empty() {
+        let (tx, _rx) = mpsc::channel(8);
+        let handler = AcpHandler::new(tx);
+
+        let rejected = handler
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[{"name":"fs","command":"node"}]}}"#,
+            )
+            .await;
+        let rejected: Value = serde_json::from_str(&rejected).expect("json");
+        assert_eq!(rejected["error"]["code"], -32602);
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mcpServers are not supported")
+        );
+
+        let invalid = handler
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":"fs"}}"#,
+            )
+            .await;
+        let invalid: Value = serde_json::from_str(&invalid).expect("json");
+        assert_eq!(invalid["error"]["code"], -32602);
+
+        let accepted = handler
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#,
+            )
+            .await;
+        let accepted: Value = serde_json::from_str(&accepted).expect("json");
+        assert!(accepted["result"]["sessionId"].as_str().is_some());
     }
 }

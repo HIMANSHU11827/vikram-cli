@@ -1014,8 +1014,10 @@ fn query_at_sync(
              LIMIT ?2"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut binds: Vec<SqlValue> =
-            vec![SqlValue::Integer(as_of), SqlValue::Integer(candidate_limit_i64)];
+        let mut binds: Vec<SqlValue> = vec![
+            SqlValue::Integer(as_of),
+            SqlValue::Integer(candidate_limit_i64),
+        ];
         binds.extend(scopes.iter().cloned().map(SqlValue::Text));
         let rows = stmt.query_map(params_from_iter(binds), |row| {
             let fact = row_to_fact(row)?;
@@ -1140,10 +1142,9 @@ fn query_at_sync(
             }
         }
         let needed = limit - results.len();
-        for (fact, _) in
-            rank_by_act_r(like_candidates, as_of_valid_ms, DEFAULT_ACT_R_DECAY)
-                .into_iter()
-                .take(needed)
+        for (fact, _) in rank_by_act_r(like_candidates, as_of_valid_ms, DEFAULT_ACT_R_DECAY)
+            .into_iter()
+            .take(needed)
         {
             results.push(fact);
         }

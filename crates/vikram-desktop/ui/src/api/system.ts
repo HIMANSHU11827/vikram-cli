@@ -21,7 +21,11 @@ import { v2Fetch, vikramUnavailable } from '@/lib/vikram-client'
 import {
   type OwnerScope,
   type ProfileScope,
-  type ResolvedOwner
+  type ResolvedOwner,
+  capabilityScoped,
+  hermesApi,
+  hermesApiAs,
+  profileScoped
 } from './client'
 
 export const AUDIO_SPEAK_MIN_REQUEST_TIMEOUT_MS = 180_000
@@ -209,25 +213,87 @@ export async function getActionStatus(
   }
 }
 
+interface TranscribeWireResponse {
+  ok?: boolean
+  provider?: string
+  text?: string
+  transcript?: string
+}
+
+function normalizeTranscription(res: TranscribeWireResponse | undefined): AudioTranscriptionResponse {
+  return {
+    ok: res?.ok !== false,
+    provider: typeof res?.provider === 'string' ? res.provider : undefined,
+    transcript: String(res?.transcript ?? res?.text ?? '')
+  }
+}
+
+function desktopApiAvailable(): boolean {
+  return typeof window !== 'undefined' && typeof window.hermesDesktop?.api === 'function'
+}
+
 /** `owner` = the recording's owner, resolved when the mic opened: the audio is
  *  decoded on the backend its STT warm-up targeted. Omitted → the active scope. */
-export function transcribeAudio(
+export async function transcribeAudio(
   dataUrl: string,
   mimeType?: string,
   owner?: ResolvedOwner
 ): Promise<AudioTranscriptionResponse> {
-  void dataUrl
-  void mimeType
-  void owner
-  vikramUnavailable('Voice transcription')
+  const body = { data_url: dataUrl, mime_type: mimeType || '' }
+  const timeoutMs = audioTranscribeRequestTimeoutMs(dataUrl)
+  if (desktopApiAvailable()) {
+    const request = { path: '/api/audio/transcribe', method: 'POST', body, timeoutMs }
+    const res = owner
+      ? await hermesApiAs<TranscribeWireResponse>(owner, request)
+      : await hermesApi<TranscribeWireResponse>({ ...profileScoped(), ...request })
+    return normalizeTranscription(res)
+  }
+  const res = await v2Fetch<TranscribeWireResponse>('/v2/audio/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  })
+  return normalizeTranscription(res)
 }
 
 // `owner` = the speaking session's (connection, profile) — a Bot's own TTS
 // voice on its own gateway; omitted halves → the active scope.
-export function speakText(text: string, owner?: OwnerScope): Promise<AudioSpeakResponse> {
-  void text
-  void owner
-  vikramUnavailable('Text-to-speech')
+export async function speakText(text: string, owner?: OwnerScope): Promise<AudioSpeakResponse> {
+  let res: { ok?: boolean; data_url?: string; mime_type?: string; provider?: string } | undefined
+  if (desktopApiAvailable()) {
+    const request = {
+      path: '/api/audio/speak',
+      method: 'POST',
+      body: { text },
+      timeoutMs: audioSpeakRequestTimeoutMs(text)
+    }
+    res = owner
+      ? await hermesApi<typeof res>({ ...ownerScopedRequest(owner), ...request })
+      : await hermesApi<typeof res>({ ...profileScoped(), ...request })
+  } else {
+    res = await v2Fetch<typeof res>('/v2/audio/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    })
+  }
+  return {
+    ok: res?.ok !== false,
+    data_url: String(res?.data_url ?? ''),
+    mime_type: String(res?.mime_type ?? ''),
+    provider: typeof res?.provider === 'string' ? res.provider : undefined
+  }
+}
+
+function ownerScopedRequest(owner: OwnerScope): {
+  connectionId?: string
+  priority?: 'foreground'
+  profile?: string
+} {
+  return {
+    ...profileScoped(owner.profile ?? undefined),
+    ...(owner.connectionId ? { connectionId: owner.connectionId } : {})
+  }
 }
 
 // Acquiring a lease pre-loads the configured TTS engine. For local engines
@@ -242,8 +308,50 @@ export const AUDIO_TTS_LEASE_REQUEST_TIMEOUT_MS = 180_000
  */
 /** `owner`: the agent whose engine the lease warms (a call's pinned agent); omitted, the active route. */
 export async function setTtsLease(lease: string, active: boolean, owner?: ResolvedOwner): Promise<AudioTtsLeaseResponse> {
-  void owner
-  return { ok: false, lease, active, leases: null, action: 'noop' }
+  try {
+    type LeaseWire = {
+      ok?: boolean
+      lease?: string
+      active?: boolean
+      leases?: null | number
+      action?: string
+      provider?: string
+      released?: number
+    }
+    const body = { lease, active }
+    const request = {
+      path: '/api/audio/tts-lease',
+      method: 'POST',
+      body,
+      timeoutMs: AUDIO_TTS_LEASE_REQUEST_TIMEOUT_MS
+    }
+    const res = desktopApiAvailable()
+      ? owner
+        ? await hermesApiAs<LeaseWire>(owner, request)
+        : await hermesApi<LeaseWire>({ ...profileScoped(), ...request })
+      : await v2Fetch<LeaseWire>('/v2/audio/tts-lease', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        })
+    return {
+      ok: res?.ok !== false,
+      lease: typeof res?.lease === 'string' ? res.lease : lease,
+      active: typeof res?.active === 'boolean' ? res.active : active,
+      leases: typeof res?.leases === 'number' ? res.leases : null,
+      ...(typeof res?.action === 'string' ? { action: res.action } : {}),
+      ...(typeof res?.provider === 'string' ? { provider: res.provider } : {}),
+      ...(typeof res?.released === 'number' ? { released: res.released } : {})
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      lease,
+      active,
+      leases: null,
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
 }
 
 // Same cold-start class as TTS: acquiring a lease pre-loads the local STT
@@ -261,13 +369,58 @@ export const AUDIO_STT_LEASE_REQUEST_TIMEOUT_MS = 180_000
  * is never re-routed by a later gateway/profile switch.
  */
 export async function setSttLease(lease: string, active: boolean, owner: ResolvedOwner): Promise<AudioSttLeaseResponse> {
-  void owner
-  return { ok: false, lease, active, action: 'noop', warmed: false }
+  try {
+    type LeaseWire = {
+      ok?: boolean
+      lease?: string
+      active?: boolean
+      action?: string
+      warmed?: boolean
+      provider?: string
+    }
+    const body = { lease, active }
+    const request = {
+      path: '/api/audio/stt-lease',
+      method: 'POST',
+      body,
+      timeoutMs: AUDIO_STT_LEASE_REQUEST_TIMEOUT_MS
+    }
+    const res = desktopApiAvailable()
+      ? await hermesApiAs<LeaseWire>(owner, request)
+      : await v2Fetch<LeaseWire>('/v2/audio/stt-lease', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        })
+    return {
+      ok: res?.ok !== false,
+      lease: typeof res?.lease === 'string' ? res.lease : lease,
+      active: typeof res?.active === 'boolean' ? res.active : active,
+      ...(typeof res?.action === 'string' ? { action: res.action } : {}),
+      warmed: typeof res?.warmed === 'boolean' ? res.warmed : false,
+      ...(typeof res?.provider === 'string' ? { provider: res.provider } : {})
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      lease,
+      active,
+      warmed: false,
+      error: error instanceof Error ? error.message : String(error)
+    }
+  }
 }
 
 export async function getElevenLabsVoices(profile?: ProfileScope): Promise<ElevenLabsVoicesResponse> {
-  void profile
-  return { available: false, voices: [] }
+  if (!desktopApiAvailable()) return { available: false, voices: [] }
+  const res = await hermesApi<Partial<ElevenLabsVoicesResponse> | undefined>({
+    ...capabilityScoped(profile),
+    path: '/api/audio/elevenlabs/voices'
+  })
+  return {
+    available: res?.available === true,
+    voices: Array.isArray(res?.voices) ? res.voices : []
+  }
 }
 
 // ---------------------------------------------------------------------------

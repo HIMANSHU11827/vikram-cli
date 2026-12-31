@@ -46,32 +46,36 @@
 //!   exec-approval card flow and its click allowlist (`_send_exec_approval_prompt`,
 //!   `_on_card_action`, `_card_action_denied`). Outbound Adaptive Cards *are* ported — only the
 //!   invoke/click half of the card surface is not, so a card sent here is display-only;
-//! - inbound media: attachment download/caching (connector bearer auth, SharePoint
-//!   `download.info` pre-authed URLs) and the `<attachment>` markup rewrite — outbound media is
-//!   ported, see [`PlatformAdapter::send_media`];
-//! - conversation-reference caching for proactive cards, the `require_mention` gate, the `<at>`
-//!   mention-stripping rewrite, the `git`-style dedup cache (`MessageDeduplicator`), the
-//!   `TEAMS_ALLOWED_USERS` admission policy and per-chat serial processing — the runner owns
-//!   admission and dedup;
-//! - the region allowlist (`smba.trafficmanager.net`, `smba.infra.gov.teams.microsoft.us`) and the
-//!   conversation-id charset check: see the trust note on [`TeamsAdapter::send`].
+//! - inbound attachment bytes: parse_webhook flattens each file attachment's https URL, MIME type
+//!   and name into `media_urls` / `media_types` / `media_filenames`, but does not download or cache
+//!   bytes (connector bearer auth / SharePoint `download.info` fetches) or rewrite `<attachment>`
+//!   markup — outbound media is ported, see [`PlatformAdapter::send_media`];
+//! - conversation-reference caching for proactive cards, the `require_mention` gate, the
+//!   `git`-style dedup cache (`MessageDeduplicator`), the `TEAMS_ALLOWED_USERS` admission policy
+//!   and per-chat serial processing — the runner owns admission and dedup; `<at>` mention stripping
+//!   and bot self-filtering are ported in [`TeamsAdapter::parse_webhook`];
+//! - the conversation-id charset check: ids are percent-encoded into request paths, and connector
+//!   bases are checked against [`DEFAULT_SERVICE_URL_ALLOWED_HOSTS`].
 //!
-//! Two trust notes the caller has to honour, because this adapter cannot:
+//! Trust notes:
 //!
-//! 1. the `serviceUrl` a send targets arrives from untrusted input (a webhook activity or a
-//!    `metadata` value). It is the host's job to only ever forward a `service_url` that came from an
-//!    already-JWT-validated activity, otherwise the Bot Framework bearer token could be sent to an
-//!    attacker-controlled host;
+//! 1. outbound connector bases (`metadata["service_url"]` / an activity's `serviceUrl`) are
+//!    validated against an https host allowlist — [`DEFAULT_SERVICE_URL_ALLOWED_HOSTS`], overridable
+//!    through `TEAMS_SERVICE_URL_ALLOWED_HOSTS` or
+//!    [`TeamsAdapter::with_service_url_allowed_hosts`]. An invalid override is ignored and the
+//!    configured default is used, so a tampered body cannot redirect the Bot Framework bearer token;
 //! 2. the adapter never invents inbound authenticity: [`TeamsAdapter::verify_request`] is the only
 //!    proof an activity is really from the Bot Framework, and the host must call it before
-//!    [`TeamsAdapter::parse_webhook`], which parses without verifying.
+//!    [`TeamsAdapter::parse_webhook`], which parses without verifying. When the verified token
+//!    carries a `serviceurl` claim, [`TeamsAdapter::verify_request_for_service_url`] also binds it
+//!    to the activity's `serviceUrl`.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::event::{MessageEvent, Platform, SessionSource};
+use crate::event::{MessageEvent, MessageType, Platform, SessionSource};
 use crate::helpers::{codepoint_len, truncate_message};
 use crate::jwt::{JwtVerifier, bearer_token};
 use crate::media_fetch::base64_encode;
@@ -103,6 +107,19 @@ pub const TEAMS_LOGIN_BASE: &str = "https://login.microsoftonline.com";
 /// The global Bot Framework connector base a bot's activities are posted to; regional/government
 /// deployments override it through [`TeamsAdapter::with_service_url`] (`_DEFAULT_TEAMS_SERVICE_URL`).
 pub const DEFAULT_SERVICE_URL: &str = "https://smba.trafficmanager.net/teams";
+
+/// Host patterns allowed to receive the Bot Framework bearer token by default: the public and
+/// government connector hosts hermes allowlists exactly, plus Microsoft-owned `*.botframework.com`.
+/// A `*.` prefix matches subdomains only; an exact entry matches only that host.
+pub const DEFAULT_SERVICE_URL_ALLOWED_HOSTS: &[&str] = &[
+    "smba.trafficmanager.net",
+    "smba.infra.gov.teams.microsoft.us",
+    "*.botframework.com",
+];
+
+/// Comma-separated host-pattern override for [`DEFAULT_SERVICE_URL_ALLOWED_HOSTS`]. When set and
+/// non-empty it replaces the default list (operator-controlled configuration).
+pub const TEAMS_SERVICE_URL_ALLOWED_HOSTS_ENV: &str = "TEAMS_SERVICE_URL_ALLOWED_HOSTS";
 
 /// The only scope that mints a Bot Framework connector token (hermes `_BF_TOKEN_SCOPE`).
 pub const BOT_FRAMEWORK_SCOPE: &str = "https://api.botframework.com/.default";
@@ -167,6 +184,7 @@ pub struct TeamsAdapter {
     login_base: String,
     token: Mutex<Option<CachedToken>>,
     service_url: String,
+    allowed_service_hosts: Vec<String>,
     verifier: JwtVerifier,
 }
 
@@ -185,6 +203,8 @@ impl TeamsAdapter {
         client_secret: impl Into<String>,
     ) -> Self {
         let verifier = JwtVerifier::new(Arc::clone(&transport));
+        let allowed_service_hosts =
+            service_url_allowed_hosts_from_env().unwrap_or_else(default_service_url_allowed_hosts);
         Self {
             transport,
             tenant_id: tenant_id.into(),
@@ -193,6 +213,7 @@ impl TeamsAdapter {
             login_base: TEAMS_LOGIN_BASE.to_string(),
             token: Mutex::new(None),
             service_url: DEFAULT_SERVICE_URL.to_string(),
+            allowed_service_hosts,
             verifier,
         }
     }
@@ -218,6 +239,24 @@ impl TeamsAdapter {
         self
     }
 
+    /// Replace the host allowlist used to validate inbound activity `serviceUrl` values and
+    /// `metadata["service_url"]` overrides. Entries are hostnames, with an optional `*.` subdomain
+    /// wildcard; a comma-separated string is accepted too. Blank input leaves the allowlist intact.
+    pub fn with_service_url_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut parsed = Vec::new();
+        for host in hosts {
+            parsed.extend(parse_service_host_patterns(host.as_ref()));
+        }
+        if !parsed.is_empty() {
+            self.allowed_service_hosts = parsed;
+        }
+        self
+    }
+
     /// The current Bot Framework bearer token: the cached one while it is still live, otherwise a
     /// fresh one from the client-credentials endpoint.
     ///
@@ -238,18 +277,47 @@ impl TeamsAdapter {
     /// a malformed token, a bad signature, an expired token, the wrong issuer or audience, an
     /// unreachable JWKS — is `false`: an inbound webhook may only ever fail closed.
     ///
-    /// The `serviceUrl` claim is **not** checked against the activity's own `serviceUrl` here; the
-    /// host must still refuse to reply to a connector base that the verified activity did not carry
-    /// (see the module's first trust note and [`TeamsAdapter::parse_webhook`]).
+    /// The `serviceUrl` claim is not compared to an activity body here because the header check has
+    /// no body; use [`TeamsAdapter::verify_request_for_service_url`] when the activity body is
+    /// available. A claim that is present must itself be a valid allowlisted https connector URL.
     pub async fn verify_request(&self, authorization: &str) -> bool {
-        let client_id = self.client_id.trim();
-        if client_id.is_empty() {
-            return false;
-        }
-        let Some(token) = bearer_token(authorization) else {
+        self.verified_claims(authorization).await.is_some()
+    }
+
+    /// Verify `authorization` and bind the token's `serviceurl` claim (when present) to the
+    /// activity's `service_url`. The activity URL itself must be a valid allowlisted connector URL;
+    /// a token without a `serviceurl` claim is accepted after normal verification, matching the
+    /// reference's "verify when present" behaviour.
+    pub async fn verify_request_for_service_url(
+        &self,
+        authorization: &str,
+        service_url: &str,
+    ) -> bool {
+        let Some(claims) = self.verified_claims(authorization).await else {
             return false;
         };
-        self.verifier
+        let Some(activity_url) = canonical_service_url(service_url, &self.allowed_service_hosts)
+        else {
+            return false;
+        };
+        match claims.raw.get("serviceurl") {
+            Some(value) => value
+                .as_str()
+                .and_then(|claim_url| canonical_service_url(claim_url, &self.allowed_service_hosts))
+                .is_some_and(|claim_url| claim_url == activity_url),
+            None => true,
+        }
+    }
+
+    /// Shared JWT verification, including the allowlist check on a token's own `serviceurl` claim.
+    async fn verified_claims(&self, authorization: &str) -> Option<crate::jwt::Claims> {
+        let client_id = self.client_id.trim();
+        if client_id.is_empty() {
+            return None;
+        }
+        let token = bearer_token(authorization)?;
+        let claims = self
+            .verifier
             .verify(
                 token,
                 BOT_FRAMEWORK_JWKS_URL,
@@ -257,16 +325,21 @@ impl TeamsAdapter {
                 client_id,
             )
             .await
-            .is_ok()
+            .ok()?;
+        if let Some(value) = claims.raw.get("serviceurl") {
+            let claim_url = value.as_str()?;
+            canonical_service_url(claim_url, &self.allowed_service_hosts)?;
+        }
+        Some(claims)
     }
 
     /// Normalize one Bot Framework activity into events.
     ///
-    /// An activity becomes a [`MessageEvent`] only when `type == "message"` and `text` is present and
-    /// non-blank; `conversationUpdate`, `typing`, `invoke`, `messageReaction`, `event` and every other
-    /// activity kind are skipped (an empty vector, not an error), as is a message activity without a
-    /// `conversation.id`. Invalid JSON is an `Err`, because that means the host is not forwarding Bot
-    /// Framework payloads at all.
+    /// An activity becomes a [`MessageEvent`] when `type == "message"`, a `conversation.id` is
+    /// present, and it carries non-blank text or at least one file attachment; `conversationUpdate`,
+    /// `typing`, `invoke`, `messageReaction`, `event` and every other activity kind are skipped (an
+    /// empty vector, not an error). Messages authored by this bot are dropped. Invalid JSON is an
+    /// `Err`, because that means the host is not forwarding Bot Framework payloads at all.
     ///
     /// Mapping (hermes `_on_message`, `_CHAT_TYPES`):
     /// - `chat_id` = `conversation.id`; `chat_name` = `conversation.name`;
@@ -275,15 +348,21 @@ impl TeamsAdapter {
     /// - tenant: `conversation.tenantId` mirrored onto `scope_id`/`guild_id`;
     /// - `message_id` = activity `id`, `reply_to_message_id` = `replyToId`,
     ///   `platform_update_id` = `timestamp` in epoch milliseconds;
-    /// - `metadata["service_url"]` carries the activity's `serviceUrl`, so a reply can be routed back
-    ///   without the adapter keeping conversation state.
+    /// - text has Teams' rendered `<at>Bot</at>` mention tags stripped (hermes `_on_message`);
+    /// - file attachments are flattened into the index-parallel `media_urls` / `media_types` /
+    ///   `media_filenames` arrays (the connector `contentUrl`, or a `file.download.info` pre-signed
+    ///   `downloadUrl`, plus name and MIME); card and body-mirroring attachments are skipped;
+    /// - `metadata["service_url"]` carries the activity's `serviceUrl` only when it is an
+    ///   allowlisted https connector base, so a reply can be routed back without the adapter keeping
+    ///   conversation state, while a tampered value falls back to the configured default.
     ///
-    /// **The activity is not authenticated here.** Call [`TeamsAdapter::verify_request`] on the
-    /// request's `Authorization` header first — see the module documentation.
+    /// **The activity is not authenticated here.** Call [`TeamsAdapter::verify_request`] (or
+    /// [`TeamsAdapter::verify_request_for_service_url`]) on the request's `Authorization` header
+    /// first — see the module documentation.
     pub fn parse_webhook(&self, body: &str) -> Result<Vec<MessageEvent>, String> {
         let root: Value =
             serde_json::from_str(body).map_err(|err| format!("invalid json: {err}"))?;
-        match activity_event(&root) {
+        match activity_event(&root, &self.allowed_service_hosts, self.client_id.trim()) {
             Some(event) => Ok(vec![event]),
             None => Ok(Vec::new()),
         }
@@ -298,20 +377,24 @@ impl TeamsAdapter {
         )
     }
 
-    /// The connector base for one send: `metadata["service_url"]` when it carries a non-blank
-    /// string, else the configured default.
+    /// The connector base for one send: `metadata["service_url"]` when it is a valid, allowlisted
+    /// https connector URL, else the configured default.
     ///
-    /// The override is *trusted input*; see the module's trust note.
+    /// A rejected override is ignored (falling back to the operator-configured base) rather than
+    /// forwarded, because the override arrives from an activity body and must never receive the Bot
+    /// Framework bearer token on an attacker-controlled host.
     fn resolve_service_url(&self, metadata: Option<&Value>) -> String {
         let override_url = metadata
             .and_then(|metadata| metadata.get("service_url"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|url| !url.is_empty());
-        match override_url {
-            Some(url) => url.trim_end_matches('/').to_string(),
-            None => self.service_url.clone(),
+        if let Some(url) = override_url
+            && let Some(canonical) = canonical_service_url(url, &self.allowed_service_hosts)
+        {
+            return canonical;
         }
+        self.service_url.trim_end_matches('/').to_string()
     }
 
     /// Never-panicking token-cache guard: a poisoned mutex still yields the slot.
@@ -1181,6 +1264,292 @@ fn is_http_url(url: &str) -> bool {
     !authority.is_empty()
 }
 
+/// The default allowlist as an owned vector for adapter construction.
+fn default_service_url_allowed_hosts() -> Vec<String> {
+    DEFAULT_SERVICE_URL_ALLOWED_HOSTS
+        .iter()
+        .map(|host| (*host).to_string())
+        .collect()
+}
+
+/// Parse `TEAMS_SERVICE_URL_ALLOWED_HOSTS` into allowlist entries. Absent, blank, or entirely
+/// invalid values yield `None`, leaving the built-in allowlist in place.
+fn service_url_allowed_hosts_from_env() -> Option<Vec<String>> {
+    let raw = std::env::var(TEAMS_SERVICE_URL_ALLOWED_HOSTS_ENV).ok()?;
+    let parsed = parse_service_host_patterns(&raw);
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+/// Split a comma-separated allowlist string into normalized host patterns.
+fn parse_service_host_patterns(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(normalize_service_host_pattern)
+        .collect()
+}
+
+/// Validate and lowercase one host pattern: an exact hostname or a `*.` subdomain suffix.
+///
+/// Rejects schemes, paths, ports, userinfo and malformed labels so a typo cannot silently widen the
+/// allowlist; wildcards are only accepted as a leading `*.` label.
+fn normalize_service_host_pattern(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+    if host.is_empty() || host.contains("://") || host.contains('@') || host.contains(':') {
+        return None;
+    }
+    let Some(suffix) = host.strip_prefix("*.") else {
+        return valid_host_name(&host).then_some(host);
+    };
+    if suffix.contains('*') {
+        return None;
+    }
+    valid_host_name(suffix).then(|| format!("*.{suffix}"))
+}
+
+/// A syntactically valid DNS hostname (ASCII labels, no empty/leading/trailing-hyphen labels).
+fn valid_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// Whether `host` matches any allowlist pattern (exact, or a `*.suffix` subdomain).
+fn service_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
+    allowed_hosts
+        .iter()
+        .any(|pattern| match pattern.strip_prefix("*.") {
+            Some(suffix) => {
+                host.len() > suffix.len()
+                    && host.ends_with(suffix)
+                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+            }
+            None => host == pattern,
+        })
+}
+
+/// Canonicalize a Bot Framework connector base, or return `None` when it is not an https URL on an
+/// allowlisted host.
+///
+/// The canonical form drops a redundant `:443`, trailing slashes, and normalizes the scheme/host
+/// case. Queries, fragments, userinfo, non-443 ports, control characters and dot-segments are
+/// refused, because this string becomes the base of a bearer-authenticated connector request.
+fn canonical_service_url(raw: &str, allowed_hosts: &[String]) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority_end = rest
+        .find(|ch| matches!(ch, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let remainder = &rest[authority_end..];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return None;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') || port != "443" {
+                return None;
+            }
+            host
+        }
+        None => authority,
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if !valid_host_name(&host) || !service_host_allowed(&host, allowed_hosts) {
+        return None;
+    }
+    if remainder.contains('?') || remainder.contains('#') {
+        return None;
+    }
+    let path = remainder.trim_end_matches('/');
+    if !path.is_empty()
+        && (!path.starts_with('/')
+            || path
+                .split('/')
+                .any(|segment| segment == "." || segment == ".."))
+    {
+        return None;
+    }
+    Some(format!("https://{host}{path}"))
+}
+
+/// Strict https URL check for inbound attachment links (no whitespace/control characters and an
+/// explicit non-empty authority).
+fn is_https_url(url: &str) -> bool {
+    let url = url.trim();
+    !url.is_empty()
+        && !url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+        && url.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case("https")
+                && !rest
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .is_empty()
+        })
+}
+
+/// Strip Teams' rendered `<at>Bot Name</at>` mention tags and surrounding whitespace, matching
+/// hermes' `re.sub(r"<at>[^<]*</at>\s*", "", text).strip()`.
+fn strip_at_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<at>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 4..];
+        let Some(end) = after_open.find("</at>") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        rest = after_open[end + 5..].trim_start();
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// A MIME type for a file extension or `file.download.info` `fileType` when the attachment does not
+/// declare one directly.
+fn attachment_mime_hint(name_or_type: Option<&str>) -> Option<String> {
+    let raw = name_or_type?
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let ext = raw.rsplit('.').next().unwrap_or(&raw);
+    let mime = match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
+/// Normalize one inbound file attachment into `(url, mime, filename)`, or `None` when it is a card,
+/// a body mirror, or lacks a usable https URL.
+fn inbound_attachment_media(attachment: &Value) -> Option<(String, String, String)> {
+    let content_type = text_field(Some(attachment), "contentType").unwrap_or_default();
+    let lower_type = content_type.to_ascii_lowercase();
+    // Teams mirrors the HTML body and sends cards through the same attachments array; neither is a
+    // user file (hermes `_cache_attachment` skips both).
+    if lower_type.starts_with("application/vnd.microsoft.card") {
+        return None;
+    }
+    let content_url = text_field(Some(attachment), "contentUrl");
+    if matches!(lower_type.as_str(), "text/html" | "text/plain") && content_url.is_none() {
+        return None;
+    }
+
+    let content = attachment.get("content");
+    let file_download = lower_type == "application/vnd.microsoft.teams.file.download.info";
+    let mut url = content_url;
+    let mut filename = text_field(Some(attachment), "name");
+    let mut mime = if file_download {
+        String::new()
+    } else {
+        content_type
+    };
+    if file_download {
+        if let Some(download_url) =
+            text_field(content, "downloadUrl").or_else(|| text_field(content, "download_url"))
+        {
+            url = Some(download_url);
+        }
+        let file_type =
+            text_field(content, "fileType").or_else(|| text_field(content, "file_type"));
+        if filename.is_none() {
+            filename = Some(match file_type.as_deref() {
+                Some(file_type) => format!("document.{}", file_type.trim_start_matches('.')),
+                None => "document".to_string(),
+            });
+        }
+        mime = attachment_mime_hint(file_type.as_deref().or(filename.as_deref()))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+    }
+    let url = url.filter(|url| is_https_url(url))?;
+    if mime.is_empty() {
+        mime = attachment_mime_hint(filename.as_deref()).unwrap_or_default();
+    }
+    Some((url.trim().to_string(), mime, filename.unwrap_or_default()))
+}
+
+/// Whether an inbound activity was authored by this bot (configured app id, `recipient.id`, or
+/// `recipient.aadObjectId`, accepting Teams' `28:<id>` spelling of the app id).
+fn is_self_authored_activity(root: &Value, bot_app_id: &str) -> bool {
+    let recipient = root.get("recipient");
+    let mut ids: Vec<String> = Vec::new();
+    if !bot_app_id.trim().is_empty() {
+        ids.push(bot_app_id.trim().to_string());
+    }
+    if let Some(id) = text_field(recipient, "id") {
+        ids.push(id);
+    }
+    if let Some(id) =
+        text_field(recipient, "aadObjectId").or_else(|| text_field(recipient, "aad_object_id"))
+    {
+        ids.push(id);
+    }
+    let mut expanded = Vec::with_capacity(ids.len() * 2);
+    for id in ids {
+        if let Some(base) = id.strip_prefix("28:") {
+            expanded.push(id.clone());
+            expanded.push(base.to_string());
+        } else {
+            expanded.push(id.clone());
+            expanded.push(format!("28:{id}"));
+        }
+    }
+    let from = root.get("from");
+    ["id", "aadObjectId", "aad_object_id"]
+        .iter()
+        .filter_map(|key| text_field(from, key))
+        .any(|id| expanded.iter().any(|known| known == &id))
+}
+
 /// `data:<mime>;base64,<payload>` — the content URL Teams accepts in place of a fetchable address
 /// (adapter.py:765). The MIME type is already known to be a bare media type (see
 /// [`is_media_type`]) and base64's alphabet (`A-Za-z0-9+/=`) is URL-safe by construction, so nothing
@@ -1219,15 +1588,37 @@ fn text_field(container: Option<&Value>, key: &str) -> Option<String> {
 
 /// Build the normalized [`MessageEvent`] from one Bot Framework activity.
 ///
-/// Returns `None` for anything that is not a text-bearing `message` activity with a conversation
-/// (see [`TeamsAdapter::parse_webhook`]) so the caller skips it instead of inventing an event.
-fn activity_event(root: &Value) -> Option<MessageEvent> {
+/// Returns `None` for anything that is not a message activity with a conversation, for a message
+/// authored by this bot, or for one carrying neither text nor a usable file attachment (see
+/// [`TeamsAdapter::parse_webhook`]).
+fn activity_event(
+    root: &Value,
+    allowed_service_hosts: &[String],
+    bot_app_id: &str,
+) -> Option<MessageEvent> {
     if root.get("type").and_then(Value::as_str) != Some("message") {
         return None;
     }
-    let text = text_field(Some(root), "text")?;
+    if is_self_authored_activity(root, bot_app_id) {
+        return None;
+    }
     let conversation = root.get("conversation")?;
     let chat_id = text_field(Some(conversation), "id")?;
+
+    let raw_text = root.get("text").and_then(Value::as_str).unwrap_or_default();
+    let text = strip_at_mentions(raw_text);
+
+    let mut media = Vec::new();
+    if let Some(attachments) = root.get("attachments").and_then(Value::as_array) {
+        for attachment in attachments {
+            if let Some(item) = inbound_attachment_media(attachment) {
+                media.push(item);
+            }
+        }
+    }
+    if text.is_empty() && media.is_empty() {
+        return None;
+    }
 
     // `personal` is the bot's one-to-one chat; `channel` (a team channel) and `groupChat` are both
     // multi-user conversations. hermes maps an unknown/missing type to `dm` (`_CHAT_TYPES.get(…) or
@@ -1260,12 +1651,32 @@ fn activity_event(root: &Value) -> Option<MessageEvent> {
         .and_then(Value::as_str)
         .and_then(parse_timestamp_millis);
     parsed.reply_to_message_id = text_field(Some(root), "replyToId");
-    if let Some(service_url) = text_field(Some(root), "serviceUrl") {
+    for (url, mime, filename) in &media {
+        parsed.media_urls.push(url.clone());
+        parsed.media_types.push(mime.clone());
+        parsed.media_filenames.push(filename.clone());
+    }
+    if let Some((_, mime, _)) = media.first() {
+        parsed.message_type = if mime.starts_with("image/") {
+            MessageType::Photo
+        } else if mime.starts_with("video/") {
+            MessageType::Video
+        } else if mime.starts_with("audio/") {
+            MessageType::Audio
+        } else {
+            MessageType::Document
+        };
+    }
+    if let Some(service_url) = text_field(Some(root), "serviceUrl")
+        && let Some(canonical) = canonical_service_url(&service_url, allowed_service_hosts)
+    {
         // Carried on the event so a reply can be addressed to the connector this activity arrived
-        // from, without the adapter having to remember a conversation reference.
-        parsed
-            .metadata
-            .insert("service_url".to_string(), Value::String(service_url));
+        // from, without the adapter having to remember a conversation reference. Kept in
+        // trailing-slash form like hermes' `_validate_teams_service_url`.
+        parsed.metadata.insert(
+            "service_url".to_string(),
+            Value::String(format!("{canonical}/")),
+        );
     }
     parsed.raw_message = Some(root.clone());
     Some(parsed)
@@ -2938,6 +3349,206 @@ mod tests {
     }
 
     #[test]
+    fn service_url_metadata_is_validated_against_the_allowlist() {
+        let client = adapter(&MockTransport::new(Vec::new()));
+        for (url, expected) in [
+            (
+                "https://smba.trafficmanager.net/teams/",
+                "https://smba.trafficmanager.net/teams",
+            ),
+            (
+                "https://smba.infra.gov.teams.microsoft.us/",
+                "https://smba.infra.gov.teams.microsoft.us",
+            ),
+            (
+                "https://region.botframework.com/v3/",
+                "https://region.botframework.com/v3",
+            ),
+            ("https://evil.test/teams", DEFAULT_SERVICE_URL),
+            ("http://smba.trafficmanager.net/teams", DEFAULT_SERVICE_URL),
+            (
+                "https://smba.trafficmanager.net.evil.test/teams",
+                DEFAULT_SERVICE_URL,
+            ),
+            (
+                "https://smba.trafficmanager.net@evil.test/teams",
+                DEFAULT_SERVICE_URL,
+            ),
+            (
+                "https://smba.trafficmanager.net:8443/teams",
+                DEFAULT_SERVICE_URL,
+            ),
+            (
+                "https://other-tenant.trafficmanager.net/teams",
+                DEFAULT_SERVICE_URL,
+            ),
+            (
+                "https://smba.trafficmanager.net/teams?next=evil",
+                DEFAULT_SERVICE_URL,
+            ),
+        ] {
+            assert_eq!(
+                client.resolve_service_url(Some(&json!({ "service_url": url }))),
+                expected,
+                "{url}"
+            );
+        }
+
+        let custom = adapter(&MockTransport::new(Vec::new()))
+            .with_service_url_allowed_hosts(["mirror.test", "*.corp.example"]);
+        assert_eq!(
+            custom.resolve_service_url(Some(&json!({
+                "service_url": "https://mirror.test/connector/"
+            }))),
+            "https://mirror.test/connector"
+        );
+        assert_eq!(
+            custom.resolve_service_url(Some(&json!({
+                "service_url": "https://a.corp.example/x"
+            }))),
+            "https://a.corp.example/x"
+        );
+        assert_eq!(
+            custom.resolve_service_url(Some(&json!({
+                "service_url": "https://corp.example/x"
+            }))),
+            DEFAULT_SERVICE_URL
+        );
+        assert_eq!(
+            parse_service_host_patterns(
+                "Smba.TrafficManager.NET, *.BotFramework.com,bad host, https://x.test"
+            ),
+            vec!["smba.trafficmanager.net", "*.botframework.com"]
+        );
+    }
+
+    #[test]
+    fn webhook_parses_attachment_only_activities_and_keeps_attachment_metadata() {
+        let client = adapter(&MockTransport::new(Vec::new()));
+        let body = json!({
+            "type": "message",
+            "id": "1:attachment-only",
+            "from": { "id": "user-1", "name": "Ann" },
+            "conversation": { "id": "a:conv", "conversationType": "personal" },
+            "attachments": [
+                {
+                    "contentType": "image/png",
+                    "contentUrl": "https://smba.trafficmanager.net/teams/attachments/pic.png",
+                    "name": "pic.png"
+                },
+                {
+                    "contentType": "application/vnd.microsoft.teams.file.download.info",
+                    "name": "report.pdf",
+                    "content": {
+                        "downloadUrl": "https://contoso.sharepoint.com/sites/x/report.pdf",
+                        "fileType": "pdf"
+                    }
+                },
+                { "contentType": "application/vnd.microsoft.card.adaptive", "content": {} },
+                { "contentType": "text/html", "content": "<p>mirrored body</p>" },
+                { "contentType": "image/jpeg", "contentUrl": "http://insecure.test/pic.jpg", "name": "pic.jpg" }
+            ],
+            "serviceUrl": "https://evil.test/teams"
+        })
+        .to_string();
+
+        let events = client.parse_webhook(&body).unwrap_or_default();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.text, "");
+        assert_eq!(event.message_type, MessageType::Photo);
+        assert_eq!(
+            event.media_urls,
+            vec![
+                "https://smba.trafficmanager.net/teams/attachments/pic.png",
+                "https://contoso.sharepoint.com/sites/x/report.pdf",
+            ]
+        );
+        assert_eq!(event.media_types, vec!["image/png", "application/pdf"]);
+        assert_eq!(event.media_filenames, vec!["pic.png", "report.pdf"]);
+        // An untrusted serviceUrl is not carried on the event, so a reply falls back to the default.
+        assert!(event.metadata.get("service_url").is_none());
+
+        // A valid allowlisted serviceUrl is normalized with a trailing slash.
+        let trusted = json!({
+            "type": "message",
+            "text": "<at>Vikram</at> hello <at>Ann</at> world",
+            "from": { "id": "user-1" },
+            "conversation": { "id": "a:conv" },
+            "serviceUrl": "https://smba.trafficmanager.net/teams"
+        })
+        .to_string();
+        let events = client.parse_webhook(&trusted).unwrap_or_default();
+        assert_eq!(events[0].text, "hello world");
+        assert_eq!(
+            events[0]
+                .metadata
+                .get("service_url")
+                .and_then(Value::as_str),
+            Some("https://smba.trafficmanager.net/teams/")
+        );
+
+        // A mention-only message with no attachment is not an event.
+        let mention_only = json!({
+            "type": "message",
+            "text": "<at>Vikram</at>",
+            "conversation": { "id": "a:conv" }
+        })
+        .to_string();
+        assert!(
+            client
+                .parse_webhook(&mention_only)
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn webhook_drops_self_authored_messages() {
+        let client = adapter(&MockTransport::new(Vec::new()));
+        for activity in [
+            json!({
+                "type": "message",
+                "text": "my own message",
+                "from": { "id": "28:client-1" },
+                "conversation": { "id": "a:conv" }
+            }),
+            json!({
+                "type": "message",
+                "text": "my own message",
+                "from": { "id": "28:bot-conversation-id" },
+                "recipient": { "id": "28:bot-conversation-id" },
+                "conversation": { "id": "a:conv" }
+            }),
+            json!({
+                "type": "message",
+                "text": "my own message",
+                "from": { "aadObjectId": "bot-aad" },
+                "recipient": { "aadObjectId": "bot-aad" },
+                "conversation": { "id": "a:conv" }
+            }),
+        ] {
+            assert!(
+                client
+                    .parse_webhook(&activity.to_string())
+                    .unwrap_or_default()
+                    .is_empty(),
+                "{activity} must be filtered as a self message"
+            );
+        }
+
+        let other = json!({
+            "type": "message",
+            "text": "human message",
+            "from": { "id": "user-1", "aadObjectId": "user-aad" },
+            "recipient": { "id": "28:client-1", "aadObjectId": "bot-aad" },
+            "conversation": { "id": "a:conv" }
+        })
+        .to_string();
+        assert_eq!(client.parse_webhook(&other).unwrap_or_default().len(), 1);
+    }
+
+    #[test]
     fn timestamps_parse_with_fractions_and_offsets() {
         assert_eq!(parse_timestamp_millis("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(
@@ -3151,5 +3762,62 @@ mod tests {
         // A transport failure is not cached, so the next attempt asks again.
         assert!(!client.verify_request(&format!("Bearer {token}")).await);
         assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn verify_request_binds_the_serviceurl_claim_to_the_activity_url() {
+        let (client, _transport) = verifying_adapter("client-1");
+        let token = sign_rs256(RSA_KID, &bot_framework_claims("client-1"));
+        let header = format!("Bearer {token}");
+
+        for activity_url in [
+            "https://smba.trafficmanager.net/teams/",
+            "https://smba.trafficmanager.net/teams",
+        ] {
+            assert!(
+                client
+                    .verify_request_for_service_url(&header, activity_url)
+                    .await,
+                "{activity_url}"
+            );
+        }
+        for bad_activity_url in [
+            "https://smba.trafficmanager.net/other",
+            "https://evil.test/teams",
+            "http://smba.trafficmanager.net/teams",
+        ] {
+            assert!(
+                !client
+                    .verify_request_for_service_url(&header, bad_activity_url)
+                    .await,
+                "{bad_activity_url}"
+            );
+        }
+
+        // A verified token with no serviceurl claim still verifies the header, and accepts an
+        // allowlisted activity URL.
+        let mut no_claim = bot_framework_claims("client-1");
+        no_claim
+            .as_object_mut()
+            .expect("claims object")
+            .remove("serviceurl");
+        let ungated = sign_rs256(RSA_KID, &no_claim);
+        assert!(
+            client
+                .verify_request_for_service_url(
+                    &format!("Bearer {ungated}"),
+                    "https://smba.trafficmanager.net/teams/"
+                )
+                .await
+        );
+
+        // A token whose own serviceurl points off the allowlist is rejected outright.
+        let mut off_allowlist = bot_framework_claims("client-1");
+        off_allowlist["serviceurl"] = json!("https://evil.test/teams");
+        let evil = sign_rs256(RSA_KID, &off_allowlist);
+        assert!(
+            !client.verify_request(&format!("Bearer {evil}")).await,
+            "a disallowed serviceurl claim must fail verification"
+        );
     }
 }

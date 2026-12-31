@@ -1,17 +1,20 @@
-//! Built-in ASR: wavo by default, Cactus (Whistle) as an engine the operator can switch on.
+//! Local ASR engines. TinyASR is the built-in default; Cactus (Whistle) and wavo are optional
+//! engines the operator selects explicitly.
 //!
-//! With `cactus_enabled` off, a fresh install runs wavo, the pure-Rust engine, and no Cactus
-//! archive is resolved or downloaded. Turning the switch on makes Cactus's Whistle archive
-//! (`whistle.cact`, 16.9 MB, CPU, no GPU path in the published engine) a first-class choice,
-//! reached through `vikram-cactus`; `asr_engine = "wavo"` selects the
-//! pure-Rust Whisper/Parakeet/Moonshine engine on wgpu instead, whose models are GGUF files from
-//! wavo's hub (`handy-computer/*-gguf`). Both are local, exactly one is resident, and only the
-//! chosen one is ever opened. The repo's durable-home convention (`$VIKRAM_HOME`, else
-//! `~/.vikram`) holds the wavo models under `<home>/models`, so a fresh machine downloads the
-//! default model on the first utterance, not at `status` time; Cactus archives are looked for
-//! under the config's `models_dir`, `CACTUS_MODELS_DIR` and `~/.cache/cactus/models`. A missing
-//! model is a real error naming what to fetch — never a silent pass. There is no external
-//! fallback tier, and an engine failure is recorded as a degrade note for `VoiceStatus`.
+//! TinyASR is a pure-Rust engine whose pinned model files auto-download on first use (the first
+//! utterance or warm-up), like wavo's hub behavior; `vikram voice model pull tinyasr` can
+//! pre-download them, and `voice status` (probe) reports missing files without downloading. A
+//! download failure is an honest error naming the pull command, and no other engine is silently
+//! substituted. Cactus's
+//! Whistle archive (`whistle.cact`, 16.9 MB, CPU) is reached through `vikram-cactus` when the
+//! operator switches `cactus_enabled` on; `asr_engine = "wavo"` selects the pure-Rust
+//! Whisper/Parakeet/Moonshine engine on wgpu, whose models are GGUF files from wavo's hub
+//! (`handy-computer/*-gguf`). All are local, exactly one is resident, and only the chosen one is
+//! ever opened. The repo's durable-home convention (`$VIKRAM_HOME`, else `~/.vikram`) holds the
+//! models under `<home>/models`; Cactus archives are looked for under the config's `models_dir`,
+//! `CACTUS_MODELS_DIR` and `~/.cache/cactus/models`. A missing model is a real error naming what
+//! to fetch — never a silent pass. An engine failure is recorded as a degrade note for
+//! `VoiceStatus`.
 
 use crate::cancel::CancelToken;
 use crate::echo::{DEFAULT_MIN_AVG_LOGPROB, is_low_confidence_transcript};
@@ -234,6 +237,12 @@ pub fn resolve_model_in(dir: &Path, config: &VoiceConfig) -> Result<PathBuf> {
 /// Download a wavo hub ASR model (for example `whisper-base` for Hindi/multilingual or
 /// `whisper-base.en`) into the voice models directory. Progress is printed by the caller.
 pub fn pull_voice_model(name: &str) -> Result<PathBuf> {
+    if name.trim().to_ascii_lowercase().starts_with("tinyasr") {
+        return crate::tinyasr::pull_tinyasr_models(
+            name,
+            |_label: &'static str, _done: u64, _total: u64| {},
+        );
+    }
     let config = VoiceConfig::load()?;
     let dir = config.models_dir.clone().unwrap_or_else(models_dir);
     let hub = hub(&dir);
@@ -269,8 +278,10 @@ fn effective_cactus_enabled_with(
 
 /// Resolves the effective local ASR engine for `voice`.
 ///
-/// Respects an explicit `wavo` override when `voice.cactus_enabled` is `false`; otherwise
-/// prefers [`AsrEngineChoice::Cactus`] whenever [`effective_cactus_enabled`] is `true`.
+/// [`AsrEngineChoice::TinyAsr`] is the operator's explicit built-in default and is never
+/// overridden by the Cactus preference or an active plugin. For the legacy engines, respects an
+/// explicit `wavo` override when `voice.cactus_enabled` is `false`; otherwise prefers
+/// [`AsrEngineChoice::Cactus`] whenever [`effective_cactus_enabled`] is `true`.
 pub fn effective_asr_engine(voice: &VoiceConfig, home: Option<&Path>) -> AsrEngineChoice {
     effective_asr_engine_with(voice, home, crate::engines::cactus_whistle_ready)
 }
@@ -280,6 +291,11 @@ fn effective_asr_engine_with(
     home: Option<&Path>,
     whistle_ready: impl FnOnce(&VoiceConfig) -> bool,
 ) -> AsrEngineChoice {
+    // TinyASR is the built-in default and an explicit choice: neither the Cactus preference nor
+    // an active plugin may replace it with a different engine the operator did not select.
+    if voice.asr_engine == AsrEngineChoice::TinyAsr {
+        return AsrEngineChoice::TinyAsr;
+    }
     if voice.asr_engine == AsrEngineChoice::Wavo && !voice.cactus_enabled {
         return AsrEngineChoice::Wavo;
     }
@@ -328,6 +344,7 @@ pub fn probe_asr(config: &VoiceConfig) -> StageStatus {
                 Err(err) => StageStatus::Missing(err.to_string()),
             }
         }
+        AsrEngineChoice::TinyAsr => crate::tinyasr::probe_tinyasr(config),
     }
 }
 
@@ -622,9 +639,9 @@ impl Recognizer for WavoRecognizer {
 
 /// The ASR engine behind a session: the operator's selected local engine, held through
 /// [`EngineSet`] so only one model is ever resident. Nothing is built until the first utterance
-/// asks for it. A failure is recorded as a degrade note for `VoiceStatus`, a missing model is
-/// reported as the model's own error, and a selection with no implementation is reported as such
-/// rather than transcribed by the other engine.
+/// asks for it. A failure is recorded as a degrade note for `VoiceStatus`, a model error or
+/// failed download is reported as the model's own error, and a selection with no implementation
+/// is reported as such rather than transcribed by the other engine.
 pub struct AsrEngine {
     config: VoiceConfig,
     engines: EngineSet,
@@ -643,6 +660,7 @@ impl AsrEngine {
             AsrEngineChoice::Cactus if cactus_guard(config).is_err() => None,
             AsrEngineChoice::Cactus => cactus_weights(config).err().map(|err| err.to_string()),
             AsrEngineChoice::Wavo => wavo_model_error(config),
+            AsrEngineChoice::TinyAsr => crate::tinyasr::config_error(config),
         };
         Self {
             config: config.clone(),
@@ -697,28 +715,19 @@ impl AsrEngine {
             self.engines.select(AsrEngineChoice::Cactus, None);
             return;
         }
-        let engine = match self.config.asr_engine {
-            AsrEngineChoice::Cactus if self.model_error.is_none() => {
-                match CactusSpeechEngine::from_config(&self.config) {
-                    Ok(engine) => Some(Box::new(engine) as Box<dyn SpeechEngine>),
-                    Err(err) => {
-                        self.model_error = Some(err.to_string());
-                        None
-                    }
+        let choice = self.config.asr_engine;
+        let engine = if self.model_error.is_none() {
+            match build_engine(choice, &self.config) {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    self.model_error = Some(err.to_string());
+                    None
                 }
             }
-            AsrEngineChoice::Wavo if self.model_error.is_none() => {
-                match WavoSpeechEngine::from_config(&self.config) {
-                    Ok(engine) => Some(Box::new(engine) as Box<dyn SpeechEngine>),
-                    Err(err) => {
-                        self.model_error = Some(err.to_string());
-                        None
-                    }
-                }
-            }
-            _ => None,
+        } else {
+            None
         };
-        self.engines.select(self.config.asr_engine, engine);
+        self.engines.select(choice, engine);
     }
 
     /// The error for a selection with nothing resident: the model's own reason when there is one,
@@ -737,6 +746,18 @@ impl AsrEngine {
         VoiceError::EngineUnavailable(self.engines.unavailable().unwrap_or(
             "the selected ASR engine is not resident; check `vikram voice config set asr_engine`",
         ).to_owned())
+    }
+}
+
+/// Build the concrete engine for `choice`. Each engine keeps its own honest error; a failure
+/// here is never used to swap in another engine.
+fn build_engine(choice: AsrEngineChoice, config: &VoiceConfig) -> Result<Box<dyn SpeechEngine>> {
+    match choice {
+        AsrEngineChoice::Cactus => Ok(Box::new(CactusSpeechEngine::from_config(config)?)),
+        AsrEngineChoice::Wavo => Ok(Box::new(WavoSpeechEngine::from_config(config)?)),
+        AsrEngineChoice::TinyAsr => Ok(Box::new(crate::tinyasr::TinyAsrSpeechEngine::from_config(
+            config,
+        )?)),
     }
 }
 
@@ -1113,6 +1134,101 @@ mod tests {
     }
 
     #[test]
+    fn probe_reports_tinyasr_missing_and_ready_from_the_models_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = VoiceConfig {
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert_eq!(config.asr_engine, AsrEngineChoice::TinyAsr);
+        let StageStatus::Missing(reason) = probe_asr(&config) else {
+            panic!("tinyasr models are not installed, so ASR must be missing");
+        };
+        assert!(reason.contains("en-ru-uk.tzf"), "{reason}");
+        assert!(
+            reason.contains("vikram voice model pull tinyasr"),
+            "{reason}"
+        );
+
+        let tiny = dir.path().join("tinyasr");
+        std::fs::create_dir_all(&tiny).unwrap();
+        for spec in crate::TINYASR_FILES {
+            std::fs::write(tiny.join(spec.file_name), b"x").unwrap();
+        }
+        let StageStatus::Ready(detail) = probe_asr(&config) else {
+            panic!("all tinyasr files present, so ASR must be ready");
+        };
+        assert!(detail.contains("built-in tinyasr"), "{detail}");
+        assert!(detail.contains("en+hi packs"), "{detail}");
+    }
+
+    #[test]
+    fn a_missing_tinyasr_model_is_armed_for_auto_download_on_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = VoiceConfig {
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert_eq!(config.asr_engine, AsrEngineChoice::TinyAsr);
+        let engine = AsrEngine::new(&config);
+        assert_eq!(engine.engines.choice(), AsrEngineChoice::TinyAsr);
+        assert!(
+            engine.model_error.is_none(),
+            "missing tinyasr files must not block first-use auto-download: {:?}",
+            engine.model_error
+        );
+        assert!(
+            !dir.path().join("tinyasr").exists(),
+            "constructing the engine must not download on the network"
+        );
+    }
+
+    #[test]
+    fn a_tinyasr_config_error_fails_without_substituting_another_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = VoiceConfig {
+            models_dir: Some(dir.path().to_path_buf()),
+            asr_language: Some("de".into()),
+            ..Default::default()
+        };
+        let mut engine = AsrEngine::new(&config);
+        assert_eq!(engine.engines.choice(), AsrEngineChoice::TinyAsr);
+        let error = engine
+            .model_error
+            .clone()
+            .expect("an unsupported language is a tinyasr config error");
+        assert!(
+            error.contains("de") && error.contains("supported"),
+            "{error}"
+        );
+        let err = engine.transcribe(&[0i16; 160]).unwrap_err();
+        assert!(matches!(err, VoiceError::ModelMissing(_)), "{err}");
+        assert!(
+            err.to_string().contains("de") && err.to_string().contains("supported"),
+            "{err}"
+        );
+        assert!(
+            engine.engines.active().is_none(),
+            "no other engine is built as a substitute"
+        );
+        let notes = engine.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("tinyasr"), "{notes:?}");
+        assert!(
+            !dir.path().join("tinyasr").exists(),
+            "an invalid language must not trigger a download"
+        );
+    }
+
+    #[test]
+    fn pull_voice_model_routes_tinyasr_names_to_tinyasr_pull() {
+        let err = pull_voice_model("tinyasr-bogus").unwrap_err().to_string();
+        assert!(err.contains("unknown tinyasr model"), "{err}");
+        assert!(err.contains("tinyasr, tinyasr-all"), "{err}");
+        assert!(err.contains("tinyasr-en"), "{err}");
+    }
+
+    #[test]
     fn probe_finds_the_whistle_archive_the_operator_put_in_models_dir() {
         let dir = tempfile::tempdir().unwrap();
         let weights = dir.path().join("whistle.cact");
@@ -1358,6 +1474,31 @@ mod tests {
         assert_eq!(
             effective_asr_engine_with(&forced_wavo, Some(dir.path()), |_| true),
             AsrEngineChoice::Wavo
+        );
+    }
+
+    #[test]
+    fn effective_asr_engine_never_lets_cactus_override_tinyasr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin = vikram_contracts::cactus_plugin::CactusPluginConfig::default();
+        plugin.save_to_home(Some(dir.path())).expect("save");
+
+        let tinyasr = VoiceConfig {
+            cactus_enabled: true,
+            asr_engine: AsrEngineChoice::TinyAsr,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_asr_engine_with(&tinyasr, Some(dir.path()), |_| true),
+            AsrEngineChoice::TinyAsr,
+            "the built-in tinyasr choice is not replaced by Whistle"
+        );
+
+        let default_config = VoiceConfig::default();
+        assert_eq!(
+            effective_asr_engine_with(&default_config, Some(dir.path()), |_| true),
+            AsrEngineChoice::TinyAsr,
+            "a fresh install stays on tinyasr"
         );
     }
 

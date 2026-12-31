@@ -243,9 +243,24 @@ mod tests {
         running.updated_ms = 20;
         store.put_task(running.clone()).await.unwrap();
 
-        assert_eq!(store.get_task("task-1").await.unwrap(), Some(running.clone()));
-        assert_eq!(store.list_tasks(Some("ses-1"), Some("running")).await.unwrap(), vec![running.clone()]);
-        assert!(store.list_tasks(Some("ses-1"), Some("completed")).await.unwrap().is_empty());
+        assert_eq!(
+            store.get_task("task-1").await.unwrap(),
+            Some(running.clone())
+        );
+        assert_eq!(
+            store
+                .list_tasks(Some("ses-1"), Some("running"))
+                .await
+                .unwrap(),
+            vec![running.clone()]
+        );
+        assert!(
+            store
+                .list_tasks(Some("ses-1"), Some("completed"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store.shutdown().await.unwrap();
 
         let reopened = KernelStore::open(&db_path).await.unwrap();
@@ -256,7 +271,9 @@ mod tests {
     #[tokio::test]
     async fn inbox_claim_lease_prevents_double_claim_and_reclaims_on_expiry() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = KernelStore::open(&dir.path().join("inbox.db")).await.unwrap();
+        let store = KernelStore::open(&dir.path().join("inbox.db"))
+            .await
+            .unwrap();
         store
             .enqueue_inbox("item-1", "ses-a", crate::DeliveryMode::Queue, "hello", 10)
             .await
@@ -272,21 +289,27 @@ mod tests {
         assert_eq!(claim.status, "claimed");
 
         // Second claimant gets nothing while the lease is live.
-        assert!(store
-            .claim_next_inbox("ses-a", "worker-2", 1000, 200)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .claim_next_inbox("ses-a", "worker-2", 1000, 200)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Only the claimant can settle; release puts it back to pending.
-        assert!(!store
-            .settle_claimed_inbox("item-1", "worker-2", true)
-            .await
-            .unwrap());
-        assert!(store
-            .settle_claimed_inbox("item-1", "worker-1", false)
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .settle_claimed_inbox("item-1", "worker-2", true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .settle_claimed_inbox("item-1", "worker-1", false)
+                .await
+                .unwrap()
+        );
 
         // Re-claim, let the lease expire, and a different worker reclaims it.
         let again = store
@@ -295,26 +318,32 @@ mod tests {
             .unwrap()
             .expect("re-claimed");
         assert_eq!(again.id, "item-1");
-        assert!(store
-            .claim_next_inbox("ses-a", "worker-2", 1000, 1500)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .claim_next_inbox("ses-a", "worker-2", 1000, 1500)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let reclaimed = store
             .claim_next_inbox("ses-a", "worker-2", 1000, 2001)
             .await
             .unwrap()
             .expect("lease expired, reclaimable");
-        assert!(store
-            .settle_claimed_inbox("item-1", "worker-2", true)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .settle_claimed_inbox("item-1", "worker-2", true)
+                .await
+                .unwrap()
+        );
         // Delivered items are never handed out again.
-        assert!(store
-            .claim_next_inbox("ses-a", "worker-1", 1000, 9999)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .claim_next_inbox("ses-a", "worker-1", 1000, 9999)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         store.shutdown().await.unwrap();
     }
@@ -327,7 +356,9 @@ mod inbox_filter_tests {
     #[tokio::test]
     async fn inbox_claim_filtered_by_delivery_mode() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = KernelStore::open(&dir.path().join("inbox-filter.db")).await.unwrap();
+        let store = KernelStore::open(&dir.path().join("inbox-filter.db"))
+            .await
+            .unwrap();
         store
             .enqueue_inbox("q-1", "ses-a", DeliveryMode::Queue, "queued", 10)
             .await
@@ -343,11 +374,13 @@ mod inbox_filter_tests {
             .unwrap()
             .expect("steer claim skips the older queued item");
         assert_eq!(steer.id, "s-1");
-        assert!(store
-            .claim_next_inbox_filtered("ses-a", Some(DeliveryMode::Steer), "turn", 1000, 100)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .claim_next_inbox_filtered("ses-a", Some(DeliveryMode::Steer), "turn", 1000, 100)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let queued = store
             .claim_next_inbox_filtered("ses-a", Some(DeliveryMode::Queue), "other", 1000, 100)
@@ -366,7 +399,9 @@ mod awakeable_schedule_tests {
     #[tokio::test]
     async fn scheduled_awakeable_is_due_and_carries_payload() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = KernelStore::open(&dir.path().join("awk-due.db")).await.unwrap();
+        let store = KernelStore::open(&dir.path().join("awk-due.db"))
+            .await
+            .unwrap();
         let id = store
             .create_awakeable_with_payload(
                 "ses-a",
@@ -425,12 +460,17 @@ mod awakeable_schedule_tests {
     #[tokio::test]
     async fn unscheduled_awakeable_never_appears_as_due() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = KernelStore::open(&dir.path().join("awk-unsched.db")).await.unwrap();
+        let store = KernelStore::open(&dir.path().join("awk-unsched.db"))
+            .await
+            .unwrap();
         store
             .create_awakeable("ses-a", "wait:semaphore", 100)
             .await
             .unwrap();
-        let due = store.list_due_awakeables(u64::MAX, None, None).await.unwrap();
+        let due = store
+            .list_due_awakeables(u64::MAX, None, None)
+            .await
+            .unwrap();
         assert!(due.is_empty(), "due_ms IS NULL stays out of the due list");
         store.shutdown().await.unwrap();
     }

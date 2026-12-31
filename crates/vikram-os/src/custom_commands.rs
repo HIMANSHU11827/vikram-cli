@@ -1,11 +1,15 @@
 //! Custom slash command discovery (`.vikram/commands/*.md`) and `vikram usage`
 //! token aggregation and formatting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use vikram_kernel::{EventMsg, KernelError, KernelStore};
+use std::path::{Component, Path, PathBuf};
+use vikram_kernel::{
+    CommandModelSelection, EventMsg, KernelError, KernelStore, TokenPrice, TokenUsage,
+    estimate_cost_usd, expand_command_template,
+};
 use vikram_providers::vikram_home_dir;
+use vikram_runtime::config_schema::{CommandConfig, ModelSelection};
 
 /// A discovered markdown-backed custom slash command (`/name`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,73 +18,224 @@ pub struct CustomSlashCommand {
     pub description: String,
     pub template: String,
     pub source: PathBuf,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub subagent: Option<bool>,
 }
 
-/// Discovers custom slash commands from `<workspace>/.vikram/commands/*.md` and
-/// `$VIKRAM_HOME/commands/*.md` (default `~/.vikram/commands/*.md`).
+/// Discovers custom slash commands from markdown files in
+/// `<workspace>/.vikram/{command,commands}/**/*.md` and
+/// `$VIKRAM_HOME/{command,commands}/**/*.md` (default `~/.vikram/...`), plus
+/// named entries from the top-level `commands` map in layered config.
 ///
-/// Project commands override user commands with the same name. Results are sorted
-/// alphabetically by `name`.
+/// Precedence (highest last): config entries override user markdown commands,
+/// and project markdown commands override both. Project config layers are only
+/// read when the workspace is trusted. Results are sorted alphabetically by `name`.
 pub fn discover_custom_commands(workspace: &Path) -> Vec<CustomSlashCommand> {
-    discover_custom_commands_with_home(workspace, vikram_home_dir().as_deref())
+    let home = vikram_home_dir();
+    let config = vikram_runtime::Config::load_in_workspace(workspace).ok();
+    discover_custom_commands_inner(workspace, home.as_deref(), config.as_ref())
 }
 
-/// Discovers custom slash commands using an explicit optional `vikram_home` directory.
+/// Discovers custom slash commands using an explicit optional `vikram_home`
+/// directory. Config layers are loaded deterministically from that home, the
+/// workspace's ancestor `.vikram/config.json[c]` files (still trust-gated),
+/// without process system or `VIKRAM_CONFIG` layers.
 pub fn discover_custom_commands_with_home(
     workspace: &Path,
     vikram_home: Option<&Path>,
 ) -> Vec<CustomSlashCommand> {
+    let config = vikram_home.and_then(|home| {
+        let options = vikram_runtime::config_layers::DiscoveryOptions::for_workspace(
+            workspace.to_path_buf(),
+            home.to_path_buf(),
+        );
+        let sources = vikram_runtime::config_layers::discover_sources(&options);
+        vikram_runtime::Config::load_from_layers(&sources).ok()
+    });
+    discover_custom_commands_inner(workspace, vikram_home, config.as_ref())
+}
+
+fn discover_custom_commands_inner(
+    workspace: &Path,
+    vikram_home: Option<&Path>,
+    config: Option<&vikram_runtime::Config>,
+) -> Vec<CustomSlashCommand> {
     let mut by_name: BTreeMap<String, CustomSlashCommand> = BTreeMap::new();
 
     if let Some(home) = vikram_home {
-        scan_commands_dir(&home.join("commands"), &mut by_name);
+        scan_config_root(home, &mut by_name);
     }
-    scan_commands_dir(&workspace.join(".vikram").join("commands"), &mut by_name);
+    if let Some(config) = config {
+        merge_config_commands(&mut by_name, &config.commands);
+    }
+    scan_config_root(&workspace.join(".vikram"), &mut by_name);
 
     by_name.into_values().collect()
 }
 
-fn scan_commands_dir(dir: &Path, out: &mut BTreeMap<String, CustomSlashCommand>) {
-    if !dir.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        })
-        .collect();
-    paths.sort();
-
-    for path in paths {
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+/// Merges top-level config `commands` into the discovery map. Config entries sit
+/// above user markdown commands and below project markdown commands.
+fn merge_config_commands(
+    out: &mut BTreeMap<String, CustomSlashCommand>,
+    commands: &BTreeMap<String, CommandConfig>,
+) {
+    for (raw_name, command) in commands {
+        let Some(name) = sanitize_relative_command_name(raw_name) else {
             continue;
         };
-        let Some(name) = sanitize_command_name(stem) else {
-            continue;
-        };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let (description, template) = parse_command_markdown(&raw);
+        let template = command.template.trim().to_owned();
+        let description = command
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback_command_description(&template));
+        let model = command.model.as_ref().map(config_model_to_string);
         out.insert(
             name.clone(),
             CustomSlashCommand {
                 name,
                 description,
                 template,
-                source: path,
+                source: PathBuf::from("config.json"),
+                agent: command
+                    .agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+                model,
+                subagent: command.subagent.or(command.subtask),
             },
         );
+    }
+}
+
+fn config_model_to_string(selection: &ModelSelection) -> String {
+    match selection {
+        ModelSelection::Short(value) => value.trim().to_owned(),
+        ModelSelection::Explicit {
+            provider_id,
+            model,
+            variant,
+            ..
+        } => match variant.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(variant) => format!("{provider_id}/{model}#{variant}"),
+            None => format!("{provider_id}/{model}"),
+        },
+    }
+}
+
+fn fallback_command_description(template: &str) -> String {
+    template
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Custom command".to_owned())
+}
+
+fn scan_config_root(config_dir: &Path, out: &mut BTreeMap<String, CustomSlashCommand>) {
+    let mut files = Vec::new();
+    for subdir in ["command", "commands"] {
+        let root = config_dir.join(subdir);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut visited = HashSet::new();
+        collect_markdown_files(&root, &mut visited, &mut files);
+    }
+    files.sort();
+
+    for path in files {
+        let Some(relative) = path.strip_prefix(config_dir).ok() else {
+            continue;
+        };
+        let mut components: Vec<String> = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => part.to_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        if components
+            .first()
+            .is_some_and(|part| part == "command" || part == "commands")
+        {
+            components.remove(0);
+        }
+        let Some(last) = components.last_mut() else {
+            continue;
+        };
+        if !last.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        last.truncate(last.len().saturating_sub(3));
+        let raw_name = components.join("/");
+        let Some(name) = sanitize_relative_command_name(&raw_name) else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(parsed) = parse_command_markdown(&raw) else {
+            continue;
+        };
+        out.insert(
+            name.clone(),
+            CustomSlashCommand {
+                name,
+                description: parsed.description,
+                template: parsed.template,
+                source: path,
+                agent: parsed.agent,
+                model: parsed.model,
+                subagent: parsed.subagent,
+            },
+        );
+    }
+}
+
+fn collect_markdown_files(dir: &Path, visited: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
+    let Ok(canonical) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            collect_markdown_files(&path, visited, files);
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            files.push(path);
+        }
+    }
+}
+
+fn sanitize_relative_command_name(raw: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for part in raw.split('/') {
+        let sanitized = sanitize_command_name(part)?;
+        segments.push(sanitized);
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
     }
 }
 
@@ -99,48 +254,184 @@ fn sanitize_command_name(stem: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
-fn parse_command_markdown(raw: &str) -> (String, String) {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut fm_description: Option<String> = None;
-    let mut body_start = 0usize;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCommand {
+    description: String,
+    template: String,
+    agent: Option<String>,
+    model: Option<String>,
+    subagent: Option<bool>,
+}
 
-    if lines.first().is_some_and(|line| line.trim() == "---")
-        && let Some(rel_end) = lines[1..].iter().position(|line| line.trim() == "---")
-    {
+fn parse_command_markdown(raw: &str) -> Option<ParsedCommand> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut body_start = 0usize;
+    let mut front_lines: &[&str] = &[];
+
+    if lines.first().is_some_and(|line| line.trim() == "---") {
+        let rel_end = lines[1..].iter().position(|line| line.trim() == "---")?;
         let end_idx = 1 + rel_end;
-        for line in &lines[1..end_idx] {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((key, val)) = trimmed.split_once(':') {
-                let key = key.trim();
-                let clean = strip_quotes(val);
-                match key {
-                    "description" if !clean.is_empty() => fm_description = Some(clean),
-                    _ => {}
-                }
-            }
-        }
+        front_lines = &lines[1..end_idx];
         body_start = end_idx + 1;
     }
 
     let template = lines[body_start..].join("\n").trim().to_owned();
-    let description = fm_description
-        .or_else(|| {
-            template
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "Custom command".to_owned());
+    let mut description: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut model_short: Option<String> = None;
+    let mut model_explicit: Option<CommandModelSelection> = None;
+    let mut legacy_variant: Option<String> = None;
+    let mut subagent: Option<bool> = None;
+    let mut subtask: Option<bool> = None;
 
-    (description, template)
+    let mut idx = 0usize;
+    while idx < front_lines.len() {
+        let line = front_lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            idx += 1;
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once(':') else {
+            idx += 1;
+            continue;
+        };
+        let key = key.trim();
+        let value = strip_yaml_comment(raw_value).trim();
+
+        match key {
+            "description" => {
+                if !value.is_empty() {
+                    let parsed = parse_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        description = Some(parsed);
+                    }
+                }
+            }
+            "agent" => {
+                if !value.is_empty() {
+                    let parsed = parse_yaml_scalar(value);
+                    if !parsed.is_empty() {
+                        agent = Some(parsed);
+                    }
+                }
+            }
+            "model" => {
+                if value.is_empty() {
+                    let mut map = BTreeMap::new();
+                    idx += 1;
+                    while idx < front_lines.len() {
+                        let nested = front_lines[idx];
+                        let nested_trimmed = nested.trim();
+                        if nested_trimmed.is_empty() || nested_trimmed.starts_with('#') {
+                            idx += 1;
+                            continue;
+                        }
+                        if !nested.starts_with(' ') && !nested.starts_with('\t') {
+                            break;
+                        }
+                        if let Some((nested_key, nested_value)) = nested_trimmed.split_once(':') {
+                            let nested_value = strip_yaml_comment(nested_value).trim().to_owned();
+                            map.insert(nested_key.trim().to_owned(), nested_value);
+                        }
+                        idx += 1;
+                    }
+                    model_explicit = Some(parse_explicit_model_map(&map)?);
+                    continue;
+                } else if value.starts_with('{') {
+                    let map = parse_flow_map(value)?;
+                    model_explicit = Some(parse_explicit_model_map(&map)?);
+                } else {
+                    model_short = Some(parse_yaml_scalar(value));
+                }
+            }
+            "variant" => {
+                if !value.is_empty() {
+                    legacy_variant = Some(parse_yaml_scalar(value));
+                }
+            }
+            "subagent" => {
+                subagent = Some(parse_bool(value)?);
+            }
+            "subtask" => {
+                subtask = Some(parse_bool(value)?);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let model = if let Some(selection) = model_explicit {
+        Some(format_model_selection(&selection))
+    } else if let Some(raw_model) = model_short {
+        let joined = if !raw_model.contains('#')
+            && let Some(variant) = legacy_variant.as_deref()
+            && !variant.is_empty()
+            && !variant.contains('#')
+        {
+            format!("{raw_model}#{variant}")
+        } else {
+            raw_model
+        };
+        let selection = CommandModelSelection::parse_short(&joined)?;
+        Some(format_model_selection(&selection))
+    } else {
+        None
+    };
+
+    let description = description.unwrap_or_else(|| fallback_command_description(&template));
+
+    Some(ParsedCommand {
+        description,
+        template,
+        agent,
+        model,
+        subagent: subagent.or(subtask),
+    })
 }
 
-fn strip_quotes(s: &str) -> String {
-    let trimmed = s.trim();
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match quote {
+            Some('"') => {
+                if ch == '\\' {
+                    chars.next();
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '#'
+                    && (idx == 0
+                        || raw[..idx]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_whitespace))
+                {
+                    return &raw[..idx];
+                }
+            }
+        }
+    }
+    raw
+}
+
+fn parse_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
     if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
             || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
@@ -151,62 +442,80 @@ fn strip_quotes(s: &str) -> String {
     }
 }
 
-/// Expands `$ARGUMENTS` and positional `$1`..`$9` placeholders in a command template.
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_flow_map(raw: &str) -> Option<BTreeMap<String, String>> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    let mut map = BTreeMap::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut items = Vec::new();
+    for ch in inner.chars() {
+        match quote {
+            Some(q) => {
+                current.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    current.push(ch);
+                } else if ch == ',' {
+                    items.push(std::mem::take(&mut current));
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (key, value) = item.split_once(':')?;
+        map.insert(key.trim().to_owned(), parse_yaml_scalar(value));
+    }
+    Some(map)
+}
+
+fn parse_explicit_model_map(map: &BTreeMap<String, String>) -> Option<CommandModelSelection> {
+    let provider_id = map.get("providerID")?;
+    let model = map.get("model")?;
+    let variant = map.get("variant").map(String::as_str);
+    CommandModelSelection::from_explicit(provider_id, model, variant)
+}
+
+fn format_model_selection(selection: &CommandModelSelection) -> String {
+    match &selection.variant {
+        Some(variant) => format!("{}/{}#{variant}", selection.provider_id, selection.model),
+        None => format!("{}/{}", selection.provider_id, selection.model),
+    }
+}
+
+/// Expands an OpenCode-style custom command template.
 ///
-/// If neither `$ARGUMENTS` nor `$1`..`$9` appears in `template` and `args.trim()` is
-/// non-empty, appends `\n\n{trimmed_args}` so user arguments are never silently dropped.
+/// Arguments are parsed with OpenCode's quote/`[Image N]` semantics, positional
+/// placeholders support multi-digit indexes, and a template without placeholders
+/// appends the raw input when non-empty. Shell interpolation blocks are left literal.
 pub fn expand_custom_command_template(template: &str, args: &str) -> String {
-    let trimmed_args = args.trim();
-    let positional: Vec<&str> = trimmed_args.split_whitespace().collect();
-    let bytes = template.as_bytes();
-    let mut out = String::with_capacity(template.len() + trimmed_args.len());
-    let mut used_placeholder = false;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            let rest = &template[i + 1..];
-            if rest.starts_with("ARGUMENTS")
-                && !rest
-                    .as_bytes()
-                    .get("ARGUMENTS".len())
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            {
-                out.push_str(trimmed_args);
-                used_placeholder = true;
-                i += 1 + "ARGUMENTS".len();
-                continue;
-            }
-            if let Some(&digit) = bytes.get(i + 1)
-                && (b'1'..=b'9').contains(&digit)
-                && !bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
-            {
-                let idx = (digit - b'1') as usize;
-                out.push_str(positional.get(idx).copied().unwrap_or(""));
-                used_placeholder = true;
-                i += 2;
-                continue;
-            }
-        }
-
-        let ch = template[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    if !used_placeholder && !trimmed_args.is_empty() {
-        if out.is_empty() {
-            return trimmed_args.to_owned();
-        }
-        out.push_str("\n\n");
-        out.push_str(trimmed_args);
-    }
-
-    out
+    expand_command_template(template, args)
 }
 
 /// Aggregated token usage for a single persisted session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SessionUsageRow {
     pub session_id: String,
     pub turns: u64,
@@ -215,10 +524,39 @@ pub struct SessionUsageRow {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub last_ts_ms: u64,
+    /// Reasoning tokens (a subset of total output) reported by providers.
+    pub reasoning_tokens: u64,
+    /// Count of `EventMsg::StepStarted` events observed in this session.
+    pub steps: u64,
+    /// Total billable tokens across input, cache, output, and reasoning.
+    pub total_tokens: u64,
+    /// Share of prompt tokens served from cache, in percent.
+    pub cache_read_rate_pct: f64,
+    /// Estimated USD using the configured model price, or `None` when unpriced.
+    pub est_cost_usd: Option<f64>,
+}
+
+impl SessionUsageRow {
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+        }
+    }
+
+    fn fill_derived(&mut self, model: Option<&str>, prices: &HashMap<String, TokenPrice>) {
+        let usage = self.token_usage();
+        self.total_tokens = usage.total_tokens();
+        self.cache_read_rate_pct = usage.cache_read_rate_pct();
+        self.est_cost_usd = model.and_then(|model| estimate_cost_usd(prices, model, &usage));
+    }
 }
 
 /// Aggregated token usage report across recent persisted sessions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct UsageReport {
     pub total_sessions: usize,
     pub total_turns: u64,
@@ -227,12 +565,54 @@ pub struct UsageReport {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub sessions: Vec<SessionUsageRow>,
+    pub reasoning_tokens: u64,
+    pub steps: u64,
+    pub total_tokens: u64,
+    pub cache_read_rate_pct: f64,
+    /// Model used for the cost estimate, when one was configured.
+    pub model: Option<String>,
+    /// Estimated USD for the report total, or `None` when unpriced.
+    pub est_cost_usd: Option<f64>,
+}
+
+impl UsageReport {
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+        }
+    }
+
+    fn fill_derived(&mut self, model: Option<&str>, prices: &HashMap<String, TokenPrice>) {
+        let usage = self.token_usage();
+        self.total_sessions = self.sessions.len();
+        self.total_tokens = usage.total_tokens();
+        self.cache_read_rate_pct = usage.cache_read_rate_pct();
+        self.model = model.map(str::to_owned);
+        self.est_cost_usd = model.and_then(|model| estimate_cost_usd(prices, model, &usage));
+    }
 }
 
 /// Aggregates `TokenUsage` from `EventMsg::TurnFinished` across up to `limit` recent sessions.
+///
+/// Leaves `est_cost_usd` as `None` (unpriced). Use [`compute_usage_report_priced`] to attach an
+/// estimate for the active configured model.
 pub async fn compute_usage_report(
     store: &KernelStore,
     limit: usize,
+) -> Result<UsageReport, KernelError> {
+    compute_usage_report_priced(store, limit, None, &HashMap::new()).await
+}
+
+/// Aggregates session usage and prices it with `model` from `prices` when available.
+pub async fn compute_usage_report_priced(
+    store: &KernelStore,
+    limit: usize,
+    model: Option<&str>,
+    prices: &HashMap<String, TokenPrice>,
 ) -> Result<UsageReport, KernelError> {
     if limit == 0 {
         return Ok(UsageReport::default());
@@ -253,33 +633,51 @@ pub async fn compute_usage_report(
             if evt.ts_ms > row.last_ts_ms {
                 row.last_ts_ms = evt.ts_ms;
             }
-            if let EventMsg::TurnFinished { usage, .. } = evt.msg {
-                row.turns = row.turns.saturating_add(1);
-                row.input_tokens = row.input_tokens.saturating_add(usage.input_tokens);
-                row.output_tokens = row.output_tokens.saturating_add(usage.output_tokens);
-                row.cache_read_tokens = row
-                    .cache_read_tokens
-                    .saturating_add(usage.cache_read_tokens);
-                row.cache_write_tokens = row
-                    .cache_write_tokens
-                    .saturating_add(usage.cache_write_tokens);
+            match &evt.msg {
+                EventMsg::TurnFinished { usage, .. } => {
+                    row.turns = row.turns.saturating_add(1);
+                    row.input_tokens = row.input_tokens.saturating_add(usage.input_tokens);
+                    row.output_tokens = row.output_tokens.saturating_add(usage.output_tokens);
+                    row.reasoning_tokens =
+                        row.reasoning_tokens.saturating_add(usage.reasoning_tokens);
+                    row.cache_read_tokens = row
+                        .cache_read_tokens
+                        .saturating_add(usage.cache_read_tokens);
+                    row.cache_write_tokens = row
+                        .cache_write_tokens
+                        .saturating_add(usage.cache_write_tokens);
+                }
+                EventMsg::StepStarted { .. } => {
+                    row.steps = row.steps.saturating_add(1);
+                }
+                _ => {}
             }
         }
+        row.fill_derived(model, prices);
 
         report.total_turns = report.total_turns.saturating_add(row.turns);
         report.input_tokens = report.input_tokens.saturating_add(row.input_tokens);
         report.output_tokens = report.output_tokens.saturating_add(row.output_tokens);
+        report.reasoning_tokens = report.reasoning_tokens.saturating_add(row.reasoning_tokens);
         report.cache_read_tokens = report
             .cache_read_tokens
             .saturating_add(row.cache_read_tokens);
         report.cache_write_tokens = report
             .cache_write_tokens
             .saturating_add(row.cache_write_tokens);
+        report.steps = report.steps.saturating_add(row.steps);
         report.sessions.push(row);
     }
 
-    report.total_sessions = report.sessions.len();
+    report.fill_derived(model, prices);
     Ok(report)
+}
+
+fn format_usage_cost(cost: Option<f64>) -> String {
+    match cost {
+        Some(cost) => format!("${cost:.4}"),
+        None => "unpriced".to_owned(),
+    }
 }
 
 /// Formats a [`UsageReport`] as an aligned CLI table.
@@ -305,6 +703,14 @@ pub fn format_usage_report(report: &UsageReport) -> String {
         .max()
         .unwrap_or(5);
 
+    let steps_w = report
+        .sessions
+        .iter()
+        .map(|r| r.steps.to_string().len())
+        .chain(["STEPS".len(), report.steps.to_string().len()])
+        .max()
+        .unwrap_or(5);
+
     let input_w = report
         .sessions
         .iter()
@@ -320,6 +726,14 @@ pub fn format_usage_report(report: &UsageReport) -> String {
         .chain(["OUTPUT".len(), report.output_tokens.to_string().len()])
         .max()
         .unwrap_or(6);
+
+    let reasoning_w = report
+        .sessions
+        .iter()
+        .map(|r| r.reasoning_tokens.to_string().len())
+        .chain(["REASONING".len(), report.reasoning_tokens.to_string().len()])
+        .max()
+        .unwrap_or(9);
 
     let cache_read_w = report
         .sessions
@@ -343,40 +757,105 @@ pub fn format_usage_report(report: &UsageReport) -> String {
         .max()
         .unwrap_or(11);
 
-    let total_width = session_w + turns_w + input_w + output_w + cache_read_w + cache_write_w + 10;
+    let total_w = report
+        .sessions
+        .iter()
+        .map(|r| r.total_tokens.to_string().len())
+        .chain(["TOTAL".len(), report.total_tokens.to_string().len()])
+        .max()
+        .unwrap_or(5);
+
+    let cache_pct_w = report
+        .sessions
+        .iter()
+        .map(|r| format!("{:.1}%", r.cache_read_rate_pct).len())
+        .chain([
+            "CACHE%".len(),
+            format!("{:.1}%", report.cache_read_rate_pct).len(),
+        ])
+        .max()
+        .unwrap_or(6);
+
+    let total_cost = format_usage_cost(report.est_cost_usd);
+    let cost_w = report
+        .sessions
+        .iter()
+        .map(|r| format_usage_cost(r.est_cost_usd).len())
+        .chain(["COST".len(), total_cost.len()])
+        .max()
+        .unwrap_or(4);
+
+    let total_width = session_w
+        + turns_w
+        + steps_w
+        + input_w
+        + output_w
+        + reasoning_w
+        + cache_read_w
+        + cache_write_w
+        + total_w
+        + cache_pct_w
+        + cost_w
+        + 20;
     let divider = "-".repeat(total_width);
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<session_w$}  {:>turns_w$}  {:>input_w$}  {:>output_w$}  {:>cache_read_w$}  {:>cache_write_w$}",
-        "SESSION", "TURNS", "INPUT", "OUTPUT", "CACHE_READ", "CACHE_WRITE"
+        "{:<session_w$}  {:>turns_w$}  {:>steps_w$}  {:>input_w$}  {:>output_w$}  {:>reasoning_w$}  {:>cache_read_w$}  {:>cache_write_w$}  {:>total_w$}  {:>cache_pct_w$}  {:>cost_w$}",
+        "SESSION",
+        "TURNS",
+        "STEPS",
+        "INPUT",
+        "OUTPUT",
+        "REASONING",
+        "CACHE_READ",
+        "CACHE_WRITE",
+        "TOTAL",
+        "CACHE%",
+        "COST"
     );
     let _ = writeln!(out, "{divider}");
 
     for row in &report.sessions {
         let _ = writeln!(
             out,
-            "{:<session_w$}  {:>turns_w$}  {:>input_w$}  {:>output_w$}  {:>cache_read_w$}  {:>cache_write_w$}",
+            "{:<session_w$}  {:>turns_w$}  {:>steps_w$}  {:>input_w$}  {:>output_w$}  {:>reasoning_w$}  {:>cache_read_w$}  {:>cache_write_w$}  {:>total_w$}  {:>cache_pct_w$}  {:>cost_w$}",
             row.session_id,
             row.turns,
+            row.steps,
             row.input_tokens,
             row.output_tokens,
+            row.reasoning_tokens,
             row.cache_read_tokens,
-            row.cache_write_tokens
+            row.cache_write_tokens,
+            row.total_tokens,
+            format!("{:.1}%", row.cache_read_rate_pct),
+            format_usage_cost(row.est_cost_usd)
         );
     }
 
     let _ = writeln!(out, "{divider}");
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{:<session_w$}  {:>turns_w$}  {:>input_w$}  {:>output_w$}  {:>cache_read_w$}  {:>cache_write_w$}",
+        "{:<session_w$}  {:>turns_w$}  {:>steps_w$}  {:>input_w$}  {:>output_w$}  {:>reasoning_w$}  {:>cache_read_w$}  {:>cache_write_w$}  {:>total_w$}  {:>cache_pct_w$}  {:>cost_w$}",
         total_label,
         report.total_turns,
+        report.steps,
         report.input_tokens,
         report.output_tokens,
+        report.reasoning_tokens,
         report.cache_read_tokens,
-        report.cache_write_tokens
+        report.cache_write_tokens,
+        report.total_tokens,
+        format!("{:.1}%", report.cache_read_rate_pct),
+        total_cost
+    );
+    let _ = write!(
+        out,
+        "\nmodel: {} · est. cost: {}",
+        report.model.as_deref().unwrap_or("unconfigured"),
+        total_cost
     );
 
     out
@@ -461,30 +940,193 @@ mod tests {
     }
 
     #[test]
+    fn discovery_merges_config_commands_between_user_and_project_markdown() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("commands")).unwrap();
+        std::fs::create_dir_all(ws.join(".vikram").join("commands")).unwrap();
+        std::fs::write(home.join("commands").join("deploy.md"), "user deploy").unwrap();
+        std::fs::write(
+            ws.join(".vikram").join("commands").join("deploy.md"),
+            "project deploy",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.json"),
+            r#"{
+                "commands": {
+                    "deploy": { "template": "config deploy", "description": "Config deploy", "agent": "plan", "model": "openai/gpt-5#high", "subtask": true },
+                    "ship": { "template": "ship: $ARGUMENTS", "subagent": false }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cmds = discover_custom_commands_with_home(&ws, Some(&home));
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["deploy", "ship"]);
+
+        // Project markdown outranks config; config outranks user markdown.
+        assert_eq!(cmds[0].template, "project deploy");
+        assert_eq!(cmds[1].template, "ship: $ARGUMENTS");
+        assert_eq!(cmds[1].description, "ship: $ARGUMENTS");
+        assert_eq!(cmds[1].subagent, Some(false));
+        assert_eq!(cmds[1].source, PathBuf::from("config.json"));
+
+        // Without the project markdown, the config entry wins over user markdown.
+        std::fs::remove_file(ws.join(".vikram").join("commands").join("deploy.md")).unwrap();
+        let cmds = discover_custom_commands_with_home(&ws, Some(&home));
+        let deploy = cmds.iter().find(|c| c.name == "deploy").unwrap();
+        assert_eq!(deploy.template, "config deploy");
+        assert_eq!(deploy.agent.as_deref(), Some("plan"));
+        assert_eq!(deploy.model.as_deref(), Some("openai/gpt-5#high"));
+        assert_eq!(deploy.subagent, Some(true));
+    }
+
+    #[test]
     fn template_expansion_supports_arguments_positional_and_fallback_append() {
         assert_eq!(
             expand_custom_command_template("Review $ARGUMENTS now.", "  src/lib.rs --fast "),
-            "Review src/lib.rs --fast now."
+            "Review   src/lib.rs --fast  now."
         );
         assert_eq!(
             expand_custom_command_template("Diff $1 against $2 (extra=$3)", "main feature"),
             "Diff main against feature (extra=)"
         );
-        // Single-pass ensures $2 inside $1 is not re-expanded, and $10 is left untouched.
+        // Single-pass keeps "$2" literal in $1; $10 is a multi-digit placeholder.
         assert_eq!(
             expand_custom_command_template("Run $1 then $2 and $10", "$2 second"),
-            "Run $2 then second and $10"
+            "Run $2 then second and"
         );
-        // Fallback append when no placeholders exist.
+        assert_eq!(
+            expand_custom_command_template(
+                "Run $10 then $1",
+                "one two three four five six seven eight nine ten eleven"
+            ),
+            "Run ten eleven then one"
+        );
+        // Fallback append when no placeholders exist preserves raw input whitespace
+        // internally while trimming the final result.
         assert_eq!(
             expand_custom_command_template("Audit security", "  crates/vikram-os  "),
-            "Audit security\n\ncrates/vikram-os"
+            "Audit security\n\n  crates/vikram-os"
         );
         // No trailing blank lines when args are empty.
         assert_eq!(
             expand_custom_command_template("Audit security", "   "),
             "Audit security"
         );
+    }
+
+    #[test]
+    fn discovery_supports_nested_directories_and_both_command_dirs() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let cfg = ws.join(".vikram");
+
+        std::fs::create_dir_all(cfg.join("command/git")).unwrap();
+        std::fs::create_dir_all(cfg.join("commands/ops")).unwrap();
+        std::fs::write(
+            cfg.join("command/git").join("Commit.md"),
+            "---\ndescription: Commit helper\n---\nCommit $ARGUMENTS",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("commands/ops").join("Health Check.md"),
+            "---\ndescription: Health\n---\nCheck health",
+        )
+        .unwrap();
+
+        let cmds = discover_custom_commands_with_home(&ws, None);
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["git/commit", "ops/health-check"]);
+        assert_eq!(cmds[0].description, "Commit helper");
+        assert_eq!(cmds[0].template, "Commit $ARGUMENTS");
+        assert_eq!(cmds[1].description, "Health");
+    }
+
+    #[test]
+    fn frontmatter_parses_agent_model_subagent_and_skips_invalid() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let cmd_dir = ws.join(".vikram").join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+
+        std::fs::write(
+            cmd_dir.join("short.md"),
+            "---\ndescription: Short model\nagent: plan\nmodel: openai/gpt-5#high\nsubtask: true\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmd_dir.join("legacy.md"),
+            "---\nmodel: anthropic/claude\nvariant: fast\nsubagent: false\nsubtask: true\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmd_dir.join("explicit.md"),
+            "---\nmodel:\n  providerID: google\n  model: gemini-2.5\n  variant: low\nsubagent: true\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmd_dir.join("flow.md"),
+            "---\nmodel: {providerID: xai, model: grok-4}\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmd_dir.join("invalid-model.md"),
+            "---\nmodel: not-a-provider-model\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmd_dir.join("invalid-bool.md"),
+            "---\nsubagent: yes\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            cmd_dir.join("unterminated-frontmatter.md"),
+            "---\ndescription: nope\nBody",
+        )
+        .unwrap();
+
+        let cmds = discover_custom_commands_with_home(&ws, None);
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["explicit", "flow", "legacy", "short"]);
+
+        let short = &cmds[3];
+        assert_eq!(short.agent.as_deref(), Some("plan"));
+        assert_eq!(short.model.as_deref(), Some("openai/gpt-5#high"));
+        assert_eq!(short.subagent, Some(true));
+
+        let legacy = &cmds[2];
+        assert_eq!(legacy.model.as_deref(), Some("anthropic/claude#fast"));
+        // Explicit `subagent: false` wins over deprecated `subtask: true`.
+        assert_eq!(legacy.subagent, Some(false));
+
+        let explicit = &cmds[0];
+        assert_eq!(explicit.model.as_deref(), Some("google/gemini-2.5#low"));
+        assert_eq!(explicit.subagent, Some(true));
+
+        let flow = &cmds[1];
+        assert_eq!(flow.model.as_deref(), Some("xai/grok-4"));
+        assert_eq!(flow.subagent, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_handles_symlink_loops_without_hanging() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let cmd_dir = ws.join(".vikram").join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(cmd_dir.join("one.md"), "One body").unwrap();
+        symlink(&cmd_dir, cmd_dir.join("loop")).unwrap();
+
+        let cmds = discover_custom_commands_with_home(&ws, None);
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["one"]);
     }
 
     #[tokio::test]
@@ -499,6 +1141,10 @@ mod tests {
             .await
             .unwrap();
         store
+            .append_event("ses-one", 0, 1_050, &EventMsg::StepStarted { step: 1 })
+            .await
+            .unwrap();
+        store
             .append_event(
                 "ses-one",
                 0,
@@ -508,11 +1154,16 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 100,
                         output_tokens: 40,
+                        reasoning_tokens: 10,
                         cache_read_tokens: 50,
                         cache_write_tokens: 10,
                     },
                 },
             )
+            .await
+            .unwrap();
+        store
+            .append_event("ses-one", 1, 1_150, &EventMsg::StepStarted { step: 1 })
             .await
             .unwrap();
         store
@@ -525,6 +1176,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 200,
                         output_tokens: 60,
+                        reasoning_tokens: 20,
                         cache_read_tokens: 150,
                         cache_write_tokens: 0,
                     },
@@ -533,6 +1185,10 @@ mod tests {
             .await
             .unwrap();
 
+        store
+            .append_event("ses-two", 0, 1_900, &EventMsg::StepStarted { step: 1 })
+            .await
+            .unwrap();
         store
             .append_event(
                 "ses-two",
@@ -545,6 +1201,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 50,
                         output_tokens: 25,
+                        reasoning_tokens: 5,
                         cache_read_tokens: 0,
                         cache_write_tokens: 5,
                     },
@@ -553,25 +1210,109 @@ mod tests {
             .await
             .unwrap();
 
+        // Default wrapper stays unpriced even when totals are present.
         let report = compute_usage_report(&store, 10).await.unwrap();
         assert_eq!(report.total_sessions, 2);
         assert_eq!(report.total_turns, 3);
         assert_eq!(report.input_tokens, 350);
         assert_eq!(report.output_tokens, 125);
+        assert_eq!(report.reasoning_tokens, 35);
+        assert_eq!(report.steps, 3);
         assert_eq!(report.cache_read_tokens, 200);
         assert_eq!(report.cache_write_tokens, 15);
+        assert_eq!(report.total_tokens, 725);
+        assert!((report.cache_read_rate_pct - 200.0 / 565.0 * 100.0).abs() < 1e-9);
+        assert_eq!(report.model, None);
+        assert_eq!(report.est_cost_usd, None);
         assert_eq!(report.sessions[0].session_id, "ses-two");
         assert_eq!(report.sessions[0].turns, 1);
+        assert_eq!(report.sessions[0].steps, 1);
+        assert_eq!(report.sessions[0].reasoning_tokens, 5);
+        assert_eq!(report.sessions[0].cache_read_rate_pct, 0.0);
+        assert_eq!(report.sessions[0].est_cost_usd, None);
         assert_eq!(report.sessions[1].session_id, "ses-one");
         assert_eq!(report.sessions[1].turns, 2);
+        assert_eq!(report.sessions[1].steps, 2);
+        assert_eq!(report.sessions[1].reasoning_tokens, 30);
         assert_eq!(report.sessions[1].input_tokens, 300);
+        assert_eq!(report.sessions[1].total_tokens, 640);
 
         let table = format_usage_report(&report);
-        assert!(table.contains("SESSION"));
-        assert!(table.contains("ses-one"));
-        assert!(table.contains("ses-two"));
-        assert!(table.contains("TOTAL (2)"));
-        assert!(table.contains("350"));
+        for needle in [
+            "SESSION",
+            "TURNS",
+            "STEPS",
+            "INPUT",
+            "OUTPUT",
+            "REASONING",
+            "CACHE_READ",
+            "CACHE_WRITE",
+            "TOTAL",
+            "CACHE%",
+            "COST",
+            "ses-one",
+            "ses-two",
+            "TOTAL (2)",
+            "350",
+            "unpriced",
+            "model: unconfigured",
+        ] {
+            assert!(table.contains(needle), "table missing {needle:?}:\n{table}");
+        }
+
+        // JSON serialization exposes the derived fields additively.
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["reasoning_tokens"], 35);
+        assert_eq!(json["steps"], 3);
+        assert_eq!(json["total_tokens"], 725);
+        assert!(json["cache_read_rate_pct"].is_number());
+        assert!(json["est_cost_usd"].is_null());
+        assert!(json["model"].is_null());
+        assert_eq!(json["sessions"][0]["steps"], 1);
+        assert_eq!(json["sessions"][0]["reasoning_tokens"], 5);
+        assert_eq!(json["sessions"][0]["total_tokens"], 85);
+
+        // Priced path attaches a model and an estimate using cache fallbacks.
+        let mut prices = HashMap::new();
+        prices.insert(
+            "claude-sonnet-4".to_owned(),
+            TokenPrice {
+                input_per_mtok: 3.0,
+                output_per_mtok: 15.0,
+                cache_read_per_mtok: None,
+                cache_write_per_mtok: None,
+            },
+        );
+        let priced = compute_usage_report_priced(&store, 10, Some("claude-sonnet-4"), &prices)
+            .await
+            .unwrap();
+        assert_eq!(priced.model.as_deref(), Some("claude-sonnet-4"));
+        // 350 in @3 + (125 out + 35 rsn) @15 + 200 cache_read @3 + 15 cache_write @3.
+        let expected =
+            350.0 / 1e6 * 3.0 + 160.0 / 1e6 * 15.0 + 200.0 / 1e6 * 3.0 + 15.0 / 1e6 * 3.0;
+        let cost = priced.est_cost_usd.expect("priced cost");
+        assert!(
+            (cost - expected).abs() < 1e-12,
+            "cost={cost} expected={expected}"
+        );
+        let ses_one_cost = priced.sessions[1].est_cost_usd.expect("ses-one cost");
+        let expected_one =
+            300.0 / 1e6 * 3.0 + (100.0 + 30.0) / 1e6 * 15.0 + 200.0 / 1e6 * 3.0 + 10.0 / 1e6 * 3.0;
+        assert!((ses_one_cost - expected_one).abs() < 1e-12);
+        let priced_table = format_usage_report(&priced);
+        assert!(priced_table.contains("model: claude-sonnet-4"));
+        assert!(priced_table.contains("$0.0041"));
+        let priced_json = serde_json::to_value(&priced).unwrap();
+        assert_eq!(priced_json["model"], "claude-sonnet-4");
+        assert_eq!(priced_json["est_cost_usd"], cost);
+
+        // Unknown model stays unpriced rather than reporting a fake zero cost.
+        let unknown = compute_usage_report_priced(&store, 10, Some("unknown-model"), &prices)
+            .await
+            .unwrap();
+        assert_eq!(unknown.model.as_deref(), Some("unknown-model"));
+        assert_eq!(unknown.est_cost_usd, None);
+        assert!(format_usage_report(&unknown).contains("unpriced"));
 
         let empty_table = format_usage_report(&UsageReport::default());
         assert!(empty_table.contains("No recorded sessions found"));

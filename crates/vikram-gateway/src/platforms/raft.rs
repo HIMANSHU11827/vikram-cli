@@ -553,6 +553,29 @@ impl RaftAdapter {
         &self.runtime_session
     }
 
+    /// The host this adapter was configured to advertise in its wake endpoint.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The configured bridge token, once [`Self::ensure_bridge_token`] or [`Self::connect`] has
+    /// materialised one.
+    pub fn bridge_token(&self) -> Option<&str> {
+        self.bridge_token.as_deref()
+    }
+
+    /// Materialise the bridge token the same way [`PlatformAdapter::connect`] does, without
+    /// binding a socket or probing the configured port.
+    ///
+    /// The host mounts the adapter's routes on its own shared ingress listener, so it needs the
+    /// token before that listener is bound. Returns `None` only when the OS CSPRNG is unavailable.
+    pub fn ensure_bridge_token(&mut self) -> Option<&str> {
+        if self.bridge_token.is_none() {
+            self.bridge_token = random_bridge_token();
+        }
+        self.bridge_token.as_deref()
+    }
+
     /// The wake route this adapter answers on.
     pub fn wake_path(&self) -> &str {
         &self.path

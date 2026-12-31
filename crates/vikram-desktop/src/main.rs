@@ -1,8 +1,8 @@
 mod artifacts;
 mod config_api;
-mod hermes;
 mod cron;
 mod gateway_config;
+mod hermes;
 mod import_sessions;
 mod inbox;
 mod usage_api;
@@ -2171,14 +2171,11 @@ fn main() {
                     .name("hermes-backend".into())
                     .spawn(move || {
                         let started = hermes::start(workspace);
-                        let ui_port = started
-                            .as_ref()
-                            .ok()
-                            .and_then(|b| b.info.get("uiPort").and_then(Value::as_u64));
+                        let ui_url = started.as_ref().ok().map(|b| b.ui_url.clone());
                         *slot.lock().unwrap() = Some(started);
-                        if let Some(port) = ui_port {
+                        if let Some(ui_url) = ui_url {
                             if let Some(window) = app_handle.get_webview_window("main") {
-                                if let Ok(url) = format!("http://127.0.0.1:{port}/").parse::<tauri::Url>() {
+                                if let Ok(url) = ui_url.parse::<tauri::Url>() {
                                     if let Err(err) = window.navigate(url) {
                                         eprintln!("[hermes-ui] navigate failed: {err}");
                                     }

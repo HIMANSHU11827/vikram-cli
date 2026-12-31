@@ -852,6 +852,9 @@ fn wasmi_plugin_ed25519_verification_execution_and_fuel_exhaustion() {
         fuel_limit: 10_000,
         sha256: String::new(),
         signature_hex: String::new(),
+        api_version: 1,
+        capabilities: Default::default(),
+        memory_limit_bytes: None,
     };
     sign_manifest(&mut manifest, &signing_key, allow_wat);
 
@@ -905,6 +908,9 @@ fn wasmi_plugin_ed25519_verification_execution_and_fuel_exhaustion() {
         fuel_limit: 500,
         sha256: String::new(),
         signature_hex: String::new(),
+        api_version: 1,
+        capabilities: Default::default(),
+        memory_limit_bytes: None,
     };
     sign_manifest(&mut spin_manifest, &signing_key, spin_wat);
 
@@ -1403,6 +1409,9 @@ async fn wasm_plugin_host_invoked_as_loop_hook() {
         fuel_limit: 10_000,
         sha256: String::new(),
         signature_hex: String::new(),
+        api_version: 1,
+        capabilities: Default::default(),
+        memory_limit_bytes: None,
     };
     sign_manifest(&mut manifest, &signing_key, wat);
     host.load_and_verify(manifest, wat, &verifying_key).unwrap();

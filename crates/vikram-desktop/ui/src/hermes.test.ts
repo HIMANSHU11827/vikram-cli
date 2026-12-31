@@ -723,7 +723,7 @@ describe('Hermes REST helpers', () => {
     await expect(transcribeAudio('data:audio/webm;base64,AA==', 'audio/webm')).resolves.toEqual({
       ok: true,
       provider: 'openai',
-      text: 'transcribed text'
+      transcript: 'transcribed text'
     })
 
     expect(api).toHaveBeenCalledWith({

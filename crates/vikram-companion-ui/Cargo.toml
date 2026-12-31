@@ -1,0 +1,22 @@
+[package]
+name = "vikram-companion-ui"
+description = "Loom desktop companion overlay for Vikram (GTK4 + WebKitGTK 6.0 + wlr-layer-shell)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "vikram-companion-ui"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+gtk4 = { version = "0.11", features = ["v4_12"] }
+webkit6 = "0.6"
+gtk4-layer-shell = "0.9"
+
+[lints.rust]
+unsafe_code = "forbid"

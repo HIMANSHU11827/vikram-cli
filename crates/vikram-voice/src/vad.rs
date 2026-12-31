@@ -87,11 +87,12 @@ impl BargeGate {
 
     /// Current effective threshold including the running speaker-echo estimate.
     pub fn effective_gate(&self) -> f32 {
-        let echo_gate = if self.echo_estimate > 0.001 && (self.echo_scale > 0.0 || self.echo_margin > 0.0) {
-            self.echo_estimate * self.echo_scale + self.echo_margin
-        } else {
-            0.0
-        };
+        let echo_gate =
+            if self.echo_estimate > 0.001 && (self.echo_scale > 0.0 || self.echo_margin > 0.0) {
+                self.echo_estimate * self.echo_scale + self.echo_margin
+            } else {
+                0.0
+            };
         self.gate.max(echo_gate)
     }
 
@@ -268,13 +269,7 @@ pub fn speech_present(
     min_speech_ms: u64,
     sample_rate: u16,
 ) -> bool {
-    speech_present_u32(
-        pcm,
-        absolute,
-        ratio,
-        min_speech_ms,
-        u32::from(sample_rate),
-    )
+    speech_present_u32(pcm, absolute, ratio, min_speech_ms, u32::from(sample_rate))
 }
 
 pub(crate) fn speech_present_u32(

@@ -14,28 +14,43 @@
 //! socket (`_checked_request` in `adapter.py`) with the reference's 15 s deadline, and a failure at
 //! any phase stops the flow before the next frame goes out.
 //!
+//! Inbound media follows `media.py`: inline base64 or URL attachments (`image`/`file`/`video`/
+//! `voice`, mixed items, `appmsg` attachments and quoted media) are decoded or downloaded through
+//! the optional shared HTTP transport (SSRF-checked, 100 MB cap), AES-256-CBC decrypted when
+//! `aeskey` is present, and cached in the OS temp dir under a `vikram-wecom-*` name. The cached
+//! paths, MIME types and filenames ride `media_urls` / `media_types` / `media_filenames` and drive
+//! `message_type` exactly like the reference; attach a transport with
+//! [`WeComAdapter::with_transport`].
+//!
 //! Not ported: streaming frames (`aibot_respond_msg` with `finish=false`), AI cards, reactions,
-//! dedup, the per-chat send queue and reconnection. URL media sources are refused: the reference
-//! downloads them through an SSRF-guarded HTTP client and re-uploads the bytes, and this adapter
-//! has no HTTP client — [`PlatformAdapter::send_image`] therefore falls back to the reference's own
-//! text send for a URL.
+//! the per-chat send queue and reconnection. Outbound URL media follows the reference: the bytes
+//! are downloaded through the optional shared HTTP transport (SSRF/redirect/size guarded) and then
+//! uploaded; [`PlatformAdapter::send_image`] keeps the reference's text-link fallback when the
+//! media path fails.
 
+use aes::Aes256;
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{BlockDecrypt, KeyInit};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::md5;
-use crate::event::{MessageEvent, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
-use crate::media_fetch::base64_encode;
+use crate::event::{MessageEvent, MessageType, Platform, SessionSource, clean_attachment_filename};
+use crate::helpers::{codepoint_len, guess_mime_for_filename, truncate_message, url_path_basename};
+use crate::media_fetch::{
+    MediaFetchLimits, base64_decode, base64_encode, fetch_media_bytes, sniff_image,
+};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
 use crate::socket::SharedLineSocket;
+use crate::transport::{HttpRequest, SharedTransport};
 
 pub const WECOM_MAX_MESSAGE_LENGTH: usize = 4000;
 pub const WECOM_WS_URL: &str = "wss://openws.work.weixin.qq.com";
@@ -75,7 +90,15 @@ pub const WECOM_ABSOLUTE_MAX_BYTES: usize = WECOM_FILE_MAX_BYTES;
 pub const WECOM_VOICE_SUPPORTED_MIMES: &[&str] = &["audio/amr"];
 /// `REQUEST_TIMEOUT_SECONDS` — the deadline for one command round trip.
 pub const WECOM_REQUEST_TIMEOUT_SECS: f64 = 15.0;
+/// `INBOUND_MEDIA_MAX_BYTES` — inbound callbacks allow files and video up to 100 MB.
+pub const WECOM_INBOUND_MEDIA_MAX_BYTES: usize = 100 * 1024 * 1024;
 
+/// Hermes' default shared media-fetch ceiling (`gateway.max_inbound_media_bytes`, 128 MiB):
+/// external URL media is buffered up to this cap before WeCom's own 20 MB upload cap is applied.
+pub const WECOM_REMOTE_MEDIA_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Prefix of cached inbound media files in the OS temp dir.
+const WECOM_CACHE_PREFIX: &str = "vikram-wecom-";
 /// How many `_reply_req_ids` entries the reference keeps (`DEDUP_MAX_SIZE`).
 const REPLY_REQ_ID_CACHE_SIZE: usize = 1000;
 
@@ -83,6 +106,9 @@ static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct WeComAdapter {
     socket: SharedLineSocket,
+    /// Optional shared HTTP transport for URL-backed inbound media downloads. Base64 inline
+    /// attachments work without it; URL attachments need a transport (SSRF-checked bytes client).
+    transport: Option<SharedTransport>,
     bot_id: String,
     secret: String,
     device_id: String,
@@ -94,6 +120,35 @@ pub struct WeComAdapter {
     /// Frames read while a media request owned the socket reader, handed back to [`Self::next_event`]
     /// so an inbound message is never swallowed by an upload.
     pending_inbound: Mutex<VecDeque<String>>,
+    /// Set when the gateway reports `disconnected_event` (another connection took over). Reconnects
+    /// must stop so two instances do not kick each other forever.
+    kicked: AtomicBool,
+    /// Bounded inbound msgid dedup (redeliveries are dropped).
+    seen_messages: Mutex<SeenMessages>,
+}
+
+#[derive(Default)]
+struct SeenMessages {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenMessages {
+    /// `DEDUP_MAX_SIZE` in the reference.
+    const CAP: usize = 1000;
+
+    fn insert(&mut self, id: &str) -> bool {
+        if !self.set.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        while self.order.len() > Self::CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
 }
 
 /// The WeCom media type that goes on the wire as the upload `type` and the message `msgtype`.
@@ -212,13 +267,32 @@ impl WeComAdapter {
     ) -> Self {
         Self {
             socket: Arc::clone(&socket),
+            transport: None,
             bot_id: bot_id.into(),
             secret: secret.into(),
             device_id: device_id.into(),
             last_req_ids: Mutex::new(HashMap::new()),
             message_req_ids: Mutex::new(Vec::new()),
             pending_inbound: Mutex::new(VecDeque::new()),
+            kicked: AtomicBool::new(false),
+            seen_messages: Mutex::new(SeenMessages::default()),
         }
+    }
+
+    /// Attach the shared HTTP transport used for URL-backed inbound media downloads.
+    pub fn with_transport(mut self, transport: SharedTransport) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Attach or replace the inbound-media HTTP transport after construction.
+    pub fn set_transport(&mut self, transport: SharedTransport) {
+        self.transport = Some(transport);
+    }
+
+    /// True after a `disconnected_event` told this connection another instance took over.
+    pub fn is_kicked(&self) -> bool {
+        self.kicked.load(Ordering::SeqCst)
     }
 
     fn req_id(prefix: &str) -> String {
@@ -333,6 +407,21 @@ impl WeComAdapter {
             if cmd == CMD_PING || cmd.is_empty() {
                 continue;
             }
+            if cmd == CMD_EVENT_CALLBACK {
+                let event_type = payload
+                    .get("body")
+                    .and_then(|body| body.get("event_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if event_type == "disconnected_event" {
+                    self.kicked.store(true, Ordering::SeqCst);
+                    return Err(
+                        "wecom disconnected_event: another connection took over; reconnect suppressed"
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
             if cmd != CMD_CALLBACK && cmd != CMD_LEGACY_CALLBACK {
                 continue;
             }
@@ -346,67 +435,269 @@ impl WeComAdapter {
                 continue;
             };
             let sender = body.get("from").and_then(|from| from.get("userid"));
-            let sender_id = sender.and_then(Value::as_str).unwrap_or_default();
+            let sender_id = sender
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let msg_id = body
+                .get("msgid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| (!req_id.is_empty()).then(|| req_id.clone()))
+                .unwrap_or_else(|| Self::req_id("msg"));
+            if !self
+                .seen_messages
+                .lock()
+                .map(|mut seen| seen.insert(&msg_id))
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if !req_id.is_empty() {
+                self.remember_message_req_id(&msg_id, &req_id);
+            }
             let chat_id = body
                 .get("chatid")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .unwrap_or(sender_id)
+                .unwrap_or(sender_id.as_str())
                 .to_string();
             if chat_id.is_empty() {
                 continue;
             }
-            let is_group = body.get("chattype").and_then(Value::as_str) == Some("group");
-            let mut text = body
-                .get("text")
-                .and_then(|text| text.get("content"))
+            let is_group = body
+                .get("chattype")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if is_group {
-                // "(@Bot) /approve" → "/approve"
-                if let Some(rest) = text.strip_prefix('@')
-                    && let Some(space) = rest.find(char::is_whitespace)
-                {
-                    text = rest[space..].trim_start().to_string();
-                }
-            }
-            if text.trim().is_empty() {
-                continue;
-            }
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("group"));
             if !req_id.is_empty() {
                 self.remember_req_id(&chat_id, &req_id);
             }
-
-            let msg_id = body
-                .get("msgid")
-                .and_then(Value::as_str)
-                .unwrap_or(&req_id)
-                .to_string();
-            self.remember_message_req_id(&msg_id, &req_id);
+            let (mut text, quote_text) = extract_text_and_quote(body);
+            if is_group && !text.is_empty() {
+                // "(@Bot) /approve" → "/approve"; a bare mention leaves an empty message.
+                if let Some(rest) = text.strip_prefix('@')
+                    && let Some(first) = rest.chars().next()
+                    && !first.is_whitespace()
+                {
+                    text = match rest.find(char::is_whitespace) {
+                        Some(space) => rest[space..].trim_start().to_string(),
+                        None => String::new(),
+                    };
+                }
+            }
+            let refs = collect_media_refs(body);
+            let descriptors = media_descriptors(&refs);
+            let cached = self.cache_inbound_refs(&refs).await;
+            let has_reply_context =
+                quote_text.is_some() && (!text.trim().is_empty() || !cached.is_empty());
+            if quote_text.is_some()
+                && !has_reply_context
+                && let Some(quote) = quote_text.as_deref()
+            {
+                text = quote.to_string();
+            }
+            if text.trim().is_empty() && cached.is_empty() {
+                continue;
+            }
             let platform = Platform::new("wecom").expect("valid platform");
             let mut source = SessionSource::new(platform, chat_id.clone());
             source.chat_type = if is_group { "group" } else { "dm" }.to_string();
-            source.user_id = Some(sender_id.to_string());
-            source.user_name = Some(sender_id.to_string());
+            if !sender_id.is_empty() {
+                source.user_id = Some(sender_id.clone());
+                source.user_name = Some(sender_id.clone());
+            }
             source.message_id = Some(msg_id.clone());
 
             let mut event = MessageEvent::new(text, source);
-            event.user_id = Some(sender_id.to_string());
-            event.user_name = Some(sender_id.to_string());
-            event.message_id = Some(msg_id);
-            event.raw_message = Some(payload);
+            if !sender_id.is_empty() {
+                event.user_id = Some(sender_id);
+                event.user_name = event.user_id.clone();
+            }
+            event.message_id = Some(msg_id.clone());
+            event.raw_message = Some(payload.clone());
             event.metadata.insert("req_id".to_string(), json!(req_id));
             event.metadata.insert(
                 "chat_type".to_string(),
                 json!(if is_group { "group" } else { "dm" }),
             );
+            event.media_urls = cached.iter().map(|media| media.path.clone()).collect();
+            event.media_types = cached.iter().map(|media| media.mime.clone()).collect();
+            event.media_filenames = cached.iter().map(|media| media.filename.clone()).collect();
+            let msgtype = body
+                .get("msgtype")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            event.message_type = derive_message_type(&msgtype, &event.text, &event.media_types);
+            if !descriptors.is_empty() {
+                event
+                    .metadata
+                    .insert("wecom_media".to_string(), Value::Array(descriptors));
+            }
+            if has_reply_context {
+                if let Some(quote) = quote_text {
+                    event.reply_to_text = Some(quote);
+                }
+                event.reply_to_message_id = Some(format!("quote:{msg_id}"));
+            }
             return Ok(Some(event));
         }
     }
 
+    /// Cache every inbound media reference (`_extract_media`); failures cost only that attachment.
+    async fn cache_inbound_refs(&self, refs: &[(String, Value)]) -> Vec<CachedInboundMedia> {
+        let mut cached = Vec::new();
+        for (kind, media) in refs {
+            if let Some(item) = self.cache_inbound_media(kind, media).await {
+                cached.push(item);
+            }
+        }
+        cached
+    }
+
+    /// Cache one inbound media reference (`_cache_media`): inline base64 or URL download, optional
+    /// WeCom AES-CBC decryption, magic-byte sniffing, then a local temp file.
+    async fn cache_inbound_media(&self, kind: &str, media: &Value) -> Option<CachedInboundMedia> {
+        if let Some(encoded) = media
+            .get("base64")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            let raw = decode_wecom_base64(encoded).ok()?;
+            if raw.len() > WECOM_INBOUND_MEDIA_MAX_BYTES {
+                return None;
+            }
+            let mut filename = media
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    media
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                })
+                .unwrap_or("wecom_file")
+                .to_string();
+            let mut doc_mime = mime_for_extension(&extension_of(&filename))
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let mut ext = detect_image_ext(&raw).to_string();
+            if matches!(kind, "video" | "voice") && doc_mime == "application/octet-stream" {
+                if let Some((mime, av_ext)) = detect_av_mime(&raw) {
+                    doc_mime = mime.to_string();
+                    let base = filename.rsplit(['/', '\\']).next().unwrap_or(&filename);
+                    if !base.contains('.') {
+                        filename.push_str(av_ext);
+                    }
+                    ext = av_ext.to_string();
+                }
+            }
+            return store_inbound_media(kind, &raw, &ext, "", &filename, &doc_mime);
+        }
+        // Voice callbacks carry only the platform STT transcript unless a URL/base64 exists.
+        let url = media
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        if url.is_empty() {
+            return None;
+        }
+        let aes_key = percent_decode(
+            media
+                .get("aeskey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim(),
+        );
+        let downloaded = self.download_inbound_media(url).await.ok()?;
+        let raw = if aes_key.is_empty() {
+            downloaded
+        } else {
+            decrypt_wecom_media_bytes(&downloaded, &aes_key).ok()?
+        };
+        if raw.len() > WECOM_INBOUND_MEDIA_MAX_BYTES {
+            return None;
+        }
+        let url_ext = extension_of(url_path_name(url).as_str());
+        let mut content_type = if url_ext.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            mime_for_extension(&url_ext)
+                .unwrap_or("application/octet-stream")
+                .to_string()
+        };
+        if matches!(kind, "video" | "voice") && content_type == "application/octet-stream" {
+            if let Some((mime, _)) = detect_av_mime(&raw) {
+                content_type = mime.to_string();
+            }
+        }
+        let fallback_ext = detect_image_ext(&raw).to_string();
+        let ext = guess_extension(url, &content_type, &fallback_ext);
+        let image_mime = if content_type.starts_with("image/") {
+            content_type.as_str()
+        } else {
+            ""
+        };
+        let filename = guess_filename(url, &content_type);
+        store_inbound_media(kind, &raw, &ext, image_mime, &filename, &content_type)
+    }
+
+    /// Download one inbound media URL (`_download_remote_bytes`) with the shared transport.
+    async fn download_inbound_media(&self, url: &str) -> Result<Vec<u8>, String> {
+        let Some(transport) = self.transport.as_ref() else {
+            return Err("wecom media download requires a transport".to_string());
+        };
+        let host = url_host(url)?;
+        if let Some(reason) = crate::media_fetch::private_target(&host) {
+            return Err(reason.to_string());
+        }
+        let request = HttpRequest::get(url)
+            .header("User-Agent", "HermesAgent/1.0")
+            .header("Accept", "*/*");
+        let bytes = transport
+            .execute_bytes(request, WECOM_INBOUND_MEDIA_MAX_BYTES)
+            .await
+            .map_err(|err| format!("wecom media download failed: {err}"))?;
+        if bytes.len() > WECOM_INBOUND_MEDIA_MAX_BYTES {
+            return Err(format!(
+                "remote media exceeds WeCom limit: {} bytes > {} bytes",
+                bytes.len(),
+                WECOM_INBOUND_MEDIA_MAX_BYTES
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn markdown_body(content: &str) -> Value {
         json!({ "msgtype": "markdown", "markdown": { "content": content } })
+    }
+
+    async fn send_proactive(
+        &self,
+        chat_id: &str,
+        chunk: &str,
+    ) -> Result<(String, Value), MediaError> {
+        let req_id = Self::req_id("send");
+        let mut body = Self::markdown_body(chunk);
+        body["chatid"] = json!(chat_id);
+        let payload = self.request_frame(CMD_SEND, &req_id, body).await?;
+        ensure_accepted(&payload, "send message")?;
+        Ok((req_id, payload))
+    }
+
+    fn clear_stale_req_ids(&self) {
+        if let Ok(mut map) = self.last_req_ids.lock() {
+            map.clear();
+        }
+        if let Ok(mut cache) = self.message_req_ids.lock() {
+            cache.clear();
+        }
     }
 
     // ----- outbound media (media.py) -----
@@ -606,18 +897,59 @@ impl WeComAdapter {
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> Result<SendResult, MediaError> {
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
+            MediaSource::Url(url) => {
+                let Some(transport) = self.transport.clone() else {
+                    return Err(MediaError::Rejected {
+                        message: format!(
+                            "wecom cannot send media by URL ({url}): this adapter has no HTTP \
+                             transport configured — attach one with `with_transport` or hand over \
+                             the bytes instead"
+                        ),
+                        kind: "bad_format",
+                    });
+                };
+                let limits = MediaFetchLimits {
+                    max_bytes: WECOM_REMOTE_MEDIA_MAX_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                let bytes = fetch_media_bytes(transport.as_ref(), url, &limits)
+                    .await
+                    .map_err(|reason| MediaError::Rejected {
+                        message: format!("wecom media download failed: {reason}"),
+                        kind: if reason.contains("byte limit") {
+                            "too_long"
+                        } else {
+                            "bad_format"
+                        },
+                    })?;
+                if media.kind == MediaKind::Image && sniff_image(&bytes).is_none() {
+                    return Err(MediaError::Rejected {
+                        message: "wecom media download is not an image".to_string(),
+                        kind: "bad_format",
+                    });
+                }
+                resolved_media = media.clone();
+                resolved_media.source = MediaSource::Bytes(bytes);
+                if resolved_media.filename.is_none()
+                    && let Some(name) = url_path_basename(url)
+                {
+                    resolved_media.filename = Some(name);
+                }
+                if resolved_media.mime.is_none()
+                    && let Some(name) = resolved_media.filename.as_deref()
+                    && let Some(mime) = guess_mime_for_filename(name)
+                {
+                    resolved_media.mime = Some(mime.to_string());
+                }
+                &resolved_media
+            }
+        };
         let bytes = match &media.source {
             MediaSource::Bytes(bytes) => bytes.as_slice(),
-            MediaSource::Url(url) => {
-                return Err(MediaError::Rejected {
-                    message: format!(
-                        "wecom cannot send media by URL ({url}): the reference downloads the file \
-                         and uploads the bytes, and this adapter has no HTTP client — hand over \
-                         the bytes instead"
-                    ),
-                    kind: "bad_format",
-                });
-            }
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         let prepared = prepare_outbound_media(
             media.kind,
@@ -727,16 +1059,16 @@ impl WeComAdapter {
 #[async_trait]
 impl PlatformAdapter for WeComAdapter {
     async fn connect(&mut self, _is_reconnect: bool) -> bool {
-        let payload = json!({
-            "cmd": CMD_SUBSCRIBE,
-            "headers": { "req_id": Self::req_id("subscribe") },
-            "body": {
-                "bot_id": self.bot_id,
-                "secret": self.secret,
-                "device_id": self.device_id,
-            },
+        let req_id = Self::req_id("subscribe");
+        let body = json!({
+            "bot_id": self.bot_id,
+            "secret": self.secret,
+            "device_id": self.device_id,
         });
-        self.send_json(&payload).await.is_ok()
+        match self.request_frame(CMD_SUBSCRIBE, &req_id, body).await {
+            Ok(payload) => ensure_accepted(&payload, "subscribe").is_ok(),
+            Err(_) => false,
+        }
     }
 
     async fn disconnect(&mut self) {}
@@ -766,24 +1098,31 @@ impl PlatformAdapter for WeComAdapter {
         let chunks = truncate_message(content, WECOM_MAX_MESSAGE_LENGTH, codepoint_len);
         let mut ids = Vec::new();
         for chunk in chunks {
-            let (cmd, req_id, body) = match &reply_req_id {
-                Some(req_id) => (CMD_RESPOND, req_id.clone(), Self::markdown_body(&chunk)),
-                None => (CMD_SEND, Self::req_id("send"), {
-                    let mut body = Self::markdown_body(&chunk);
-                    body["chatid"] = json!(chat_id);
-                    body
-                }),
+            let attempt = match &reply_req_id {
+                Some(inbound_req_id) => {
+                    let response = self
+                        .request_frame(CMD_RESPOND, inbound_req_id, Self::markdown_body(&chunk))
+                        .await;
+                    match response.and_then(|payload| {
+                        ensure_accepted(&payload, "send reply markdown").map(|_| payload)
+                    }) {
+                        Ok(payload) => Ok((inbound_req_id.clone(), payload)),
+                        Err(_) => self.send_proactive(chat_id, &chunk).await,
+                    }
+                }
+                None => self.send_proactive(chat_id, &chunk).await,
             };
-            let payload = json!({
-                "cmd": cmd,
-                "headers": { "req_id": req_id },
-                "body": body,
-            });
-            if let Err(err) = self.send_json(&payload).await {
-                return SendResult::failed(format!("wecom send failed: {err}"), Some("transient"))
-                    .retryable(None);
+            match attempt {
+                Ok((req_id, payload)) => {
+                    if let Some((errcode, _)) = response_errcode(&payload)
+                        && errcode == 846609
+                    {
+                        self.clear_stale_req_ids();
+                    }
+                    ids.push(req_id);
+                }
+                Err(err) => return err.into_result(),
             }
-            ids.push(req_id);
         }
         match ids.last() {
             Some(last) => SendResult::ok_split(last.clone(), ids),
@@ -835,8 +1174,9 @@ impl PlatformAdapter for WeComAdapter {
     /// chunks) and an over-cap image/video/voice is downgraded to `file` with the reference's
     /// notice. The caption travels as a follow-up markdown message; the kind comes from
     /// [`MediaKind`] plus the filename/MIME, and `reply_to` resolves through the message-id cache
-    /// (`quote:` targets deliberately do not). A URL source is refused: uploading one needs an
-    /// HTTP client this adapter does not have.
+    /// (`quote:` targets deliberately do not). A URL source is downloaded through the configured
+    /// shared transport under the 128 MiB media cap (SSRF/redirect/size guarded), validated for
+    /// images, and then uploaded; without a configured transport it returns a clear refusal.
     async fn send_media(
         &self,
         chat_id: &str,
@@ -853,8 +1193,8 @@ impl PlatformAdapter for WeComAdapter {
     }
 
     /// `send_image` with the reference's fallback: try the media path, then send the URL as text
-    /// (`WeComMediaMixin.send_image`). Since URL sources are refused above, a URL ends up as a
-    /// plain text send carrying the link plus the caption — exactly the reference's own fallback.
+    /// (`WeComMediaMixin.send_image`). An unsafe/undownloadable URL, missing transport, or failed
+    /// upload ends up as a plain text send carrying the link plus the caption.
     async fn send_image(
         &self,
         chat_id: &str,
@@ -875,6 +1215,543 @@ impl PlatformAdapter for WeComAdapter {
             None => url.to_string(),
         };
         self.send(chat_id, &text, None, None).await
+    }
+}
+
+/// Extract text and quote text from a WeCom callback body.
+fn extract_text_and_quote(body: &Value) -> (String, Option<String>) {
+    let msgtype = body
+        .get("msgtype")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut parts: Vec<String> = Vec::new();
+    if msgtype == "mixed" {
+        if let Some(items) = body.pointer("/mixed/msg_item").and_then(Value::as_array) {
+            for item in items {
+                if item.get("msgtype").and_then(Value::as_str) == Some("text")
+                    && let Some(content) = item.pointer("/text/content").and_then(Value::as_str)
+                {
+                    let content = content.trim();
+                    if !content.is_empty() {
+                        parts.push(content.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(content) = body.pointer("/text/content").and_then(Value::as_str) {
+            let content = content.trim();
+            if !content.is_empty() {
+                parts.push(content.to_string());
+            }
+        }
+        if msgtype == "voice"
+            && let Some(content) = body.pointer("/voice/content").and_then(Value::as_str)
+        {
+            let content = content.trim();
+            if !content.is_empty() {
+                parts.push(content.to_string());
+            }
+        }
+        if msgtype == "appmsg"
+            && let Some(content) = body.pointer("/appmsg/title").and_then(Value::as_str)
+        {
+            let content = content.trim();
+            if !content.is_empty() {
+                parts.push(content.to_string());
+            }
+        }
+    }
+    let quote_text = body.get("quote").and_then(|quote| {
+        let quote_type = quote
+            .get("msgtype")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if quote_type == "text" || quote_type == "voice" {
+            quote
+                .pointer(&format!("/{quote_type}/content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    });
+    (parts.join("\n").trim().to_string(), quote_text)
+}
+
+/// One inbound attachment cached locally from a callback.
+struct CachedInboundMedia {
+    path: String,
+    mime: String,
+    filename: String,
+}
+
+/// Collect `(kind, media)` references from a callback body, matching `WeComMediaMixin._extract_media`:
+/// mixed items (`image`/`video`/`voice` only), the top-level `image`, `file`/`video`/`voice`
+/// containers selected by `msgtype`, `appmsg` embedded attachments, and quoted media.
+fn collect_media_refs(body: &Value) -> Vec<(String, Value)> {
+    let mut refs = Vec::new();
+    let msgtype = body
+        .get("msgtype")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if msgtype == "mixed" {
+        if let Some(items) = body.pointer("/mixed/msg_item").and_then(Value::as_array) {
+            for item in items {
+                if !item.is_object() {
+                    continue;
+                }
+                let kind = item
+                    .get("msgtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(kind.as_str(), "image" | "video" | "voice")
+                    && let Some(media) = item.get(&kind).filter(|value| value.is_object())
+                {
+                    refs.push((kind, media.clone()));
+                }
+            }
+        }
+    } else {
+        if let Some(media) = body.get("image").filter(|value| value.is_object()) {
+            refs.push(("image".to_string(), media.clone()));
+        }
+        if msgtype == "file"
+            && let Some(media) = body.get("file").filter(|value| value.is_object())
+        {
+            refs.push(("file".to_string(), media.clone()));
+        }
+        if msgtype == "video"
+            && let Some(media) = body.get("video").filter(|value| value.is_object())
+        {
+            refs.push(("video".to_string(), media.clone()));
+        }
+        if msgtype == "voice"
+            && let Some(media) = body.get("voice").filter(|value| value.is_object())
+        {
+            refs.push(("voice".to_string(), media.clone()));
+        }
+        if msgtype == "appmsg"
+            && let Some(appmsg) = body.get("appmsg").filter(|value| value.is_object())
+        {
+            if let Some(media) = appmsg.get("file").filter(|value| value.is_object()) {
+                refs.push(("file".to_string(), media.clone()));
+            } else if let Some(media) = appmsg.get("image").filter(|value| value.is_object()) {
+                refs.push(("image".to_string(), media.clone()));
+            }
+        }
+    }
+    if let Some(quote) = body.get("quote").filter(|value| value.is_object()) {
+        let kind = quote
+            .get("msgtype")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(kind.as_str(), "image" | "file" | "video" | "voice")
+            && let Some(media) = quote.get(&kind).filter(|value| value.is_object())
+        {
+            refs.push((kind, media.clone()));
+        }
+    }
+    refs
+}
+
+/// Preserve the raw inbound media references in event metadata (adding their `media_type`).
+fn media_descriptors(refs: &[(String, Value)]) -> Vec<Value> {
+    refs.iter()
+        .map(|(kind, media)| {
+            let mut descriptor = media.clone();
+            if let Some(object) = descriptor.as_object_mut() {
+                object.insert("media_type".to_string(), json!(kind));
+            }
+            descriptor
+        })
+        .collect()
+}
+
+/// `_derive_message_type`: attachment MIME types win over the callback `msgtype`.
+fn derive_message_type(msgtype: &str, text: &str, media_types: &[String]) -> MessageType {
+    if media_types
+        .iter()
+        .any(|mime| mime.starts_with("application/") || mime.starts_with("text/"))
+    {
+        return MessageType::Document;
+    }
+    if media_types.iter().any(|mime| mime.starts_with("image/")) {
+        return if text.trim().is_empty() {
+            MessageType::Photo
+        } else {
+            MessageType::Text
+        };
+    }
+    if media_types.iter().any(|mime| mime.starts_with("video/")) {
+        return if text.trim().is_empty() {
+            MessageType::Video
+        } else {
+            MessageType::Text
+        };
+    }
+    if msgtype == "voice" {
+        return MessageType::Voice;
+    }
+    MessageType::Text
+}
+
+/// Store one inbound attachment (image validated by magic bytes) under a unique temp file whose
+/// name starts with `vikram-wecom-`.
+fn store_inbound_media(
+    kind: &str,
+    raw: &[u8],
+    ext: &str,
+    image_mime: &str,
+    filename: &str,
+    doc_mime: &str,
+) -> Option<CachedInboundMedia> {
+    if kind != "image" {
+        let path = cache_wecom_media_file(raw, filename)?;
+        return Some(CachedInboundMedia {
+            path,
+            mime: doc_mime.to_string(),
+            filename: filename.to_string(),
+        });
+    }
+    if !looks_like_image(raw) {
+        return None;
+    }
+    let dot_ext = if ext.starts_with('.') {
+        ext.to_string()
+    } else if ext.is_empty() {
+        ".jpg".to_string()
+    } else {
+        format!(".{ext}")
+    };
+    let path = cache_wecom_media_file(raw, &format!("image{dot_ext}"))?;
+    let mime = if image_mime.is_empty() {
+        mime_for_extension(dot_ext.trim_start_matches('.'))
+            .unwrap_or("image/jpeg")
+            .to_string()
+    } else {
+        image_mime.to_string()
+    };
+    Some(CachedInboundMedia {
+        path,
+        mime,
+        filename: filename.to_string(),
+    })
+}
+
+/// Write `bytes` to `temp_dir/vikram-wecom-<pid>-<nanos>-<seq>-<sanitized-name>` with `create_new`
+/// and owner-only permissions where supported.
+fn cache_wecom_media_file(bytes: &[u8], filename: &str) -> Option<String> {
+    static MEDIA_SEQ: AtomicU64 = AtomicU64::new(0);
+    let safe = clean_attachment_filename(filename).replace('@', "_");
+    let mut safe = if safe.is_empty() {
+        "attachment".to_string()
+    } else {
+        safe
+    };
+    let mut truncated = String::new();
+    for ch in safe.chars() {
+        if truncated.len() + ch.len_utf8() > 100 {
+            break;
+        }
+        truncated.push(ch);
+    }
+    safe = truncated;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    for _ in 0..16 {
+        let seq = MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "{WECOM_CACHE_PREFIX}{}-{nanos}-{seq}-{safe}",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                if file.write_all(bytes).is_err() {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                return Some(path.to_string_lossy().into_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn looks_like_image(data: &[u8]) -> bool {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(&[0xff, 0xd8, 0xff])
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(b"BM")
+    {
+        return true;
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return true;
+    }
+    if data.len() >= 16 && &data[4..8] == b"ftyp" {
+        let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        if size >= 16
+            && size <= data.len()
+            && matches!(
+                &data[8..12],
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_image_ext(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ".png"
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        ".jpg"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        ".gif"
+    } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        ".webp"
+    } else {
+        ".jpg"
+    }
+}
+
+/// Magic-byte sniff for inbound audio/video containers (`_detect_av_mime`).
+fn detect_av_mime(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    if data.len() > 12 && &data[4..8] == b"ftyp" {
+        return Some(("video/mp4", ".mp4"));
+    }
+    if data.starts_with(b"#!AMR") {
+        return Some(("audio/amr", ".amr"));
+    }
+    if data.starts_with(b"\x02#!") || data.get(1..7) == Some(b"#!SILK".as_slice()) {
+        return Some(("audio/silk", ".silk"));
+    }
+    if data.starts_with(b"OggS") {
+        return Some(("audio/ogg", ".ogg"));
+    }
+    if data.starts_with(b"RIFF") && data.len() >= 12 && &data[8..12] == b"WAVE" {
+        return Some(("audio/wav", ".wav"));
+    }
+    if data.starts_with(b"\x1aE\xdf\xa3") {
+        return Some(("video/webm", ".webm"));
+    }
+    None
+}
+
+/// Decode a callback's inline base64 (optionally a `data:...;base64,` URL).
+fn decode_wecom_base64(data: &str) -> Result<Vec<u8>, String> {
+    let payload = data
+        .split_once(',')
+        .map(|(_, payload)| payload)
+        .unwrap_or(data)
+        .trim();
+    let cleaned: String = payload.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let bytes = base64_decode(&cleaned)?;
+    if bytes.len() > WECOM_INBOUND_MEDIA_MAX_BYTES {
+        return Err("inbound media exceeds the WeCom limit".to_string());
+    }
+    Ok(bytes)
+}
+
+/// AES-256-CBC decrypt with the WeCom `aeskey` (base64 of 32 bytes, IV = first 16 key bytes),
+/// PKCS#7 unpadded. Mirrors `_decrypt_file_bytes`.
+fn decrypt_wecom_media_bytes(encrypted: &[u8], aes_key: &str) -> Result<Vec<u8>, String> {
+    if encrypted.is_empty() {
+        return Err("encrypted_data is empty".to_string());
+    }
+    if aes_key.is_empty() {
+        return Err("aes_key is required".to_string());
+    }
+    let padding = (4 - aes_key.len() % 4) % 4;
+    let padded_key = format!("{aes_key}{}", "=".repeat(padding));
+    let key = base64_decode(&padded_key)?;
+    if key.len() != 32 {
+        return Err(format!(
+            "Invalid WeCom AES key length: expected 32 bytes, got {}",
+            key.len()
+        ));
+    }
+    if !encrypted.len().is_multiple_of(16) {
+        return Err("encrypted media is not block aligned".to_string());
+    }
+    let cipher = Aes256::new_from_slice(&key).map_err(|_| "invalid WeCom AES key".to_string())?;
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&key[..16]);
+    let mut out = Vec::with_capacity(encrypted.len());
+    for chunk in encrypted.chunks_exact(16) {
+        let mut block = GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for (index, byte) in block.iter().enumerate() {
+            out.push(byte ^ iv[index]);
+        }
+        iv.copy_from_slice(chunk);
+    }
+    let Some(&last) = out.last() else {
+        return Err("decrypted media is empty".to_string());
+    };
+    let pad_len = last as usize;
+    if pad_len < 1 || pad_len > 32 || pad_len > out.len() {
+        return Err(format!("Invalid PKCS#7 padding value: {pad_len}"));
+    }
+    if out[out.len() - pad_len..]
+        .iter()
+        .any(|&byte| byte as usize != pad_len)
+    {
+        return Err("Invalid PKCS#7 padding: padding bytes mismatch".to_string());
+    }
+    out.truncate(out.len() - pad_len);
+    Ok(out)
+}
+
+/// Percent-decode `aeskey` (`urllib.parse.unquote`, used for URL-encoded keys).
+fn percent_decode(input: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Lowercased host of an `http`/`https` URL (no userinfo, port or IPv6 brackets).
+fn url_host(url: &str) -> Result<String, String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| "the attachment URL is not absolute".to_string())?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err("only http and https attachments are fetched".to_string());
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..end).unwrap_or_default();
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => authority,
+    };
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let close = bracketed
+            .find(']')
+            .ok_or_else(|| "the attachment URL has a malformed IPv6 host".to_string())?;
+        let host = bracketed.get(..close).unwrap_or_default();
+        if host.is_empty() {
+            return Err("the attachment URL has no host".to_string());
+        }
+        return Ok(host.to_ascii_lowercase());
+    }
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) => {
+            host
+        }
+        _ => host_port,
+    };
+    if host.is_empty() {
+        return Err("the attachment URL has no host".to_string());
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+/// Path portion of a URL, without query or fragment.
+fn url_path(url: &str) -> &str {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    let Some(slash) = rest.find('/') else {
+        return "";
+    };
+    let tail = &rest[slash..];
+    let end = tail.find(['?', '#']).unwrap_or(tail.len());
+    &tail[..end]
+}
+
+fn url_path_name(url: &str) -> String {
+    url_path(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `_guess_extension`: content-type mapping, then URL suffix, then the magic-byte fallback.
+fn guess_extension(url: &str, content_type: &str, fallback: &str) -> String {
+    let normalized = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(extension) = extension_for_mime(&normalized) {
+        return format!(".{extension}");
+    }
+    let name = url_path_name(url);
+    if let Some((_, extension)) = name.rsplit_once('.')
+        && !extension.is_empty()
+    {
+        return format!(".{}", extension.to_ascii_lowercase());
+    }
+    fallback.to_string()
+}
+
+/// `_guess_filename`: URL basename, appending the guessed content-type extension when missing.
+fn guess_filename(url: &str, content_type: &str) -> String {
+    let name = url_path_name(url);
+    if name.is_empty() {
+        return "document".to_string();
+    }
+    if name.contains('.') {
+        return name;
+    }
+    let normalized = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match extension_for_mime(&normalized) {
+        Some(extension) => format!("{name}.{extension}"),
+        None => format!("{name}.bin"),
     }
 }
 
@@ -1223,6 +2100,8 @@ fn md5_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::socket::{LineSocket, SocketError};
+    use crate::transport::{HttpMethod, HttpResponse, Transport, TransportError};
+    use aes::cipher::BlockEncrypt;
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
 
@@ -1299,6 +2178,71 @@ mod tests {
         }
     }
 
+    struct MockTransport {
+        requests: StdMutex<Vec<HttpRequest>>,
+        bodies: StdMutex<Vec<(String, Vec<u8>)>>,
+        byte_caps: StdMutex<Vec<usize>>,
+    }
+
+    impl MockTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: StdMutex::new(Vec::new()),
+                bodies: StdMutex::new(Vec::new()),
+                byte_caps: StdMutex::new(Vec::new()),
+            })
+        }
+
+        fn add_body(&self, url: &str, body: &[u8]) {
+            if let Ok(mut bodies) = self.bodies.lock() {
+                bodies.push((url.to_string(), body.to_vec()));
+            }
+        }
+
+        fn requests(&self) -> Vec<HttpRequest> {
+            self.requests
+                .lock()
+                .map(|requests| requests.clone())
+                .unwrap_or_default()
+        }
+
+        fn byte_caps(&self) -> Vec<usize> {
+            self.byte_caps
+                .lock()
+                .map(|caps| caps.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for MockTransport {
+        async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::Request("unused".to_string()))
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            if let Ok(mut requests) = self.requests.lock() {
+                requests.push(request.clone());
+            }
+            if let Ok(mut caps) = self.byte_caps.lock() {
+                caps.push(max_bytes);
+            }
+            let bodies = self
+                .bodies
+                .lock()
+                .map_err(|_| TransportError::Request("body lock poisoned".to_string()))?;
+            bodies
+                .iter()
+                .find(|(url, _)| url == &request.url)
+                .map(|(_, body)| body.clone())
+                .ok_or_else(|| TransportError::Request("no scripted body".to_string()))
+        }
+    }
+
     fn build(incoming: Vec<String>) -> (WeComAdapter, Arc<MockSocket>) {
         let socket = MockSocket::new(incoming);
         let adapter = WeComAdapter::new(
@@ -1308,6 +2252,31 @@ mod tests {
             "device-1",
         );
         (adapter, socket)
+    }
+
+    fn png_bytes() -> Vec<u8> {
+        vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03,
+        ]
+    }
+
+    fn encrypt_wecom_media_bytes(data: &[u8], key: &[u8; 32]) -> Vec<u8> {
+        let cipher = Aes256::new_from_slice(key).expect("valid key");
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&key[..16]);
+        let pad = 16 - data.len() % 16;
+        let mut buffer = data.to_vec();
+        buffer.extend(std::iter::repeat_n(pad as u8, pad));
+        for chunk in buffer.chunks_exact_mut(16) {
+            for (index, byte) in chunk.iter_mut().enumerate() {
+                *byte ^= iv[index];
+            }
+            let mut block = GenericArray::clone_from_slice(chunk);
+            cipher.encrypt_block(&mut block);
+            chunk.copy_from_slice(&block);
+            iv.copy_from_slice(chunk);
+        }
+        buffer
     }
 
     fn sent_json(socket: &MockSocket) -> Vec<Value> {
@@ -1364,7 +2333,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_subscribes_with_the_bot_credentials() {
-        let (mut adapter, socket) = build(vec![]);
+        let (mut adapter, socket) = build(vec![ack(json!({}))]);
         assert!(adapter.connect(false).await);
         let sent = sent_json(&socket);
         assert_eq!(sent[0]["cmd"], CMD_SUBSCRIBE);
@@ -1374,8 +2343,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_fails_on_nonzero_subscribe_errcode() {
+        let (mut adapter, _) = build(vec![refuse(40001, "invalid credential")]);
+        assert!(!adapter.connect(false).await);
+    }
+
+    #[tokio::test]
+    async fn send_surfaces_gateway_errcode_and_falls_back_from_stale_reply() {
+        let (adapter, _) = build(vec![refuse(40001, "denied")]);
+        let result = adapter.send("chat-1", "hello", None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("forbidden"));
+
+        let (adapter, _) = build(vec![
+            refuse(846609, "subscription lost"),
+            ack(json!({"msgid": "m-ok"})),
+        ]);
+        adapter.remember_req_id("group-1", "stale-req");
+        let result = adapter.send("group-1", "hello", None, None).await;
+        assert!(result.success, "{:?}", result.error);
+    }
+
+    #[tokio::test]
+    async fn disconnected_event_stops_with_fatal_error_and_dedups_messages() {
+        let event = json!({
+            "cmd": CMD_EVENT_CALLBACK,
+            "body": {"event_type": "disconnected_event"}
+        })
+        .to_string();
+        let (adapter, _) = build(vec![event]);
+        let err = adapter.next_event().await.unwrap_err();
+        assert!(err.contains("disconnected_event"));
+        assert!(adapter.is_kicked());
+
+        let first = inbound_callback("u1", "same-id", "r1", "hello");
+        let duplicate = inbound_callback("u1", "same-id", "r1", "hello");
+        let (adapter, _) = build(vec![first, duplicate]);
+        assert!(adapter.next_event().await.unwrap().is_some());
+        assert!(adapter.next_event().await.is_err());
+    }
+
+    #[tokio::test]
     async fn send_starts_a_new_message_without_a_req_id() {
-        let (adapter, socket) = build(vec![]);
+        let (adapter, socket) = build(vec![ack(json!({"msgid": "m-out"}))]);
         let result = adapter.send("chat-1", "hello", None, None).await;
         assert!(result.success);
         let sent = sent_json(&socket);
@@ -1387,7 +2397,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_answers_in_stream_when_a_req_id_is_known() {
-        let (adapter, socket) = build(vec![]);
+        let reply = json!({"headers": {"req_id": "inbound-req"}, "errcode": 0}).to_string();
+        let (adapter, socket) = build(vec![reply]);
         adapter.remember_req_id("group-1", "inbound-req");
         let result = adapter.send("group-1", "reply", None, None).await;
         assert!(result.success);
@@ -1400,7 +2411,7 @@ mod tests {
     #[tokio::test]
     async fn long_text_is_chunked() {
         let content = "x".repeat(WECOM_MAX_MESSAGE_LENGTH + 1);
-        let (adapter, socket) = build(vec![]);
+        let (adapter, socket) = build(vec![ack(json!({})), ack(json!({}))]);
         assert!(adapter.send("chat-1", &content, None, None).await.success);
         let sent = sent_json(&socket);
         assert_eq!(sent.len(), 2);
@@ -1633,6 +2644,7 @@ mod tests {
     async fn media_caption_is_sent_as_a_followup_markdown() {
         let mut script = upload_script("mid-6", 1, "image");
         script.push(ack(json!({})));
+        script.push(ack(json!({})));
         let (adapter, socket) = build(script);
 
         let media = image_bytes(b"cap").with_caption("here is the chart");
@@ -1842,7 +2854,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn url_sources_are_refused_truthfully() {
+    async fn url_sources_without_a_transport_are_refused_truthfully() {
         let (adapter, socket) = build(vec![]);
         let media = OutboundMedia::image_url("https://example.test/a.png");
         let result = adapter.send_media("chat-1", &media, None).await;
@@ -1853,9 +2865,85 @@ mod tests {
             result
                 .error
                 .as_deref()
-                .is_some_and(|error| error.contains("no HTTP client"))
+                .is_some_and(|error| error.contains("no HTTP")),
+            "{:?}",
+            result.error
         );
         assert!(socket.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn url_image_downloads_through_transport_then_uploads_bytes() {
+        let png = png_bytes();
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
+        let transport = MockTransport::new();
+        transport.add_body(url, &png);
+        let mut script = upload_script("mid-url", 1, "image");
+        script.push(ack(json!({})));
+        let (mut adapter, socket) = build(script);
+        adapter.set_transport(transport.clone());
+
+        let result = adapter
+            .send_media("chat-1", &OutboundMedia::image_url(url), None)
+            .await;
+
+        assert!(result.success, "{:?}", result.error);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert_eq!(transport.byte_caps(), vec![WECOM_REMOTE_MEDIA_MAX_BYTES]);
+        let sent = sent_json(&socket);
+        assert_eq!(sent[0]["cmd"], CMD_UPLOAD_INIT);
+        assert_eq!(sent[0]["body"]["filename"], "cat.png");
+        assert_eq!(sent[0]["body"]["type"], "image");
+        assert_eq!(sent[0]["body"]["total_size"], png.len());
+        assert_eq!(sent[3]["body"]["image"]["media_id"], "mid-url");
+    }
+
+    #[tokio::test]
+    async fn send_image_falls_back_to_text_on_unsafe_or_failed_url_download() {
+        let transport = MockTransport::new();
+        for url in [
+            "http://127.0.0.1/secret.png",
+            "https://cdn.example.test/missing.png?token=secret",
+        ] {
+            let (mut adapter, socket) = build(vec![ack(json!({}))]);
+            adapter.set_transport(transport.clone());
+            let result = adapter
+                .send_image("chat-1", url, Some("see this"), None)
+                .await;
+            assert!(result.success, "{url}: {:?}", result.error);
+            let sent = sent_json(&socket);
+            assert_eq!(sent.len(), 1, "{url}");
+            assert_eq!(sent[0]["cmd"], CMD_SEND);
+            assert_eq!(
+                sent[0]["body"]["markdown"]["content"],
+                format!("see this\n{url}")
+            );
+        }
+        // The SSRF target never reached the transport; the missing URL was attempted once.
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "https://cdn.example.test/missing.png?token=secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn url_non_image_bytes_for_image_kind_are_rejected_without_uploading() {
+        let url = "https://cdn.example.test/fake.png";
+        let transport = MockTransport::new();
+        transport.add_body(url, b"<html>not an image</html>");
+        let (mut adapter, socket) = build(vec![]);
+        adapter.set_transport(transport);
+        let result = adapter
+            .send_media("chat-1", &OutboundMedia::image_url(url), None)
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
+        assert!(socket.sent().is_empty(), "no upload frames may be sent");
     }
 
     #[tokio::test]
@@ -1869,7 +2957,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_image_falls_back_to_a_text_send_for_a_url() {
-        let (adapter, socket) = build(vec![]);
+        let (adapter, socket) = build(vec![ack(json!({}))]);
         let result = adapter
             .send_image(
                 "chat-1",
@@ -1892,7 +2980,7 @@ mod tests {
     #[tokio::test]
     async fn oversize_payload_is_rejected_after_a_notice() {
         let data = vec![0u8; WECOM_ABSOLUTE_MAX_BYTES + 1];
-        let (adapter, socket) = build(vec![]);
+        let (adapter, socket) = build(vec![ack(json!({}))]);
         let media = OutboundMedia::new(MediaKind::Document, MediaSource::Bytes(data))
             .with_filename("huge.bin");
         let result = adapter.send_media("chat-1", &media, None).await;
@@ -1913,6 +3001,7 @@ mod tests {
     async fn non_amr_audio_is_downgraded_to_a_file() {
         let data = vec![3u8; 1024];
         let mut script = upload_script("mid-9", 1, "file");
+        script.push(ack(json!({})));
         script.push(ack(json!({})));
         let (adapter, socket) = build(script);
         let media = OutboundMedia::new(MediaKind::Audio, MediaSource::Bytes(data))
@@ -2209,5 +3298,350 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(b"hello media"), "aGVsbG8gbWVkaWE=");
         assert_eq!(base64_encode(&[0xff, 0x00, 0x7f]), "/wB/");
+    }
+
+    // ----- inbound media caching and field mapping -----
+
+    #[tokio::test]
+    async fn inbound_base64_image_is_cached_with_media_metadata() {
+        let raw = png_bytes();
+        let callback = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-img"},
+            "body": {
+                "msgtype": "image",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-img",
+                "image": {
+                    "base64": format!("data:image/png;base64,{}", base64_encode(&raw)),
+                    "filename": "photo.png"
+                }
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![callback]);
+        let event = adapter.next_event().await.unwrap().expect("event");
+
+        assert_eq!(event.text, "");
+        assert_eq!(event.message_type, MessageType::Photo);
+        assert_eq!(event.media_types, vec!["image/png".to_string()]);
+        assert_eq!(event.media_filenames, vec!["photo.png".to_string()]);
+        let path = event.media_urls.first().expect("cached path").clone();
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(name.starts_with("vikram-wecom-"), "{name}");
+        assert!(std::path::Path::new(&path).starts_with(std::env::temp_dir()));
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let descriptors = event
+            .metadata
+            .get("wecom_media")
+            .and_then(Value::as_array)
+            .expect("descriptor metadata");
+        assert_eq!(descriptors[0]["media_type"], "image");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn inbound_base64_image_with_caption_derives_text_type() {
+        let callback = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-cap"},
+            "body": {
+                "msgtype": "image",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-cap",
+                "text": {"content": "look at this"},
+                "image": {"base64": base64_encode(&png_bytes()), "filename": "photo.png"}
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![callback]);
+        let event = adapter.next_event().await.unwrap().expect("event");
+
+        assert_eq!(event.text, "look at this");
+        assert_eq!(event.message_type, MessageType::Text);
+        assert_eq!(event.media_urls.len(), 1);
+        for path in event.media_urls {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_base64_voice_sniffs_amr_and_keeps_voice_type() {
+        let raw = b"#!AMR\nvoice-data".to_vec();
+        let callback = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-voice"},
+            "body": {
+                "msgtype": "voice",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-voice",
+                "voice": {"base64": base64_encode(&raw)}
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![callback]);
+        let event = adapter.next_event().await.unwrap().expect("event");
+
+        assert_eq!(event.message_type, MessageType::Voice);
+        assert_eq!(event.media_types, vec!["audio/amr".to_string()]);
+        assert_eq!(event.media_filenames, vec!["wecom_file.amr".to_string()]);
+        let path = event.media_urls.first().expect("cached path").clone();
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn inbound_url_media_downloads_decrypts_and_caches() {
+        let plaintext = png_bytes();
+        let key = [0xfb_u8; 32];
+        let key_b64 = base64_encode(&key);
+        let encoded_key = key_b64
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let ciphertext = encrypt_wecom_media_bytes(&plaintext, &key);
+        let url = "https://cdn.example.test/media/photo.png";
+        let mock = MockTransport::new();
+        mock.add_body(url, &ciphertext);
+        let callback = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-url"},
+            "body": {
+                "msgtype": "image",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-url",
+                "image": {"url": url, "aeskey": encoded_key}
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![callback]);
+        let adapter = adapter.with_transport(Arc::clone(&mock) as SharedTransport);
+        let event = adapter.next_event().await.unwrap().expect("event");
+
+        assert_eq!(event.message_type, MessageType::Photo);
+        assert_eq!(event.media_types, vec!["image/png".to_string()]);
+        let path = event.media_urls.first().expect("cached path").clone();
+        assert_eq!(std::fs::read(&path).unwrap(), plaintext);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn private_media_urls_are_refused_before_download() {
+        let callback = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-ssrf"},
+            "body": {
+                "msgtype": "image",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-ssrf",
+                "text": {"content": "see"},
+                "image": {"url": "http://127.0.0.1/private.png"}
+            }
+        })
+        .to_string();
+        let mock = MockTransport::new();
+        let (adapter, _) = build(vec![callback]);
+        let adapter = adapter.with_transport(Arc::clone(&mock) as SharedTransport);
+        let event = adapter.next_event().await.unwrap().expect("event");
+
+        assert_eq!(event.text, "see");
+        assert!(event.media_urls.is_empty());
+        assert!(mock.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbound_appmsg_and_quote_media_are_cached() {
+        let file_raw = b"%PDF-1.4 test".to_vec();
+        let quote_raw = png_bytes();
+        let callback = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-app"},
+            "body": {
+                "msgtype": "appmsg",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-app",
+                "text": {"content": "see attached"},
+                "appmsg": {
+                    "title": "report.pdf",
+                    "file": {
+                        "base64": base64_encode(&file_raw),
+                        "filename": "report.pdf"
+                    }
+                },
+                "quote": {
+                    "msgtype": "image",
+                    "image": {
+                        "base64": base64_encode(&quote_raw),
+                        "filename": "thumb.png"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![callback]);
+        let event = adapter.next_event().await.unwrap().expect("event");
+
+        assert_eq!(event.text, "see attached\nreport.pdf");
+        assert_eq!(event.message_type, MessageType::Document);
+        assert_eq!(
+            event.media_types,
+            vec!["application/pdf".to_string(), "image/png".to_string()]
+        );
+        assert_eq!(
+            event.media_filenames,
+            vec!["report.pdf".to_string(), "thumb.png".to_string()]
+        );
+        assert_eq!(event.reply_to_message_id, None);
+        assert_eq!(event.reply_to_text, None);
+        assert_eq!(std::fs::read(&event.media_urls[0]).unwrap(), file_raw);
+        assert_eq!(std::fs::read(&event.media_urls[1]).unwrap(), quote_raw);
+        for path in event.media_urls {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_quote_text_maps_reply_fields_and_quote_only_becomes_text() {
+        let with_text = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-q1"},
+            "body": {
+                "msgtype": "text",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-q1",
+                "text": {"content": "reply"},
+                "quote": {"msgtype": "text", "text": {"content": "original"}}
+            }
+        })
+        .to_string();
+        let quote_only = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-q2"},
+            "body": {
+                "msgtype": "text",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "msgid": "m-q2",
+                "quote": {"msgtype": "text", "text": {"content": "only quote"}}
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![with_text, quote_only]);
+        let first = adapter.next_event().await.unwrap().expect("first");
+        assert_eq!(first.reply_to_text.as_deref(), Some("original"));
+        assert_eq!(first.reply_to_message_id.as_deref(), Some("quote:m-q1"));
+        let second = adapter.next_event().await.unwrap().expect("second");
+        assert_eq!(second.text, "only quote");
+        assert_eq!(second.reply_to_text, None);
+        assert_eq!(second.reply_to_message_id, None);
+    }
+
+    #[tokio::test]
+    async fn group_bare_mention_is_dropped_and_mention_stripping_matches_reference() {
+        let bare = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-mention-1"},
+            "body": {
+                "msgtype": "text",
+                "chatid": "group-1",
+                "chattype": "group",
+                "from": {"userid": "u1"},
+                "msgid": "m-mention-1",
+                "text": {"content": "@Bot"}
+            }
+        })
+        .to_string();
+        let next = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "r-mention-2"},
+            "body": {
+                "msgtype": "text",
+                "chatid": "group-1",
+                "chattype": "group",
+                "from": {"userid": "u1"},
+                "msgid": "m-mention-2",
+                "text": {"content": "@Bot  hello"}
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![bare, next]);
+        let event = adapter.next_event().await.unwrap().expect("second frame");
+        assert_eq!(event.text, "hello");
+        assert!(adapter.next_event().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dedup_uses_req_id_without_msgid_and_generates_ids_when_both_absent() {
+        let duplicated = json!({
+            "cmd": CMD_CALLBACK,
+            "headers": {"req_id": "req-dup"},
+            "body": {
+                "msgtype": "text",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "text": {"content": "one"}
+            }
+        })
+        .to_string();
+        let no_ids_a = json!({
+            "cmd": CMD_CALLBACK,
+            "body": {
+                "msgtype": "text",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "text": {"content": "a"}
+            }
+        })
+        .to_string();
+        let no_ids_b = json!({
+            "cmd": CMD_CALLBACK,
+            "body": {
+                "msgtype": "text",
+                "chatid": "u1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "text": {"content": "b"}
+            }
+        })
+        .to_string();
+        let (adapter, _) = build(vec![duplicated.clone(), duplicated, no_ids_a, no_ids_b]);
+
+        let first = adapter.next_event().await.unwrap().expect("first");
+        assert_eq!(first.message_id.as_deref(), Some("req-dup"));
+        let second = adapter.next_event().await.unwrap().expect("second");
+        assert_eq!(second.text, "a");
+        let third = adapter.next_event().await.unwrap().expect("third");
+        assert_eq!(third.text, "b");
+        let second_id = second.message_id.expect("generated id");
+        let third_id = third.message_id.expect("generated id");
+        assert!(!second_id.is_empty());
+        assert!(!third_id.is_empty());
+        assert_ne!(second_id, third_id);
+        assert!(adapter.next_event().await.is_err());
     }
 }

@@ -3,14 +3,14 @@
 use crate::LoopError;
 use crate::context::{ContextAssembler, PromptCacheGuard, VolatileContext};
 use crate::locks::{FileStampTracker, PathLockTable};
-use crate::permissions::PermissionPosture;
+use crate::permissions::{PermissionPolicy, PermissionPosture, SavedPermissionStore};
 use crate::policy::{HookDecision, LoopHook};
 use crate::provider::{
     ChatMessage, Provider, ProviderEvent, ProviderStreamHandle, ReasoningMode, RequestOptions,
-    StopReason, ToolCall,
+    StopReason, TOOL_IMAGE_CARRIER_PREFIX, ToolCall, ToolChoice,
 };
 use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
-use crate::tool::{SessionApprovals, ToolOutput, ToolRegistry};
+use crate::tool::{SessionApprovals, ToolOutput, ToolRegistry, ToolSnapshotPolicy};
 use futures_util::StreamExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,10 +55,25 @@ pub struct StepParams<'a> {
     pub reasoning: ReasoningMode,
     pub hooks: &'a [Arc<dyn LoopHook>],
     pub cancel: &'a CancellationToken,
-    pub deadline: Option<Instant>,
+    /// When true, tools stay advertised on the request but the provider is forced
+    /// to emit text only, and any tool call is rejected without execution.
+    pub disable_tools: bool,
+    /// Optional assistant message appended to this request only (never persisted
+    /// in the transcript). Used for the final max-steps wrap-up prompt.
+    pub wrap_up_prompt: Option<&'a str>,
     pub stream_silence_timeout: std::time::Duration,
     pub max_output_tokens: u32,
     pub max_concurrency: usize,
+}
+
+/// Optional permission rule configuration applied to a step's executor.
+#[derive(Clone, Copy, Default)]
+pub struct StepPermissionConfig<'a> {
+    /// Ordered permission policy layered over `StepParams::permissions`.
+    pub policy: Option<&'a PermissionPolicy>,
+    /// Project-scoped saved approval store for trusted workspaces.
+    pub saved_store: Option<&'a SavedPermissionStore>,
+    pub saved_trusted: bool,
 }
 
 /// Runs a single provider completion stream and executes emitted tools mid-stream.
@@ -72,16 +87,36 @@ pub async fn run_step_with_options(
     params: StepParams<'_>,
     options: RequestOptions,
 ) -> Result<StepOutcome, LoopError> {
-    let active_tools = params.registry.active_tool_specs();
-    let core_tools = params.registry.core_tool_specs();
+    run_step_with_options_and_permissions(params, options, StepPermissionConfig::default()).await
+}
+
+/// Runs a single provider completion stream with explicit [`RequestOptions`] and
+/// ordered permission rules layered over the step's posture.
+pub async fn run_step_with_options_and_permissions(
+    params: StepParams<'_>,
+    options: RequestOptions,
+    permission_config: StepPermissionConfig<'_>,
+) -> Result<StepOutcome, LoopError> {
+    let snapshot = params
+        .registry
+        .snapshot(&ToolSnapshotPolicy::for_posture(params.permissions));
+    let active_tools = snapshot.direct;
+    let mut request_transcript = params.transcript.clone();
+    if let Some(prompt) = params.wrap_up_prompt {
+        request_transcript.push(ChatMessage::assistant(prompt));
+    }
     let mut req = params.assembler.assemble(
         params.session_id,
-        params.transcript,
+        &request_transcript,
         params.volatile,
         active_tools,
         params.max_output_tokens,
     );
     req.reasoning = params.reasoning;
+    let mut options = options;
+    if params.disable_tools {
+        options.tool_choice = Some(ToolChoice::None);
+    }
 
     for hook in params.hooks {
         match hook
@@ -111,7 +146,7 @@ pub async fn run_step_with_options(
         .check_and_emit(
             params.step_num,
             &req.prefix,
-            &core_tools,
+            &req.tools,
             params.session_id,
             params.epoch,
             params.bus,
@@ -145,6 +180,14 @@ pub async fn run_step_with_options(
         executor = executor.with_approvals(approvals.clone());
     }
     executor = executor.with_permissions(params.permissions);
+    if let Some(policy) = permission_config.policy {
+        executor = executor.with_permission_policy(policy.clone());
+    }
+    if permission_config.saved_trusted
+        && let Some(store) = permission_config.saved_store
+    {
+        executor = executor.with_saved_permissions(store.clone());
+    }
     if let Some(belief) = params.belief {
         executor = executor.with_belief(belief.clone());
     }
@@ -162,12 +205,6 @@ pub async fn run_step_with_options(
     tokio::pin!(silence);
 
     loop {
-        let turn_deadline = async {
-            match params.deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::select! {
             biased;
             _ = params.cancel.cancelled() => {
@@ -175,13 +212,6 @@ pub async fn run_step_with_options(
                 executor.abort_all().await;
                 clear_active_tools(params.belief, params.session_id);
                 return Err(LoopError::Cancelled);
-            }
-            _ = turn_deadline => {
-                stream.close();
-                preserve_partial_text(params.transcript, &assistant_text);
-                executor.abort_all().await;
-                clear_active_tools(params.belief, params.session_id);
-                return Err(LoopError::Timeout("turn deadline exceeded".to_owned()));
             }
             _ = &mut silence => {
                 stream.close();
@@ -220,9 +250,16 @@ pub async fn run_step_with_options(
                             }
                             ProviderEvent::ToolCallComplete(call) => {
                                 tool_calls.push(call.clone());
-                                rejected_outputs.push(None);
-                                executor.enqueue(call).await;
-                                let _ = executor.drain_completed();
+                                if params.disable_tools {
+                                    rejected_outputs.push(Some(
+                                        "Tools are disabled after the maximum agent steps"
+                                            .to_owned(),
+                                    ));
+                                } else {
+                                    rejected_outputs.push(None);
+                                    executor.enqueue(call).await;
+                                    let _ = executor.drain_completed();
+                                }
                             }
                             ProviderEvent::ToolCallRejected { call, content } => {
                                 tool_calls.push(call);
@@ -258,17 +295,7 @@ pub async fn run_step_with_options(
         return Err(LoopError::Cancelled);
     }
 
-    let raw_results = if let Some(deadline) = params.deadline {
-        match tokio::time::timeout_at(deadline, executor.finish_all()).await {
-            Ok(results) => results,
-            Err(_) => {
-                clear_active_tools(params.belief, params.session_id);
-                return Err(LoopError::Timeout("turn deadline exceeded".to_owned()));
-            }
-        }
-    } else {
-        executor.finish_all().await
-    };
+    let raw_results = executor.finish_all().await;
     clear_active_tools(params.belief, params.session_id);
 
     let mut runnable_results = raw_results.into_iter();
@@ -341,6 +368,7 @@ pub async fn run_step_with_options(
                 .transcript
                 .push(ChatMessage::tool_result(&res.call_id, &res.output.text));
         }
+        append_tool_images(params.transcript, &tool_results);
     }
 
     Ok(StepOutcome {
@@ -351,6 +379,37 @@ pub async fn run_step_with_options(
         usage,
         stop_reason: resolved_stop,
     })
+}
+
+/// Appends one synthetic user message carrying any images a tool returned
+/// (e.g. `see_photo`), so the model can actually view them on the next step.
+/// The message is dropped from the at-rest transcript at turn end.
+fn append_tool_images(transcript: &mut Vec<ChatMessage>, tool_results: &[ExecutedToolResult]) {
+    let mut images = Vec::new();
+    let mut labels = Vec::new();
+    for res in tool_results {
+        for image in &res.output.images {
+            images.push(image.clone());
+            if let Some(label) = &image.label {
+                labels.push(label.clone());
+            }
+        }
+    }
+    if images.is_empty() {
+        return;
+    }
+    let detail = if labels.is_empty() {
+        "image".to_owned()
+    } else {
+        labels.join(", ")
+    };
+    transcript.push(ChatMessage::user_with_images(
+        format!(
+            "{TOOL_IMAGE_CARRIER_PREFIX} image(s) returned by a tool: {detail}. \
+             They are attached to this message."
+        ),
+        images,
+    ));
 }
 
 /// Keeps assistant text that was already streamed to the user when a step fails
@@ -385,5 +444,44 @@ mod partial_text_tests {
         assert_eq!(transcript.len(), 2);
         assert_eq!(transcript[1].role, Role::Assistant);
         assert_eq!(transcript[1].content, "partial answer");
+    }
+
+    fn tool_result_with_images(images: Vec<vikram_kernel::ImageAttachment>) -> ExecutedToolResult {
+        ExecutedToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "see_photo".to_owned(),
+            output: ToolOutput::ok("attached").with_images(images),
+            duration_ms: 1,
+            artifact_uri: None,
+            from_effect_log: false,
+            aborted: false,
+        }
+    }
+
+    #[test]
+    fn append_tool_images_hands_images_to_the_model() {
+        let image = vikram_kernel::ImageAttachment {
+            media_type: "image/png".to_owned(),
+            data_base64: "iVBORw0KGgo=".to_owned(),
+            label: Some("photo.png".to_owned()),
+        };
+        let mut transcript = vec![ChatMessage::tool_result("call-1", "attached")];
+        append_tool_images(
+            &mut transcript,
+            &[tool_result_with_images(vec![image.clone()])],
+        );
+        assert_eq!(transcript.len(), 2);
+        let carrier = &transcript[1];
+        assert_eq!(carrier.role, Role::User);
+        assert!(carrier.content.starts_with(TOOL_IMAGE_CARRIER_PREFIX));
+        assert!(carrier.content.contains("photo.png"));
+        assert_eq!(carrier.images, vec![image]);
+    }
+
+    #[test]
+    fn append_tool_images_is_a_noop_without_images() {
+        let mut transcript = vec![ChatMessage::tool_result("call-1", "attached")];
+        append_tool_images(&mut transcript, &[tool_result_with_images(Vec::new())]);
+        assert_eq!(transcript.len(), 1);
     }
 }

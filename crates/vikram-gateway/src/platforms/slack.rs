@@ -2,17 +2,23 @@
 //! `chat.delete`, `conversations.info`, `reactions.add`, `reactions.remove`, the native streaming
 //! `chat.startStream` / `chat.appendStream` / `chat.stopStream` trio).
 //!
-//! Port of the text-transport half of hermes-agent `gateway/platforms/slack/adapter.py`: bot
-//! authentication, chunked posting, markdown → mrkdwn normalization, edit/delete, thread replies,
-//! channel metadata, outbound reactions and native draft streaming. Everything that needs the
-//! persistent Socket Mode connection — inbound event dispatch (reaction *events* included), Block
-//! Kit *rendering* (`render_blocks`, markdown → blocks), slash-command lanes, multi-workspace
-//! routing — is deliberately out of scope for this pass (it is inbound work or needs a websocket
-//! the frozen [`crate::transport::Transport`] does not model).
+//! Port of hermes-agent `plugins/platforms/slack/adapter.py`: bot authentication, chunked posting,
+//! markdown → mrkdwn normalization, edit/delete, thread replies, channel metadata, outbound media
+//! uploads, outbound reactions, native draft streaming, signed Events API webhook parsing and
+//! Socket Mode inbound event delivery.
 //!
 //! Outbound Block Kit *payloads* are in scope: [`PlatformAdapter::send_card`] posts a caller-built
 //! `blocks` array with `chat.postMessage`, exactly the argument pair `_post_interactive_blocks`
 //! sends (adapter.py:4910-4921), deriving a `text` fallback from the card when the caller gave none.
+//!
+//! **Inbound transport:** configure Socket Mode with [`SlackAdapter::with_app_token`] (the host
+//! resolves `SLACK_APP_TOKEN`, including `$VIKRAM_HOME/.env`). [`PlatformAdapter::connect`] then
+//! authenticates with `auth.test`, obtains a fresh websocket URL from `apps.connections.open`
+//! using that app-level token, dials it through [`crate::socket::WsSocket`], and
+//! [`SlackAdapter::next_event`] delivers normalized [`MessageEvent`]s after acknowledging every
+//! Socket Mode envelope. Without an app token the adapter stays in signed Events API webhook mode:
+//! [`SlackAdapter::parse_webhook`], [`SlackAdapter::verify_webhook`] and
+//! [`SlackAdapter::webhook_challenge`] are unchanged.
 //!
 //! Wire facts this module encodes:
 //!
@@ -21,8 +27,11 @@
 //! - `retry_after` arrives as a `Retry-After` header, which the transport already parses into
 //!   [`HttpResponse::retry_after`].
 //! - `text` is mrkdwn, so standard markdown is rewritten by [`markdown_to_slack`] first.
+//! - Socket Mode envelopes are acknowledged by `envelope_id`; a redelivery after reconnect is
+//!   deduplicated per workspace and event timestamp for an hour (matching Hermes' default), and
+//!   the bot's own messages are ignored so the loop cannot answer itself.
 //!
-//! Outbound media (added on top of the text transport) follows Slack's **external upload** flow —
+//! Outbound media follows Slack's **external upload** flow —
 //! `files.getUploadURLExternal` → `POST` to the returned URL → `files.completeUploadExternal` —
 //! which is what hermes' `files_upload_v2` call is (adapter.py:2931-2933, 6627-6632) and what the
 //! slack-sdk helper implements internally (`files_upload_v2`,
@@ -32,15 +41,18 @@
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::event::MessageEvent;
 use crate::helpers::{codepoint_len, sanitize_part_token, truncate_message};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
+use crate::socket::{SharedLineSocket, SocketError, WsSocket};
 use crate::transport::{HttpRequest, HttpResponse, SharedTransport};
 
 /// Base URL of the Slack Web API.
@@ -57,12 +69,116 @@ pub const SLACK_MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
 /// Character budget for one `chat.postMessage` / `chat.update` call.
 ///
-/// slack-postMessage itself accepts roughly 40,000 characters; hermes splits at 39,000 to keep a
-/// margin. The port splits at 4,000 so every chunk stays well inside the API limit and inside the
-/// `chat.update` cap as well (an edit cannot split, so it truncates to this budget instead).
-pub const SLACK_MAX_MESSAGE_LENGTH: usize = 4000;
+/// Slack accepts roughly 40,000 characters; hermes splits at 39,000 (`MAX_MESSAGE_LENGTH`,
+/// adapter.py:1004) to keep a margin. Over-cap edits edit the first chunk and post the remaining
+/// chunks as continuation messages instead of silently truncating the text.
+pub const SLACK_MAX_MESSAGE_LENGTH: usize = 39_000;
 
-/// Slack Web API adapter: bot token in, mrkdwn messages out.
+/// Default Socket Mode redelivery dedup window (Hermes `_slack_dedup_ttl_seconds`, 3600 s).
+pub const SLACK_DEDUP_TTL_SECONDS: u64 = 3600;
+
+/// Maximum number of Socket Mode delivery keys retained for deduplication.
+const SLACK_DEDUP_CAPACITY: usize = 4096;
+
+/// Idle wait before [`SlackAdapter::next_event`] yields `Ok(None)` while a socket is quiet.
+const SLACK_SOCKET_IDLE_POLL: Duration = Duration::from_millis(250);
+
+/// First reconnect delay after a lost Socket Mode connection.
+const SLACK_SOCKET_RECONNECT_BASE: Duration = Duration::from_secs(1);
+
+/// Ceiling for the exponential Socket Mode reconnect backoff.
+const SLACK_SOCKET_RECONNECT_MAX: Duration = Duration::from_secs(30);
+
+/// Opens a Socket Mode websocket URL. Production uses [`WsSocket`]; tests inject a scripted
+/// [`SharedLineSocket`].
+pub type SlackSocketConnector =
+    Arc<dyn Fn(&str) -> Result<SharedLineSocket, SocketError> + Send + Sync>;
+
+/// Actionable refusal when Socket Mode is requested without a usable app-level token.
+///
+/// `None` means Socket Mode was not requested (webhook mode). `Some("")`/whitespace means the
+/// caller configured Socket Mode but the token is missing; a non-empty token is accepted here
+/// (token validity is proved by `apps.connections.open` / `auth.test`).
+pub fn slack_socket_mode_refusal(app_token: Option<&str>) -> Option<&'static str> {
+    app_token.filter(|token| token.trim().is_empty()).map(|_| {
+        "SLACK_APP_TOKEN is configured for Slack Socket Mode but is empty. Set an app-level \
+             token (xapp-… with the connections:write scope) or unset SLACK_APP_TOKEN and use the \
+             signed Events API webhook."
+    })
+}
+
+/// The bot identity returned by `auth.test`, used to ignore the bot's own Socket Mode messages.
+#[derive(Debug, Default)]
+struct SlackBotIdentity {
+    user_id: Option<String>,
+    bot_id: Option<String>,
+}
+
+/// Mutable Socket Mode connection bookkeeping.
+struct SlackSocketRuntime {
+    socket: Option<SharedLineSocket>,
+    next_reconnect_at: Option<Instant>,
+    reconnect_attempt: u32,
+    hello_seen: bool,
+    stopped: bool,
+    pending: VecDeque<MessageEvent>,
+    seen: HashMap<String, Instant>,
+    identity: SlackBotIdentity,
+    app_id: Option<String>,
+}
+
+impl Default for SlackSocketRuntime {
+    fn default() -> Self {
+        Self {
+            socket: None,
+            next_reconnect_at: None,
+            reconnect_attempt: 0,
+            hello_seen: false,
+            stopped: false,
+            pending: VecDeque::new(),
+            seen: HashMap::new(),
+            identity: SlackBotIdentity::default(),
+            app_id: None,
+        }
+    }
+}
+
+impl SlackSocketRuntime {
+    /// Remember a Socket Mode delivery key. Returns `false` when `key` was already seen inside
+    /// `ttl`, suppressing Slack's at-least-once redelivery after a reconnect.
+    fn mark_seen(&mut self, key: String, now: Instant, ttl: Duration) -> bool {
+        self.seen
+            .retain(|_, seen_at| now.saturating_duration_since(*seen_at) < ttl);
+        if self.seen.contains_key(&key) {
+            return false;
+        }
+        while self.seen.len() >= SLACK_DEDUP_CAPACITY {
+            let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, seen_at)| **seen_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(key, now);
+        true
+    }
+}
+
+/// Outcome of processing one Socket Mode websocket text frame.
+enum SocketFrameOutcome {
+    /// Frame handled (hello, warning, ack-only, duplicate or ignored); keep reading.
+    Continue,
+    /// Slack asked for a connection refresh; the old socket was dropped and reconnect is due.
+    RefreshRequested,
+    /// A non-refresh disconnect frame ended the connection.
+    Disconnected(String),
+}
+
+/// Slack Web API adapter: bot token in, mrkdwn messages out, optional Socket Mode inbound.
 pub struct SlackAdapter {
     transport: SharedTransport,
     bot_token: String,
@@ -77,6 +193,14 @@ pub struct SlackAdapter {
     /// adapter.py:1136): set by the first error code in [`NATIVE_STREAM_UNSUPPORTED_MARKERS`] and
     /// never cleared, so later frames fail fast instead of paying a doomed round trip each time.
     native_stream_unsupported: AtomicBool,
+    /// App-level token (`xapp-…`). `Some` enables Socket Mode; `None` keeps webhook mode.
+    app_token: Option<String>,
+    socket_connector: SlackSocketConnector,
+    socket_state: tokio::sync::Mutex<SlackSocketRuntime>,
+    dedup_ttl: Duration,
+    reconnect_base: Duration,
+    reconnect_max: Duration,
+    socket_poll_interval: Duration,
 }
 
 /// One open native Slack stream: where it posts and how much text it already shows.
@@ -101,6 +225,13 @@ impl SlackAdapter {
             api_base: SLACK_API_BASE.to_string(),
             streams: Mutex::new(HashMap::new()),
             native_stream_unsupported: AtomicBool::new(false),
+            app_token: None,
+            socket_connector: Arc::new(|url| WsSocket::connect(url).map(WsSocket::into_shared)),
+            socket_state: tokio::sync::Mutex::new(SlackSocketRuntime::default()),
+            dedup_ttl: Duration::from_secs(SLACK_DEDUP_TTL_SECONDS),
+            reconnect_base: SLACK_SOCKET_RECONNECT_BASE,
+            reconnect_max: SLACK_SOCKET_RECONNECT_MAX,
+            socket_poll_interval: SLACK_SOCKET_IDLE_POLL,
         }
     }
 
@@ -114,6 +245,57 @@ impl SlackAdapter {
     pub fn with_signing_secret(mut self, secret: impl Into<String>) -> Self {
         self.signing_secret = Some(secret.into());
         self
+    }
+
+    /// Enable Slack Socket Mode with an app-level token (`xapp-…`, `connections:write`).
+    ///
+    /// Passing an empty string keeps Socket Mode selected but makes [`PlatformAdapter::connect`]
+    /// refuse with an actionable diagnostic instead of silently falling back to webhook mode.
+    pub fn with_app_token(mut self, app_token: impl Into<String>) -> Self {
+        self.app_token = Some(app_token.into().trim().to_string());
+        self
+    }
+
+    /// Replace the websocket dialer used by Socket Mode (tests inject a scripted socket).
+    pub fn with_socket_connector(mut self, connector: SlackSocketConnector) -> Self {
+        self.socket_connector = connector;
+        self
+    }
+
+    /// Override the Socket Mode redelivery dedup window (defaults to one hour).
+    pub fn with_dedup_ttl(mut self, ttl: Duration) -> Self {
+        self.dedup_ttl = ttl;
+        self
+    }
+
+    /// Override the Socket Mode reconnect backoff base and ceiling.
+    pub fn with_reconnect_backoff(mut self, base: Duration, max: Duration) -> Self {
+        self.reconnect_base = base;
+        self.reconnect_max = max.max(base);
+        self
+    }
+
+    /// Override how long `next_event` waits for a socket frame before yielding `Ok(None)`.
+    pub fn with_socket_poll_interval(mut self, interval: Duration) -> Self {
+        self.socket_poll_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Whether this adapter was configured for Socket Mode.
+    pub fn is_socket_mode(&self) -> bool {
+        self.app_token.is_some()
+    }
+
+    /// Exponential reconnect delay for a 0-based failed-attempt count.
+    pub fn socket_reconnect_delay(&self, attempt: u32) -> Duration {
+        let mut delay = self.reconnect_base;
+        for _ in 0..attempt {
+            if delay >= self.reconnect_max {
+                return self.reconnect_max;
+            }
+            delay = delay.saturating_mul(2).min(self.reconnect_max);
+        }
+        delay.min(self.reconnect_max)
     }
 
     /// Slack's `url_verification` handshake, if this body is one.
@@ -154,41 +336,96 @@ impl SlackAdapter {
         constant_time_eq(expected.as_bytes(), signature.as_bytes())
     }
 
-    /// Parse an Events API `event_callback` into messages. Bots, joins and edits are skipped.
+    /// Parse an Events API `event_callback` into messages.
+    ///
+    /// Accepts `message` and `app_mention` events, unwraps `message_changed` edits, keeps the
+    /// conversational subtypes hermes admits (`file_share`, `thread_broadcast`, `me_message`,
+    /// `bot_message`, `document_mention`), and recovers text from Block Kit blocks, legacy
+    /// attachments and file shares when the flat `text` field is empty. Bot posts are **not**
+    /// dropped here: `source.is_bot` is preserved so central authorization can apply
+    /// `SLACK_ALLOW_BOTS` consistently. Message ids come from the message's own `ts` (the nested
+    /// message's `ts` for edits), so an `app_mention` and its paired `message` share an id and an
+    /// edit keeps the original message id.
     pub fn parse_webhook(&self, body: &str) -> Result<Vec<MessageEvent>, String> {
         let root: Value =
             serde_json::from_str(body).map_err(|err| format!("invalid json: {err}"))?;
+        self.parse_event_callback(&root)
+    }
+
+    /// Parse an already-decoded Events API `event_callback` payload (shared by webhook and
+    /// Socket Mode `events_api` envelopes).
+    fn parse_event_callback(&self, root: &Value) -> Result<Vec<MessageEvent>, String> {
         if root.get("type").and_then(Value::as_str) != Some("event_callback") {
             return Ok(Vec::new());
         }
-        let Some(event) = root.get("event") else {
+        let Some(raw_event) = root.get("event") else {
             return Ok(Vec::new());
         };
-        if event.get("type").and_then(Value::as_str) != Some("message") {
+        let event_type = raw_event.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(event_type, "message" | "app_mention") {
             return Ok(Vec::new());
         }
-        // Bots and system subtypes are not user turns.
-        if event.get("bot_id").is_some() {
-            return Ok(Vec::new());
-        }
-        if let Some(subtype) = event.get("subtype").and_then(Value::as_str)
-            && subtype != "file_share"
+
+        let mut changed_event_ts: Option<String> = None;
+        let mut event = raw_event.clone();
+        if event_type == "message"
+            && event.get("subtype").and_then(Value::as_str) == Some("message_changed")
         {
+            let Some(nested) = event
+                .get("message")
+                .filter(|value| value.is_object())
+                .cloned()
+            else {
+                return Ok(Vec::new());
+            };
+            let outer = event;
+            let mut normalized = nested;
+            if let Some(object) = normalized.as_object_mut() {
+                for key in ["channel", "channel_type", "team", "team_id"] {
+                    let missing = object
+                        .get(key)
+                        .is_none_or(|value| value.is_null() || value.as_str() == Some(""));
+                    if missing && let Some(value) = outer.get(key) {
+                        object.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            let original_ts = non_empty_str(normalized.get("ts")).map(str::to_owned);
+            let edited_ts = normalized
+                .get("edited")
+                .and_then(|edited| non_empty_str(edited.get("ts")))
+                .map(str::to_owned);
+            let outer_event_ts = non_empty_str(outer.get("event_ts")).map(str::to_owned);
+            let outer_ts = non_empty_str(outer.get("ts")).map(str::to_owned);
+            changed_event_ts = outer_event_ts
+                .or(edited_ts)
+                .or_else(|| outer_ts.filter(|ts| Some(ts) != original_ts.as_ref()))
+                .or_else(|| non_empty_str(root.get("event_ts")).map(str::to_owned));
+            event = normalized;
+        }
+
+        let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
+        if !matches!(
+            subtype,
+            "" | "file_share"
+                | "thread_broadcast"
+                | "me_message"
+                | "bot_message"
+                | "document_mention"
+        ) {
             return Ok(Vec::new());
         }
-        let text = event
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let Some(channel) = non_empty_str(event.get("channel")) else {
+            return Ok(Vec::new());
+        };
+        let text = extract_slack_event_text(&event);
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(channel) = event.get("channel").and_then(Value::as_str) else {
-            return Ok(Vec::new());
-        };
-        let chat_type = if channel.starts_with('D') {
+
+        let chat_type = if channel.starts_with('D')
+            || event.get("channel_type").and_then(Value::as_str) == Some("im")
+        {
             "dm"
         } else {
             "group"
@@ -196,21 +433,333 @@ impl SlackAdapter {
         let platform = crate::event::Platform::new("slack").expect("valid platform");
         let mut source = crate::event::SessionSource::new(platform, channel);
         source.chat_type = chat_type.to_string();
-        source.user_id = event.get("user").and_then(Value::as_str).map(str::to_owned);
-        source.user_name = source.user_id.clone();
-        source.message_id = event.get("ts").and_then(Value::as_str).map(str::to_owned);
-        source.thread_id = event
-            .get("thread_ts")
-            .and_then(Value::as_str)
+        source.user_id = non_empty_str(event.get("user")).map(str::to_owned);
+        source.user_name = non_empty_str(event.get("username"))
+            .map(str::to_owned)
+            .or_else(|| source.user_id.clone());
+        let message_id = non_empty_str(event.get("ts"))
+            .or_else(|| non_empty_str(event.get("client_msg_id")))
+            .or_else(|| changed_event_ts.as_deref())
+            .or_else(|| non_empty_str(root.get("event_id")))
             .map(str::to_owned);
+        source.message_id = message_id.clone();
+        let thread_ts = non_empty_str(event.get("thread_ts")).map(str::to_owned);
+        source.thread_id = thread_ts.clone();
+        source.is_bot = event_declares_bot_sender(&event);
 
         let mut message = crate::event::MessageEvent::new(text, source);
         message.user_id = message.source.user_id.clone();
         message.user_name = message.source.user_name.clone();
-        message.message_id = message.source.message_id.clone();
-        message.reply_to_message_id = message.source.thread_id.clone();
-        message.raw_message = Some(root);
+        message.message_id = message_id;
+        message.reply_to_message_id =
+            thread_ts.filter(|thread| message.message_id.as_deref() != Some(thread.as_str()));
+        message.edit_revision = changed_event_ts;
+        message.raw_message = Some(event);
         Ok(vec![message])
+    }
+
+    /// Open one fresh Socket Mode connection: `apps.connections.open` with the app-level token,
+    /// validate the returned websocket URL, then dial it through the injected connector.
+    async fn open_socket(&self) -> Result<SharedLineSocket, String> {
+        let app_token = self
+            .app_token
+            .as_deref()
+            .ok_or_else(|| "slack socket mode requires an app-level token".to_string())?;
+        if let Some(reason) = slack_socket_mode_refusal(Some(app_token)) {
+            return Err(reason.to_string());
+        }
+        let request =
+            HttpRequest::post(self.api_url("apps.connections.open")).bearer(app_token.trim());
+        let response = self
+            .transport
+            .execute(request)
+            .await
+            .map_err(|err| format!("slack apps.connections.open transport error: {err}"))?;
+        let body = interpret(&response).map_err(|failure| failure.message)?;
+        let url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| "slack apps.connections.open response carried no url".to_string())?;
+        validate_slack_socket_url(url)?;
+        (self.socket_connector)(url).map_err(|err| format!("slack websocket connect failed: {err}"))
+    }
+
+    /// Wait for the next Socket Mode event.
+    ///
+    /// Every envelope is acknowledged before its payload is parsed or delivered. Lost sockets
+    /// reconnect through the injected [`SlackSocketConnector`] on an exponential backoff, and
+    /// redelivered events are deduplicated per workspace and event timestamp for
+    /// [`SLACK_DEDUP_TTL_SECONDS`] (configurable with [`Self::with_dedup_ttl`]). The bot's own
+    /// posts are skipped so replies cannot trigger themselves.
+    pub async fn next_event(&self) -> Result<Option<MessageEvent>, String> {
+        if self.app_token.is_none() {
+            return Err(
+                "slack adapter is configured for Events API webhook mode, not Socket Mode"
+                    .to_string(),
+            );
+        }
+        loop {
+            let mut state = self.socket_state.lock().await;
+            if state.stopped {
+                return Ok(None);
+            }
+            if let Some(event) = state.pending.pop_front() {
+                return Ok(Some(event));
+            }
+            if state.socket.is_none() {
+                if let Some(at) = state.next_reconnect_at {
+                    let now = Instant::now();
+                    if now < at {
+                        let remaining = at.saturating_duration_since(now);
+                        if remaining > self.socket_poll_interval {
+                            let wait = self.socket_poll_interval;
+                            drop(state);
+                            tokio::time::sleep(wait).await;
+                            return Ok(None);
+                        }
+                        drop(state);
+                        tokio::time::sleep(remaining.max(Duration::from_millis(1))).await;
+                        continue;
+                    }
+                    state.next_reconnect_at = None;
+                }
+                match self.open_socket().await {
+                    Ok(socket) => {
+                        state.socket = Some(socket);
+                        state.hello_seen = false;
+                    }
+                    Err(err) => {
+                        self.schedule_reconnect(&mut state);
+                        return Err(format!("slack socket mode connect failed: {err}"));
+                    }
+                }
+            }
+            let socket = state.socket.clone().expect("socket opened above");
+            let wait = self.socket_poll_interval.max(Duration::from_millis(1));
+            match tokio::time::timeout(wait, socket.next_line()).await {
+                Err(_) => return Ok(None),
+                Ok(Ok(Some(line))) => {
+                    let outcome = match self.process_socket_frame(&mut state, &socket, &line).await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            state.socket = None;
+                            state.hello_seen = false;
+                            self.schedule_reconnect(&mut state);
+                            return Err(err);
+                        }
+                    };
+                    match outcome {
+                        SocketFrameOutcome::Continue => {
+                            if let Some(event) = state.pending.pop_front() {
+                                return Ok(Some(event));
+                            }
+                            continue;
+                        }
+                        SocketFrameOutcome::RefreshRequested => {
+                            state.socket = None;
+                            state.hello_seen = false;
+                            state.reconnect_attempt = 0;
+                            state.next_reconnect_at = Some(Instant::now());
+                            continue;
+                        }
+                        SocketFrameOutcome::Disconnected(reason) => {
+                            state.socket = None;
+                            state.hello_seen = false;
+                            if reason == "link_disabled" {
+                                state.stopped = true;
+                                return Err("slack socket mode disabled by Slack (link_disabled)"
+                                    .to_string());
+                            }
+                            self.schedule_reconnect(&mut state);
+                            return Err(format!("slack socket mode disconnected: {reason}"));
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    let code = socket.close_code();
+                    state.socket = None;
+                    state.hello_seen = false;
+                    self.schedule_reconnect(&mut state);
+                    return Err(match code {
+                        Some(code) => format!("slack socket mode closed (code {code})"),
+                        None => "slack socket mode closed".to_string(),
+                    });
+                }
+                Ok(Err(err)) => {
+                    state.socket = None;
+                    state.hello_seen = false;
+                    self.schedule_reconnect(&mut state);
+                    return Err(format!("slack socket mode read failed: {err}"));
+                }
+            }
+        }
+    }
+
+    /// Re-dial the Socket Mode connection immediately, bypassing any pending backoff. Used by a
+    /// host wrapper's `GatewayPlatform::reconnect`; the identity from the last `connect` is kept.
+    pub async fn reconnect(&self) -> Result<(), String> {
+        if self.app_token.is_none() {
+            return Err(
+                "slack adapter is configured for Events API webhook mode, not Socket Mode"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = slack_socket_mode_refusal(self.app_token.as_deref()) {
+            return Err(reason.to_string());
+        }
+        {
+            let mut state = self.socket_state.lock().await;
+            state.socket = None;
+            state.hello_seen = false;
+            state.next_reconnect_at = None;
+            state.stopped = false;
+        }
+        let socket = self.open_socket().await?;
+        let mut state = self.socket_state.lock().await;
+        if state.stopped {
+            return Err("slack socket mode was stopped while reconnecting".to_string());
+        }
+        state.socket = Some(socket);
+        state.reconnect_attempt = 0;
+        Ok(())
+    }
+
+    /// Stop the Socket Mode loop and drop the websocket. No-op in webhook mode.
+    pub async fn close_socket(&self) {
+        let mut state = self.socket_state.lock().await;
+        state.stopped = true;
+        state.socket = None;
+        state.next_reconnect_at = None;
+        state.hello_seen = false;
+        state.pending.clear();
+    }
+
+    fn schedule_reconnect(&self, state: &mut SlackSocketRuntime) {
+        let delay = self.socket_reconnect_delay(state.reconnect_attempt);
+        state.reconnect_attempt = state.reconnect_attempt.saturating_add(1);
+        state.next_reconnect_at = Some(Instant::now() + delay);
+    }
+
+    async fn process_socket_frame(
+        &self,
+        state: &mut SlackSocketRuntime,
+        socket: &SharedLineSocket,
+        line: &str,
+    ) -> Result<SocketFrameOutcome, String> {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => return Ok(SocketFrameOutcome::Continue),
+        };
+        let frame_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        match frame_type {
+            "hello" => {
+                state.hello_seen = true;
+                state.reconnect_attempt = 0;
+                state.next_reconnect_at = None;
+                if let Some(app_id) = value
+                    .get("connection_info")
+                    .and_then(|info| info.get("app_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|app_id| !app_id.is_empty())
+                {
+                    state.app_id = Some(app_id.to_string());
+                }
+                return Ok(SocketFrameOutcome::Continue);
+            }
+            "disconnect" => {
+                let reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Ok(match reason {
+                    "warning" => {
+                        eprintln!("[gateway:slack] socket mode warning: connection refresh soon");
+                        SocketFrameOutcome::Continue
+                    }
+                    "refresh_requested" => SocketFrameOutcome::RefreshRequested,
+                    other => SocketFrameOutcome::Disconnected(other.to_string()),
+                });
+            }
+            _ => {}
+        }
+        // Only envelope frames carry an envelope_id; ack every one, including types this adapter
+        // does not translate (interactive / slash_commands / unhandled Events API events), so
+        // Slack does not retry them or disable Event Subscriptions for an unacked stream.
+        let Some(envelope_id) = non_empty_str(value.get("envelope_id")).map(str::to_owned) else {
+            return Ok(SocketFrameOutcome::Continue);
+        };
+        let ack_line = serde_json::to_string(&json!({ "envelope_id": envelope_id }))
+            .map_err(|err| format!("slack socket mode ack encode failed: {err}"))?;
+        socket
+            .send_line(&ack_line)
+            .await
+            .map_err(|err| format!("slack socket mode ack failed: {err}"))?;
+        if frame_type == "events_api"
+            && let Some(payload) = value.get("payload").filter(|payload| payload.is_object())
+        {
+            self.handle_events_payload(state, payload);
+        }
+        Ok(SocketFrameOutcome::Continue)
+    }
+
+    fn handle_events_payload(&self, state: &mut SlackSocketRuntime, payload: &Value) {
+        if let Some(key) = slack_socket_dedup_key(payload)
+            && !state.mark_seen(key, Instant::now(), self.dedup_ttl)
+        {
+            return;
+        }
+        let team_id = slack_event_team_id(payload);
+        let events = match self.parse_event_callback(payload) {
+            Ok(events) => events,
+            Err(err) => {
+                eprintln!("[gateway:slack] socket event parse failed: {err}");
+                return;
+            }
+        };
+        for mut event in events {
+            if self.is_self_event(&event, state) {
+                continue;
+            }
+            if let Some(team_id) = team_id.as_deref() {
+                if event.source.scope_id.is_none() {
+                    event.source.scope_id = Some(team_id.to_string());
+                }
+                if event.source.guild_id.is_none() {
+                    event.source.guild_id = Some(team_id.to_string());
+                }
+            }
+            state.pending.push_back(event);
+        }
+    }
+
+    fn is_self_event(&self, event: &MessageEvent, state: &SlackSocketRuntime) -> bool {
+        let Some(raw) = event.raw_message.as_ref() else {
+            return false;
+        };
+        let event_user = non_empty_str(raw.get("user"));
+        let event_bot = non_empty_str(raw.get("bot_id"));
+        if let (Some(own), Some(user)) = (state.identity.user_id.as_deref(), event_user)
+            && own == user
+        {
+            return true;
+        }
+        if let (Some(own), Some(bot)) = (state.identity.bot_id.as_deref(), event_bot)
+            && own == bot
+        {
+            return true;
+        }
+        let event_app = non_empty_str(raw.get("app_id"));
+        if let (Some(own), Some(app)) = (state.app_id.as_deref(), event_app)
+            && own == app
+            && event_declares_bot_sender(raw)
+        {
+            return true;
+        }
+        false
     }
 
     /// Absolute URL of one Web API method (`chat.postMessage`, `auth.test`, …).
@@ -404,6 +953,41 @@ impl SlackAdapter {
         self.upload_api_call(request).await
     }
 
+    /// Hermes' text fallback for failed URL media (`BasePlatformAdapter.send_image`): post the
+    /// caption and URL in the same thread so the link is not lost.
+    async fn send_url_text_fallback(
+        &self,
+        chat_id: &str,
+        caption: Option<&str>,
+        url: &str,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        let caption = caption.map(str::trim).filter(|caption| !caption.is_empty());
+        let content = match caption {
+            Some(caption) => format!("{caption}\n{url}"),
+            None => url.to_string(),
+        };
+        self.send(chat_id, &content, reply_to, None).await
+    }
+
+    /// A failed upload step for URL media falls back to link text, as hermes' `send_image` wraps
+    /// download and upload in one try block; held-bytes media keeps its typed failure.
+    async fn upload_failure_or_url_fallback(
+        &self,
+        failure: ApiFailure,
+        chat_id: &str,
+        media: &OutboundMedia,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        match &media.source {
+            MediaSource::Url(url) => {
+                self.send_url_text_fallback(chat_id, media.caption.as_deref(), url, reply_to)
+                    .await
+            }
+            MediaSource::Bytes(_) => failure.into_send_result(),
+        }
+    }
+
     /// One `reactions.add` / `reactions.remove` call: true only when Slack accepted it.
     ///
     /// hermes funnels both directions through `_react` (adapter.py:3238-3260), which calls
@@ -524,31 +1108,174 @@ impl SlackAdapter {
     }
 }
 
+/// A Socket Mode URL from `apps.connections.open` must be an absolute `ws://` (test doubles) or
+/// `wss://` (Slack production) URL. The URL carries a short-lived ticket, so it is never echoed in
+/// an error message.
+fn validate_slack_socket_url(url: &str) -> Result<(), String> {
+    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("slack apps.connections.open returned an invalid websocket url".to_string());
+    }
+    let authority = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .ok_or_else(|| "slack apps.connections.open returned a non-websocket url".to_string())?;
+    let host = authority.split('/').next().unwrap_or("");
+    if host.is_empty() || host.starts_with(':') {
+        return Err(
+            "slack apps.connections.open returned a websocket url without a host".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve the workspace team id for a Socket Mode `event_callback`, following Hermes' ordering:
+/// `authorizations[0].team_id`, envelope `team_id`, event `team_id`/`team`, envelope `team`.
+fn slack_event_team_id(payload: &Value) -> Option<String> {
+    fn object_team(value: &Value) -> Option<String> {
+        for key in ["team_id", "team"] {
+            match value.get(key) {
+                Some(Value::String(team)) => {
+                    let team = team.trim();
+                    if !team.is_empty() {
+                        return Some(team.to_string());
+                    }
+                }
+                Some(Value::Object(map)) => {
+                    if let Some(id) = non_empty_str(map.get("id")) {
+                        return Some(id.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    if let Some(authorizations) = payload.get("authorizations").and_then(Value::as_array) {
+        for authorization in authorizations {
+            if let Some(team_id) = non_empty_str(authorization.get("team_id")) {
+                return Some(team_id.to_string());
+            }
+        }
+    }
+    if let Some(team_id) = non_empty_str(payload.get("team_id")) {
+        return Some(team_id.to_string());
+    }
+    if let Some(event) = payload.get("event")
+        && let Some(team_id) = object_team(event)
+    {
+        return Some(team_id);
+    }
+    object_team(payload)
+}
+
+/// Dedup timestamp for a `message_changed` edit: the edit's own event timestamp, so a new edit is
+/// not suppressed by the original message's ts but a replay of the same edit is.
+fn slack_changed_event_ts(event: &Value) -> Option<String> {
+    let nested = event.get("message")?;
+    let original_ts = non_empty_str(nested.get("ts")).map(str::to_owned);
+    let edited_ts = nested
+        .get("edited")
+        .and_then(|edited| non_empty_str(edited.get("ts")))
+        .map(str::to_owned);
+    let outer_event_ts = non_empty_str(event.get("event_ts")).map(str::to_owned);
+    let outer_ts = non_empty_str(event.get("ts")).map(str::to_owned);
+    outer_event_ts
+        .or(edited_ts)
+        .or_else(|| outer_ts.filter(|ts| Some(ts) != original_ts.as_ref()))
+        .or_else(|| original_ts.map(|ts| format!("{ts}:changed")))
+}
+
+/// Workspace-scoped delivery key for Socket Mode deduplication. Slack ts values are only unique
+/// per workspace; `app_mention` and `message` for the same post share a ts and one must win.
+fn slack_socket_dedup_key(payload: &Value) -> Option<String> {
+    if payload.get("type").and_then(Value::as_str) != Some("event_callback") {
+        return None;
+    }
+    let event = payload.get("event")?;
+    let event_ts = if event.get("subtype").and_then(Value::as_str) == Some("message_changed") {
+        slack_changed_event_ts(event)?
+    } else {
+        non_empty_str(event.get("ts")).map(str::to_owned)?
+    };
+    let team_id = slack_event_team_id(payload).unwrap_or_default();
+    Some(format!("{team_id}:{event_ts}"))
+}
+
 #[async_trait]
 impl PlatformAdapter for SlackAdapter {
     /// `auth.test`: authenticated = the token is accepted by the workspace.
+    ///
+    /// When an app-level token was configured with [`SlackAdapter::with_app_token`], this also
+    /// opens the Socket Mode connection (`apps.connections.open`, then the websocket); without one
+    /// the adapter remains in signed Events API webhook mode. An empty app token is refused before
+    /// any network call.
     async fn connect(&mut self, _is_reconnect: bool) -> bool {
+        if let Some(reason) = slack_socket_mode_refusal(self.app_token.as_deref()) {
+            eprintln!("[gateway:slack] connect refused: {reason}");
+            return false;
+        }
         let request = HttpRequest::post(self.api_url("auth.test")).bearer(&self.bot_token);
-        match self.api_call(request).await {
-            Ok(body) => body.get("ok").and_then(Value::as_bool) == Some(true),
-            Err(_) => false,
+        let body = match self.api_call(request).await {
+            Ok(body) => body,
+            Err(_) => return false,
+        };
+        if body.get("ok").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let identity = SlackBotIdentity {
+            user_id: non_empty_str(body.get("user_id")).map(str::to_owned),
+            bot_id: non_empty_str(body.get("bot_id")).map(str::to_owned),
+        };
+        let socket_mode = self.app_token.is_some();
+        {
+            let mut state = self.socket_state.lock().await;
+            state.identity = identity;
+            if !socket_mode {
+                return true;
+            }
+            state.socket = None;
+            state.stopped = false;
+            state.hello_seen = false;
+            state.next_reconnect_at = None;
+            state.reconnect_attempt = 0;
+            state.pending.clear();
+            state.app_id = None;
+        }
+        match self.open_socket().await {
+            Ok(socket) => {
+                let mut state = self.socket_state.lock().await;
+                state.socket = Some(socket);
+                true
+            }
+            Err(err) => {
+                eprintln!("[gateway:slack] socket mode connect failed: {err}");
+                false
+            }
         }
     }
 
-    /// Nothing to tear down: every call is an independent HTTP request.
-    async fn disconnect(&mut self) {}
+    /// Drop the Socket Mode socket and stop the reconnect loop. No-op in webhook mode.
+    async fn disconnect(&mut self) {
+        self.close_socket().await;
+    }
 
-    /// Convert to mrkdwn, chunk to the 4,000-character budget and post every chunk in order.
+    /// Convert to mrkdwn, chunk to the 39,000-character budget and post every chunk in order.
     ///
-    /// `reply_to` is a `thread_ts`; when present every chunk is posted in that thread. On the
-    /// first failing chunk the failure is returned as-is — the chunks already posted stay posted
-    /// (Slack has no transactional multi-post).
+    /// `reply_to` is a `thread_ts`; when present every chunk is posted in that thread (Hermes puts
+    /// `thread_ts` on every `_post_chunks` request). `metadata["skip_chunks"] = N` resumes a split
+    /// send after the first N chunks already landed: those chunks are skipped (no duplicate text,
+    /// no thread anchor invented when `reply_to` is absent). A failure after some chunks of this
+    /// attempt landed returns a successful partial result carrying `partial_overflow`
+    /// (`delivered_chunks` is cumulative, including skipped chunks), the delivered ids in
+    /// `continuation_message_ids`, and the last delivered id as `message_id`, so the delivery
+    /// ledger retries only the undelivered tail.
     async fn send(
         &self,
         chat_id: &str,
         content: &str,
         reply_to: Option<&str>,
-        _metadata: Option<Value>,
+        metadata: Option<Value>,
     ) -> SendResult {
         if content.trim().is_empty() {
             // Slack rejects blank posts with `no_text`; failing here saves a round trip.
@@ -556,14 +1283,46 @@ impl PlatformAdapter for SlackAdapter {
         }
         let formatted = markdown_to_slack(content);
         let chunks = truncate_message(&formatted, SLACK_MAX_MESSAGE_LENGTH, codepoint_len);
+        let total = chunks.len();
+        if total == 0 {
+            return SendResult::failed("slack message produced no chunks", Some("bad_format"));
+        }
+        let skip = metadata
+            .as_ref()
+            .and_then(|meta| meta.get("skip_chunks"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(0)
+            .min(total);
         let thread_ts = reply_to.filter(|ts| !ts.is_empty());
 
-        let mut sent: Vec<String> = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
+        let mut sent: Vec<String> = Vec::with_capacity(total - skip);
+        for chunk in &chunks[skip..] {
             match self.post_chunk(chat_id, chunk, thread_ts).await {
                 Ok((ts, _body)) => sent.push(ts),
-                Err(failure) => return failure.into_send_result(),
+                Err(failure) => {
+                    if sent.is_empty() {
+                        return failure.into_send_result();
+                    }
+                    let delivered = (skip + sent.len()) as u32;
+                    let last = sent.last().cloned().expect("sent is non-empty");
+                    return SendResult::ok_split(last, sent)
+                        .with_partial_overflow(delivered, total as u32);
+                }
             }
+        }
+        if sent.is_empty() {
+            // skip_chunks covered every chunk: the prior attempt already delivered the message.
+            return SendResult {
+                success: true,
+                message_id: None,
+                error: None,
+                raw_response: None,
+                retryable: false,
+                retry_after: None,
+                continuation_message_ids: Vec::new(),
+                error_kind: None,
+            };
         }
         match sent.last() {
             Some(last) => SendResult::ok_split(last.clone(), sent),
@@ -572,7 +1331,15 @@ impl PlatformAdapter for SlackAdapter {
         }
     }
 
-    /// `chat.update`: an edit cannot split, so the content is truncated to the budget.
+    /// `chat.update` the first chunk and post any over-cap remainder as continuation messages in
+    /// the same thread (anchored to `message_id`), instead of silently truncating the text.
+    ///
+    /// A single-chunk edit reports the original `message_id`. A split edit reports the last
+    /// continuation id as `message_id` (so later edits target the newest chunk) and the posted
+    /// continuation ids in `continuation_message_ids`, matching the Hermes overflow-edit contract.
+    /// If a continuation post fails after the edited head and earlier continuations landed, the
+    /// failure carries real ids and a `partial_overflow` raw payload (`delivered_chunks`,
+    /// `total_chunks`, `last_message_id`, `continuation_message_ids`) rather than losing them.
     async fn edit_message(
         &self,
         chat_id: &str,
@@ -581,19 +1348,50 @@ impl PlatformAdapter for SlackAdapter {
         _finalize: bool,
     ) -> SendResult {
         let formatted = markdown_to_slack(content);
-        let text = truncate_message(&formatted, SLACK_MAX_MESSAGE_LENGTH, codepoint_len)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let chunks = truncate_message(&formatted, SLACK_MAX_MESSAGE_LENGTH, codepoint_len);
+        let first_chunk = chunks.first().cloned().unwrap_or_default();
         let payload = json!({
             "channel": chat_id,
             "ts": message_id,
-            "text": text,
+            "text": first_chunk,
         });
-        match self.post_api("chat.update", &payload).await {
-            Ok(_) => SendResult::ok(message_id),
-            Err(failure) => failure.into_send_result(),
+        if let Err(failure) = self.post_api("chat.update", &payload).await {
+            return failure.into_send_result();
         }
+        if chunks.len() <= 1 {
+            return SendResult::ok(message_id);
+        }
+        let total = chunks.len() as u32;
+        let mut continuation_ids: Vec<String> = Vec::with_capacity(chunks.len() - 1);
+        let mut last_id = message_id.to_string();
+        for chunk in &chunks[1..] {
+            match self.post_chunk(chat_id, chunk, Some(message_id)).await {
+                Ok((ts, _body)) => {
+                    continuation_ids.push(ts.clone());
+                    last_id = ts;
+                }
+                Err(failure) => {
+                    let delivered = (1 + continuation_ids.len()) as u32;
+                    let raw = json!({
+                        "partial_overflow": true,
+                        "delivered_chunks": delivered,
+                        "total_chunks": total,
+                        "last_message_id": last_id,
+                        "continuation_message_ids": continuation_ids.clone(),
+                    });
+                    let mut result = failure.into_send_result();
+                    result.message_id = Some(last_id);
+                    result.continuation_message_ids = continuation_ids;
+                    result.raw_response = Some(raw);
+                    return result;
+                }
+            }
+        }
+        let last = continuation_ids
+            .last()
+            .cloned()
+            .unwrap_or_else(|| message_id.to_string());
+        SendResult::ok_split(last, continuation_ids)
     }
 
     /// `chat.delete`, best effort: the result is ignored (hermes logs it at debug level only).
@@ -666,29 +1464,43 @@ impl PlatformAdapter for SlackAdapter {
     /// normalizes a standalone caption (adapter.py:6770); `reply_to` is the `thread_ts` the
     /// reference threads the share with (adapter.py:6630-6631).
     ///
-    /// [`MediaSource::Url`] is refused before the network is touched: hermes downloads remote
-    /// media into bytes and uploads those (adapter.py:3049-3056), and this transport hands back
-    /// text bodies only, so a fetch-through would corrupt the payload. The refusal names
-    /// [`MediaSource::Bytes`] as the supported source.
+    /// [`MediaSource::Url`] downloads the remote bytes through [`fetch_media_bytes`] — the same
+    /// scheme, SSRF, redirect and byte-cap guard inbound attachments use, capped at
+    /// [`SLACK_MAX_UPLOAD_BYTES`] — before entering the upload flow, mirroring hermes'
+    /// `send_image` (`adapter.py:3400-3435`), which downloads a remote image and uploads it under
+    /// `image.png` (the default [`media_filename`] for [`MediaKind::Image`]). A refused or failed
+    /// download, or a failed upload step, degrades to the reference's text fallback: posting the
+    /// caption and URL through [`Self::send`] in the same thread so the link is not lost.
     async fn send_media(
         &self,
         chat_id: &str,
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> SendResult {
-        let bytes = match &media.source {
-            MediaSource::Bytes(bytes) => bytes,
+        let fetched;
+        let bytes: &[u8] = match &media.source {
+            MediaSource::Bytes(bytes) => bytes.as_slice(),
             MediaSource::Url(url) => {
-                return SendResult::failed(
-                    format!(
-                        "slack media upload needs bytes: refusing MediaSource::Url({url}) because \
-                         the reference downloads URL media and uploads the downloaded bytes \
-                         (adapter.py `_collect_image_uploads`, 3049-3056) and this transport only \
-                         returns text bodies, so a fetch-through would corrupt the file — pass \
-                         MediaSource::Bytes"
-                    ),
-                    Some("bad_format"),
-                );
+                let limits = MediaFetchLimits {
+                    max_bytes: SLACK_MAX_UPLOAD_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes) => {
+                        fetched = bytes;
+                        &fetched
+                    }
+                    Err(_) => {
+                        return self
+                            .send_url_text_fallback(
+                                chat_id,
+                                media.caption.as_deref(),
+                                url,
+                                reply_to,
+                            )
+                            .await;
+                    }
+                }
             }
         };
         if bytes.is_empty() {
@@ -723,20 +1535,30 @@ impl PlatformAdapter for SlackAdapter {
 
         let (upload_url, file_id) = match self.request_upload_url(&filename, bytes.len()).await {
             Ok(located) => located,
-            Err(failure) => return failure.into_send_result(),
+            Err(failure) => {
+                return self
+                    .upload_failure_or_url_fallback(failure, chat_id, media, reply_to)
+                    .await;
+            }
         };
         if let Err(failure) = self
             .upload_bytes(&upload_url, &filename, &mime, bytes)
             .await
         {
-            return failure.into_send_result();
+            return self
+                .upload_failure_or_url_fallback(failure, chat_id, media, reply_to)
+                .await;
         }
         let completion = match self
             .complete_upload(&file_id, &filename, chat_id, caption.as_deref(), thread_ts)
             .await
         {
             Ok(body) => body,
-            Err(failure) => return failure.into_send_result(),
+            Err(failure) => {
+                return self
+                    .upload_failure_or_url_fallback(failure, chat_id, media, reply_to)
+                    .await;
+            }
         };
         SendResult::ok(completed_upload_id(&completion, &file_id))
     }
@@ -993,7 +1815,8 @@ impl PlatformAdapter for SlackAdapter {
             chat_type: "channel".to_string(),
         };
         let url = format!(
-            "{SLACK_API_BASE}/conversations.info?channel={}",
+            "{}/conversations.info?channel={}",
+            self.api_base,
             encode_query_value(chat_id)
         );
         let request = HttpRequest::get(url).bearer(&self.bot_token);
@@ -1264,6 +2087,440 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
+}
+
+/// Whether a Slack event declares a bot/app sender (`_event_declares_bot_sender`, adapter.py:
+/// 2843-2857): `bot_id`, `bot_profile`, `subtype=bot_message`, `user_profile.is_bot`, or an
+/// app-originated event (`app_id` without a human `client_msg_id`).
+fn event_declares_bot_sender(event: &Value) -> bool {
+    if non_empty_str(event.get("bot_id")).is_some()
+        || event
+            .get("bot_profile")
+            .is_some_and(|value| !value.is_null())
+        || event.get("subtype").and_then(Value::as_str) == Some("bot_message")
+        || event.get("is_bot").and_then(Value::as_bool) == Some(true)
+        || event
+            .get("user_profile")
+            .and_then(|profile| profile.get("is_bot"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return true;
+    }
+    non_empty_str(event.get("app_id")).is_some() && event.get("client_msg_id").is_none()
+}
+
+/// Text for a Slack message event: its flat `text` when present, otherwise text recovered from
+/// Block Kit `blocks`, legacy `attachments`, or `files` (file shares).
+fn extract_slack_event_text(event: &Value) -> String {
+    if let Some(text) = non_empty_str(event.get("text")) {
+        return text.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(blocks) = event.get("blocks") {
+        let text = extract_slack_blocks_text(blocks);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    if let Some(attachments) = event.get("attachments") {
+        let text = extract_slack_attachments_text(attachments);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    if let Some(files) = event.get("files") {
+        let text = extract_slack_files_text(files);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join("\n").trim().to_string()
+}
+
+/// Readable text from a Block Kit `blocks` array (`rich_text` sections/quotes/lists/code, `section`,
+/// `header`, `context`, and tabular blocks), mirroring hermes' `_extract_text_from_slack_blocks`.
+fn extract_slack_blocks_text(blocks: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    collect_slack_blocks(blocks, &mut lines);
+    lines
+        .into_iter()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn push_slack_line(lines: &mut Vec<String>, text: impl AsRef<str>) {
+    let text = text.as_ref().trim();
+    if !text.is_empty() {
+        lines.push(text.to_string());
+    }
+}
+
+fn collect_slack_blocks(blocks: &Value, lines: &mut Vec<String>) {
+    if let Some(items) = blocks.as_array() {
+        for item in items {
+            collect_slack_blocks(item, lines);
+        }
+        return;
+    }
+    let Some(object) = blocks.as_object() else {
+        return;
+    };
+    let block_type = object.get("type").and_then(Value::as_str).unwrap_or("");
+    match block_type {
+        "rich_text" => {
+            if let Some(elements) = object.get("elements") {
+                collect_slack_rich_elements(elements, lines, 0, "");
+            }
+        }
+        "section" | "header" => {
+            if let Some(text) = text_object_text(object.get("text")) {
+                push_slack_line(lines, text);
+            }
+            if let Some(fields) = object.get("fields").and_then(Value::as_array) {
+                for field in fields {
+                    if let Some(text) = text_object_text(Some(field)) {
+                        push_slack_line(lines, text);
+                    }
+                }
+            }
+        }
+        "context" => {
+            if let Some(elements) = object.get("elements").and_then(Value::as_array) {
+                for element in elements {
+                    if let Some(text) = text_object_text(Some(element)) {
+                        push_slack_line(lines, text);
+                    } else {
+                        push_slack_line(lines, render_slack_inline_element(element));
+                    }
+                }
+            }
+        }
+        "table" => collect_slack_table_rows(object.get("rows"), lines),
+        _ => {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                push_slack_line(lines, text);
+            }
+            if let Some(elements) = object.get("elements") {
+                collect_slack_rich_elements(elements, lines, 0, "");
+            }
+        }
+    }
+}
+
+fn collect_slack_rich_elements(
+    elements: &Value,
+    lines: &mut Vec<String>,
+    quote_depth: usize,
+    bullet: &str,
+) {
+    if let Some(items) = elements.as_array() {
+        for item in items {
+            collect_slack_rich_elements(item, lines, quote_depth, bullet);
+        }
+        return;
+    }
+    let Some(object) = elements.as_object() else {
+        return;
+    };
+    let element_type = object.get("type").and_then(Value::as_str).unwrap_or("");
+    match element_type {
+        "rich_text_section" => {
+            let rendered = object
+                .get("elements")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(render_slack_inline_element)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let prefix = format!("{}{}", ">".repeat(quote_depth), bullet);
+            let line = if prefix.is_empty() {
+                rendered
+            } else if quote_depth > 0 {
+                format!("{prefix} {rendered}")
+            } else {
+                format!("{prefix}{rendered}")
+            };
+            push_slack_line(lines, line);
+        }
+        "rich_text_quote" => {
+            if let Some(inner) = object.get("elements") {
+                collect_slack_rich_elements(inner, lines, quote_depth + 1, bullet);
+            }
+        }
+        "rich_text_list" => {
+            let style = object.get("style").and_then(Value::as_str).unwrap_or("");
+            if let Some(items) = object.get("elements").and_then(Value::as_array) {
+                for (index, item) in items.iter().enumerate() {
+                    let item_bullet = if style == "bullet" {
+                        "• ".to_string()
+                    } else {
+                        format!("{}. ", index + 1)
+                    };
+                    let mut item_lines = Vec::new();
+                    collect_slack_rich_elements(item, &mut item_lines, quote_depth, &item_bullet);
+                    lines.extend(item_lines);
+                }
+            }
+        }
+        "rich_text_preformatted" => {
+            let rendered = object
+                .get("elements")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|child| {
+                            if child.get("type").and_then(Value::as_str)
+                                == Some("rich_text_section")
+                            {
+                                child
+                                    .get("elements")
+                                    .and_then(Value::as_array)
+                                    .map(|parts| {
+                                        parts
+                                            .iter()
+                                            .map(render_slack_inline_element)
+                                            .collect::<String>()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                render_slack_inline_element(child)
+                            }
+                        })
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if !rendered.trim().is_empty() {
+                push_slack_line(lines, format!("```\n{rendered}\n```"));
+            }
+        }
+        _ => {
+            let rendered = render_slack_inline_element(elements);
+            push_slack_line(lines, rendered);
+        }
+    }
+}
+
+fn render_slack_inline_element(element: &Value) -> String {
+    let Some(object) = element.as_object() else {
+        return String::new();
+    };
+    let element_type = object.get("type").and_then(Value::as_str).unwrap_or("");
+    let string_field = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+    };
+    match element_type {
+        "text" => string_field("text").to_string(),
+        "user" => {
+            let id = string_field("user_id");
+            if id.is_empty() {
+                String::new()
+            } else {
+                format!("<@{id}>")
+            }
+        }
+        "channel" => {
+            let id = string_field("channel_id");
+            if id.is_empty() {
+                String::new()
+            } else {
+                format!("<#{id}>")
+            }
+        }
+        "usergroup" => {
+            let id = string_field("usergroup_id");
+            if id.is_empty() {
+                String::new()
+            } else {
+                format!("<!subteam^{id}>")
+            }
+        }
+        "team" => {
+            let id = string_field("team_id");
+            if id.is_empty() {
+                String::new()
+            } else {
+                format!("<!team^{id}>")
+            }
+        }
+        "broadcast" => {
+            let range = string_field("range");
+            format!("<!{}>", if range.is_empty() { "here" } else { range })
+        }
+        "emoji" => {
+            let name = string_field("name");
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(":{name}:")
+            }
+        }
+        "date" => string_field("fallback").to_string(),
+        "color" => string_field("value").to_string(),
+        "link" => {
+            let url = string_field("url");
+            let label = string_field("text");
+            if !label.is_empty() && !url.is_empty() && label != url {
+                format!("{label} ({url})")
+            } else if !url.is_empty() {
+                url.to_string()
+            } else {
+                label.to_string()
+            }
+        }
+        _ => {
+            let text = string_field("text");
+            if !text.is_empty() {
+                text.to_string()
+            } else {
+                let fallback = string_field("fallback");
+                if !fallback.is_empty() {
+                    fallback.to_string()
+                } else {
+                    string_field("url").to_string()
+                }
+            }
+        }
+    }
+}
+
+fn collect_slack_table_rows(rows: Option<&Value>, lines: &mut Vec<String>) {
+    let Some(rows) = rows.and_then(Value::as_array) else {
+        return;
+    };
+    for row in rows {
+        let Some(cells) = row.as_array() else {
+            continue;
+        };
+        let rendered = cells
+            .iter()
+            .map(collect_slack_cell_text)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let rendered = rendered.trim_matches(|ch: char| ch == '|' || ch.is_whitespace());
+        if !rendered.is_empty() {
+            push_slack_line(lines, rendered);
+        }
+    }
+}
+
+fn collect_slack_cell_text(cell: &Value) -> String {
+    fn walk(node: &Value, parts: &mut Vec<String>) {
+        match node {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, parts);
+                }
+            }
+            Value::Object(object) => {
+                if let Some(text) = object.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    parts.push(text.to_string());
+                }
+                for child in object.values() {
+                    walk(child, parts);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    walk(cell, &mut parts);
+    parts.join(" ").trim().to_string()
+}
+
+/// Text from legacy Slack `attachments` (pretext/title/text/fields/blocks/fallback), skipping
+/// permalink echoes of our own message (`is_msg_unfurl`).
+fn extract_slack_attachments_text(attachments: &Value) -> String {
+    let Some(items) = attachments.as_array() else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for attachment in items {
+        let Some(object) = attachment.as_object() else {
+            continue;
+        };
+        if object.get("is_msg_unfurl").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let before = lines.len();
+        for key in ["pretext", "title", "text"] {
+            if let Some(text) = non_empty_str(object.get(key)) {
+                push_slack_line(&mut lines, text);
+            }
+        }
+        if let Some(fields) = object.get("fields").and_then(Value::as_array) {
+            for field in fields {
+                for key in ["title", "value"] {
+                    if let Some(text) = non_empty_str(field.get(key)) {
+                        push_slack_line(&mut lines, text);
+                    }
+                }
+            }
+        }
+        if let Some(blocks) = object.get("blocks") {
+            let text = extract_slack_blocks_text(blocks);
+            if !text.is_empty() {
+                push_slack_line(&mut lines, text);
+            }
+        }
+        if lines.len() == before
+            && let Some(fallback) = non_empty_str(object.get("fallback"))
+        {
+            push_slack_line(&mut lines, fallback);
+        }
+    }
+    lines.join("\n")
+}
+
+/// Text placeholder for file shares when the message carries no flat `text`: names each file (and
+/// optional type/comment) so the event is not dropped as empty.
+fn extract_slack_files_text(files: &Value) -> String {
+    let Some(items) = files.as_array() else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for file in items {
+        let Some(object) = file.as_object() else {
+            continue;
+        };
+        let title = non_empty_str(object.get("title"));
+        let name = non_empty_str(object.get("name"));
+        let fallback = non_empty_str(object.get("id"));
+        let Some(label) = title.or(name).or(fallback) else {
+            continue;
+        };
+        let mut line = format!("[file] {label}");
+        if let Some(name) = name
+            && Some(name) != title
+        {
+            line.push_str(&format!(" ({name})"));
+        }
+        if let Some(kind) = non_empty_str(object.get("pretty_type"))
+            .or_else(|| non_empty_str(object.get("filetype")))
+            .or_else(|| non_empty_str(object.get("mimetype")))
+        {
+            line.push_str(&format!(" ({kind})"));
+        }
+        lines.push(line);
+        if let Some(comment) = non_empty_str(object.get("initial_comment")) {
+            lines.push(comment.to_string());
+        }
+    }
+    lines.join("\n")
 }
 
 // ----- Rich cards: Block Kit payloads -----
@@ -2003,8 +3260,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::socket::{LineSocket, SocketError};
     use crate::transport::{HttpMethod, Transport, TransportError};
     use async_trait::async_trait;
+    use std::sync::atomic::AtomicU16;
     use std::sync::{Arc, Mutex};
 
     /// A transport that records every request and replays canned replies in order.
@@ -2012,11 +3271,20 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         replies: Mutex<Vec<HttpResponse>>,
+        byte_requests: Mutex<Vec<(HttpRequest, usize)>>,
+        byte_replies: Mutex<Vec<Result<Vec<u8>, TransportError>>>,
     }
 
     impl MockTransport {
         fn recorded(&self) -> Vec<HttpRequest> {
             self.requests
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+
+        fn byte_requests(&self) -> Vec<(HttpRequest, usize)> {
+            self.byte_requests
                 .lock()
                 .map(|guard| guard.clone())
                 .unwrap_or_default()
@@ -2034,6 +3302,20 @@ mod tests {
                 _ => slack_ok(json!({ "ok": true, "ts": "1500000000.000100" })),
             };
             Ok(reply)
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            if let Ok(mut requests) = self.byte_requests.lock() {
+                requests.push((request, max_bytes));
+            }
+            match self.byte_replies.lock() {
+                Ok(mut replies) if !replies.is_empty() => replies.remove(0),
+                _ => Err(TransportError::Request("unexpected byte fetch".into())),
+            }
         }
     }
 
@@ -2057,9 +3339,19 @@ mod tests {
 
     /// `(adapter, mock)` with the adapter wired to the recording transport.
     fn adapter_with(replies: Vec<HttpResponse>) -> (SlackAdapter, Arc<MockTransport>) {
+        adapter_with_bytes(replies, Vec::new())
+    }
+
+    /// [`adapter_with`] plus canned raw-byte fetch replies for `MediaSource::Url` downloads.
+    fn adapter_with_bytes(
+        replies: Vec<HttpResponse>,
+        byte_replies: Vec<Result<Vec<u8>, TransportError>>,
+    ) -> (SlackAdapter, Arc<MockTransport>) {
         let mock = Arc::new(MockTransport {
             requests: Mutex::new(Vec::new()),
             replies: Mutex::new(replies),
+            byte_requests: Mutex::new(Vec::new()),
+            byte_replies: Mutex::new(byte_replies),
         });
         (SlackAdapter::new(mock.clone(), "xoxb-test"), mock)
     }
@@ -2250,17 +3542,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slack_message_budget_matches_hermes() {
+        assert_eq!(SLACK_MAX_MESSAGE_LENGTH, 39_000);
+        let (adapter, _mock) = adapter_with(Vec::new());
+        assert_eq!(adapter.max_message_length(), 39_000);
+        assert!(adapter.splits_long_messages());
+    }
+
+    #[tokio::test]
     async fn long_content_is_chunked_at_the_budget() {
+        let content = "a".repeat(SLACK_MAX_MESSAGE_LENGTH * 2 + 1);
         let replies = (1..=3)
             .map(|index| slack_ok(json!({ "ok": true, "ts": format!("ts{index}") })))
             .collect();
         let (adapter, mock) = adapter_with(replies);
-        let content = "a".repeat(9000);
         let result = adapter.send("C123", &content, None, None).await;
 
         assert!(result.success, "{result:?}");
         let requests = mock.recorded();
-        assert_eq!(requests.len(), 3, "9000 chars must split into 3 chunks");
+        assert_eq!(
+            requests.len(),
+            3,
+            "over two budgets must split into 3 chunks"
+        );
         let mut total = 0usize;
         for request in &requests {
             let body = body_of(request);
@@ -2272,9 +3576,105 @@ mod tests {
             );
             total += text.chars().count();
         }
-        assert_eq!(total, 9000, "chunking must not lose content");
+        assert_eq!(
+            total,
+            content.chars().count(),
+            "chunking must not lose content"
+        );
         assert_eq!(result.message_id.as_deref(), Some("ts3"));
         assert_eq!(result.continuation_message_ids, vec!["ts1", "ts2", "ts3"]);
+    }
+
+    #[tokio::test]
+    async fn skip_chunks_sends_only_the_tail_and_keeps_threads() {
+        let (adapter, mock) = adapter_with(vec![
+            slack_ok(json!({ "ok": true, "ts": "ts2" })),
+            slack_ok(json!({ "ok": true, "ts": "ts3" })),
+        ]);
+        let content = "a".repeat(SLACK_MAX_MESSAGE_LENGTH * 2 + 1);
+        let result = adapter
+            .send(
+                "C123",
+                &content,
+                Some("thread-root"),
+                Some(json!({ "skip_chunks": 1 })),
+            )
+            .await;
+        assert!(result.success, "{result:?}");
+        assert!(result.partial_overflow().is_none());
+        assert_eq!(result.message_id.as_deref(), Some("ts3"));
+        assert_eq!(result.continuation_message_ids, vec!["ts2", "ts3"]);
+        let requests = mock.recorded();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the first delivered chunk must not resend"
+        );
+        assert_eq!(
+            body_of(&requests[0])["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .count(),
+            SLACK_MAX_MESSAGE_LENGTH
+        );
+        assert_eq!(body_of(&requests[1])["text"].as_str(), Some("a"));
+        for request in &requests {
+            assert_eq!(body_of(request)["thread_ts"], "thread-root");
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_chunks_past_the_end_is_a_noop_success() {
+        let (adapter, mock) = adapter_with(Vec::new());
+        let content = "short";
+        let result = adapter
+            .send("C123", content, None, Some(json!({ "skip_chunks": 4 })))
+            .await;
+        assert!(result.success);
+        assert!(result.message_id.is_none());
+        assert!(mock.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_failure_after_first_chunk_reports_delivery_ledger_state() {
+        let (adapter, mock) = adapter_with(vec![
+            slack_ok(json!({ "ok": true, "ts": "ts1" })),
+            slack_error("ratelimited"),
+        ]);
+        let content = "a".repeat(SLACK_MAX_MESSAGE_LENGTH * 2 + 1);
+        let result = adapter.send("C123", &content, None, None).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("ts1"));
+        assert_eq!(result.continuation_message_ids, vec!["ts1"]);
+        assert_eq!(result.partial_overflow(), Some((1, 3)));
+        assert_eq!(mock.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn partial_failure_after_skip_counts_cumulative_delivery() {
+        let (adapter, mock) = adapter_with(vec![
+            slack_ok(json!({ "ok": true, "ts": "ts2" })),
+            slack_error("channel_not_found"),
+        ]);
+        let content = "a".repeat(SLACK_MAX_MESSAGE_LENGTH * 2 + 1);
+        let result = adapter
+            .send("C123", &content, None, Some(json!({ "skip_chunks": 1 })))
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("ts2"));
+        assert_eq!(result.continuation_message_ids, vec!["ts2"]);
+        assert_eq!(result.partial_overflow(), Some((2, 3)));
+        assert_eq!(mock.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failure_before_any_chunk_is_a_bare_failure() {
+        let (adapter, mock) = adapter_with(vec![slack_error("not_in_channel")]);
+        let result = adapter.send("C123", &"a".repeat(50), None, None).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("forbidden"));
+        assert_eq!(mock.recorded().len(), 1);
     }
 
     #[tokio::test]
@@ -2424,6 +3824,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn over_cap_edit_updates_first_chunk_and_posts_continuations() {
+        let (adapter, mock) = adapter_with(vec![
+            slack_ok(json!({ "ok": true, "ts": "1.5" })),
+            slack_ok(json!({ "ok": true, "ts": "cont1" })),
+            slack_ok(json!({ "ok": true, "ts": "cont2" })),
+        ]);
+        let content = "a".repeat(SLACK_MAX_MESSAGE_LENGTH * 2 + 1);
+        let result = adapter.edit_message("C123", "1.5", &content, true).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("cont2"));
+        assert_eq!(result.continuation_message_ids, vec!["cont1", "cont2"]);
+
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].url, "https://slack.com/api/chat.update");
+        assert_eq!(body_of(&requests[0])["ts"], "1.5");
+        assert_eq!(
+            body_of(&requests[0])["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .count(),
+            SLACK_MAX_MESSAGE_LENGTH
+        );
+        let cont1 = body_of(&requests[1]);
+        assert_eq!(requests[1].url, "https://slack.com/api/chat.postMessage");
+        assert_eq!(cont1["channel"], "C123");
+        assert_eq!(cont1["thread_ts"], "1.5");
+        assert_eq!(
+            cont1["text"].as_str().unwrap_or("").chars().count(),
+            SLACK_MAX_MESSAGE_LENGTH
+        );
+        let cont2 = body_of(&requests[2]);
+        assert_eq!(requests[2].url, "https://slack.com/api/chat.postMessage");
+        assert_eq!(cont2["channel"], "C123");
+        assert_eq!(cont2["thread_ts"], "1.5");
+        assert_eq!(cont2["text"], "a");
+    }
+
+    #[tokio::test]
+    async fn over_cap_edit_continuation_failure_reports_structured_partial() {
+        let (adapter, mock) = adapter_with(vec![
+            slack_ok(json!({ "ok": true, "ts": "1.5" })),
+            slack_ok(json!({ "ok": true, "ts": "cont1" })),
+            slack_error("channel_not_found"),
+        ]);
+        let content = "a".repeat(SLACK_MAX_MESSAGE_LENGTH * 2 + 1);
+        let result = adapter.edit_message("C123", "1.5", &content, false).await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("not_found"));
+        assert_eq!(result.message_id.as_deref(), Some("cont1"));
+        assert_eq!(result.continuation_message_ids, vec!["cont1"]);
+        assert_eq!(result.partial_overflow(), Some((2, 3)));
+        let raw = result.raw_response.as_ref().expect("partial raw payload");
+        assert_eq!(raw["last_message_id"], "cont1");
+        assert_eq!(raw["continuation_message_ids"], json!(["cont1"]));
+        assert_eq!(mock.recorded().len(), 3);
+    }
+
+    #[tokio::test]
     async fn delete_message_ignores_the_result() {
         let (adapter, mock) = adapter_with(vec![slack_error("message_not_found")]);
         adapter.delete_message("C123", "1.9").await;
@@ -2482,6 +3942,640 @@ mod tests {
         let info = adapter.get_chat_info("C404").await;
         assert_eq!(info.name, "C404");
         assert_eq!(info.chat_type, "channel");
+    }
+
+    #[tokio::test]
+    async fn conversations_info_uses_the_configured_api_base() {
+        let (adapter, mock) = adapter_with(vec![slack_ok(json!({
+            "ok": true,
+            "channel": { "id": "C1", "name": "general" }
+        }))]);
+        let adapter = adapter.with_api_base("https://slack-mirror.internal/api");
+        let info = adapter.get_chat_info("C1").await;
+        assert_eq!(info.name, "#general");
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "https://slack-mirror.internal/api/conversations.info?channel=C1"
+        );
+        assert!(has_bearer(&requests[0], "xoxb-test"));
+    }
+
+    #[test]
+    fn socket_mode_app_token_is_refused_with_actionable_message() {
+        assert!(slack_socket_mode_refusal(None).is_none());
+        assert!(slack_socket_mode_refusal(Some("xapp-1-abc")).is_none());
+        let reason = slack_socket_mode_refusal(Some("   ")).expect("empty token refusal");
+        assert!(reason.contains("SLACK_APP_TOKEN"));
+        assert!(reason.contains("Events API"));
+        assert!(reason.contains("Socket Mode"));
+    }
+
+    // ----- Socket Mode: scripted websocket + mocked HTTP -----
+
+    enum ScriptStep {
+        Line(Value),
+        Close(u16),
+    }
+
+    struct ScriptedSocket {
+        steps: Mutex<VecDeque<ScriptStep>>,
+        sent: Mutex<Vec<Value>>,
+        close_code: AtomicU16,
+    }
+
+    impl ScriptedSocket {
+        fn new(steps: Vec<ScriptStep>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps.into()),
+                sent: Mutex::new(Vec::new()),
+                close_code: AtomicU16::new(0),
+            })
+        }
+
+        fn sent(&self) -> Vec<Value> {
+            self.sent
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl LineSocket for ScriptedSocket {
+        async fn send_line(&self, line: &str) -> Result<(), SocketError> {
+            let value: Value =
+                serde_json::from_str(line).map_err(|err| SocketError::Io(err.to_string()))?;
+            if let Ok(mut sent) = self.sent.lock() {
+                sent.push(value);
+            }
+            Ok(())
+        }
+
+        async fn next_line(&self) -> Result<Option<String>, SocketError> {
+            let step = match self.steps.lock() {
+                Ok(mut steps) => steps.pop_front(),
+                Err(_) => None,
+            };
+            match step {
+                Some(ScriptStep::Line(value)) => Ok(Some(value.to_string())),
+                Some(ScriptStep::Close(code)) => {
+                    self.close_code.store(code, Ordering::Relaxed);
+                    Ok(None)
+                }
+                None => std::future::pending::<Result<Option<String>, SocketError>>().await,
+            }
+        }
+
+        fn close_code(&self) -> Option<u16> {
+            let code = self.close_code.load(Ordering::Relaxed);
+            (code != 0).then_some(code)
+        }
+    }
+
+    fn socket_mode_connector(
+        sockets: Vec<Arc<ScriptedSocket>>,
+    ) -> (SlackSocketConnector, Arc<Mutex<Vec<String>>>) {
+        let queue = Arc::new(Mutex::new(VecDeque::from(sockets)));
+        let dialed = Arc::new(Mutex::new(Vec::new()));
+        let dialed_clone = Arc::clone(&dialed);
+        let connector: SlackSocketConnector = Arc::new(move |url: &str| {
+            if let Ok(mut dialed) = dialed_clone.lock() {
+                dialed.push(url.to_string());
+            }
+            queue
+                .lock()
+                .ok()
+                .and_then(|mut queue| queue.pop_front())
+                .map(|socket| socket as SharedLineSocket)
+                .ok_or_else(|| SocketError::Io("no scripted socket left".into()))
+        });
+        (connector, dialed)
+    }
+
+    fn auth_ok(user_id: &str, bot_id: &str) -> HttpResponse {
+        slack_ok(json!({
+            "ok": true,
+            "user_id": user_id,
+            "bot_id": bot_id,
+        }))
+    }
+
+    fn connections_open_ok(url: &str) -> HttpResponse {
+        slack_ok(json!({ "ok": true, "url": url }))
+    }
+
+    fn socket_adapter(
+        sockets: Vec<Arc<ScriptedSocket>>,
+        replies: Vec<HttpResponse>,
+    ) -> (SlackAdapter, Arc<MockTransport>, Arc<Mutex<Vec<String>>>) {
+        let (adapter, mock) = adapter_with(replies);
+        let (connector, dialed) = socket_mode_connector(sockets);
+        let adapter = adapter
+            .with_app_token("xapp-test")
+            .with_socket_connector(connector)
+            .with_socket_poll_interval(Duration::from_millis(5))
+            .with_reconnect_backoff(Duration::from_millis(1), Duration::from_millis(4));
+        (adapter, mock, dialed)
+    }
+
+    fn hello_frame() -> Value {
+        json!({
+            "type": "hello",
+            "connection_info": { "app_id": "A_TEST" },
+            "num_connections": 1,
+            "debug_info": { "host": "standin", "approximate_connection_time": 3600 }
+        })
+    }
+
+    fn message_event(channel: &str, user: &str, text: &str, ts: &str) -> Value {
+        json!({
+            "type": "message",
+            "channel": channel,
+            "channel_type": if channel.starts_with('D') { "im" } else { "channel" },
+            "user": user,
+            "text": text,
+            "ts": ts,
+            "event_ts": ts,
+            "client_msg_id": format!("client-{ts}")
+        })
+    }
+
+    fn event_envelope(envelope_id: &str, team_id: &str, event: Value) -> Value {
+        json!({
+            "envelope_id": envelope_id,
+            "type": "events_api",
+            "accepts_response_payload": false,
+            "payload": {
+                "type": "event_callback",
+                "team_id": team_id,
+                "event_id": format!("Ev-{envelope_id}"),
+                "authorizations": [{ "team_id": team_id, "user_id": "U_BOT", "is_bot": true }],
+                "event": event
+            }
+        })
+    }
+
+    fn step_line(value: Value) -> ScriptStep {
+        ScriptStep::Line(value)
+    }
+
+    #[tokio::test]
+    async fn socket_mode_with_empty_app_token_refuses_without_any_network_call() {
+        let (adapter, mock) = adapter_with(Vec::new());
+        let mut adapter = adapter.with_app_token("   ");
+        assert!(!adapter.connect(false).await);
+        assert!(mock.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn socket_mode_next_event_refuses_in_webhook_mode() {
+        let (adapter, _mock) = adapter_with(Vec::new());
+        let err = adapter
+            .next_event()
+            .await
+            .expect_err("webhook mode has no socket");
+        assert!(err.contains("webhook mode"));
+    }
+
+    #[tokio::test]
+    async fn webhook_mode_connect_never_dials_the_socket_connector() {
+        let (adapter, mock) = adapter_with(vec![auth_ok("U_BOT", "B_BOT")]);
+        let dialed = Arc::new(Mutex::new(0usize));
+        let dialed_clone = Arc::clone(&dialed);
+        let connector: SlackSocketConnector = Arc::new(move |_| {
+            *dialed_clone.lock().unwrap() += 1;
+            Err(SocketError::Io("must not dial".into()))
+        });
+        let mut adapter = adapter.with_socket_connector(connector);
+        assert!(adapter.connect(false).await);
+        assert_eq!(*dialed.lock().unwrap(), 0);
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url, "https://slack.com/api/auth.test");
+        assert!(has_bearer(&requests[0], "xoxb-test"));
+        let body = json!({
+            "type": "event_callback",
+            "event": message_event("C1", "U1", "webhook still works", "10.1")
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&body).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "webhook still works");
+    }
+
+    #[tokio::test]
+    async fn socket_mode_connect_opens_url_with_app_token_and_dials_it() {
+        let ws_url = "wss://wss-primary.slack.com/link/?ticket=secret-ticket";
+        let socket = ScriptedSocket::new(vec![step_line(hello_frame())]);
+        let (mut adapter, mock, dialed) = socket_adapter(
+            vec![Arc::clone(&socket)],
+            vec![auth_ok("U_BOT", "B_BOT"), connections_open_ok(ws_url)],
+        );
+        assert!(adapter.connect(false).await);
+        assert_eq!(*dialed.lock().unwrap(), vec![ws_url.to_string()]);
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, "https://slack.com/api/auth.test");
+        assert!(has_bearer(&requests[0], "xoxb-test"));
+        assert_eq!(requests[1].method, HttpMethod::Post);
+        assert_eq!(
+            requests[1].url,
+            "https://slack.com/api/apps.connections.open"
+        );
+        assert!(has_bearer(&requests[1], "xapp-test"));
+        assert!(adapter.is_socket_mode());
+        // hello is processed by next_event; no event arrives before the scripted timeout.
+        assert!(adapter.next_event().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn socket_mode_open_failures_do_not_dial_a_socket() {
+        let (mut adapter, mock, dialed) = socket_adapter(
+            Vec::new(),
+            vec![auth_ok("U_BOT", "B_BOT"), slack_error("invalid_auth")],
+        );
+        assert!(!adapter.connect(false).await);
+        assert!(dialed.lock().unwrap().is_empty());
+        assert_eq!(mock.recorded().len(), 2);
+
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            Vec::new(),
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                slack_ok(json!({ "ok": true })), // no url
+            ],
+        );
+        assert!(!adapter.connect(false).await);
+        assert!(dialed.lock().unwrap().is_empty());
+
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            Vec::new(),
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("https://example.com/not-a-websocket"),
+            ],
+        );
+        assert!(!adapter.connect(false).await);
+        assert!(dialed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn socket_url_validation_accepts_ws_and_wss_only() {
+        assert!(validate_slack_socket_url("wss://wss-primary.slack.com/link/?ticket=x").is_ok());
+        assert!(validate_slack_socket_url("ws://127.0.0.1:1234/ws").is_ok());
+        assert!(validate_slack_socket_url("https://slack.com/ws").is_err());
+        assert!(validate_slack_socket_url("ws:///missing-host").is_err());
+        assert!(validate_slack_socket_url("ws://host/ws with space").is_err());
+    }
+
+    #[tokio::test]
+    async fn socket_mode_acks_envelope_then_delivers_parsed_event() {
+        let envelope = event_envelope(
+            "env-1",
+            "T123",
+            message_event("C1", "U1", "hello socket", "100.1"),
+        );
+        let socket = ScriptedSocket::new(vec![step_line(hello_frame()), step_line(envelope)]);
+        let (mut adapter, _mock, _dialed) = socket_adapter(
+            vec![Arc::clone(&socket)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let event = adapter
+            .next_event()
+            .await
+            .expect("read socket")
+            .expect("one event");
+        assert_eq!(event.text, "hello socket");
+        assert_eq!(event.source.chat_id, "C1");
+        assert_eq!(event.source.platform.as_str(), "slack");
+        assert_eq!(event.source.scope_id.as_deref(), Some("T123"));
+        assert_eq!(event.message_id.as_deref(), Some("100.1"));
+        assert_eq!(socket.sent(), vec![json!({ "envelope_id": "env-1" })]);
+    }
+
+    #[tokio::test]
+    async fn socket_mode_acks_unhandled_envelopes_too() {
+        let message = event_envelope(
+            "env-msg",
+            "T123",
+            message_event("C1", "U1", "after unhandled", "300.1"),
+        );
+        let socket = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(json!({
+                "envelope_id": "env-interactive",
+                "type": "interactive",
+                "payload": { "type": "block_actions" }
+            })),
+            step_line(json!({
+                "envelope_id": "env-slash",
+                "type": "slash_commands",
+                "payload": { "command": "/help" }
+            })),
+            step_line(event_envelope(
+                "env-user-change",
+                "T123",
+                json!({ "type": "user_change", "user": { "id": "U1" } }),
+            )),
+            step_line(message),
+        ]);
+        let (mut adapter, _mock, _dialed) = socket_adapter(
+            vec![Arc::clone(&socket)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let event = adapter
+            .next_event()
+            .await
+            .expect("read socket")
+            .expect("message event");
+        assert_eq!(event.text, "after unhandled");
+        assert_eq!(
+            socket.sent(),
+            vec![
+                json!({ "envelope_id": "env-interactive" }),
+                json!({ "envelope_id": "env-slash" }),
+                json!({ "envelope_id": "env-user-change" }),
+                json!({ "envelope_id": "env-msg" }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_mode_dedups_workspace_ts_redelivery_and_mention_pair() {
+        let mut mention = message_event("C1", "U1", "<@U_BOT> hi", "200.1");
+        mention["type"] = json!("app_mention");
+        mention["client_msg_id"] = json!(null);
+        let socket = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(event_envelope("env-mention", "T1", mention)),
+            // Same workspace + same ts: Slack's paired message event / redelivery.
+            step_line(event_envelope(
+                "env-msg",
+                "T1",
+                message_event("C1", "U1", "paired", "200.1"),
+            )),
+            step_line(event_envelope(
+                "env-retry",
+                "T1",
+                message_event("C1", "U1", "redelivered", "200.1"),
+            )),
+            // Different workspace with the same ts must not be suppressed.
+            step_line(event_envelope(
+                "env-other-team",
+                "T2",
+                message_event("C2", "U2", "other workspace", "200.1"),
+            )),
+        ]);
+        let (mut adapter, _mock, _dialed) = socket_adapter(
+            vec![Arc::clone(&socket)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let first = adapter.next_event().await.unwrap().expect("first event");
+        assert_eq!(first.text, "<@U_BOT> hi");
+        assert_eq!(first.source.scope_id.as_deref(), Some("T1"));
+        let second = adapter.next_event().await.unwrap().expect("second event");
+        assert_eq!(second.text, "other workspace");
+        assert_eq!(second.source.scope_id.as_deref(), Some("T2"));
+        assert!(adapter.next_event().await.unwrap().is_none());
+        assert_eq!(
+            socket.sent(),
+            vec![
+                json!({ "envelope_id": "env-mention" }),
+                json!({ "envelope_id": "env-msg" }),
+                json!({ "envelope_id": "env-retry" }),
+                json!({ "envelope_id": "env-other-team" }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_mode_skips_self_messages_but_keeps_other_bots_for_auth() {
+        let mut own = message_event("C1", "U_BOT", "own echo", "400.1");
+        own["bot_id"] = json!("B_BOT");
+        let mut other_bot = message_event("C1", "U_OTHER", "peer bot", "400.2");
+        other_bot["bot_id"] = json!("B_OTHER");
+        other_bot["subtype"] = json!("bot_message");
+        other_bot["client_msg_id"] = json!(null);
+        other_bot["username"] = json!("peer");
+        let socket = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(event_envelope("env-own", "T1", own)),
+            step_line(event_envelope("env-other", "T1", other_bot)),
+        ]);
+        let (mut adapter, _mock, _dialed) = socket_adapter(
+            vec![Arc::clone(&socket)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let event = adapter.next_event().await.unwrap().expect("peer bot event");
+        assert_eq!(event.text, "peer bot");
+        assert!(event.source.is_bot);
+        assert_eq!(socket.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn socket_mode_schedules_backoff_after_close_and_reconnects() {
+        let first_message = event_envelope(
+            "env-first",
+            "T1",
+            message_event("C1", "U1", "never delivered before close", "500.1"),
+        );
+        let second_message = event_envelope(
+            "env-second",
+            "T1",
+            message_event("C1", "U1", "after reconnect", "500.2"),
+        );
+        let socket1 = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(first_message),
+            ScriptStep::Close(1001),
+        ]);
+        let socket2 =
+            ScriptedSocket::new(vec![step_line(hello_frame()), step_line(second_message)]);
+        let (mut adapter, mock, dialed) = socket_adapter(
+            vec![Arc::clone(&socket1), Arc::clone(&socket2)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws-1"),
+                connections_open_ok("ws://127.0.0.1:9999/ws-2"),
+            ],
+        );
+        assert_eq!(adapter.socket_reconnect_delay(0), Duration::from_millis(1));
+        assert_eq!(adapter.socket_reconnect_delay(1), Duration::from_millis(2));
+        assert_eq!(adapter.socket_reconnect_delay(2), Duration::from_millis(4));
+        assert_eq!(adapter.socket_reconnect_delay(99), Duration::from_millis(4));
+        assert!(adapter.connect(false).await);
+        // Deliver the first event, then the next read hits the close frame.
+        let first = adapter.next_event().await.unwrap().expect("first event");
+        assert_eq!(first.text, "never delivered before close");
+        let err = adapter
+            .next_event()
+            .await
+            .expect_err("close should surface an error");
+        assert!(err.contains("closed") || err.contains("code"));
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+        // The reconnect delay is 1 ms; wait past it, then next_event redials and delivers.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let second = adapter.next_event().await.unwrap().expect("second event");
+        assert_eq!(second.text, "after reconnect");
+        assert_eq!(
+            *dialed.lock().unwrap(),
+            vec![
+                "ws://127.0.0.1:9999/ws-1".to_string(),
+                "ws://127.0.0.1:9999/ws-2".to_string()
+            ]
+        );
+        assert_eq!(mock.recorded().len(), 3);
+        assert_eq!(socket2.sent(), vec![json!({ "envelope_id": "env-second" })]);
+    }
+
+    #[tokio::test]
+    async fn socket_mode_warning_continues_and_refresh_redials() {
+        let warning_socket = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(json!({
+                "type": "disconnect",
+                "reason": "warning",
+                "debug_info": { "host": "wss-111.slack.com" }
+            })),
+            step_line(event_envelope(
+                "env-after-warning",
+                "T1",
+                message_event("C1", "U1", "after warning", "600.1"),
+            )),
+        ]);
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            vec![Arc::clone(&warning_socket)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let event = adapter.next_event().await.unwrap().expect("event");
+        assert_eq!(event.text, "after warning");
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+
+        let refresh_socket = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(json!({
+                "type": "disconnect",
+                "reason": "refresh_requested",
+                "debug_info": { "host": "wss-111.slack.com" }
+            })),
+        ]);
+        let refreshed_socket = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(event_envelope(
+                "env-refreshed",
+                "T1",
+                message_event("C1", "U1", "after refresh", "600.2"),
+            )),
+        ]);
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            vec![refresh_socket, Arc::clone(&refreshed_socket)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws-refresh-1"),
+                connections_open_ok("ws://127.0.0.1:9999/ws-refresh-2"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let event = adapter.next_event().await.unwrap().expect("event");
+        assert_eq!(event.text, "after refresh");
+        assert_eq!(dialed.lock().unwrap().len(), 2);
+        assert_eq!(
+            refreshed_socket.sent(),
+            vec![json!({ "envelope_id": "env-refreshed" })]
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_mode_link_disabled_stops_reconnecting_and_disconnect_tears_down() {
+        let disabled = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(json!({ "type": "disconnect", "reason": "link_disabled" })),
+        ]);
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            vec![disabled],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        let err = adapter
+            .next_event()
+            .await
+            .expect_err("link_disabled must fail");
+        assert!(err.contains("link_disabled"));
+        assert!(adapter.next_event().await.unwrap().is_none());
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+
+        let socket = ScriptedSocket::new(vec![step_line(hello_frame())]);
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            vec![socket],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        adapter.disconnect().await;
+        assert!(adapter.next_event().await.unwrap().is_none());
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dedup_ttl_outlasts_the_slack_reconnect_redelivery_window() {
+        assert!(SLACK_DEDUP_TTL_SECONDS >= 1800);
+    }
+
+    #[tokio::test]
+    async fn socket_mode_explicit_reconnect_redials_immediately() {
+        let first = ScriptedSocket::new(vec![step_line(hello_frame())]);
+        let second = ScriptedSocket::new(vec![
+            step_line(hello_frame()),
+            step_line(event_envelope(
+                "env-reconnected",
+                "T1",
+                message_event("C1", "U1", "redialed", "700.1"),
+            )),
+        ]);
+        let (mut adapter, _mock, dialed) = socket_adapter(
+            vec![first, Arc::clone(&second)],
+            vec![
+                auth_ok("U_BOT", "B_BOT"),
+                connections_open_ok("ws://127.0.0.1:9999/ws-1"),
+                connections_open_ok("ws://127.0.0.1:9999/ws-2"),
+            ],
+        );
+        assert!(adapter.connect(false).await);
+        adapter.reconnect().await.expect("reconnect succeeds");
+        assert_eq!(dialed.lock().unwrap().len(), 2);
+        let event = adapter.next_event().await.unwrap().expect("event");
+        assert_eq!(event.text, "redialed");
+        assert_eq!(
+            second.sent(),
+            vec![json!({ "envelope_id": "env-reconnected" })]
+        );
     }
 
     #[tokio::test]
@@ -3101,22 +5195,255 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_url_source_is_refused_truthfully() {
-        let (adapter, mock) = adapter_with(Vec::new());
-        let media = OutboundMedia::image_url("https://example.test/a.png");
-        let result = adapter.send_media("C123", &media, None).await;
+    async fn media_url_fetches_then_runs_the_three_step_upload() {
+        let payload = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
+        let url = "https://cdn.example.test/pic.png";
+        let (adapter, mock) = adapter_with_bytes(
+            vec![
+                upload_url_reply("https://files.slack.com/upload/v1/abc123", "F0URL1"),
+                slack_text(200, &format!("OK - {}", payload.len())),
+                completion_reply("F0URL1", "image.png", "C123", "1500000000.000200"),
+            ],
+            vec![Ok(payload.clone())],
+        );
+        let media = OutboundMedia::image_url(url).with_caption("**bold** caption");
 
-        assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        let error = result.error.unwrap_or_default();
-        assert!(error.contains("MediaSource::Url"), "{error}");
+        let result = adapter
+            .send_media("C123", &media, Some("1500000000.000100"))
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("1500000000.000200"));
+        assert!(result.error_kind.is_none());
+
+        let byte_requests = mock.byte_requests();
+        assert_eq!(byte_requests.len(), 1, "one guarded byte fetch");
+        let (fetch, max_bytes) = &byte_requests[0];
+        assert_eq!(fetch.method, HttpMethod::Get);
+        assert_eq!(fetch.url, url);
+        assert_eq!(*max_bytes, SLACK_MAX_UPLOAD_BYTES);
         assert!(
-            error.contains("MediaSource::Bytes"),
-            "a refusal must name the supported source: {error}"
+            !fetch
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the external media GET must not carry the Slack bot token: {:?}",
+            fetch.headers
+        );
+
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 3, "three Slack API steps after the fetch");
+        assert_eq!(
+            requests[0].url,
+            "https://slack.com/api/files.getUploadURLExternal"
+        );
+        assert!(has_bearer(&requests[0], "xoxb-test"));
+        assert_eq!(
+            form_pairs(&requests[0]),
+            vec![
+                ("filename".to_string(), "image.png".to_string()),
+                ("length".to_string(), payload.len().to_string()),
+            ]
+        );
+
+        assert_eq!(requests[1].url, "https://files.slack.com/upload/v1/abc123");
+        let boundary = boundary_of(&requests[1]);
+        let upload_body = requests[1].body.as_deref().unwrap_or_default();
+        assert!(
+            upload_body
+                .windows(payload.len())
+                .any(|window| window == payload.as_slice()),
+            "the downloaded bytes must reach the upload verbatim"
+        );
+        let upload_text = String::from_utf8_lossy(upload_body);
+        assert!(
+            upload_text.contains(
+                "Content-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\n"
+            ),
+            "{upload_text}"
         );
         assert!(
-            mock.recorded().is_empty(),
-            "a URL refusal must issue zero requests"
+            upload_text.contains("Content-Type: image/png\r\n\r\n"),
+            "a bare image URL uploads as image/png: {upload_text}"
+        );
+        assert!(
+            upload_text.ends_with(&format!("--{boundary}--\r\n")),
+            "{upload_text}"
+        );
+
+        assert_eq!(
+            requests[2].url,
+            "https://slack.com/api/files.completeUploadExternal"
+        );
+        assert_eq!(
+            form_pairs(&requests[2]),
+            vec![
+                (
+                    "files".to_string(),
+                    json!([{ "id": "F0URL1", "title": "image.png" }]).to_string()
+                ),
+                ("channel_id".to_string(), "C123".to_string()),
+                ("initial_comment".to_string(), "*bold* caption".to_string()),
+                ("thread_ts".to_string(), "1500000000.000100".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn media_url_refuses_untrusted_targets_and_falls_back_to_link_text() {
+        for url in [
+            "http://127.0.0.1/a.png",
+            "http://localhost/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/internal.png",
+            "file:///etc/passwd",
+        ] {
+            let (adapter, mock) = adapter_with(vec![slack_ok(
+                json!({ "ok": true, "ts": "1500000000.000500" }),
+            )]);
+            let media = OutboundMedia::image_url(url).with_caption("see this");
+            let result = adapter
+                .send_media("C123", &media, Some("1500000000.000100"))
+                .await;
+
+            assert!(result.success, "{url}: {result:?}");
+            assert_eq!(result.message_id.as_deref(), Some("1500000000.000500"));
+            assert!(
+                mock.byte_requests().is_empty(),
+                "{url} must be refused before any fetch"
+            );
+            let requests = mock.recorded();
+            assert_eq!(requests.len(), 1, "{url}: only the text fallback posts");
+            assert_eq!(requests[0].url, "https://slack.com/api/chat.postMessage");
+            let body = body_of(&requests[0]);
+            assert_eq!(body["text"], format!("see this\n{url}"));
+            assert_eq!(body["thread_ts"], "1500000000.000100");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_url_download_failure_or_empty_or_oversize_falls_back_to_link_text() {
+        for byte_reply in [
+            Err(TransportError::Request("404 not found".into())),
+            Err(TransportError::TooLarge(SLACK_MAX_UPLOAD_BYTES)),
+            Ok(Vec::new()),
+        ] {
+            let url = "https://cdn.example.test/missing.png";
+            let (adapter, mock) = adapter_with_bytes(
+                vec![slack_ok(json!({ "ok": true, "ts": "1500000000.000600" }))],
+                vec![byte_reply],
+            );
+            let media = OutboundMedia::image_url(url);
+            let result = adapter.send_media("C123", &media, None).await;
+
+            assert!(result.success, "{result:?}");
+            assert_eq!(result.message_id.as_deref(), Some("1500000000.000600"));
+            assert_eq!(mock.byte_requests().len(), 1);
+            let requests = mock.recorded();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].url, "https://slack.com/api/chat.postMessage");
+            let body = body_of(&requests[0]);
+            assert_eq!(
+                body["text"], url,
+                "without a caption the fallback is the bare URL"
+            );
+            assert!(body.get("thread_ts").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn media_url_upload_failure_falls_back_to_link_text() {
+        let payload = b"remote-image-bytes".to_vec();
+        let url = "https://cdn.example.test/pic.png";
+
+        // Failure at files.getUploadURLExternal.
+        let (adapter, mock) = adapter_with_bytes(
+            vec![
+                slack_error("file_uploads_disabled"),
+                slack_ok(json!({ "ok": true, "ts": "1500000000.000700" })),
+            ],
+            vec![Ok(payload.clone())],
+        );
+        let media = OutboundMedia::image_url(url).with_caption("remote pic");
+        let result = adapter
+            .send_media("C123", &media, Some("1500000000.000100"))
+            .await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("1500000000.000700"));
+        assert_eq!(mock.byte_requests().len(), 1);
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].url,
+            "https://slack.com/api/files.getUploadURLExternal"
+        );
+        assert_eq!(requests[1].url, "https://slack.com/api/chat.postMessage");
+        let fallback = body_of(&requests[1]);
+        assert_eq!(fallback["text"], format!("remote pic\n{url}"));
+        assert_eq!(fallback["thread_ts"], "1500000000.000100");
+
+        // Failure at the multipart upload POST.
+        let (adapter, mock) = adapter_with_bytes(
+            vec![
+                upload_url_reply("https://files.slack.com/upload/v1/abc123", "F2"),
+                slack_text(500, "upstream error"),
+                slack_ok(json!({ "ok": true, "ts": "1500000000.000800" })),
+            ],
+            vec![Ok(payload)],
+        );
+        let media = OutboundMedia::image_url(url);
+        let result = adapter.send_media("C123", &media, None).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("1500000000.000800"));
+        assert_eq!(mock.byte_requests().len(), 1);
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].url, "https://slack.com/api/chat.postMessage");
+        assert_eq!(body_of(&requests[2])["text"], url);
+    }
+
+    #[tokio::test]
+    async fn media_url_honours_explicit_filename_and_mime() {
+        let payload = b"webp-bytes".to_vec();
+        let url = "https://cdn.example.test/pic.png";
+        let (adapter, mock) = adapter_with_bytes(
+            vec![
+                upload_url_reply("https://files.slack.com/upload/v1/xyz789", "F3"),
+                slack_text(200, &format!("OK - {}", payload.len())),
+                completion_reply("F3", "chart.webp", "C123", "1500000000.000900"),
+            ],
+            vec![Ok(payload)],
+        );
+        let media = OutboundMedia::image_url(url)
+            .with_filename("chart.webp")
+            .with_mime("image/webp");
+
+        let result = adapter.send_media("C123", &media, None).await;
+        assert!(result.success, "{result:?}");
+
+        let requests = mock.recorded();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            form_pairs(&requests[0]),
+            vec![
+                ("filename".to_string(), "chart.webp".to_string()),
+                ("length".to_string(), "10".to_string()),
+            ]
+        );
+        let upload_text = String::from_utf8_lossy(requests[1].body.as_deref().unwrap_or_default());
+        assert!(
+            upload_text.contains("filename=\"chart.webp\"\r\n"),
+            "{upload_text}"
+        );
+        assert!(
+            upload_text.contains("Content-Type: image/webp\r\n\r\n"),
+            "{upload_text}"
+        );
+        assert_eq!(
+            form_pairs(&requests[2])[0],
+            (
+                "files".to_string(),
+                json!([{ "id": "F3", "title": "chart.webp" }]).to_string()
+            )
         );
     }
 
@@ -4045,7 +6372,7 @@ mod webhook_tests {
     }
 
     #[test]
-    fn events_become_messages_and_bots_are_skipped() {
+    fn events_become_messages_and_bots_preserve_is_bot() {
         let adapter = adapter();
         let body = json!({
             "type": "event_callback",
@@ -4065,6 +6392,12 @@ mod webhook_tests {
         assert_eq!(events[0].source.chat_type, "group");
         assert_eq!(events[0].source.chat_id, "C123");
         assert_eq!(events[0].user_id.as_deref(), Some("U1"));
+        assert!(!events[0].source.is_bot);
+        assert_eq!(
+            events[0].message_id.as_deref(),
+            Some("1700000000.0001"),
+            "message id is the message ts"
+        );
         assert_eq!(
             events[0].reply_to_message_id.as_deref(),
             Some("1699999999.0001")
@@ -4076,8 +6409,33 @@ mod webhook_tests {
             "dm"
         );
 
-        let bot = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U3","text":"beep","bot_id":"B1"}}).to_string();
-        assert!(adapter.parse_webhook(&bot).unwrap().is_empty());
+        let bot = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U3","text":"beep","ts":"2","bot_id":"B1"}}).to_string();
+        let bot_events = adapter.parse_webhook(&bot).unwrap();
+        assert_eq!(bot_events.len(), 1, "bot posts are left to central auth");
+        assert!(bot_events[0].source.is_bot);
+        assert_eq!(bot_events[0].message_id.as_deref(), Some("2"));
+
+        let bot_profile = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U4","text":"profile bot","ts":"3","bot_profile":{"name":"helper"}}}).to_string();
+        assert!(
+            adapter.parse_webhook(&bot_profile).unwrap()[0]
+                .source
+                .is_bot
+        );
+        let bot_message = json!({"type":"event_callback","event":{"type":"message","subtype":"bot_message","channel":"C1","text":"subtype bot","ts":"4","bot_id":"B2"}}).to_string();
+        let events = adapter.parse_webhook(&bot_message).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].source.is_bot);
+        let profile_flag = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U5","text":"flag","ts":"5","user_profile":{"is_bot":true}}}).to_string();
+        assert!(
+            adapter.parse_webhook(&profile_flag).unwrap()[0]
+                .source
+                .is_bot
+        );
+        let app_post = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U6","text":"app","ts":"6","app_id":"A1"}}).to_string();
+        assert!(adapter.parse_webhook(&app_post).unwrap()[0].source.is_bot);
+        let human_app = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U7","text":"human","ts":"7","app_id":"A1","client_msg_id":"c1"}}).to_string();
+        assert!(!adapter.parse_webhook(&human_app).unwrap()[0].source.is_bot);
+
         let edit = json!({"type":"event_callback","event":{"type":"message","subtype":"message_changed","channel":"C1","text":"x"}}).to_string();
         assert!(adapter.parse_webhook(&edit).unwrap().is_empty());
         let blank = json!({"type":"event_callback","event":{"type":"message","channel":"C1","user":"U","text":"  "}}).to_string();
@@ -4088,5 +6446,192 @@ mod webhook_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn app_mention_and_conversational_subtypes_are_parsed() {
+        let adapter = adapter();
+        let mention = json!({
+            "type": "event_callback",
+            "event": {
+                "type": "app_mention",
+                "channel": "C1",
+                "user": "U1",
+                "text": "<@UBOT> hello",
+                "ts": "100.1"
+            }
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&mention).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "<@UBOT> hello");
+        assert_eq!(events[0].message_id.as_deref(), Some("100.1"));
+        assert_eq!(events[0].source.message_id.as_deref(), Some("100.1"));
+
+        for subtype in [
+            "file_share",
+            "thread_broadcast",
+            "me_message",
+            "document_mention",
+        ] {
+            let body = json!({
+                "type": "event_callback",
+                "event": {
+                    "type": "message",
+                    "subtype": subtype,
+                    "channel": "C1",
+                    "user": "U1",
+                    "text": "hello",
+                    "ts": "101.1"
+                }
+            })
+            .to_string();
+            let events = adapter.parse_webhook(&body).unwrap();
+            assert_eq!(events.len(), 1, "subtype {subtype} must be accepted");
+            assert_eq!(events[0].text, "hello");
+        }
+        for subtype in ["channel_join", "channel_leave", "topic_change"] {
+            let body = json!({
+                "type": "event_callback",
+                "event": {
+                    "type": "message",
+                    "subtype": subtype,
+                    "channel": "C1",
+                    "user": "U1",
+                    "text": "ignored",
+                    "ts": "102.1"
+                }
+            })
+            .to_string();
+            assert!(
+                adapter.parse_webhook(&body).unwrap().is_empty(),
+                "subtype {subtype} must be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn message_changed_unwraps_nested_message_and_keeps_stable_id() {
+        let adapter = adapter();
+        let body = json!({
+            "type": "event_callback",
+            "event_id": "Ev1",
+            "event_ts": "200.9",
+            "event": {
+                "type": "message",
+                "subtype": "message_changed",
+                "channel": "C9",
+                "ts": "200.9",
+                "message": {
+                    "type": "message",
+                    "user": "U9",
+                    "text": "edited text",
+                    "ts": "150.5",
+                    "thread_ts": "140.1",
+                    "edited": { "ts": "200.8" }
+                }
+            }
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&body).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "edited text");
+        assert_eq!(events[0].source.chat_id, "C9");
+        assert_eq!(events[0].source.chat_type, "group");
+        assert_eq!(events[0].user_id.as_deref(), Some("U9"));
+        assert_eq!(
+            events[0].message_id.as_deref(),
+            Some("150.5"),
+            "edits keep the nested message's stable ts"
+        );
+        assert_eq!(events[0].reply_to_message_id.as_deref(), Some("140.1"));
+        assert_eq!(events[0].edit_revision.as_deref(), Some("200.8"));
+        let raw = events[0].raw_message.as_ref().expect("normalized event");
+        assert_eq!(raw["text"], "edited text");
+        assert_eq!(raw["channel"], "C9");
+    }
+
+    #[test]
+    fn empty_text_falls_back_to_blocks_attachments_and_files() {
+        let adapter = adapter();
+        let blocks = json!({
+            "type": "event_callback",
+            "event": {
+                "type": "message",
+                "channel": "C1",
+                "user": "U1",
+                "ts": "300.1",
+                "text": "",
+                "blocks": [
+                    {"type": "rich_text", "elements": [
+                        {"type": "rich_text_section", "elements": [
+                            {"type": "text", "text": "block-only text"},
+                            {"type": "user", "user_id": "U2"}
+                        ]}
+                    ]}
+                ]
+            }
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&blocks).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].text.contains("block-only text"));
+        assert!(events[0].text.contains("<@U2>"));
+
+        let section_blocks = json!({
+            "type": "event_callback",
+            "event": {
+                "type": "message",
+                "channel": "C1",
+                "user": "U1",
+                "ts": "300.2",
+                "blocks": [
+                    {"type": "header", "text": {"type": "plain_text", "text": "Header title"}},
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "Section body"}}
+                ]
+            }
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&section_blocks).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].text.contains("Header title"));
+        assert!(events[0].text.contains("Section body"));
+
+        let attachment = json!({
+            "type": "event_callback",
+            "event": {
+                "type": "message",
+                "channel": "C1",
+                "user": "U1",
+                "ts": "301.1",
+                "attachments": [
+                    {"title": "Deploy status", "text": "all green", "fallback": "ignored"},
+                    {"fallback": "fallback only"}
+                ]
+            }
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&attachment).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].text.contains("Deploy status"));
+        assert!(events[0].text.contains("all green"));
+        assert!(events[0].text.contains("fallback only"));
+
+        let file_share = json!({
+            "type": "event_callback",
+            "event": {
+                "type": "message",
+                "subtype": "file_share",
+                "channel": "C1",
+                "user": "U1",
+                "ts": "302.1",
+                "files": [{"name": "report.pdf", "title": "Quarterly report", "pretty_type": "PDF"}]
+            }
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&file_share).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].text.contains("Quarterly report"));
+        assert!(events[0].text.contains("PDF"));
     }
 }

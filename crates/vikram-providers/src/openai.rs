@@ -429,6 +429,11 @@ struct OpenAiStreamState {
     saw_any_event: bool,
     stop_reason: Option<StopReason>,
     usage: TokenUsage,
+    raw_prompt_tokens: u64,
+    raw_completion_tokens: u64,
+    raw_cached_tokens: u64,
+    raw_cache_creation_tokens: u64,
+    raw_reasoning_tokens: u64,
     finished_emitted: bool,
 }
 
@@ -614,20 +619,40 @@ impl OpenAiStreamState {
     }
 
     fn update_usage(&mut self, usage_val: &Value) {
+        // OpenAI reports inclusive prompt/completion totals: prompt tokens already
+        // include cache reads/writes, and completion tokens include reasoning.
+        // Normalize into fresh input, visible output, reasoning, and cache slices.
         if let Some(prompt) = usage_val.get("prompt_tokens").and_then(Value::as_u64) {
-            self.usage.input_tokens = prompt;
+            self.raw_prompt_tokens = prompt;
         }
         if let Some(completion) = usage_val.get("completion_tokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = completion;
+            self.raw_completion_tokens = completion;
         }
         if let Some(details) = usage_val.get("prompt_tokens_details") {
             if let Some(cached) = details.get("cached_tokens").and_then(Value::as_u64) {
-                self.usage.cache_read_tokens = cached;
+                self.raw_cached_tokens = cached;
             }
             if let Some(created) = details.get("cache_creation_tokens").and_then(Value::as_u64) {
-                self.usage.cache_write_tokens = created;
+                self.raw_cache_creation_tokens = created;
             }
         }
+        if let Some(reasoning) = usage_val
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.raw_reasoning_tokens = reasoning;
+        }
+        let reasoning = self.raw_reasoning_tokens.min(self.raw_completion_tokens);
+        self.usage = TokenUsage {
+            input_tokens: self
+                .raw_prompt_tokens
+                .saturating_sub(self.raw_cached_tokens)
+                .saturating_sub(self.raw_cache_creation_tokens),
+            output_tokens: self.raw_completion_tokens.saturating_sub(reasoning),
+            reasoning_tokens: reasoning,
+            cache_read_tokens: self.raw_cached_tokens,
+            cache_write_tokens: self.raw_cache_creation_tokens,
+        };
     }
 
     fn flush_all_tools(&mut self, out: &mut Vec<Result<ProviderEvent, ProviderError>>) {

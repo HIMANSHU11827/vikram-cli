@@ -1,3 +1,7 @@
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 use vikram_events::EventBus;
 
 use crate::notifications::Notification;
@@ -5,8 +9,9 @@ use crate::notifications::Notification;
 /// Maximum number of notifications kept in the queue.
 pub const MAX_CAPACITY: usize = 100;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct NotificationCenter {
+    #[serde(default)]
     queue: Vec<Notification>,
 }
 
@@ -15,10 +20,40 @@ impl NotificationCenter {
         Self { queue: Vec::new() }
     }
 
+    /// Load a persisted notification queue, bounding it to [`MAX_CAPACITY`].
+    /// A missing or unreadable file yields an empty center.
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::new();
+        };
+        let Ok(mut center) = serde_json::from_str::<Self>(&raw) else {
+            return Self::new();
+        };
+        if center.queue.len() > MAX_CAPACITY {
+            let overflow = center.queue.len() - MAX_CAPACITY;
+            center.queue.drain(..overflow);
+        }
+        center
+    }
+
+    /// Persist the bounded queue as JSON, creating parent directories.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        crate::write_json_atomic(path, &json)
+    }
+
     /// Push a notification. Deduplicates by title (replaces body if title exists).
     /// Enforces max capacity of 100 by dropping the oldest entry when full.
     pub fn push(&mut self, notification: Notification) {
-        if let Some(idx) = self.queue.iter().position(|n| n.title == notification.title) {
+        if let Some(idx) = self
+            .queue
+            .iter()
+            .position(|n| n.title == notification.title)
+        {
             self.queue[idx] = notification;
             return;
         }
@@ -64,7 +99,10 @@ mod tests {
     use vikram_events::EventBus;
 
     fn n(title: &str, body: &str) -> Notification {
-        Notification { title: title.to_string(), body: body.to_string() }
+        Notification {
+            title: title.to_string(),
+            body: body.to_string(),
+        }
     }
 
     #[test]
@@ -127,5 +165,33 @@ mod tests {
         }
         assert_eq!(got, 2);
         assert_eq!(c.count(), 0);
+    }
+
+    #[test]
+    fn load_and_save_round_trip_with_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "vikram-notification-center-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("companion").join("notifications.json");
+        let mut c = NotificationCenter::new();
+        for i in 0..(MAX_CAPACITY + 5) {
+            c.push(n(&format!("t{i}"), "body"));
+        }
+        c.save(&path).unwrap();
+        let loaded = NotificationCenter::load(&path);
+        assert_eq!(loaded.count(), MAX_CAPACITY);
+        assert_eq!(loaded.list()[0].title, "t5");
+
+        assert_eq!(
+            NotificationCenter::load(&dir.join("missing.json")).count(),
+            0
+        );
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(NotificationCenter::load(&path).count(), 0);
     }
 }

@@ -6,7 +6,7 @@ import type {
   StatusResponse
 } from '@/types/hermes'
 
-import { readVikramToken, v2Fetch, vikramUnavailable } from './vikram-client'
+import { v2Fetch, vikramUnavailable } from './vikram-client'
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -39,6 +39,9 @@ export function normalizeStatusResponse(rawValue: unknown): StatusResponse {
         : typeof raw.active_session_count === 'number'
           ? raw.active_session_count
           : 0,
+    config_unset: Array.isArray(raw.config_unset)
+      ? raw.config_unset.filter((entry): entry is string => typeof entry === 'string')
+      : undefined,
     config_file_tooling: typeof raw.config_file_tooling === 'boolean' ? raw.config_file_tooling : false,
     config_path: typeof raw.config_path === 'string' ? raw.config_path : '',
     config_version: typeof raw.config_version === 'number' ? raw.config_version : 0,
@@ -555,7 +558,17 @@ export async function vikramAdapterFetch<T>(request: HermesApiRequest): Promise<
   }
 
   if (pathname === '/api/webapp/socket-ticket') {
-    return { ticket: readVikramToken() || 'vikram-local' } as T
+    // Ask the desktop bridge (or gateway) for a real one-use ticket. Never
+    // echo a bearer token as a socket ticket: URLs are logged and replayed.
+    return v2Fetch<T>(request.path, {
+      method,
+      ...(request.body !== undefined && method !== 'GET' && method !== 'HEAD'
+        ? {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(request.body)
+          }
+        : {})
+    })
   }
 
   if (pathname === '/api/webapp-access/status') {

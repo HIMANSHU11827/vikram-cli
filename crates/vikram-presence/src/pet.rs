@@ -244,7 +244,8 @@ impl PetStateMachine {
     /// Point at a screen target and wait: sets the pointer state without acting.
     pub fn point_and_wait(&mut self, target: PointTarget, belief: &BeliefSnapshot) -> PetFrame {
         self.pending_point = Some(target);
-        let mut frame = Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
+        let mut frame =
+            Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
         frame.point_target = self.pending_point.clone();
         frame.answer_card = self.answer_card.clone();
         frame
@@ -258,7 +259,8 @@ impl PetStateMachine {
     /// Show an answer card beside the companion's work.
     pub fn show_answer_card(&mut self, text: impl AsRef<str>, belief: &BeliefSnapshot) -> PetFrame {
         self.answer_card = Some(truncate_text(text.as_ref(), MAX_STREAM_BUFFER_CHARS * 2));
-        let mut frame = Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
+        let mut frame =
+            Self::compute_frame(belief, self.last_talker_state, self.last_gate.as_ref());
         frame.point_target = self.pending_point.clone();
         frame.answer_card = self.answer_card.clone();
         frame
@@ -294,9 +296,7 @@ impl PetStateMachine {
         frame.answer_card = self.answer_card.clone();
 
         match event {
-            EventMsg::UserPrompt { .. }
-            | EventMsg::TurnStarted
-            | EventMsg::StepStarted { .. } => {
+            EventMsg::UserPrompt { .. } | EventMsg::TurnStarted | EventMsg::StepStarted { .. } => {
                 self.stream_buffer.clear();
                 self.last_talker_state = TalkerState::Idle;
                 if !matches!(frame.mood, PetMood::Alert) {

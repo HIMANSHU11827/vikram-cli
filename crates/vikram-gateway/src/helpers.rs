@@ -641,6 +641,58 @@ pub(crate) fn mark_partial(
     result
 }
 
+/// Last path segment of an absolute URL, with the query and fragment stripped.
+///
+/// Hermes `_url_filename(url, fallback)` equivalent: `None` when the path ends in `/`. The query
+/// and fragment are removed from the path before splitting on `/`, so a redirect target or token
+/// containing slashes cannot leak into the derived filename.
+pub(crate) fn url_path_basename(url: &str) -> Option<String> {
+    let has_scheme = url.contains("://");
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let path = if rest.as_bytes().get(authority_end) == Some(&b'/') {
+        &rest[authority_end..]
+    } else if has_scheme {
+        return None;
+    } else {
+        rest
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let candidate = path.rsplit('/').next().unwrap_or_default();
+    (!candidate.is_empty()).then(|| candidate.to_string())
+}
+
+/// Best-effort MIME type from a filename extension, shared by adapters that upload downloaded
+/// URL bytes and must label the part without a server `Content-Type` header.
+pub(crate) fn guess_mime_for_filename(filename: &str) -> Option<&'static str> {
+    let basename = filename.rsplit('/').next().unwrap_or(filename);
+    let (_, extension) = basename.rsplit_once('.')?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +710,29 @@ mod tests {
 
     fn non_whitespace(text: &str) -> String {
         text.chars().filter(|ch| !ch.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn url_path_basename_takes_only_the_url_path_segment() {
+        assert_eq!(
+            url_path_basename("https://example.com/a/report.pdf"),
+            Some("report.pdf".to_string())
+        );
+        assert_eq!(
+            url_path_basename("https://example.com/a/report.pdf?token=abc/def#frag/ment"),
+            Some("report.pdf".to_string())
+        );
+        assert_eq!(
+            url_path_basename("https://example.com/files/final%20report.pdf?token=x"),
+            Some("final%20report.pdf".to_string())
+        );
+        assert_eq!(url_path_basename("https://example.com/a/b/"), None);
+        assert_eq!(url_path_basename("https://example.com?next=/a/b.png"), None);
+        assert_eq!(url_path_basename("https://example.com#/a/b.png"), None);
+        assert_eq!(
+            url_path_basename("local/file.txt?x=/y"),
+            Some("file.txt".to_string())
+        );
     }
 
     #[test]

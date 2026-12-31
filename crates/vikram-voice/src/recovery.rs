@@ -99,7 +99,9 @@ pub struct RestoreRecentConversation {
 
 impl RestoreRecentConversation {
     pub fn new() -> Self {
-        Self { messages: Vec::new() }
+        Self {
+            messages: Vec::new(),
+        }
     }
 
     pub fn store(&mut self, messages: Vec<String>) {
@@ -154,7 +156,10 @@ mod tests {
         let mut j = SessionJournal::new();
         j.append("{\"a\":1}");
         j.append("{\"b\":2}".to_string());
-        assert_eq!(j.replay(), vec!["{\"a\":1}".to_string(), "{\"b\":2}".to_string()]);
+        assert_eq!(
+            j.replay(),
+            vec!["{\"a\":1}".to_string(), "{\"b\":2}".to_string()]
+        );
         j.clear();
         assert!(j.is_empty());
     }

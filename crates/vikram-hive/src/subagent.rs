@@ -31,7 +31,7 @@ pub struct SubagentSpec {
     pub allowed_tools: Option<HashSet<String>>,
     pub writable_roots: Vec<PathBuf>,
     pub use_worktree: bool,
-    pub max_steps: u32,
+    pub max_steps: Option<u32>,
 }
 
 /// Result returned by both ephemeral Subagents and permanent Bots after running on `vikram-loop`.
@@ -149,7 +149,7 @@ pub(crate) struct AgentTurnRequest<'a> {
     pub writable_roots: &'a [PathBuf],
     pub allow_network: bool,
     pub use_worktree: bool,
-    pub max_steps: u32,
+    pub max_steps: Option<u32>,
     pub parent_lease: &'a CapabilityLease,
     pub repo_root: &'a Path,
     pub provider: &'a dyn Provider,
@@ -180,9 +180,7 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
     let session_id = format!("{}-{safe_name}-{run_uuid}", req.kind_label);
 
     let wt_mgr = GitWorktreeManager::new(req.sandbox_profile);
-    let worktree_dir = canonical_or_normalized(&std::env::temp_dir())
-        .join("vikram-worktrees")
-        .join(run_uuid.to_string());
+    let worktree_dir = configured_worktree_base(req.repo_root).join(run_uuid.to_string());
     let branch_name = format!(
         "hive/{}-{safe_name}-{}",
         req.kind_label,
@@ -239,7 +237,7 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
     let lcm = LcmManager::default();
 
     let config = TurnPolicyConfig {
-        max_steps: req.max_steps.max(1),
+        max_steps: req.max_steps,
         max_vetoes: 0,
         strict_completion: false,
         // A headless worker turn has nobody to ask. The spawn itself was already judged by the
@@ -432,6 +430,46 @@ fn summarize_objective(raw: &str) -> Option<String> {
     }
 }
 
+/// Base directory for new worktrees from `worktree.directory` config.
+///
+/// Relative paths resolve against the project/repository root, `~/` expands
+/// from `$HOME` (or `$USERPROFILE`), and absolute paths are used as-is. Unset
+/// or blank keeps the historical temp-dir location.
+fn configured_worktree_base(repo_root: &Path) -> PathBuf {
+    let configured = vikram_runtime::Config::load_in_workspace(repo_root)
+        .ok()
+        .and_then(|config| config.worktree.directory);
+    resolve_worktree_base(repo_root, configured.as_deref())
+}
+
+fn resolve_worktree_base(repo_root: &Path, configured: Option<&str>) -> PathBuf {
+    let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
+        return canonical_or_normalized(&std::env::temp_dir().join("vikram-worktrees"));
+    };
+    let home = || {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = home()
+    {
+        return canonical_or_normalized(&home.join(rest));
+    }
+    if raw == "~"
+        && let Some(home) = home()
+    {
+        return canonical_or_normalized(&home);
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        canonical_or_normalized(path)
+    } else {
+        canonical_or_normalized(&repo_root.join(path))
+    }
+}
+
 fn canonical_or_normalized(path: &Path) -> PathBuf {
     let norm = normalize_path(path);
     if let Ok(canon) = std::fs::canonicalize(&norm) {
@@ -547,5 +585,28 @@ pub(crate) fn sanitize_name(raw: &str) -> String {
         "worker".to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_worktree_base;
+
+    #[test]
+    fn worktree_base_resolves_config_relative_absolute_and_empty() {
+        let root = std::env::temp_dir().join("vikram-worktree-base-test");
+        let default = resolve_worktree_base(&root, None);
+        assert!(default.ends_with("vikram-worktrees"));
+        assert_eq!(resolve_worktree_base(&root, Some("   ")), default);
+
+        let relative = resolve_worktree_base(&root, Some("../trees"));
+        assert!(relative.ends_with("trees"));
+        assert!(!relative.ends_with("vikram-worktrees"));
+
+        let absolute = root.join("custom-trees");
+        assert_eq!(
+            resolve_worktree_base(&root, Some(absolute.to_str().unwrap())),
+            absolute
+        );
     }
 }

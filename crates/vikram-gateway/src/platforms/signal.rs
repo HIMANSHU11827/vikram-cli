@@ -16,36 +16,46 @@
 //! - Outbound media ([`SignalAdapter::send_media`]): one attachment per `v2/send`, the hermes
 //!   `attachments=[…]` semantics (`_send_file`, `_send_attachment_batch`) expressed in the shape
 //!   this bridge actually parses, with the 100 MB per-attachment cap (`SIGNAL_MAX_ATTACHMENT_SIZE`),
-//!   the caption as `message` and the reply anchor as `quote_timestamp`.
+//!   the caption as `message` and the reply anchor as `quote_timestamp`. Remote URL media is
+//!   downloaded through the guarded byte transport (hermes `cache_image_from_url`) before upload.
 //! - Envelope parsing (`_handle_envelope`): `dataMessage.message`, the `sourceNumber` →
 //!   `sourceUuid` → `source` sender preference, `groupInfo.groupId` group routing, `quote.id` reply
 //!   anchors and `attachments[]` facts.
+//! - Inbound attachment retrieval ([`SignalAdapter::resolve_inbound_media`]): each parsed
+//!   attachment reference is downloaded from the daemon's `GET /v1/attachments/{id}` (decoding a
+//!   base64 `{"data": …}` response when the bridge uses the Hermes shape, with a JSON-RPC
+//!   `getAttachment` fallback), capped at [`SIGNAL_MAX_ATTACHMENT_SIZE`], sniffed for its extension
+//!   and cached as a `vikram-signal-` temp file; failures are recorded per attachment without
+//!   dropping the event text.
 //! - Send failure taxonomy: 429 → `rate_limited` with the server's `Retry-After`, 401/403 →
 //!   `forbidden`, 404 → `not_found`, 400 → `bad_format`, 413 → `too_long`, 5xx / transport →
 //!   `transient`.
+//! - Typing indicators ([`SignalAdapter::send_typing`] / [`SignalAdapter::stop_typing`]): the
+//!   daemon's JSON-RPC `sendTyping` method with per-chat failure backoff, since the REST surface
+//!   has no typing route (hermes `send_typing` / `_stop_typing_indicator`).
 //!
 //! Deliberately not ported (full accounting in `docs/gateway-port-plan.md`): the `markdown_to_signal`
 //! renderer and its `textStyles` range translation, the SSE listener with its health monitor and
 //! jittered reconnect ladder, the per-account platform lock, the rate-limit scheduler and batch
-//! pacing, attachment download/caching (media bytes are fetched separately, see
-//! [`SignalAdapter::poll_once`]), the multi-attachment batch sender (`send_multiple_images` and
-//! `SIGNAL_MAX_ATTACHMENTS_PER_MSG`) with the URL/`file://` download path of `send_image`, reactions
-//! (`sendReaction`, the 👀/✅ lifecycle hooks), mention
-//! rendering and `require_mention` gating, DM/group allowlists, echo-back filtering (`syncMessage`
-//! promotion and the sent-timestamp caches), the `listContacts` number↔UUID recipient cache, and
-//! typing indicators (the REST API has none). Those need runtime state — locks, background tasks,
-//! stores — that does not belong in a stateless wire adapter.
+//! pacing, the multi-attachment batch sender (`send_multiple_images` and
+//! `SIGNAL_MAX_ATTACHMENTS_PER_MSG`), local `file://` URL media, reactions (`sendReaction`, the
+//! 👀/✅ lifecycle hooks), mention rendering and `require_mention` gating, DM/group allowlists,
+//! echo-back filtering (`syncMessage` promotion and the sent-timestamp caches), and the
+//! `listContacts` number↔UUID recipient cache. Those need runtime state — locks, background
+//! tasks, stores — beyond this wire adapter.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{body_excerpt, mark_partial, truncate_message};
-use crate::media_fetch::base64_encode;
+use crate::helpers::{body_excerpt, mark_partial, truncate_message, url_path_basename};
+use crate::media_fetch::{MediaFetchLimits, base64_decode, base64_encode, fetch_media_bytes};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult, utf16_len,
 };
@@ -75,6 +85,18 @@ const DEFAULT_ATTACHMENT_MIME: &str = "application/octet-stream";
 
 /// How many times [`TempAttachment::create`] retries a name collision before giving up.
 const TEMP_FILE_ATTEMPTS: u8 = 3;
+
+/// Prefix for inbound attachment cache files; must stay in sync with the host media allowlist.
+const SIGNAL_MEDIA_TEMP_PREFIX: &str = "vikram-signal-";
+
+/// Slack above the base64-encoded 100 MB ceiling for a JSON wrapper around the payload.
+const ENCODED_ATTACHMENT_OVERHEAD: usize = 64 * 1024;
+
+/// Per-attachment download failures are joined into this event metadata entry.
+const SIGNAL_MEDIA_ERROR_KEY: &str = "signal_media_error";
+
+/// Monotonic suffix for inbound media cache file names.
+static INBOUND_MEDIA_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A Signal timestamp is a millisecond epoch — 13 digits today. The accepted digit range is wider so
 /// the check survives a unit change, narrow enough that arbitrary ids (`12`, `abc`, a UUID) never
@@ -120,14 +142,29 @@ pub enum AttachmentMode {
 
 /// Signal adapter speaking the `signal-cli-rest-api` REST surface.
 ///
-/// Stateless apart from its transport handle, the daemon base URL, the linked account and the
-/// attachment shape: `connect` only probes the daemon, so a failed connect is retried on the same
-/// instance. `base_url` is stored without a trailing `/` so every endpoint is a plain concatenation.
+/// Apart from its transport handle, the daemon base URL, the linked account, the attachment shape
+/// and per-chat typing backoff state: `connect` only probes the daemon, so a failed connect is
+/// retried on the same instance. `base_url` is stored without a trailing `/` so every endpoint is
+/// a plain concatenation.
 pub struct SignalAdapter {
     transport: SharedTransport,
     base_url: String,
     account: String,
     attachment_mode: AttachmentMode,
+    /// Per-chat typing RPC failure backoff (hermes `_typing_failures` / `_typing_skip_until`).
+    typing: Mutex<SignalTypingState>,
+}
+
+#[derive(Default)]
+struct SignalTypingState {
+    failures: HashMap<String, u32>,
+    skip_until: HashMap<String, Instant>,
+}
+
+fn lock_typing(state: &Mutex<SignalTypingState>) -> MutexGuard<'_, SignalTypingState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl SignalAdapter {
@@ -143,6 +180,7 @@ impl SignalAdapter {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             account: account.into(),
             attachment_mode: AttachmentMode::default(),
+            typing: Mutex::new(SignalTypingState::default()),
         }
     }
 
@@ -158,6 +196,33 @@ impl SignalAdapter {
     /// The daemon base URL plus an API path (`/v1/about`, `/v2/send`, ...).
     fn endpoint(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    /// Send one `sendTyping` JSON-RPC request. `stop` sends the explicit cancel (`stop: true`).
+    async fn send_typing_rpc(&self, chat_id: &str, stop: bool) -> bool {
+        let mut params = json!({ "account": self.account });
+        if let Some(group) = chat_id.strip_prefix("group:") {
+            params["groupId"] = json!(group);
+        } else {
+            params["recipient"] = json!([chat_id]);
+        }
+        if stop {
+            params["stop"] = json!(true);
+        }
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": "sendTyping",
+            "params": params,
+            "id": if stop { "typing-stop" } else { "typing" },
+        });
+        let request = HttpRequest::json(self.endpoint("/api/v1/rpc"), &payload);
+        match self.transport.execute(request).await {
+            Ok(response) if response.ok() => response
+                .json()
+                .ok()
+                .is_some_and(|value| value.get("error").is_none()),
+            _ => false,
+        }
     }
 
     /// POST a `v2/send` payload and return the decoded response body.
@@ -187,9 +252,9 @@ impl SignalAdapter {
     /// comes from `quote.id`.
     ///
     /// Media bytes are **not** downloaded here: `media_urls` carries the attachment `id` (or its
-    /// `filename` when the daemon omits the id), which a caller resolves separately through
-    /// `GET /v1/attachments/{id}`. That keeps this adapter free of a cache and of the 100 MB
-    /// attachment-size policy hermes enforces at download time.
+    /// `filename` when the daemon omits the id). The host resolves those references after parsing
+    /// with [`SignalAdapter::resolve_inbound_media`], which applies the 100 MB
+    /// [`SIGNAL_MAX_ATTACHMENT_SIZE`] cap and caches each file under `vikram-signal-`.
     ///
     /// Transport errors, non-2xx statuses, unparseable JSON and a non-array body are reported as
     /// `Err` so the caller can back off; an empty batch is `Ok(vec![])`.
@@ -222,6 +287,147 @@ impl SignalAdapter {
             }
         };
         Ok(entries.iter().filter_map(parse_entry).collect())
+    }
+
+    /// Download one inbound attachment by its Signal attachment id and cache it locally.
+    ///
+    /// Reads `GET /v1/attachments/{id}` first, decoding a base64 `{"data": …}` or bare base64
+    /// response when the bridge mirrors Hermes's `getAttachment` shape, then falls back to the
+    /// daemon's JSON-RPC `getAttachment` method (`POST /api/v1/rpc`). The raw payload is capped at
+    /// [`SIGNAL_MAX_ATTACHMENT_SIZE`], sniffed for a file extension from its magic bytes and
+    /// written to a unique `vikram-signal-` temp file (left for the OS temp policy, matching
+    /// Hermes's media cache). Returns the cached path and the MIME type inferred from the magic
+    /// bytes.
+    pub async fn download_inbound_media(
+        &self,
+        attachment_id: &str,
+    ) -> Result<(PathBuf, String), String> {
+        let attachment_id = attachment_id.trim();
+        if attachment_id.is_empty() {
+            return Err("signal attachment id is empty".to_string());
+        }
+        let bytes = self.fetch_attachment_bytes(attachment_id).await?;
+        let extension = guess_attachment_extension(&bytes);
+        let inferred_type = mime_for_attachment_extension(extension).to_string();
+        let path = write_inbound_media_temp_file(&bytes, extension)
+            .map_err(|err| format!("signal attachment cache write failed: {err}"))?;
+        Ok((path, inferred_type))
+    }
+
+    /// Fetch attachment bytes from the REST attachment endpoint, trying the JSON-RPC fallback only
+    /// when the REST path fails (for example against a signal-cli daemon fronted by JSON-RPC).
+    async fn fetch_attachment_bytes(&self, attachment_id: &str) -> Result<Vec<u8>, String> {
+        let url = self.endpoint(&format!(
+            "/v1/attachments/{}",
+            encode_path_segment(attachment_id)
+        ));
+        let rest_result = match self
+            .transport
+            .execute_bytes(HttpRequest::get(url), max_encoded_attachment_bytes())
+            .await
+        {
+            Ok(body) => decode_attachment_payload(body),
+            Err(TransportError::TooLarge(_)) => {
+                return Err(format!(
+                    "signal attachment {attachment_id} exceeds the {SIGNAL_MAX_ATTACHMENT_SIZE}-byte cap"
+                ));
+            }
+            Err(err) => Err(format!("signal attachment download failed: {err}")),
+        };
+        match rest_result {
+            Ok(bytes) => Ok(bytes),
+            Err(rest_error) => match self.fetch_attachment_via_rpc(attachment_id).await {
+                Ok(bytes) => Ok(bytes),
+                Err(rpc_error) => Err(format!("{rest_error}; rpc fallback failed: {rpc_error}")),
+            },
+        }
+    }
+
+    /// Hermes's `_fetch_attachment` shape: `getAttachment` JSON-RPC returning base64 data.
+    async fn fetch_attachment_via_rpc(&self, attachment_id: &str) -> Result<Vec<u8>, String> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": "getAttachment",
+            "params": { "account": self.account, "id": attachment_id },
+            "id": format!("getAttachment_{}", now_millis()),
+        });
+        let response = self
+            .transport
+            .execute(HttpRequest::json(self.endpoint("/api/v1/rpc"), &payload))
+            .await
+            .map_err(|err| format!("signal attachment rpc failed: {err}"))?;
+        if !response.ok() {
+            return Err(format!(
+                "signal attachment rpc returned status {}: {}",
+                response.status,
+                body_excerpt(&response.body)
+            ));
+        }
+        let cap = max_encoded_attachment_bytes();
+        if response.body.len() > cap {
+            return Err(format!(
+                "signal attachment rpc response is {} bytes, over the {cap}-byte transport cap",
+                response.body.len()
+            ));
+        }
+        decode_attachment_payload(response.body.into_bytes())
+    }
+
+    /// Replace each parsed attachment reference on `events` with a locally cached file path.
+    ///
+    /// The vectors stay parallel to `media_urls`: a successful download keeps its filename and
+    /// declared MIME type (falling back to the magic-byte-derived MIME when the daemon omitted
+    /// `contentType`), while each failure is appended to `metadata["signal_media_error"]` and
+    /// dropped without touching the event text or the other attachments. Attachments whose
+    /// declared `size` already exceeds [`SIGNAL_MAX_ATTACHMENT_SIZE`] are skipped before any
+    /// request.
+    pub async fn resolve_inbound_media(&self, events: &mut [MessageEvent]) {
+        for event in events {
+            if event.media_urls.is_empty() {
+                continue;
+            }
+            let descriptors = event
+                .raw_message
+                .as_ref()
+                .map(attachment_descriptors)
+                .unwrap_or_default();
+            let references = std::mem::take(&mut event.media_urls);
+            let types = std::mem::take(&mut event.media_types);
+            let names = std::mem::take(&mut event.media_filenames);
+            let mut errors = Vec::new();
+            for (index, reference) in references.into_iter().enumerate() {
+                let declared_type = types.get(index).cloned().unwrap_or_default();
+                let filename = names.get(index).cloned().unwrap_or_default();
+                let descriptor = descriptors
+                    .get(index)
+                    .filter(|descriptor| descriptor.reference == reference);
+                if let Some(size) = descriptor.and_then(|descriptor| descriptor.size)
+                    && size > SIGNAL_MAX_ATTACHMENT_SIZE as u64
+                {
+                    errors.push(format!(
+                        "signal attachment {reference} is {size} bytes, over the {SIGNAL_MAX_ATTACHMENT_SIZE}-byte cap"
+                    ));
+                    continue;
+                }
+                match self.download_inbound_media(&reference).await {
+                    Ok((path, inferred_type)) => {
+                        event.media_urls.push(path.to_string_lossy().into_owned());
+                        event.media_types.push(if declared_type.trim().is_empty() {
+                            inferred_type
+                        } else {
+                            declared_type
+                        });
+                        event.media_filenames.push(filename);
+                    }
+                    Err(error) => errors.push(error),
+                }
+            }
+            if !errors.is_empty() {
+                event
+                    .metadata
+                    .insert(SIGNAL_MEDIA_ERROR_KEY.to_string(), json!(errors.join("; ")));
+            }
+        }
     }
 }
 
@@ -346,29 +552,82 @@ impl PlatformAdapter for SignalAdapter {
     ///   `quote_timestamp`. No `quote_author` is added — `send_media` has no metadata to take one
     ///   from, and the adapter never invents one.
     ///
-    /// Refusals happen before any request: [`MediaSource::Url`] (this adapter has no binary fetcher
-    /// and will not claim a download it cannot do), empty bytes (nothing to deliver), and anything
-    /// over [`SIGNAL_MAX_ATTACHMENT_SIZE`]. A successful send is one the bridge accepted (`2xx`),
-    /// identified by the timestamp it returned; a `2xx` without a timestamp is a failure (`unknown`),
-    /// matching [`send`](Self::send) so no success is ever reported for an unidentified delivery.
-    /// Failures carry the shared taxonomy, 429 keeping the server's `Retry-After`.
+    /// [`MediaSource::Url`] is downloaded through [`fetch_media_bytes`] under the same SSRF,
+    /// scheme, redirect and byte-cap guard as inbound attachments, matching hermes'
+    /// `cache_image_from_url` step in `send_image`; the URL basename supplies the filename when
+    /// the caller did not, and the extension supplies the MIME when absent. Empty bytes (nothing
+    /// to deliver) and anything over [`SIGNAL_MAX_ATTACHMENT_SIZE`] are refused. A successful send
+    /// is one the bridge accepted (`2xx`), identified by the timestamp it returned; a `2xx`
+    /// without a timestamp is a failure (`unknown`), matching [`send`](Self::send) so no success
+    /// is ever reported for an unidentified delivery. Failures carry the shared taxonomy, 429
+    /// keeping the server's `Retry-After`.
     async fn send_media(
         &self,
         chat_id: &str,
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> SendResult {
-        let bytes = match &media.source {
-            MediaSource::Bytes(bytes) => bytes,
+        let mut resolved_media;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
             MediaSource::Url(url) => {
-                return SendResult::failed(
-                    format!(
-                        "signal send media cannot fetch {url:?}: this adapter has no binary \
-                         fetcher, so the bytes must be supplied as MediaSource::Bytes"
-                    ),
-                    Some("bad_format"),
-                );
+                let limits = MediaFetchLimits {
+                    max_bytes: SIGNAL_MAX_ATTACHMENT_SIZE,
+                    ..MediaFetchLimits::default()
+                };
+                match fetch_media_bytes(self.transport.as_ref(), url, &limits).await {
+                    Ok(bytes) => {
+                        resolved_media = media.clone();
+                        resolved_media.source = MediaSource::Bytes(bytes);
+                        if resolved_media.filename.is_none()
+                            && let Some(name) = url_path_basename(url)
+                        {
+                            resolved_media.filename = Some(name);
+                        }
+                        if resolved_media.mime.is_none() {
+                            let filename = resolved_media
+                                .filename
+                                .clone()
+                                .unwrap_or_else(|| default_attachment_name(media.kind));
+                            let extension = filename
+                                .rsplit('/')
+                                .next()
+                                .and_then(|name| name.rsplit_once('.'))
+                                .map(|(_, extension)| {
+                                    format!(".{}", extension.to_ascii_lowercase())
+                                })
+                                .unwrap_or_default();
+                            if !extension.is_empty() {
+                                let mime = mime_for_attachment_extension(&extension);
+                                if mime != "application/octet-stream" {
+                                    resolved_media.mime = Some(mime.to_string());
+                                }
+                            }
+                        }
+                        &resolved_media
+                    }
+                    Err(reason) => {
+                        let kind = if reason.contains("byte limit") {
+                            "too_long"
+                        } else if reason == "the attachment could not be downloaded" {
+                            "transient"
+                        } else {
+                            "bad_format"
+                        };
+                        let failure =
+                            SendResult::failed(format!("signal send media: {reason}"), Some(kind));
+                        return if kind == "transient" {
+                            failure.retryable(None)
+                        } else {
+                            failure
+                        };
+                    }
+                }
             }
+        };
+        let bytes: &[u8] = match &media.source {
+            MediaSource::Bytes(bytes) => bytes,
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         if bytes.is_empty() {
             return SendResult::failed("Refusing to send empty media", Some("bad_format"));
@@ -440,10 +699,53 @@ impl PlatformAdapter for SignalAdapter {
         }
     }
 
-    /// Typing indicators do not exist in `signal-cli-rest-api` (the daemon's `sendTyping` RPC was not
-    /// carried over to the REST surface), so this is an explicit no-op: the turn proceeds, the
-    /// recipient simply sees no dots.
-    async fn send_typing(&self, _chat_id: &str, _metadata: Option<Value>) {}
+    /// The REST surface has no typing endpoint, but signal-cli's daemon JSON-RPC does:
+    /// `sendTyping` with `{account, recipient/groupId}` (hermes `send_typing`). Failures are
+    /// swallowed and backed off per chat after three misses, mirroring the reference's
+    /// `_typing_failures` / `_typing_skip_until` cooldown.
+    async fn send_typing(&self, chat_id: &str, _metadata: Option<Value>) {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if lock_typing(&self.typing)
+            .skip_until
+            .get(chat_id)
+            .is_some_and(|until| now < *until)
+        {
+            return;
+        }
+        let ok = self.send_typing_rpc(chat_id, false).await;
+        let mut state = lock_typing(&self.typing);
+        if ok {
+            state.failures.remove(chat_id);
+            state.skip_until.remove(chat_id);
+        } else {
+            let failures = state.failures.entry(chat_id.to_string()).or_insert(0);
+            *failures = failures.saturating_add(1);
+            if *failures >= 3 {
+                let exponent = failures.saturating_sub(3).min(10);
+                let cooldown = 16u64.saturating_mul(1u64 << exponent).min(60);
+                state
+                    .skip_until
+                    .insert(chat_id.to_string(), now + Duration::from_secs(cooldown));
+            }
+        }
+    }
+
+    async fn stop_typing(&self, chat_id: &str) {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() {
+            return;
+        }
+        {
+            let mut state = lock_typing(&self.typing);
+            state.failures.remove(chat_id);
+            state.skip_until.remove(chat_id);
+        }
+        let _ = self.send_typing_rpc(chat_id, true).await;
+    }
 
     /// `send` chunks natively through [`truncate_message`], so the router must not truncate first.
     fn splits_long_messages(&self) -> bool {
@@ -800,6 +1102,279 @@ fn media_from(data: &Value) -> InboundMedia {
     media
 }
 
+/// One parsed attachment descriptor from the raw envelope, used for the pre-download size check.
+#[derive(Debug)]
+struct AttachmentDescriptor {
+    reference: String,
+    size: Option<u64>,
+}
+
+/// Mirror [`media_from`]'s filtering over the raw envelope, keeping each referenced attachment's
+/// declared byte size so [`SignalAdapter::resolve_inbound_media`] can skip oversize files before
+/// spending a request.
+fn attachment_descriptors(raw: &Value) -> Vec<AttachmentDescriptor> {
+    let envelope = raw
+        .get("envelope")
+        .filter(|value| value.is_object())
+        .unwrap_or(raw);
+    let Some(data) = envelope
+        .get("dataMessage")
+        .filter(|value| value.is_object())
+    else {
+        return Vec::new();
+    };
+    data.get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|attachment| {
+            let reference =
+                id_field(attachment, "id").or_else(|| string_field(attachment, "filename"))?;
+            let size = number_field(attachment, "size").and_then(|size| u64::try_from(size).ok());
+            Some(AttachmentDescriptor { reference, size })
+        })
+        .collect()
+}
+
+/// Transport cap covering the base64-encoded form of a maximum-size attachment plus JSON wrapper.
+fn max_encoded_attachment_bytes() -> usize {
+    (SIGNAL_MAX_ATTACHMENT_SIZE.saturating_add(2) / 3)
+        .saturating_mul(4)
+        .saturating_add(ENCODED_ATTACHMENT_OVERHEAD)
+}
+
+/// Decode an attachment response body: raw bytes pass through; a JSON base64 wrapper in Hermes's
+/// `{"data": "…"}` / bare-string / JSON-RPC `{"result": …}` shape is decoded. JSON objects that
+/// look like files rather than wrappers are kept as raw bytes, while a JSON `error` is refused.
+fn decode_attachment_payload(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("signal attachment response was empty".to_string());
+    }
+    let looks_json = bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| byte == b'{' || byte == b'"');
+    let decoded = if looks_json {
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => match attachment_payload_value(&value)? {
+                Some(decoded) => decoded,
+                None => bytes,
+            },
+            Err(_) => bytes,
+        }
+    } else {
+        bytes
+    };
+    if decoded.is_empty() {
+        return Err("signal attachment was empty".to_string());
+    }
+    if decoded.len() > SIGNAL_MAX_ATTACHMENT_SIZE {
+        return Err(format!(
+            "signal attachment is {} bytes, over the {SIGNAL_MAX_ATTACHMENT_SIZE}-byte cap",
+            decoded.len()
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Extract base64 payload bytes from one decoded JSON value, if it carries a wrapper shape.
+fn attachment_payload_value(value: &Value) -> Result<Option<Vec<u8>>, String> {
+    match value {
+        Value::String(encoded) => decode_base64_attachment(encoded).map(Some),
+        Value::Object(map) => {
+            if let Some(error) = map.get("error").filter(|value| !value.is_null()) {
+                return Err(describe_attachment_error(error));
+            }
+            if let Some(result) = map.get("result") {
+                return match attachment_payload_value(result)? {
+                    Some(bytes) => Ok(Some(bytes)),
+                    None => Err("signal attachment rpc response had no result data".to_string()),
+                };
+            }
+            if let Some(data) = map.get("data") {
+                return match data {
+                    Value::String(encoded) => decode_base64_attachment(encoded).map(Some),
+                    Value::Null => Err("signal attachment response missing 'data' key".to_string()),
+                    _ => Err("signal attachment response data is not base64 text".to_string()),
+                };
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Decode standard base64 from a Hermes-style reply, tolerating the whitespace Python's decoder
+/// ignores (for example line-wrapped base64).
+fn decode_base64_attachment(encoded: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = encoded
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("signal attachment base64 was empty".to_string());
+    }
+    base64_decode(&cleaned).map_err(|err| format!("signal attachment base64 is invalid: {err}"))
+}
+
+/// A bounded, human-readable description of a daemon/JSON-RPC error object.
+fn describe_attachment_error(error: &Value) -> String {
+    let detail = match error {
+        Value::String(text) => text.clone(),
+        Value::Object(map) => {
+            let message = map
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("error").and_then(Value::as_str))
+                .unwrap_or("signal attachment request failed");
+            match map.get("code").and_then(Value::as_i64) {
+                Some(code) => format!("{message} (code {code})"),
+                None => message.to_string(),
+            }
+        }
+        _ => "signal attachment request failed".to_string(),
+    };
+    format!("signal attachment error: {}", body_excerpt(&detail))
+}
+
+/// Percent-encode one path segment so a hostile attachment id cannot rewrite the request URL.
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Hermes `_guess_extension`: magic-byte first, then the shared audio/AV container sniffer.
+fn guess_attachment_extension(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG") {
+        ".png"
+    } else if data.starts_with(b"\xff\xd8") {
+        ".jpg"
+    } else if data.starts_with(b"GIF8") {
+        ".gif"
+    } else if data.starts_with(b"%PDF") {
+        ".pdf"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        ".webp"
+    } else if let Some(extension) = sniff_container_extension(data) {
+        extension
+    } else if data.starts_with(b"PK") {
+        ".zip"
+    } else {
+        ".bin"
+    }
+}
+
+/// Shared audio/AV container sniffing (Hermes `speech.audio_container.sniff_container`).
+fn sniff_container_extension(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        if data.len() >= 12
+            && (data[8..12].eq_ignore_ascii_case(b"m4a ")
+                || data[8..12].eq_ignore_ascii_case(b"m4b "))
+        {
+            return Some(".m4a");
+        }
+        return Some(".mp4");
+    }
+    if data.starts_with(b"OggS") {
+        return Some(".ogg");
+    }
+    if data.starts_with(b"fLaC") {
+        return Some(".flac");
+    }
+    if data.starts_with(b"ID3") {
+        return Some(".mp3");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return Some(".wav");
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 {
+        return Some(if (data[1] & 0xF6) == 0xF0 {
+            ".aac"
+        } else {
+            ".mp3"
+        });
+    }
+    if data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Some(".webm");
+    }
+    None
+}
+
+/// Hermes `_ext_to_mime`: the shared extension table, defaulting to `application/octet-stream`.
+fn mime_for_attachment_extension(extension: &str) -> &'static str {
+    match extension.to_ascii_lowercase().as_str() {
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        ".ogg" => "audio/ogg",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".m4a" => "audio/mp4",
+        ".aac" => "audio/aac",
+        ".mp4" => "video/mp4",
+        ".pdf" => "application/pdf",
+        ".zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Write inbound bytes to a unique `vikram-signal-` temp file with no overwrite or path escape.
+fn write_inbound_media_temp_file(bytes: &[u8], extension: &str) -> std::io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let extension = extension.trim_start_matches('.');
+    for attempt in 0..TEMP_FILE_ATTEMPTS {
+        let sequence = INBOUND_MEDIA_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "{SIGNAL_MEDIA_TEMP_PREFIX}{}-{nanos}-{sequence}.{extension}",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                if attempt + 1 == TEMP_FILE_ATTEMPTS {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other(
+        "could not pick an unused signal media temp name",
+    ))
+}
+
+/// Current epoch milliseconds, used to mimic Hermes's JSON-RPC request id.
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default()
+}
+
 /// Signal's MIME-prefix classification (hermes `_MEDIA_TYPE_BY_MIME_PREFIX`), `None` when the type
 /// is unknown or absent.
 fn media_type_for(content_type: &str) -> Option<MessageType> {
@@ -922,6 +1497,10 @@ mod tests {
     struct MockTransport {
         requests: Mutex<Vec<HttpRequest>>,
         responses: Mutex<VecDeque<Result<HttpResponse, TransportError>>>,
+        /// Scripted raw-body answers for `execute_bytes` (inbound attachment downloads).
+        byte_responses: Mutex<VecDeque<Result<Vec<u8>, TransportError>>>,
+        /// The `max_bytes` caps seen by `execute_bytes`.
+        byte_caps: Mutex<Vec<usize>>,
         /// For every path listed in a request's `attachments` array: did that file exist at the
         /// moment the request was executed? Proves a staged temp attachment was on disk while the
         /// send was in flight (and, with a later check, that it has been removed since).
@@ -933,12 +1512,22 @@ mod tests {
             Arc::new(Self {
                 requests: Mutex::new(Vec::new()),
                 responses: Mutex::new(responses.into()),
+                byte_responses: Mutex::new(VecDeque::new()),
+                byte_caps: Mutex::new(Vec::new()),
                 staged_presence: Mutex::new(Vec::new()),
             })
         }
 
+        fn queue_bytes(&self, result: Result<Vec<u8>, TransportError>) {
+            lock(&self.byte_responses).push_back(result);
+        }
+
         fn requests(&self) -> Vec<HttpRequest> {
             lock(&self.requests).clone()
+        }
+
+        fn byte_caps(&self) -> Vec<usize> {
+            lock(&self.byte_caps).clone()
         }
 
         fn staged_presence(&self) -> Vec<bool> {
@@ -962,6 +1551,21 @@ mod tests {
                 Some(response) => response,
                 None => Err(TransportError::Request(
                     "mock transport ran out of scripted responses".to_string(),
+                )),
+            }
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, TransportError> {
+            lock(&self.requests).push(request);
+            lock(&self.byte_caps).push(max_bytes);
+            match lock(&self.byte_responses).pop_front() {
+                Some(response) => response,
+                None => Err(TransportError::Request(
+                    "mock transport ran out of scripted byte responses".to_string(),
                 )),
             }
         }
@@ -1472,23 +2076,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_media_refuses_urls_without_a_request() {
-        let mock = MockTransport::new(Vec::new());
-        let media = OutboundMedia::image_url("https://example.test/cat.png");
+    async fn send_media_downloads_url_and_posts_base64_with_derived_name_and_mime() {
+        let mock = MockTransport::new(vec![sent(31)]);
+        let payload = b"\x89PNG\r\n\x1a\nbytes";
+        mock.queue_bytes(Ok(payload.to_vec()));
+        let url = "https://cdn.example.test/pics/cat.png?token=secret";
+        let media = OutboundMedia::image_url(url).with_caption("look");
         let result = adapter(&mock)
             .send_media("+15557654321", &media, None)
             .await;
 
-        assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        assert!(!result.retryable);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.contains("MediaSource::Bytes"), "{error}");
-        assert!(error.contains("https://example.test/cat.png"), "{error}");
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.message_id.as_deref(), Some("31"));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "download then send");
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
         assert!(
-            mock.requests().is_empty(),
-            "a refusal must not hit the wire"
+            !requests[0]
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("authorization")),
+            "the Signal token must not leak to the media host"
         );
+        assert_eq!(mock.byte_caps(), vec![SIGNAL_MAX_ATTACHMENT_SIZE]);
+        assert_eq!(requests[1].url, "http://127.0.0.1:8080/v2/send");
+        let body = body_json(&requests[1]);
+        assert_eq!(body["message"], "look");
+        assert_eq!(
+            body["base64_attachments"],
+            json!([format!(
+                "data:image/png;filename=cat.png;base64,{}",
+                base64_encode(payload)
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn send_media_url_refuses_ssrf_and_scheme_targets_without_a_request() {
+        for url in [
+            "http://127.0.0.1/cat.png",
+            "http://169.254.169.254/latest/meta-data",
+            "file:///etc/passwd",
+        ] {
+            let mock = MockTransport::new(Vec::new());
+            let result = adapter(&mock)
+                .send_media("+15557654321", &OutboundMedia::image_url(url), None)
+                .await;
+            assert!(!result.success, "{url} must be refused");
+            assert_eq!(result.error_kind.as_deref(), Some("bad_format"), "{url}");
+            assert!(mock.requests().is_empty(), "{url} reached the wire");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_media_url_download_failure_is_retryable_and_contains_no_url() {
+        let mock = MockTransport::new(Vec::new());
+        mock.queue_bytes(Err(TransportError::Request(
+            "connection reset by peer".to_string(),
+        )));
+        let url = "https://cdn.example.test/cat.png?token=secret";
+        let result = adapter(&mock)
+            .send_media("+15557654321", &OutboundMedia::image_url(url), None)
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("transient"));
+        assert!(result.retryable);
+        let error = result.error.as_deref().unwrap_or_default();
+        assert!(!error.contains("token=secret"), "{error}");
+        assert_eq!(mock.requests().len(), 1);
+        assert_eq!(mock.requests()[0].method, HttpMethod::Get);
     }
 
     #[tokio::test]
@@ -1703,10 +2360,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_typing_is_a_silent_no_op() {
-        let mock = MockTransport::new(Vec::new());
-        adapter(&mock).send_typing("+15557654321", None).await;
-        assert!(mock.requests().is_empty());
+    async fn send_typing_uses_json_rpc_for_dm_group_and_stop() {
+        let mock = MockTransport::new(vec![
+            json_response(200, json!({"jsonrpc": "2.0", "id": "typing", "result": {}})),
+            json_response(200, json!({"jsonrpc": "2.0", "id": "typing", "result": {}})),
+            json_response(
+                200,
+                json!({"jsonrpc": "2.0", "id": "typing-stop", "result": {}}),
+            ),
+        ]);
+        let signal = adapter(&mock);
+        signal.send_typing("+15557654321", None).await;
+        signal.send_typing("group:group-id", None).await;
+        signal.stop_typing("+15557654321").await;
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_eq!(request.url, "http://127.0.0.1:8080/api/v1/rpc");
+            let body: Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap();
+            assert_eq!(body["method"], "sendTyping");
+            assert_eq!(body["params"]["account"], "+15551234567");
+        }
+        let first: Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(first["params"]["recipient"], json!(["+15557654321"]));
+        assert_eq!(first["id"], "typing");
+        let second: Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(second["params"]["groupId"], "group-id");
+        assert!(second["params"].get("recipient").is_none());
+        let stop: Value =
+            serde_json::from_slice(requests[2].body.as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(stop["params"]["stop"], true);
+        assert_eq!(stop["id"], "typing-stop");
+    }
+
+    #[tokio::test]
+    async fn send_typing_backs_off_after_three_failures_and_stop_clears_it() {
+        let mock = MockTransport::new(vec![
+            Err(TransportError::Request("down".to_string())),
+            Err(TransportError::Request("down".to_string())),
+            Err(TransportError::Request("down".to_string())),
+            json_response(200, json!({"result": {}})),
+            json_response(200, json!({"result": {}})),
+        ]);
+        let signal = adapter(&mock);
+        signal.send_typing("+15557654321", None).await;
+        signal.send_typing("+15557654321", None).await;
+        signal.send_typing("+15557654321", None).await;
+        // The fourth attempt is inside the 16s cooldown, so it makes no request.
+        signal.send_typing("+15557654321", None).await;
+        assert_eq!(mock.requests().len(), 3);
+        signal.stop_typing("+15557654321").await;
+        assert_eq!(mock.requests().len(), 4);
+        signal.send_typing("+15557654321", None).await;
+        assert_eq!(mock.requests().len(), 5);
     }
 
     #[tokio::test]
@@ -1976,5 +2686,301 @@ mod tests {
         // Long error bodies are excerpted, never dumped whole.
         assert_eq!(body_excerpt("  "), "<empty body>");
         assert!(body_excerpt(&"x".repeat(400)).chars().count() <= BODY_EXCERPT_CHARS + 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_downloads_and_caches_parallel_attachments() {
+        let mock = MockTransport::new(vec![json_response(
+            200,
+            json!([envelope(
+                1_700_000_000_700,
+                json!({
+                    "message": "see attached",
+                    "attachments": [
+                        {
+                            "id": "att/1",
+                            "contentType": "image/png",
+                            "filename": "cat.png",
+                            "size": 12,
+                        },
+                        {
+                            "id": "att-2",
+                            "filename": "notes.pdf",
+                            "size": 4,
+                        },
+                    ],
+                }),
+            )]),
+        )]);
+        let png = b"\x89PNG\r\n\x1a\n1234".to_vec();
+        let pdf = b"%PDF".to_vec();
+        mock.queue_bytes(Ok(png.clone()));
+        mock.queue_bytes(Ok(pdf.clone()));
+        let adapter = adapter(&mock);
+        let mut events = polled(adapter.poll_once(30).await);
+
+        adapter.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.text, "see attached");
+        assert_eq!(event.media_urls.len(), 2);
+        assert_eq!(event.media_types, vec!["image/png", "application/pdf"]);
+        assert_eq!(event.media_filenames, vec!["cat.png", "notes.pdf"]);
+        assert!(!event.metadata.contains_key("signal_media_error"));
+        let paths: Vec<PathBuf> = event.media_urls.iter().map(PathBuf::from).collect();
+        assert_ne!(paths[0], paths[1]);
+        for path in &paths {
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("vikram-signal-"), "{name}");
+        }
+        assert!(
+            paths[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".png")
+        );
+        assert!(
+            paths[1]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".pdf")
+        );
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), png);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), pdf);
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1].url,
+            "http://127.0.0.1:8080/v1/attachments/att%2F1"
+        );
+        assert_eq!(
+            requests[2].url,
+            "http://127.0.0.1:8080/v1/attachments/att-2"
+        );
+        assert_eq!(mock.byte_caps(), vec![max_encoded_attachment_bytes(); 2]);
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_decodes_base64_attachment_response() {
+        let mock = MockTransport::new(vec![json_response(
+            200,
+            json!([envelope(
+                1_700_000_000_800,
+                json!({
+                    "message": "base64",
+                    "attachments": [
+                        { "id": "att-b64", "filename": "cat.png", "size": 12 },
+                    ],
+                }),
+            )]),
+        )]);
+        let png = b"\x89PNG\r\n\x1a\n1234".to_vec();
+        let encoded = base64_encode(&png);
+        let wrapped = serde_json::to_vec(&json!({ "data": encoded })).unwrap();
+        mock.queue_bytes(Ok(wrapped));
+        let adapter = adapter(&mock);
+        let mut events = polled(adapter.poll_once(30).await);
+
+        adapter.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.media_urls.len(), 1);
+        // The declared contentType was absent, so the magic-byte MIME fills the parallel slot.
+        assert_eq!(event.media_types, vec!["image/png"]);
+        assert_eq!(event.media_filenames, vec!["cat.png"]);
+        let path = PathBuf::from(&event.media_urls[0]);
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        assert_eq!(mock.requests().len(), 2, "no RPC fallback on success");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_falls_back_to_json_rpc_get_attachment() {
+        let mock = MockTransport::new(vec![
+            json_response(
+                200,
+                json!([envelope(
+                    1_700_000_000_900,
+                    json!({
+                        "message": "rpc",
+                        "attachments": [
+                            { "id": "att-rpc", "contentType": "application/pdf", "size": 4 },
+                        ],
+                    }),
+                )]),
+            ),
+            json_response(
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "getAttachment_1",
+                    "result": { "data": base64_encode(b"%PDF") },
+                }),
+            ),
+        ]);
+        mock.queue_bytes(Err(TransportError::Request(
+            "binary bodies are not supported by this transport".to_string(),
+        )));
+        let adapter = adapter(&mock);
+        let mut events = polled(adapter.poll_once(30).await);
+
+        adapter.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.media_urls.len(), 1);
+        assert_eq!(event.media_types, vec!["application/pdf"]);
+        let path = PathBuf::from(&event.media_urls[0]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"%PDF");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method, HttpMethod::Post);
+        assert_eq!(requests[2].url, "http://127.0.0.1:8080/api/v1/rpc");
+        let body = body_json(&requests[2]);
+        assert_eq!(body["method"], "getAttachment");
+        assert_eq!(body["params"]["account"], "+15551234567");
+        assert_eq!(body["params"]["id"], "att-rpc");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_records_failures_without_dropping_text() {
+        let mock = MockTransport::new(vec![json_response(
+            200,
+            json!([envelope(
+                1_700_000_001_000,
+                json!({
+                    "message": "keep my text",
+                    "attachments": [
+                        {
+                            "id": "att-ok",
+                            "contentType": "image/png",
+                            "filename": "ok.png",
+                            "size": 12,
+                        },
+                        {
+                            "id": "att-bad",
+                            "contentType": "image/jpeg",
+                            "filename": "bad.jpg",
+                            "size": 3,
+                        },
+                    ],
+                }),
+            )]),
+        )]);
+        let png = b"\x89PNG\r\n\x1a\n1234".to_vec();
+        mock.queue_bytes(Ok(png.clone()));
+        mock.queue_bytes(Err(TransportError::Request("timeout".to_string())));
+        let adapter = adapter(&mock);
+        let mut events = polled(adapter.poll_once(30).await);
+
+        adapter.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.text, "keep my text");
+        assert_eq!(event.media_urls.len(), 1);
+        assert_eq!(event.media_types, vec!["image/png"]);
+        assert_eq!(event.media_filenames, vec!["ok.png"]);
+        let error = event.metadata["signal_media_error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(error.contains("timeout"), "{error}");
+        let path = PathBuf::from(&event.media_urls[0]);
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        assert_eq!(mock.byte_caps().len(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn resolve_inbound_media_skips_declared_oversize_attachment_before_request() {
+        let oversize = (SIGNAL_MAX_ATTACHMENT_SIZE as u64) + 1;
+        let mock = MockTransport::new(vec![json_response(
+            200,
+            json!([envelope(
+                1_700_000_001_100,
+                json!({
+                    "message": "big file",
+                    "attachments": [
+                        {
+                            "id": "att-big",
+                            "contentType": "video/mp4",
+                            "filename": "big.mp4",
+                            "size": oversize,
+                        },
+                    ],
+                }),
+            )]),
+        )]);
+        let adapter = adapter(&mock);
+        let mut events = polled(adapter.poll_once(30).await);
+
+        adapter.resolve_inbound_media(&mut events).await;
+
+        let event = &events[0];
+        assert_eq!(event.text, "big file");
+        assert!(event.media_urls.is_empty());
+        assert!(event.media_types.is_empty());
+        assert!(event.media_filenames.is_empty());
+        assert!(
+            event.metadata["signal_media_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("over the")
+        );
+        assert_eq!(mock.requests().len(), 1, "oversize must not hit the wire");
+        assert!(mock.byte_caps().is_empty());
+    }
+
+    #[test]
+    fn attachment_magic_and_payload_helpers_match_hermes() {
+        assert_eq!(guess_attachment_extension(b"\x89PNG...."), ".png");
+        assert_eq!(guess_attachment_extension(b"\xff\xd8\xff\xe0"), ".jpg");
+        assert_eq!(guess_attachment_extension(b"GIF89a"), ".gif");
+        assert_eq!(guess_attachment_extension(b"%PDF-1.7"), ".pdf");
+        assert_eq!(
+            guess_attachment_extension(b"RIFF\x00\x00\x00\x00WEBP"),
+            ".webp"
+        );
+        assert_eq!(guess_attachment_extension(b"xxxxftypm4a "), ".m4a");
+        assert_eq!(guess_attachment_extension(b"xxxxftypisom"), ".mp4");
+        assert_eq!(guess_attachment_extension(b"OggS...."), ".ogg");
+        assert_eq!(guess_attachment_extension(b"ID3...."), ".mp3");
+        assert_eq!(
+            guess_attachment_extension(b"RIFF\x00\x00\x00\x00WAVE"),
+            ".wav"
+        );
+        assert_eq!(guess_attachment_extension(b"\xff\xf1...."), ".aac");
+        assert_eq!(guess_attachment_extension(b"PK\x03\x04"), ".zip");
+        assert_eq!(guess_attachment_extension(b"no magic"), ".bin");
+        assert_eq!(mime_for_attachment_extension(".png"), "image/png");
+        assert_eq!(
+            mime_for_attachment_extension(".bin"),
+            "application/octet-stream"
+        );
+
+        let raw = decode_attachment_payload(b"%PDF".to_vec()).unwrap();
+        assert_eq!(raw, b"%PDF");
+        let wrapped = serde_json::to_vec(&json!({ "data": "JVBERg==" })).unwrap();
+        assert_eq!(decode_attachment_payload(wrapped).unwrap(), b"%PDF");
+        // Whitespace inside base64 is tolerated, as Python's decoder does.
+        let spaced = serde_json::to_vec(&json!({ "data": "JVBE\nRg==" })).unwrap();
+        assert_eq!(decode_attachment_payload(spaced).unwrap(), b"%PDF");
+        let error = serde_json::to_vec(&json!({ "error": { "message": "nope" } })).unwrap();
+        assert!(
+            decode_attachment_payload(error)
+                .unwrap_err()
+                .contains("nope")
+        );
+        // A JSON file that merely happens to parse is not mistaken for a base64 wrapper.
+        let json_file = br#"{"hello":"world"}"#.to_vec();
+        assert_eq!(
+            decode_attachment_payload(json_file.clone()).unwrap(),
+            json_file
+        );
     }
 }

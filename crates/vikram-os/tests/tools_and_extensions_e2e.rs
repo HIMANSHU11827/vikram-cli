@@ -52,9 +52,13 @@ use vikram_loop::{
 };
 use vikram_os::VikramOsApp;
 use vikram_os::cron::{CronRegistry, spawn_scheduler};
-use vikram_os::mcp_client::{McpClientManager, McpServerConfig, McpServerTransport};
+use vikram_os::mcp_client::{
+    McpClientManager, McpProtocol, McpServerConfig, McpServerTransport, McpTimeouts,
+};
 use vikram_sandbox::SandboxProfile;
-use vikram_tools::{HookPoint6, PluginManifest, SigningKey, sha256_hex, sign_manifest};
+use vikram_tools::{
+    HookPoint6, PluginCapabilities, PluginManifest, SigningKey, sha256_hex, sign_manifest,
+};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -552,6 +556,9 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
             fuel_limit: 50_000,
             sha256: sha256_hex(bytes),
             signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
         };
         sign_manifest(&mut manifest, &sk, bytes);
         std::fs::write(plug_dir.join("plugin.wat"), bytes).unwrap();
@@ -637,9 +644,15 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
 
     // Tampered plugin refused fail-closed into warnings; 2 signed plugins loaded.
     assert!(
-        app.plugin_warnings.iter().any(|w| w.contains("tampered")),
+        app.plugin_warnings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|w| w.contains("tampered")),
         "expected tampered plugin warning, got: {:?}",
         app.plugin_warnings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     );
     assert_eq!(app.plugin_host.catalog().manifests().len(), 2);
 
@@ -706,6 +719,198 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
     }
     assert!(saw_denied, "expected PreToolUse Wasm guard to deny call");
     assert!(saw_finished);
+
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_plugins_refreshes_tools_services_and_warnings() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _env = EnvVarGuard::set("VIKRAM_HOME", &home);
+    let plugins_dir = ws.join(".vikram").join("plugins");
+
+    let write_plugin = |dir_name: &str, name: &str, seed: u8, registrations: serde_json::Value| {
+        let plug_dir = plugins_dir.join(dir_name);
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        let describe = registrations.to_string();
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{desc_wat}")
+  (func (export "alloc") (param i32) (result i32) i32.const 1024)
+  (func (export "describe") (result i64) (i64.const {desc_len}))
+  (func (export "invoke") (param i32 i32 i32) (result i64) i64.const 0)
+)"#,
+            desc_wat = describe.replace('"', "\\\""),
+            desc_len = describe.len(),
+        );
+        let sk = SigningKey::from_bytes(&[seed; 32]);
+        let bytes = wat.as_bytes();
+        let mut manifest = PluginManifest {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: Vec::new(),
+            hooks_27: Vec::new(),
+            fuel_limit: 50_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+            api_version: 2,
+            capabilities: PluginCapabilities {
+                tools: true,
+                skills: true,
+                commands: true,
+                agents: true,
+                config: true,
+                ..Default::default()
+            },
+            memory_limit_bytes: None,
+        };
+        sign_manifest(&mut manifest, &sk, bytes);
+        std::fs::write(plug_dir.join("plugin.wat"), bytes).unwrap();
+        std::fs::write(
+            plug_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let pinned = home.join("plugin-keys");
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(
+            pinned.join(format!("{name}.hex")),
+            format!("{}\n", to_hex(sk.verifying_key().as_bytes())),
+        )
+        .unwrap();
+    };
+
+    write_plugin(
+        "first",
+        "first",
+        41,
+        json!({
+            "tools": [{
+                "name": "echo",
+                "description": "first echo",
+                "input_schema": {"type": "object"},
+                "effect": "pure_read",
+                "idempotent": true
+            }],
+            "skills": [{"name": "first-skill", "description": "first skill"}],
+            "commands": [{"name": "first-cmd", "description": "first command"}],
+            "agents": [{"name": "first-agent", "description": "first agent"}],
+            "config": [{"key": "first-key", "description": "first key", "default": true}]
+        }),
+    );
+
+    let app = VikramOsApp::open_kernel_only(&ws, &data, SandboxProfile::Off)
+        .await
+        .expect("app opens");
+    assert!(
+        app.plugin_warnings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    assert!(app.registry.get("plugin.first.echo").is_some());
+    {
+        let services = app
+            .plugin_services
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(services.skills.len(), 1);
+        assert_eq!(services.skills[0].name, "first-skill");
+        assert_eq!(services.commands.len(), 1);
+        assert_eq!(services.commands[0].name, "first-cmd");
+        assert_eq!(services.agents.len(), 1);
+        assert_eq!(services.agents[0].name, "first-agent");
+        assert_eq!(services.config.len(), 1);
+        assert_eq!(services.config[0].key, "first-key");
+    }
+
+    std::fs::remove_dir_all(plugins_dir.join("first")).unwrap();
+    let broken = plugins_dir.join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("manifest.json"), "{not valid json").unwrap();
+    let report = app.reload_plugins();
+    assert!(report.loaded.is_empty(), "loaded: {:?}", report.loaded);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("broken") && w.contains("invalid manifest JSON")),
+        "warnings: {:?}",
+        report.warnings
+    );
+    let warnings = app
+        .plugin_warnings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(warnings, report.warnings);
+    assert!(app.registry.get("plugin.first.echo").is_none());
+    assert_eq!(app.plugin_host.catalog().manifests().len(), 0);
+    {
+        let services = app
+            .plugin_services
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(services.skills.is_empty());
+        assert!(services.commands.is_empty());
+        assert!(services.agents.is_empty());
+        assert!(services.config.is_empty());
+    }
+
+    std::fs::remove_dir_all(&broken).unwrap();
+    write_plugin(
+        "second",
+        "second",
+        42,
+        json!({
+            "tools": [{
+                "name": "run",
+                "description": "second run",
+                "input_schema": {"type": "object"},
+                "effect": "pure_read",
+                "idempotent": true
+            }],
+            "skills": [{"name": "second-skill", "description": "second skill"}],
+            "commands": [{"name": "second-cmd", "description": "second command"}],
+            "agents": [{"name": "second-agent", "description": "second agent"}],
+            "config": [{"key": "second-key", "description": "second key", "default": false}]
+        }),
+    );
+    let report = app.reload_plugins();
+    assert_eq!(report.loaded, vec!["second".to_owned()]);
+    assert!(
+        report.warnings.is_empty(),
+        "warnings: {:?}",
+        report.warnings
+    );
+    assert!(
+        app.plugin_warnings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    assert!(app.registry.get("plugin.first.echo").is_none());
+    assert!(app.registry.get("plugin.second.run").is_some());
+    assert_eq!(app.plugin_host.catalog().manifests().len(), 1);
+    {
+        let services = app
+            .plugin_services
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(services.skills.len(), 1);
+        assert_eq!(services.skills[0].name, "second-skill");
+        assert_eq!(services.commands.len(), 1);
+        assert_eq!(services.commands[0].name, "second-cmd");
+        assert_eq!(services.agents.len(), 1);
+        assert_eq!(services.agents[0].name, "second-agent");
+        assert_eq!(services.config.len(), 1);
+        assert_eq!(services.config[0].key, "second-key");
+    }
 
     app.shutdown().await;
 }
@@ -836,7 +1041,14 @@ for line in sys.stdin:
         app.mcp.statuses
     );
 
-    // tools.search discovers the deferred `mcp.pydemo.add` tool.
+    // The MCP tool is directly exposed and tools.search returns its schema.
+    assert!(
+        app.registry
+            .active_tool_specs()
+            .iter()
+            .any(|s| s.name == "mcp.pydemo.add"),
+        "registered MCP tool must be exposed directly"
+    );
     let ctx = tool_ctx(&app, "ses-mcp");
     let search_out = app
         .registry
@@ -874,6 +1086,8 @@ for line in sys.stdin:
                 url: gw_url,
                 headers: Default::default(),
             },
+            timeouts: McpTimeouts::default(),
+            protocol: McpProtocol::Auto,
         }],
         &http_registry,
         SandboxProfile::Off,

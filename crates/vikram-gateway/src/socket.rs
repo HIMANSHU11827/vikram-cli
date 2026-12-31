@@ -30,6 +30,17 @@ pub trait LineSocket: Send + Sync {
     async fn send_line(&self, line: &str) -> Result<(), SocketError>;
     /// Next line, or `None` at end of stream.
     async fn next_line(&self) -> Result<Option<String>, SocketError>;
+    /// Close code carried by a WebSocket close frame, when the transport surfaces one.
+    fn close_code(&self) -> Option<u16> {
+        None
+    }
+}
+
+fn close_frame_code(message: &tungstenite::Message) -> Option<u16> {
+    match message {
+        tungstenite::Message::Close(Some(frame)) => Some(u16::from(frame.code)),
+        _ => None,
+    }
 }
 
 pub type SharedLineSocket = Arc<dyn LineSocket>;
@@ -43,6 +54,7 @@ pub type SharedLineSocket = Arc<dyn LineSocket>;
 pub struct WsSocket {
     outbound: tokio::sync::mpsc::Sender<String>,
     inbound: Mutex<tokio::sync::mpsc::Receiver<String>>,
+    close_code: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl WsSocket {
@@ -50,6 +62,8 @@ impl WsSocket {
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(64);
         let (in_tx, in_rx) = tokio::sync::mpsc::channel::<String>(64);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let close_code = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let thread_close_code = Arc::clone(&close_code);
         let target = url.to_string();
 
         std::thread::Builder::new()
@@ -77,26 +91,44 @@ impl WsSocket {
                     _ => {}
                 }
                 loop {
-                    while let Ok(line) = out_rx.try_recv() {
-                        if ws.send(tungstenite::Message::Text(line.into())).is_err() {
-                            return;
+                    loop {
+                        match out_rx.try_recv() {
+                            Ok(line) => {
+                                if ws.send(tungstenite::Message::Text(line.into())).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                let _ = ws.close(None);
+                                let _ = ws.flush();
+                                return;
+                            }
                         }
                     }
                     match ws.read() {
-                        Ok(tungstenite::Message::Text(text)) => {
-                            if in_tx.blocking_send(text.to_string()).is_err() {
+                        Ok(message) => {
+                            if let Some(code) = close_frame_code(&message) {
+                                thread_close_code.store(code, std::sync::atomic::Ordering::Release);
                                 return;
                             }
-                        }
-                        Ok(tungstenite::Message::Binary(bytes)) => {
-                            if let Ok(text) = String::from_utf8(bytes.to_vec())
-                                && in_tx.blocking_send(text).is_err()
-                            {
-                                return;
+                            match message {
+                                tungstenite::Message::Text(text) => {
+                                    if in_tx.blocking_send(text.to_string()).is_err() {
+                                        return;
+                                    }
+                                }
+                                tungstenite::Message::Binary(bytes) => {
+                                    if let Ok(text) = String::from_utf8(bytes.to_vec())
+                                        && in_tx.blocking_send(text).is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                tungstenite::Message::Close(_) => return,
+                                _ => {}
                             }
                         }
-                        Ok(tungstenite::Message::Close(_)) => return,
-                        Ok(_) => {}
                         Err(tungstenite::Error::Io(err))
                             if err.kind() == std::io::ErrorKind::WouldBlock
                                 || err.kind() == std::io::ErrorKind::TimedOut => {}
@@ -115,6 +147,7 @@ impl WsSocket {
         Ok(Self {
             outbound: out_tx,
             inbound: Mutex::new(in_rx),
+            close_code,
         })
     }
 
@@ -135,6 +168,11 @@ impl LineSocket for WsSocket {
     async fn next_line(&self) -> Result<Option<String>, SocketError> {
         let mut inbound = self.inbound.lock().await;
         Ok(inbound.recv().await)
+    }
+
+    fn close_code(&self) -> Option<u16> {
+        let code = self.close_code.load(std::sync::atomic::Ordering::Acquire);
+        (code != 0).then_some(code)
     }
 }
 
@@ -362,6 +400,8 @@ impl BinarySocket for WsBinarySocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tungstenite::protocol::CloseFrame;
+    use tungstenite::protocol::frame::coding::CloseCode;
 
     #[test]
     fn errors_are_distinguishable() {
@@ -370,5 +410,79 @@ mod tests {
             SocketError::Io("x".into()).to_string(),
             "socket io error: x"
         );
+    }
+
+    #[test]
+    fn close_frame_code_reads_only_close_frames() {
+        let close = tungstenite::Message::Close(Some(CloseFrame {
+            code: CloseCode::Library(4004),
+            reason: "invalid token".into(),
+        }));
+        assert_eq!(close_frame_code(&close), Some(4004));
+        assert_eq!(close_frame_code(&tungstenite::Message::Close(None)), None);
+        assert_eq!(
+            close_frame_code(&tungstenite::Message::Text("hi".into())),
+            None
+        );
+    }
+
+    fn local_ws_server() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local ws server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut ws = tungstenite::accept(stream).expect("ws handshake");
+            let frame = tungstenite::Message::Close(Some(CloseFrame {
+                code: CloseCode::Library(4004),
+                reason: "invalid token".into(),
+            }));
+            ws.send(frame).expect("send close frame");
+            let _ = ws.flush();
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn ws_socket_surfaces_the_remote_close_code() {
+        let (addr, server) = local_ws_server();
+        let socket = WsSocket::connect(&format!("ws://{addr}")).expect("connect");
+        assert_eq!(socket.next_line().await.expect("read"), None);
+        assert_eq!(socket.close_code(), Some(4004));
+        server.join().expect("server thread");
+    }
+
+    #[tokio::test]
+    async fn dropping_ws_socket_closes_the_websocket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+            let mut ws = tungstenite::accept(stream).expect("ws handshake");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let saw_close = loop {
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                match ws.read() {
+                    Ok(tungstenite::Message::Close(_)) => break true,
+                    Ok(_) => continue,
+                    Err(tungstenite::Error::Io(err))
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            || err.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break false,
+                }
+            };
+            let _ = done_tx.send(saw_close);
+        });
+
+        let socket = WsSocket::connect(&format!("ws://{addr}")).expect("connect");
+        drop(socket);
+        let saw_close = done_rx
+            .recv_timeout(std::time::Duration::from_secs(4))
+            .expect("server reported");
+        server.join().expect("server thread");
+        assert!(saw_close, "dropping the socket sends a close frame");
     }
 }

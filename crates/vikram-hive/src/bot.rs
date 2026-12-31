@@ -160,7 +160,7 @@ impl BotRunner {
         bot_name: &str,
         objective: &str,
         use_worktree: bool,
-        max_steps: u32,
+        max_steps: Option<u32>,
         parent_lease: &CapabilityLease,
         repo_root: &Path,
         provider: &dyn Provider,
@@ -198,7 +198,7 @@ impl BotRunner {
         bot_name: &str,
         objective: &str,
         use_worktree: bool,
-        max_steps: u32,
+        max_steps: Option<u32>,
         task_writable_paths: Option<&[PathBuf]>,
         parent_lease: &CapabilityLease,
         repo_root: &Path,
@@ -396,7 +396,7 @@ impl Tool for BotRunTool {
                 "bot_name": { "type": "string", "description": "Name of the persisted specialist bot" },
                 "objective": { "type": "string", "description": "Task or query for the specialist bot" },
                 "use_worktree": { "type": "boolean", "default": false },
-                "max_steps": { "type": "integer", "minimum": 1, "default": 12 }
+                "max_steps": { "type": "integer", "minimum": 1 }
             },
             "required": ["bot_name", "objective"]
         })
@@ -442,8 +442,7 @@ impl Tool for BotRunTool {
         let max_steps = input
             .get("max_steps")
             .and_then(|v| v.as_u64())
-            .map(|n| n.max(1) as u32)
-            .unwrap_or(12);
+            .map(|n| n.max(1) as u32);
 
         let result = BotRunner
             .run_bot(

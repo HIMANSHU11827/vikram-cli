@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use vikram_kernel::{EventBus, EventMsg, KernelStore, LcmNodeRecord, now_ms};
 
-/// Recorded unexpected drift in the immutable L0 prefix + core tool schemas.
+/// Recorded unexpected drift in the immutable L0 prefix + request tool schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheBreak {
     pub step: u32,
@@ -22,7 +22,7 @@ pub struct CacheBreak {
 }
 
 /// Guards prompt-cache prefix invariance across steps of a turn/session by
-/// SHA-256 hashing `(prefix, core_tools)`.
+/// SHA-256 hashing `(prefix, tools)` from the outgoing request.
 #[derive(Debug, Default, Clone)]
 pub struct PromptCacheGuard {
     last_prefix_hash: Option<String>,
@@ -37,14 +37,14 @@ impl PromptCacheGuard {
         self.last_prefix_hash.as_deref()
     }
 
-    /// Checks whether `(prefix, core_tools)` matches the previously observed hash.
+    /// Checks whether `(prefix, tools)` matches the previously observed hash.
     pub fn check(
         &mut self,
         step: u32,
         prefix: &[ChatMessage],
-        core_tools: &[ToolSpec],
+        tools: &[ToolSpec],
     ) -> Option<CacheBreak> {
-        let current_hash = Self::compute_hash(prefix, core_tools);
+        let current_hash = Self::compute_hash(prefix, tools);
         match &self.last_prefix_hash {
             None => {
                 self.last_prefix_hash = Some(current_hash);
@@ -68,12 +68,12 @@ impl PromptCacheGuard {
         &mut self,
         step: u32,
         prefix: &[ChatMessage],
-        core_tools: &[ToolSpec],
+        tools: &[ToolSpec],
         session_id: &str,
         epoch: u64,
         bus: &EventBus,
     ) -> Result<Option<CacheBreak>, LoopError> {
-        let maybe_break = self.check(step, prefix, core_tools);
+        let maybe_break = self.check(step, prefix, tools);
         if let Some(ref brk) = maybe_break {
             bus.publish(
                 session_id,
@@ -89,13 +89,13 @@ impl PromptCacheGuard {
         Ok(maybe_break)
     }
 
-    pub fn compute_hash(prefix: &[ChatMessage], core_tools: &[ToolSpec]) -> String {
+    pub fn compute_hash(prefix: &[ChatMessage], tools: &[ToolSpec]) -> String {
         #[derive(Serialize)]
         struct PrefixKey<'a> {
             prefix: &'a [ChatMessage],
-            core_tools: &'a [ToolSpec],
+            tools: &'a [ToolSpec],
         }
-        let bytes = serde_json::to_vec(&PrefixKey { prefix, core_tools }).unwrap_or_default();
+        let bytes = serde_json::to_vec(&PrefixKey { prefix, tools }).unwrap_or_default();
         sha256_hex(&bytes)
     }
 }

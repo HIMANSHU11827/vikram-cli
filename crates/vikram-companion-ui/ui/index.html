@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vikram Loom</title>
+<style>/*__LOOM_STYLES__*/</style>
+</head>
+<body>
+<div id="cluster" class="mode-docked">
+  <div id="cloth" class="swatch hidden">
+    <div id="cloth-status"></div>
+    <div id="cloth-body"></div>
+  </div>
+
+  <div id="cards"></div>
+
+  <div id="shuttle" class="swatch alt hidden">
+    <div id="shuttle-row">
+      <textarea id="shuttle-input" rows="1" placeholder="Ask Vikram…" spellcheck="false"></textarea>
+      <button id="shuttle-send" class="btn disabled" type="button">Send</button>
+    </div>
+    <div id="shuttle-error" class="hidden"></div>
+  </div>
+
+  <div id="index" class="swatch alt hidden">
+    <div id="index-header">
+      <div id="index-title">VIKRAM</div>
+      <div id="index-sub">INDEX</div>
+    </div>
+    <div id="index-detail" class="hidden"></div>
+    <button class="menu-row" type="button" data-target="index_ask">
+      <span class="label">Ask</span><span class="value"></span>
+    </button>
+    <button class="menu-row" type="button" data-target="index_stop" id="index-stop-row">
+      <span class="label">Stop</span><span class="value"></span>
+    </button>
+    <button class="menu-row" type="button" data-target="index_permission">
+      <span class="label">Permission</span><span class="value" id="index-perm-value"></span>
+    </button>
+    <div id="index-perm-error" class="hidden"></div>
+    <button class="menu-row" type="button" data-target="index_avatar">
+      <span class="label">Avatar</span><span class="value" id="index-avatar-value"></span>
+    </button>
+    <button class="menu-row" type="button" data-target="index_look">
+      <span class="label">Look</span><span class="value" id="index-look-value"></span>
+    </button>
+    <button class="menu-row" type="button" data-target="index_mode">
+      <span class="label">Mode</span><span class="value" id="index-mode-value"></span>
+    </button>
+    <button class="menu-row" type="button" data-target="index_form">
+      <span class="label">Form</span><span class="value" id="index-form-value"></span>
+    </button>
+    <button class="menu-row negative-row" type="button" data-target="index_quit">
+      <span class="label">Quit</span><span class="value"></span>
+    </button>
+  </div>
+
+  <!-- Large presence stage for docked / float (cursor) / paired modes -->
+  <div id="stage">
+    <button id="orb-big-btn" type="button" aria-label="Companion orb">
+      <canvas id="orb-big" width="264" height="264"></canvas>
+    </button>
+    <div id="stage-meta">
+      <div id="mood-big">REST</div>
+      <div id="stage-status"><i id="status-dot"></i><span id="conn-text">No gateway configured</span></div>
+    </div>
+    <button id="menu-big" type="button" data-target="menu" aria-label="Menu">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+        <path d="M2 4.5h14M2 9h14M2 13.5h14"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- Compact HUD rail reserved for --mode rail -->
+  <div id="rail" class="swatch">
+    <button id="orb-btn" type="button" aria-label="Companion orb">
+      <canvas id="orb" width="88" height="88"></canvas>
+    </button>
+    <div id="rail-main">
+      <div id="rail-top">
+        <div id="mood">REST</div>
+        <button id="menu-btn" type="button" data-target="menu" aria-label="Menu">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <path d="M2 4.5h14M2 9h14M2 13.5h14"/>
+          </svg>
+        </button>
+      </div>
+      <div id="rail-chips">
+        <div id="conn-chip" class="chip muted">No gateway configured</div>
+        <button id="perm-chip" class="chip muted" type="button" data-target="index_permission">Unavailable</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>/*__LOOM_ORBS__*/</script>
+<script>/*__LOOM_APP__*/</script>
+</body>
+</html>

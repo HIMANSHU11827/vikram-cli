@@ -5,11 +5,11 @@ use crate::LoopError;
 use crate::ask_user::PendingQuestionRegistry;
 use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
 use crate::locks::{FileStampTracker, PathLockTable};
-use crate::permissions::PermissionPosture;
+use crate::permissions::{PermissionPolicy, PermissionPosture, SavedPermissionStore};
 use crate::policy::{HookDecision, LoopHook, TurnPolicyConfig, VerifyRunner};
 use crate::provider::{
     ChatMessage, Provider, ReasoningMode, Role, sanitize_companion_transcript,
-    transcript_without_images,
+    strip_images_for_rest, transcript_without_images,
 };
 use crate::tool::{SessionApprovals, ToolRegistry};
 use crate::turn::{TurnContext, run_turn_with_approvals};
@@ -96,6 +96,7 @@ pub struct SessionCoordinator {
     auto_compact_tokens: Arc<AtomicUsize>,
     default_auto_compact_tokens: usize,
     permissions: Arc<StdMutex<PermissionPosture>>,
+    permission_policy: Arc<StdMutex<Option<PermissionPolicy>>>,
     reasoning: Arc<StdMutex<ReasoningMode>>,
     pending_questions: Option<Arc<PendingQuestionRegistry>>,
     background_notify: Option<Arc<Notify>>,
@@ -120,6 +121,7 @@ impl SessionCoordinator {
         let default_auto_compact_tokens = config.policy.proactive_compact_tokens.unwrap_or(0);
         let auto_compact_tokens = Arc::new(AtomicUsize::new(default_auto_compact_tokens));
         let permissions = Arc::new(StdMutex::new(config.policy.permissions));
+        let permission_policy = Arc::new(StdMutex::new(config.policy.permission_policy.clone()));
         let reasoning = Arc::new(StdMutex::new(config.policy.reasoning));
         Self {
             store,
@@ -136,6 +138,7 @@ impl SessionCoordinator {
             auto_compact_tokens,
             default_auto_compact_tokens,
             permissions,
+            permission_policy,
             reasoning,
             pending_questions: None,
             background_notify: None,
@@ -150,6 +153,21 @@ impl SessionCoordinator {
     /// Changes the permission posture used by subsequent turns in every active session.
     pub fn set_permissions(&self, permissions: PermissionPosture) {
         *self.permissions.lock().unwrap_or_else(|e| e.into_inner()) = permissions;
+    }
+
+    pub fn permission_policy(&self) -> Option<PermissionPolicy> {
+        self.permission_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Changes the ordered permission rule policy used by subsequent turns in every active session.
+    pub fn set_permission_policy(&self, policy: Option<PermissionPolicy>) {
+        *self
+            .permission_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     pub fn reasoning(&self) -> ReasoningMode {
@@ -599,6 +617,7 @@ impl SessionCoordinator {
             config: self.config.clone(),
             auto_compact_tokens: Arc::clone(&self.auto_compact_tokens),
             permissions: Arc::clone(&self.permissions),
+            permission_policy: Arc::clone(&self.permission_policy),
             reasoning: Arc::clone(&self.reasoning),
         };
 
@@ -636,6 +655,7 @@ struct SessionActorCtx {
     config: CoordinatorConfig,
     auto_compact_tokens: Arc<AtomicUsize>,
     permissions: Arc<StdMutex<PermissionPosture>>,
+    permission_policy: Arc<StdMutex<Option<PermissionPolicy>>>,
     reasoning: Arc<StdMutex<ReasoningMode>>,
 }
 
@@ -656,8 +676,7 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                     // Persisted transcripts from older builds may still contain image attachments
                     // or stored startup greeting pairs; strip both on load.
                     let cleaned = transcript_without_images(&saved_transcript);
-                    ctrl.transcript =
-                        sanitize_companion_transcript(&ctx.session_id, &cleaned);
+                    ctrl.transcript = sanitize_companion_transcript(&ctx.session_id, &cleaned);
                 }
                 Err(err) => {
                     warn!(session = %ctx.session_id, error = %err, "failed to deserialize saved transcript");
@@ -864,6 +883,30 @@ async fn run_user_prompt(
 
     let mut turn_policy = ctx.config.policy.clone();
     turn_policy.permissions = *ctx.permissions.lock().unwrap_or_else(|e| e.into_inner());
+    let mut permission_policy = ctx
+        .permission_policy
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if ctx.config.policy.saved_permission_trusted
+        && let Some(store) = ctx.config.policy.saved_permission_store.as_ref()
+    {
+        let project_id = SavedPermissionStore::project_id_for_root(&ctx.config.workspace_root);
+        match store.rules_for_project(&project_id) {
+            Ok(saved) if !saved.is_empty() => {
+                let base = permission_policy.unwrap_or_default();
+                permission_policy = Some(PermissionPolicy::fallback(
+                    base,
+                    PermissionPolicy::from_rules(saved.0),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(session = %ctx.session_id, error = %err, "failed to load saved permission rules");
+            }
+        }
+    }
+    turn_policy.permission_policy = permission_policy;
     turn_policy.reasoning = *ctx.reasoning.lock().unwrap_or_else(|e| e.into_inner());
     let turn_res = run_turn_with_approvals(
         TurnContext {
@@ -924,10 +967,9 @@ async fn run_user_prompt(
             }
         }
         // The in-flight transcript kept images for all steps of this turn; once the turn
-        // finishes, drop them from the at-rest transcript so later turns never re-send them.
-        for message in &mut ctrl.transcript {
-            message.clear_images();
-        }
+        // finishes, drop them (and their synthetic carrier messages) from the at-rest
+        // transcript so later turns never re-send them.
+        strip_images_for_rest(&mut ctrl.transcript);
         if ctx.session_id == "companion" {
             ctrl.transcript = sanitize_companion_transcript(&ctx.session_id, &ctrl.transcript);
         }

@@ -27,7 +27,9 @@ impl ReminderScheduler {
     pub fn due_now(&self, now_ms: i64) -> Vec<commitments::Commitment> {
         self.items
             .iter()
-            .filter(|(c, due)| c.state == vikram_memory::commitments::CommitmentState::Open && *due <= now_ms)
+            .filter(|(c, due)| {
+                c.state == vikram_memory::commitments::CommitmentState::Open && *due <= now_ms
+            })
             .map(|(c, _)| c.clone())
             .collect()
     }

@@ -75,7 +75,9 @@ pub enum HiveError {
 
 pub type Result<T> = std::result::Result<T, HiveError>;
 
-pub use actor::{DEFAULT_DISCOVERY_TTL_MS, MISSION_DISCOVERY_SPACE, MissionActor, MissionRole, MissionSpec};
+pub use actor::{
+    DEFAULT_DISCOVERY_TTL_MS, MISSION_DISCOVERY_SPACE, MissionActor, MissionRole, MissionSpec,
+};
 pub use bot::{BotDefinition, BotListTool, BotRegistry, BotRunTool, BotRunner};
 pub use dag::{HiveTask, TaskGraph, TaskStatus};
 pub use hive::{

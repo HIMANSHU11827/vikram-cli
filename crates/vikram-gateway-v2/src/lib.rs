@@ -4,6 +4,8 @@
 pub mod acp;
 pub mod adapters;
 pub mod channels;
+pub mod cron_gateway;
+pub mod platforms;
 pub mod server;
 pub mod web_api;
 pub mod web_ui;

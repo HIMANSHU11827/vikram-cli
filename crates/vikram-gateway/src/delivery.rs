@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS gateway_delivery_ledger (
     platform         TEXT    NOT NULL,
     chat_id          TEXT    NOT NULL,
     reply_to         TEXT,
+    metadata         TEXT,
     body             TEXT    NOT NULL,
     total_chunks     INTEGER NOT NULL,
     delivered_chunks INTEGER NOT NULL,
@@ -90,7 +91,7 @@ CREATE TABLE IF NOT EXISTS gateway_cursors (
 /// Column list in the order [`row_to_entry`] reads it.
 const COLUMNS: &str = "ledger_id, platform, chat_id, reply_to, body, total_chunks, \
                        delivered_chunks, attempts, state, last_error, error_kind, message_id, \
-                       flood_not_before, created_at, updated_at, verb";
+                       flood_not_before, created_at, updated_at, verb, metadata";
 
 /// Lifecycle of one outbound message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +150,8 @@ pub struct LedgerEntry {
     pub platform: String,
     pub chat_id: String,
     pub reply_to: Option<String>,
+    /// Per-send adapter context (thread id, chat type, reply token, …) serialized as JSON.
+    pub metadata: Option<serde_json::Value>,
     pub body: String,
     /// The full outbound verb, serialized as JSON in the `verb` column. Rows written before
     /// verbs existed carry `""` and read back as [`OutboundVerb::Text`] over `body`.
@@ -198,6 +201,7 @@ pub struct NewDelivery {
     pub platform: String,
     pub chat_id: String,
     pub reply_to: Option<String>,
+    pub metadata: Option<serde_json::Value>,
     pub body: String,
     /// The verb to send on each attempt. `body` stays the text summary for inspection; `verb`
     /// is what the sweep actually dispatches.
@@ -222,6 +226,7 @@ impl NewDelivery {
             platform: platform.into(),
             chat_id: chat_id.into(),
             reply_to: None,
+            metadata: None,
             verb: OutboundVerb::text(body.clone()),
             body,
             total_chunks: 1,
@@ -243,6 +248,7 @@ impl NewDelivery {
             platform: platform.into(),
             chat_id: chat_id.into(),
             reply_to: None,
+            metadata: None,
             verb,
             body,
             total_chunks: 1,
@@ -278,6 +284,12 @@ impl NewDelivery {
         if let Some(reply_to) = reply_to {
             self.reply_to = Some(reply_to.to_string());
         }
+        self
+    }
+
+    /// Attach per-send adapter context (thread id, chat type, reply token, …).
+    pub fn with_metadata(mut self, metadata: Option<&serde_json::Value>) -> Self {
+        self.metadata = metadata.cloned();
         self
     }
 }
@@ -341,6 +353,12 @@ impl DeliveryLedger {
                 [],
             )?;
         }
+        if !columns.iter().any(|name| name == "metadata") {
+            conn.execute(
+                "ALTER TABLE gateway_delivery_ledger ADD COLUMN metadata TEXT",
+                [],
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -364,20 +382,25 @@ impl DeliveryLedger {
         }
         let total_chunks = delivery.total_chunks.max(1);
         let verb_json = serde_json::to_string(&delivery.verb).unwrap_or_else(|_| "{}".to_string());
+        let metadata_json = delivery
+            .metadata
+            .as_ref()
+            .and_then(|value| serde_json::to_string(value).ok());
         {
             let conn = self.lock();
             conn.execute(
                 "INSERT INTO gateway_delivery_ledger
-                 (ledger_id, platform, chat_id, reply_to, body, total_chunks, verb,
+                 (ledger_id, platform, chat_id, reply_to, metadata, body, total_chunks, verb,
                   delivered_chunks, attempts, state, last_error, error_kind, message_id,
                   flood_not_before, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 'pending', NULL, NULL, NULL, 0, ?8, ?8)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 'pending', NULL, NULL, NULL, 0, ?9, ?9)
              ON CONFLICT(ledger_id) DO NOTHING",
                 params![
                     delivery.ledger_id,
                     delivery.platform,
                     delivery.chat_id,
                     delivery.reply_to,
+                    metadata_json,
                     delivery.body,
                     total_chunks,
                     verb_json,
@@ -761,11 +784,16 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {
     // silently different send.
     let verb = serde_json::from_str::<OutboundVerb>(&verb_json)
         .unwrap_or_else(|_| OutboundVerb::text(body.clone()));
+    let metadata_json: Option<String> = row.get(16)?;
+    let metadata = metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
     Ok(LedgerEntry {
         ledger_id: row.get(0)?,
         platform: row.get(1)?,
         chat_id: row.get(2)?,
         reply_to: row.get(3)?,
+        metadata,
         body,
         verb,
         total_chunks: row.get::<_, i64>(5)?.max(1) as u32,

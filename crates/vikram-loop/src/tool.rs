@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use vikram_kernel::{CapabilityLease, KernelError, KernelStore};
+use vikram_kernel::{CapabilityLease, ImageAttachment, KernelError, KernelStore};
 
 use crate::provider::ToolSpec;
 
@@ -27,6 +27,27 @@ impl ToolEffectClass {
             Self::PureRead => "pure_read",
             Self::IdempotentDryRun => "idempotent_dry_run",
             Self::Mutating => "mutating",
+        }
+    }
+}
+
+/// Where a registered tool comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSource {
+    Builtin,
+    Plugin,
+    Mcp,
+    Skill,
+}
+
+impl ToolSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Plugin => "plugin",
+            Self::Mcp => "mcp",
+            Self::Skill => "skill",
         }
     }
 }
@@ -158,6 +179,11 @@ pub struct ToolOutput {
     pub edited_paths: Vec<PathBuf>,
     #[serde(default)]
     pub verified_pass: bool,
+    /// Ephemeral image attachments the tool wants the model to see next step.
+    /// Never serialized: image payloads are only valid for the active turn and
+    /// must not bloat effect logs or persisted tool results.
+    #[serde(default, skip)]
+    pub images: Vec<ImageAttachment>,
 }
 
 impl ToolOutput {
@@ -167,6 +193,7 @@ impl ToolOutput {
             is_error: false,
             edited_paths: Vec::new(),
             verified_pass: false,
+            images: Vec::new(),
         }
     }
 
@@ -176,6 +203,7 @@ impl ToolOutput {
             is_error: true,
             edited_paths: Vec::new(),
             verified_pass: false,
+            images: Vec::new(),
         }
     }
 
@@ -186,6 +214,11 @@ impl ToolOutput {
 
     pub fn with_verified_pass(mut self, verified_pass: bool) -> Self {
         self.verified_pass = verified_pass;
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageAttachment>) -> Self {
+        self.images = images;
         self
     }
 }
@@ -206,6 +239,32 @@ pub trait Tool: Send + Sync {
         16_384
     }
 
+    /// Optional JSON schema the normalized text output must match when it is JSON.
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Conservative idempotency hint used by Code Mode scheduling.
+    fn idempotent_hint(&self) -> bool {
+        false
+    }
+
+    /// Validates arguments against the tool's input schema.
+    fn validate_input(&self, input: &serde_json::Value) -> Result<(), String> {
+        crate::schema::validate(&self.input_schema(), input)
+    }
+
+    /// Validates the tool output against the optional output schema.
+    fn validate_output(&self, output: &ToolOutput) -> Result<(), String> {
+        let Some(schema) = self.output_schema() else {
+            return Ok(());
+        };
+        match serde_json::from_str::<serde_json::Value>(&output.text) {
+            Ok(value) => crate::schema::validate(&schema, &value),
+            Err(_) => Ok(()),
+        }
+    }
+
     async fn execute(
         &self,
         input: serde_json::Value,
@@ -221,10 +280,299 @@ struct RegistryState {
     deferred: HashMap<String, Arc<dyn Tool>>,
     active_deferred: Vec<String>,
     active_deferred_set: HashSet<String>,
+    sources: HashMap<String, ToolSource>,
+    hidden: HashSet<String>,
+    direct: HashSet<String>,
+    revision: u64,
 }
 
-/// Workspace-scoped tool registry separating always-present `core` tools from
-/// `deferred` tools promoted in append-only order via `tools.search`.
+/// One editable view handed to [`ToolRegistry::transform`].
+///
+/// Edits are applied in place on the registry's copy of the state and bump the
+/// registry revision exactly once when the transform finishes.
+pub struct ToolRegistryEdit<'a> {
+    state: &'a mut RegistryState,
+    changed: bool,
+}
+
+impl ToolRegistryEdit<'_> {
+    pub fn add_core(&mut self, tool: Arc<dyn Tool>, source: ToolSource) {
+        let name = tool.name().to_owned();
+        if !self.state.core.contains_key(&name) {
+            self.state.core_order.push(name.clone());
+        }
+        self.state.deferred.remove(&name);
+        self.state.deferred_order.retain(|n| n != &name);
+        self.state.sources.insert(name.clone(), source);
+        self.state.core.insert(name, tool);
+        self.changed = true;
+    }
+
+    pub fn add_deferred(&mut self, tool: Arc<dyn Tool>, source: ToolSource) {
+        let name = tool.name().to_owned();
+        if !self.state.deferred.contains_key(&name) {
+            self.state.deferred_order.push(name.clone());
+        }
+        self.state.core.remove(&name);
+        self.state.core_order.retain(|n| n != &name);
+        self.state.sources.insert(name.clone(), source);
+        self.state.deferred.insert(name, tool);
+        self.changed = true;
+    }
+
+    pub fn update(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.name().to_owned();
+        if self.state.core.contains_key(&name) {
+            self.state.core.insert(name, tool);
+        } else {
+            self.state.deferred.insert(name, tool);
+        }
+        self.changed = true;
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let removed =
+            self.state.core.remove(name).is_some() | self.state.deferred.remove(name).is_some();
+        if removed {
+            self.state.core_order.retain(|n| n != name);
+            self.state.deferred_order.retain(|n| n != name);
+            self.state.sources.remove(name);
+            self.state.hidden.remove(name);
+            self.state.direct.remove(name);
+            self.state.active_deferred_set.remove(name);
+            self.state.active_deferred.retain(|n| n != name);
+            self.changed = true;
+        }
+        removed
+    }
+
+    /// Removes every tool registered with the given source tag.
+    pub fn remove_source(&mut self, source: ToolSource) -> usize {
+        let names: Vec<String> = self
+            .state
+            .sources
+            .iter()
+            .filter(|(_, s)| **s == source)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut removed = 0;
+        for name in names {
+            if self.remove(&name) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Removes every tool whose name starts with `prefix`.
+    pub fn remove_prefix(&mut self, prefix: &str) -> usize {
+        let names: Vec<String> = self
+            .state
+            .core
+            .keys()
+            .chain(self.state.deferred.keys())
+            .filter(|n| n.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut removed = 0;
+        for name in names {
+            if self.remove(&name) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Renames a registered tool, moving it to the end of its bucket.
+    pub fn rename(&mut self, old: &str, new: &str) -> bool {
+        let tool = self
+            .state
+            .core
+            .remove(old)
+            .or_else(|| self.state.deferred.remove(old));
+        let Some(tool) = tool else {
+            return false;
+        };
+        let was_core = self.state.core_order.iter().any(|n| n == old);
+        self.state.core_order.retain(|n| n != old);
+        self.state.deferred_order.retain(|n| n != old);
+        let source = self
+            .state
+            .sources
+            .remove(old)
+            .unwrap_or(ToolSource::Builtin);
+        let hidden = self.state.hidden.remove(old);
+        let direct = self.state.direct.remove(old);
+
+        let boxed = RenamedTool {
+            inner: tool,
+            name: new.to_owned(),
+        };
+        let tool: Arc<dyn Tool> = Arc::new(boxed);
+        if was_core {
+            if !self.state.core.contains_key(new) {
+                self.state.core_order.push(new.to_owned());
+            }
+            self.state.core.insert(new.to_owned(), tool);
+        } else {
+            if !self.state.deferred.contains_key(new) {
+                self.state.deferred_order.push(new.to_owned());
+            }
+            self.state.deferred.insert(new.to_owned(), tool);
+        }
+        self.state.sources.insert(new.to_owned(), source);
+        if hidden {
+            self.state.hidden.insert(new.to_owned());
+        }
+        if direct {
+            self.state.direct.insert(new.to_owned());
+        }
+        self.changed = true;
+        true
+    }
+
+    /// Rewrites every tool name under `prefix` to `new_prefix`.
+    pub fn namespace(&mut self, prefix: &str, new_prefix: &str) -> usize {
+        let names: Vec<String> = self
+            .state
+            .core
+            .keys()
+            .chain(self.state.deferred.keys())
+            .filter(|n| n.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut moved = 0;
+        for name in names {
+            let new_name = format!("{new_prefix}{}", &name[prefix.len()..]);
+            if self.rename(&name, &new_name) {
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    pub fn set_source(&mut self, name: &str, source: ToolSource) -> bool {
+        if !self.state.core.contains_key(name) && !self.state.deferred.contains_key(name) {
+            return false;
+        }
+        self.state.sources.insert(name.to_owned(), source);
+        self.changed = true;
+        true
+    }
+
+    pub fn set_hidden(&mut self, name: &str, hidden: bool) {
+        if hidden {
+            self.state.hidden.insert(name.to_owned());
+        } else {
+            self.state.hidden.remove(name);
+        }
+        self.changed = true;
+    }
+
+    pub fn set_direct(&mut self, name: &str, direct: bool) {
+        if direct {
+            self.state.direct.insert(name.to_owned());
+        } else {
+            self.state.direct.remove(name);
+        }
+        self.changed = true;
+    }
+}
+
+/// Wrapper returned by [`ToolRegistryEdit::rename`] so the registry can keep an
+/// `Arc<dyn Tool>` under a new name.
+struct RenamedTool {
+    inner: Arc<dyn Tool>,
+    name: String,
+}
+
+#[async_trait]
+impl Tool for RenamedTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        self.inner.input_schema()
+    }
+    fn effect_class(&self, input: &serde_json::Value) -> ToolEffectClass {
+        self.inner.effect_class(input)
+    }
+    fn conflict_key(&self, input: &serde_json::Value) -> Option<String> {
+        self.inner.conflict_key(input)
+    }
+    fn is_shell(&self) -> bool {
+        self.inner.is_shell()
+    }
+    fn max_inline_chars(&self) -> usize {
+        self.inner.max_inline_chars()
+    }
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        self.inner.output_schema()
+    }
+    fn idempotent_hint(&self) -> bool {
+        self.inner.idempotent_hint()
+    }
+    fn validate_input(&self, input: &serde_json::Value) -> Result<(), String> {
+        self.inner.validate_input(input)
+    }
+    fn validate_output(&self, output: &ToolOutput) -> Result<(), String> {
+        self.inner.validate_output(output)
+    }
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.inner.execute(input, ctx).await
+    }
+}
+
+/// Policy for one request snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct ToolSnapshotPolicy {
+    /// Tools the posture refuses outright are omitted from the snapshot.
+    pub permissions: crate::permissions::PermissionPosture,
+    /// Whether deferred tools activated through `tools.search` join the direct list.
+    pub include_activated_deferred: bool,
+}
+
+impl ToolSnapshotPolicy {
+    pub fn for_posture(permissions: crate::permissions::PermissionPosture) -> Self {
+        Self {
+            permissions,
+            include_activated_deferred: false,
+        }
+    }
+}
+
+/// Per-request tool view: direct tool schemas sent to the provider and the
+/// deferred tools reachable only through `code.execute` / `tools.search`.
+#[derive(Debug, Clone, Default)]
+pub struct ToolSnapshot {
+    pub revision: u64,
+    pub direct: Vec<ToolSpec>,
+    pub deferred: Vec<ToolSpec>,
+    pub hidden_count: usize,
+    pub denied_count: usize,
+}
+
+impl ToolSnapshot {
+    pub fn direct_specs(&self) -> &[ToolSpec] {
+        &self.direct
+    }
+
+    pub fn deferred_specs(&self) -> &[ToolSpec] {
+        &self.deferred
+    }
+}
+
+/// Workspace-scoped tool registry separating `core` tools from named
+/// `deferred` tools. Every registered tool is exposed on each request in
+/// deterministic registration order; `tools.search` remains available for
+/// schema lookup and discovery.
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     state: Arc<RwLock<RegistryState>>,
@@ -277,25 +625,145 @@ impl ToolRegistry {
     }
 
     pub fn register_core(&self, tool: Arc<dyn Tool>) {
+        self.register_core_with_source(tool, ToolSource::Builtin);
+    }
+
+    pub fn register_core_with_source(&self, tool: Arc<dyn Tool>, source: ToolSource) {
         let name = tool.name().to_owned();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !guard.core.contains_key(&name) {
             guard.core_order.push(name.clone());
         }
+        guard.sources.insert(name.clone(), source);
         guard.core.insert(name, tool);
+        guard.revision += 1;
     }
 
     pub fn register_deferred(&self, tool: Arc<dyn Tool>) {
+        self.register_deferred_with_source(tool, ToolSource::Builtin);
+    }
+
+    pub fn register_deferred_with_source(&self, tool: Arc<dyn Tool>, source: ToolSource) {
         let name = tool.name().to_owned();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if !guard.deferred.contains_key(&name) {
             guard.deferred_order.push(name.clone());
         }
+        guard.sources.insert(name.clone(), source);
         guard.deferred.insert(name, tool);
+        guard.revision += 1;
     }
 
-    /// Demotes registered core tools into the deferred registry so they remain
-    /// executable and discoverable via `tools.search` without inflating `core_tool_specs`.
+    /// Current catalogue revision, bumped by every registration, removal, or transform.
+    pub fn revision(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
+    /// Returns the source of a registered tool (or `None` if unknown).
+    pub fn source_of(&self, name: &str) -> Option<ToolSource> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sources
+            .get(name)
+            .copied()
+    }
+
+    /// Applies an atomic catalogue edit and bumps the revision once.
+    pub fn transform<R>(&self, f: impl FnOnce(&mut ToolRegistryEdit<'_>) -> R) -> R {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let changed = {
+            let mut edit = ToolRegistryEdit {
+                state: &mut guard,
+                changed: false,
+            };
+            let out = f(&mut edit);
+            (out, edit.changed)
+        };
+        let (out, changed) = changed;
+        if changed {
+            guard.revision += 1;
+        }
+        out
+    }
+
+    /// Removes a tool by name.
+    pub fn remove(&self, name: &str) -> bool {
+        self.transform(|edit| edit.remove(name))
+    }
+
+    /// Lists registered `(name, source)` pairs in deterministic order.
+    pub fn list_with_sources(&self) -> Vec<(String, ToolSource)> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .core_order
+            .iter()
+            .chain(guard.deferred_order.iter())
+            .map(|name| {
+                (
+                    name.clone(),
+                    guard
+                        .sources
+                        .get(name)
+                        .copied()
+                        .unwrap_or(ToolSource::Builtin),
+                )
+            })
+            .collect()
+    }
+
+    /// Builds the per-request tool view: filters hidden and permission-denied
+    /// tools, splits direct tools from deferred-only tools, keeping deterministic order.
+    pub fn snapshot(&self, policy: &ToolSnapshotPolicy) -> ToolSnapshot {
+        use crate::permissions::{PermissionRequest, Verdict, action_class_for_tool};
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = ToolSnapshot {
+            revision: guard.revision,
+            ..ToolSnapshot::default()
+        };
+        let mut consider = |name: &str, tool: &Arc<dyn Tool>, bucket_is_core: bool| {
+            if guard.hidden.contains(name) {
+                snapshot.hidden_count += 1;
+                return;
+            }
+            let class = action_class_for_tool(
+                name,
+                tool.is_shell(),
+                tool.effect_class(&serde_json::json!({})),
+            );
+            let request = PermissionRequest::new(name.to_owned(), class);
+            if matches!(policy.permissions.judge(&request), Verdict::Deny(_)) {
+                snapshot.denied_count += 1;
+                return;
+            }
+            let direct = bucket_is_core
+                || guard.direct.contains(name)
+                || (policy.include_activated_deferred && guard.active_deferred_set.contains(name));
+            if direct {
+                snapshot.direct.push(spec_for(tool.as_ref()));
+            } else {
+                snapshot.deferred.push(spec_for(tool.as_ref()));
+            }
+        };
+        for name in &guard.core_order {
+            if let Some(tool) = guard.core.get(name) {
+                consider(name, tool, true);
+            }
+        }
+        for name in &guard.deferred_order {
+            if let Some(tool) = guard.deferred.get(name) {
+                consider(name, tool, false);
+            }
+        }
+        drop(consider);
+        snapshot
+    }
+
+    /// Moves registered core tools into the deferred bucket without hiding them
+    /// from `active_tool_specs()`; `core_tool_specs()` still reports only core.
     pub fn defer_core_tools(&self, names: &[&str]) -> usize {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         let mut moved = 0usize;
@@ -308,6 +776,9 @@ impl ToolRegistry {
                 guard.deferred.insert(name.to_owned(), tool);
                 moved += 1;
             }
+        }
+        if moved > 0 {
+            guard.revision += 1;
         }
         moved
     }
@@ -344,16 +815,17 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Returns core specs followed by promoted deferred specs in append-only order.
+    /// Returns every registered tool spec: core tools first, then deferred
+    /// tools in deterministic registration order.
     pub fn active_tool_specs(&self) -> Vec<ToolSpec> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut specs = Vec::with_capacity(guard.core_order.len() + guard.active_deferred.len());
+        let mut specs = Vec::with_capacity(guard.core_order.len() + guard.deferred_order.len());
         for name in &guard.core_order {
             if let Some(tool) = guard.core.get(name) {
                 specs.push(spec_for(tool.as_ref()));
             }
         }
-        for name in &guard.active_deferred {
+        for name in &guard.deferred_order {
             if let Some(tool) = guard.deferred.get(name) {
                 specs.push(spec_for(tool.as_ref()));
             }
@@ -361,11 +833,16 @@ impl ToolRegistry {
         specs
     }
 
-    /// Searches deferred tools by case-insensitive substring and promotes matches
-    /// into `active_deferred` in append-only order so earlier schemas stay stable.
+    /// Searches deferred tools by case-insensitive substring and records matches
+    /// in `active_deferred` for introspection. All tools are already exposed by
+    /// `active_tool_specs()`.
     pub fn search_and_activate(&self, query: &str, limit: usize) -> Vec<ToolSpec> {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        search_and_activate_locked(&mut guard, query, limit)
+        let out = search_and_activate_locked(&mut guard, query, limit);
+        if !out.is_empty() {
+            guard.revision += 1;
+        }
+        out
     }
 }
 
@@ -489,8 +966,7 @@ fn matches_category_alias(needle: &str, tool_name_lower: &str) -> bool {
     }
 }
 
-/// Built-in `tools.search` tool that discovers deferred tools and promotes them
-/// into the active schema in append-only order.
+/// Built-in `tools.search` tool that returns matching registered tool schemas.
 pub struct ToolsSearchTool {
     state: Weak<RwLock<RegistryState>>,
 }
@@ -508,7 +984,7 @@ impl Tool for ToolsSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search and load deferred tools by category or name prefix (e.g. browser, computer, git, process, code, lsp, db, ticket, media, cron, skills, bots, companion, mcp)."
+        "Search registered tools by category or name prefix and return their schemas (e.g. browser, computer, git, process, code, lsp, db, ticket, media, cron, skills, bots, companion, mcp). All tools are already directly callable."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -2020,8 +2496,7 @@ mod tests {
         assert!(!core_names.contains(&"browser.navigate".to_owned()));
         assert!(registry.get("browser.navigate").is_some());
 
-        let found = registry.search_and_activate("browser.*", 5);
-        assert_eq!(found.len(), 2);
+        // Deferred tools are exposed immediately, before any tools.search call.
         let active_names: Vec<String> = registry
             .active_tool_specs()
             .into_iter()
@@ -2029,8 +2504,20 @@ mod tests {
             .collect();
         assert!(active_names.contains(&"browser.navigate".to_owned()));
         assert!(active_names.contains(&"browser.click".to_owned()));
+        assert!(!active_names.contains(&"media.play".to_owned()));
+
+        let found = registry.search_and_activate("browser.*", 5);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "browser.navigate");
+        assert_eq!(found[1].name, "browser.click");
 
         registry.register_deferred(Arc::new(DummyTool("media.play")));
+        let active_after: Vec<String> = registry
+            .active_tool_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(active_after.contains(&"media.play".to_owned()));
         let multi = registry.search_and_activate("media play audio", 5);
         assert!(multi.iter().any(|s| s.name == "media.play"));
         let multi_browser = registry.search_and_activate("browser open", 5);

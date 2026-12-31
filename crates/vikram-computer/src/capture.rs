@@ -12,8 +12,16 @@ pub struct CapturedFrame {
 
 impl CapturedFrame {
     pub fn new(width: u32, height: u32, bytes: Vec<u8>) -> Self {
-        let hash = bytes.iter().fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64));
-        Self { id: uuid::Uuid::new_v4(), width, height, bytes, hash }
+        let hash = bytes
+            .iter()
+            .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64));
+        Self {
+            id: uuid::Uuid::new_v4(),
+            width,
+            height,
+            bytes,
+            hash,
+        }
     }
 }
 
@@ -37,7 +45,9 @@ pub struct Frame {
 pub struct DryRunCapturer;
 
 impl DryRunCapturer {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 }
 
 impl Capturer for DryRunCapturer {
@@ -52,8 +62,14 @@ pub struct InMemoryCapturer {
 }
 
 impl InMemoryCapturer {
-    pub fn new() -> Self { Self { last: std::sync::Mutex::new(None) } }
-    pub fn last_frame(&self) -> Option<CapturedFrame> { self.last.lock().unwrap().clone() }
+    pub fn new() -> Self {
+        Self {
+            last: std::sync::Mutex::new(None),
+        }
+    }
+    pub fn last_frame(&self) -> Option<CapturedFrame> {
+        self.last.lock().unwrap().clone()
+    }
 }
 
 impl Capturer for InMemoryCapturer {
@@ -70,9 +86,17 @@ pub struct CapturerRegistry {
 }
 
 impl CapturerRegistry {
-    pub fn new() -> Self { Self { capturers: Default::default() } }
-    pub fn register(&mut self, name: String, c: Box<dyn Capturer>) { self.capturers.insert(name, c); }
-    pub fn get(&self, name: &str) -> Option<&dyn Capturer> { self.capturers.get(name).map(|b| b.as_ref()) }
+    pub fn new() -> Self {
+        Self {
+            capturers: Default::default(),
+        }
+    }
+    pub fn register(&mut self, name: String, c: Box<dyn Capturer>) {
+        self.capturers.insert(name, c);
+    }
+    pub fn get(&self, name: &str) -> Option<&dyn Capturer> {
+        self.capturers.get(name).map(|b| b.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,7 +106,12 @@ pub struct ChangeGate {
 }
 
 impl ChangeGate {
-    pub fn new(threshold: u64) -> Self { Self { last_hash: None, threshold } }
+    pub fn new(threshold: u64) -> Self {
+        Self {
+            last_hash: None,
+            threshold,
+        }
+    }
     pub fn changed(&mut self, frame: &CapturedFrame) -> bool {
         let prev = self.last_hash;
         self.last_hash = Some(frame.hash);
@@ -92,21 +121,34 @@ impl ChangeGate {
         }
     }
     pub fn fit_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-        if w <= max_w && h <= max_h { return (w, h); }
+        if w <= max_w && h <= max_h {
+            return (w, h);
+        }
         let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
-        ((w as f64 * scale).round() as u32, (h as f64 * scale).round() as u32)
+        (
+            (w as f64 * scale).round() as u32,
+            (h as f64 * scale).round() as u32,
+        )
     }
     pub fn downscale(bytes: &[u8], factor: usize) -> Vec<u8> {
-        if factor <= 1 { return bytes.to_vec(); }
+        if factor <= 1 {
+            return bytes.to_vec();
+        }
         bytes.iter().step_by(factor).copied().collect()
     }
     pub fn diff_score(a: &[u8], b: &[u8]) -> u64 {
         let n = a.len().min(b.len());
         let mut diff = 0u64;
-        for i in 0..n { if a[i] != b[i] { diff += 1; } }
+        for i in 0..n {
+            if a[i] != b[i] {
+                diff += 1;
+            }
+        }
         diff + a.len().abs_diff(b.len()) as u64
     }
-    pub fn encode_jpeg_stub(_bytes: &[u8]) -> Vec<u8> { vec![] }
+    pub fn encode_jpeg_stub(_bytes: &[u8]) -> Vec<u8> {
+        vec![]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,16 +158,33 @@ pub struct FrameRing {
 }
 
 impl FrameRing {
-    pub fn new(capacity: usize) -> Self { Self { capacity, frames: Vec::with_capacity(capacity) } }
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            frames: Vec::with_capacity(capacity),
+        }
+    }
     pub fn push(&mut self, frame: CapturedFrame) {
-        if self.capacity == 0 { return; }
-        if self.frames.len() >= self.capacity { self.frames.remove(0); }
+        if self.capacity == 0 {
+            return;
+        }
+        if self.frames.len() >= self.capacity {
+            self.frames.remove(0);
+        }
         self.frames.push(frame);
     }
-    pub fn len(&self) -> usize { self.frames.len() }
-    pub fn is_empty(&self) -> bool { self.frames.is_empty() }
-    pub fn latest(&self) -> Option<&CapturedFrame> { self.frames.last() }
-    pub fn capacity(&self) -> usize { self.capacity }
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+    pub fn latest(&self) -> Option<&CapturedFrame> {
+        self.frames.last()
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
 }
 
 /// Default cache-safe screenshot history budget (`768 KiB`).
@@ -304,7 +363,9 @@ impl ScreenshotBudget {
         };
         self.history.clear();
 
-        if latest.bytes.len() > self.compact_budget_bytes && latest.encoding == ScreenshotEncoding::Png {
+        if latest.bytes.len() > self.compact_budget_bytes
+            && latest.encoding == ScreenshotEncoding::Png
+        {
             if let Some((jpeg, quality)) =
                 compress_png_to_jpeg_native(&latest.bytes, self.compact_budget_bytes)
             {

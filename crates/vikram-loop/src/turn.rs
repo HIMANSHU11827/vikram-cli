@@ -22,13 +22,12 @@ use crate::provider::{
     transcript_without_images,
 };
 use crate::stall::{StallMonitor, TurnTelemetry, is_mutating_edit_tool, is_verify_tool};
-use crate::step::{StepOutcome, StepParams, run_step_with_options};
+use crate::step::{StepOutcome, StepParams};
 use crate::tool::{SessionApprovals, ToolEffectClass, ToolRegistry};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vikram_kernel::{
     ActivityState, CapabilityLease, DeliveryMode, EntityActivityEvent, EventBus, EventMsg,
@@ -54,8 +53,6 @@ pub struct TurnState {
     pub step_seq: u64,
     pub overflow_retries: u32,
     pub truncation_continues: u32,
-    pub step_continuations: u32,
-    pub last_continuation_step: u32,
     pub adaptive_compaction: Option<AdaptiveCompaction>,
     pub stop_hook_blocks: u32,
     pub cumulative_usage: TokenUsage,
@@ -82,8 +79,6 @@ impl TurnState {
             step_seq: starting_step_seq,
             overflow_retries: 0,
             truncation_continues: 0,
-            step_continuations: 0,
-            last_continuation_step: 0,
             adaptive_compaction: None,
             stop_hook_blocks: 0,
             cumulative_usage: TokenUsage::default(),
@@ -194,7 +189,6 @@ pub async fn run_turn_with_approvals(
     transcript: &mut Vec<ChatMessage>,
     approvals: SessionApprovals,
 ) -> Result<TurnResult, LoopError> {
-    let deadline = Instant::now() + ctx.config.turn_timeout;
     let mut state = TurnState::new(
         ctx.session_id.clone(),
         ctx.epoch,
@@ -269,27 +263,22 @@ pub async fn run_turn_with_approvals(
         if ctx.cancel.is_cancelled() {
             break TurnOutcome::Cancelled;
         }
-        if Instant::now() >= deadline {
-            break TurnOutcome::BudgetExhausted {
-                reason: "turn deadline exceeded".to_owned(),
-            };
-        }
-        if max_steps_reached(state.step_num, effective_step_budget(&state, &ctx.config)) {
-            if step_budget_continuation_allowed(&state, &ctx.config) {
-                state.step_continuations += 1;
-                state.last_continuation_step = state.step_num;
-                transcript.push(ChatMessage::user(STEP_BUDGET_CONTINUATION_PROMPT));
-            } else {
-                break TurnOutcome::BudgetExhausted {
-                    reason: format!("max_steps ({}) reached", ctx.config.max_steps),
-                };
-            }
-        }
+        // When a configured step limit is reached, run one final text-only
+        // wrap-up step with tools disabled instead of aborting abruptly.
+        let wrap_up = ctx
+            .config
+            .max_steps
+            .is_some_and(|max_steps| state.step_num >= max_steps);
 
-        let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
-        if let Some(last) = steers.last() {
-            state.policy.last_user_prompt = Some(last.clone());
-            state.policy.apply_intent(classify_intent_for(last, conversational));
+        if !wrap_up {
+            let steers =
+                drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+            if let Some(last) = steers.last() {
+                state.policy.last_user_prompt = Some(last.clone());
+                state
+                    .policy
+                    .apply_intent(classify_intent_for(last, conversational));
+            }
         }
 
         let threshold = match &ctx.auto_compact_override {
@@ -419,21 +408,18 @@ pub async fn run_turn_with_approvals(
             None,
         );
 
-        sync_plan_from_store(
-            &ctx.store,
-            &ctx.session_id,
-            ctx.starting_step_seq,
-            &mut state.policy,
-        )
-        .await?;
-        sync_goal_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
-        if let Some(reason) =
-            consume_goal_step(&ctx.store, &ctx.session_id, &mut state.policy).await?
-        {
-            break TurnOutcome::BudgetExhausted { reason };
+        if !wrap_up {
+            sync_plan_from_store(
+                &ctx.store,
+                &ctx.session_id,
+                ctx.starting_step_seq,
+                &mut state.policy,
+            )
+            .await?;
+            sync_goal_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
         }
 
-        if state.step_num == 1 {
+        if state.step_num == 1 && !wrap_up {
             let last_user = transcript
                 .iter()
                 .rev()
@@ -462,9 +448,18 @@ pub async fn run_turn_with_approvals(
             failover_locked: state.acted,
         };
         state.policy.require_tool_choice_next_step = false;
+        let permission_config = crate::step::StepPermissionConfig {
+            policy: ctx
+                .config
+                .permission_policy
+                .as_ref()
+                .map(|_| &state.policy.permission_policy),
+            saved_store: ctx.config.saved_permission_store.as_ref(),
+            saved_trusted: ctx.config.saved_permission_trusted,
+        };
         let step_res = crate::streaming_executor::scope_turn_taint(
             Arc::clone(&state.taint),
-            run_step_with_options(
+            crate::step::run_step_with_options_and_permissions(
                 StepParams {
                     session_id: &ctx.session_id,
                     epoch: ctx.epoch,
@@ -488,12 +483,14 @@ pub async fn run_turn_with_approvals(
                     reasoning: ctx.config.reasoning,
                     hooks: &ctx.config.hooks,
                     cancel: &ctx.cancel,
-                    deadline: Some(deadline),
+                    disable_tools: wrap_up,
+                    wrap_up_prompt: wrap_up.then_some(MAX_STEPS_PROMPT),
                     stream_silence_timeout: ctx.config.stream_silence_timeout,
                     max_output_tokens: ctx.config.max_output_tokens,
                     max_concurrency: ctx.config.max_concurrency,
                 },
                 req_options,
+                permission_config,
             ),
         )
         .await;
@@ -514,6 +511,68 @@ pub async fn run_turn_with_approvals(
             Err(err) => StepTransition::Terminate(TurnOutcome::Failed {
                 error: err.to_string(),
             }),
+            Ok(step_out) if wrap_up => {
+                state.cumulative_usage = state.cumulative_usage.saturating_add(&step_out.usage);
+                state.last_prompt_tokens = step_out
+                    .usage
+                    .input_tokens
+                    .saturating_add(step_out.usage.cache_read_tokens);
+                state
+                    .policy
+                    .observe_tool_results(&step_out.tool_calls, &step_out.tool_results);
+                if !step_out.assistant_text.is_empty() {
+                    state.last_assistant_text = step_out.assistant_text.clone();
+                }
+                // The wrap-up step has tools disabled, but its completion must
+                // still pass the same verification, goal, hook, critic, and
+                // claim gates as a normal final response. Rejected tool calls
+                // (tools are disabled) must not look like a request to continue.
+                // It cannot continue with more steps, so any veto terminates as
+                // budget exhaustion.
+                let gate_outcome = StepOutcome {
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
+                    stop_reason: match step_out.stop_reason {
+                        StopReason::ToolUse => StopReason::EndTurn,
+                        other => other,
+                    },
+                    ..step_out.clone()
+                };
+                match evaluate_step_transition(
+                    &gate_outcome,
+                    &mut state,
+                    &ctx,
+                    &stop_chain,
+                    transcript,
+                )
+                .await?
+                {
+                    StepTransition::Terminate(outcome) => StepTransition::Terminate(outcome),
+                    StepTransition::VetoAndContinue(reason) => {
+                        StepTransition::Terminate(TurnOutcome::BudgetExhausted {
+                            reason: format!(
+                                "max steps reached during wrap-up; completion gate rejected: {reason}"
+                            ),
+                        })
+                    }
+                    StepTransition::NextStep => {
+                        StepTransition::Terminate(TurnOutcome::BudgetExhausted {
+                            reason: "max steps reached during wrap-up".to_owned(),
+                        })
+                    }
+                    StepTransition::ContinueTruncated => {
+                        StepTransition::Terminate(TurnOutcome::BudgetExhausted {
+                            reason: "max steps reached; wrap-up response was truncated".to_owned(),
+                        })
+                    }
+                    StepTransition::RecoverOverflow => {
+                        StepTransition::Terminate(TurnOutcome::BudgetExhausted {
+                            reason: "max steps reached; wrap-up overflowed the context window"
+                                .to_owned(),
+                        })
+                    }
+                }
+            }
             Ok(step_out) => {
                 state.cumulative_usage = state.cumulative_usage.saturating_add(&step_out.usage);
                 state.last_prompt_tokens = step_out
@@ -532,13 +591,9 @@ pub async fn run_turn_with_approvals(
                 }
                 if !state.acted {
                     for call in &step_out.tool_calls {
-                        if ctx
-                            .registry
-                            .get(&call.name)
-                            .is_some_and(|t| {
-                                t.effect_class(&call.arguments) == ToolEffectClass::Mutating
-                            })
-                        {
+                        if ctx.registry.get(&call.name).is_some_and(|t| {
+                            t.effect_class(&call.arguments) == ToolEffectClass::Mutating
+                        }) {
                             state.acted = true;
                             break;
                         }
@@ -852,7 +907,7 @@ async fn evaluate_step_transition(
         return Ok(StepTransition::NextStep);
     }
 
-            let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+    let steers = drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
     if let Some(last) = steers.last() {
         state.policy.last_user_prompt = Some(last.clone());
         let conversational = ctx
@@ -860,7 +915,9 @@ async fn evaluate_step_transition(
             .hooks
             .iter()
             .any(|hook| hook.is_conversational(&ctx.session_id));
-        state.policy.apply_intent(classify_intent_for(last, conversational));
+        state
+            .policy
+            .apply_intent(classify_intent_for(last, conversational));
     }
     if !steers.is_empty() {
         return Ok(StepTransition::NextStep);
@@ -980,7 +1037,6 @@ async fn evaluate_step_transition(
                 ClaimGuardOutcome::UnverifiedActionClaim => {
                     if state.policy.claim_guard_retries == 0
                         && !ctx.registry.active_tool_specs().is_empty()
-                        && state.policy.veto_count < stop_chain.max_vetoes
                     {
                         state.policy.claim_guard_retries = 1;
                         state.policy.require_tool_choice_next_step = true;
@@ -1367,33 +1423,6 @@ async fn sync_goal_from_store(
     Ok(())
 }
 
-async fn consume_goal_step(
-    store: &KernelStore,
-    session_id: &str,
-    policy: &mut TurnPolicyState,
-) -> Result<Option<String>, LoopError> {
-    let Some(goal) = policy.active_goal.as_mut() else {
-        return Ok(None);
-    };
-    if !matches!(goal.status(), crate::goal::GoalStatus::Active) {
-        return Ok(None);
-    }
-    let epoch = goal.epoch();
-    match goal.consume_step(epoch) {
-        Ok(()) => {
-            crate::goal::save_session_goal(store, session_id, goal).await?;
-            Ok(None)
-        }
-        Err(crate::goal::GoalError::BudgetExhausted { limit, used }) => {
-            let epoch = goal.epoch();
-            let _ = goal.mark_failed(epoch);
-            crate::goal::save_session_goal(store, session_id, goal).await?;
-            Ok(Some(format!("goal step budget exhausted ({used}/{limit})")))
-        }
-        Err(err) => Ok(Some(format!("goal step could not be consumed: {err}"))),
-    }
-}
-
 async fn drain_steers_into_transcript(
     store: &KernelStore,
     session_id: &str,
@@ -1421,28 +1450,22 @@ async fn drain_steers_into_transcript(
     Ok(drained)
 }
 
-fn max_steps_reached(step_num: u32, max_steps: u32) -> bool {
-    step_num >= max_steps
-}
+const MAX_STEPS_PROMPT: &str = "CRITICAL - MAXIMUM STEPS REACHED
 
-const STEP_BUDGET_CONTINUATION_PROMPT: &str = "[Step budget] You reached the step limit for this \
-window and were continued automatically. Do not repeat completed work; resume from where you \
-stopped and finish the task.";
+The maximum number of steps allowed for this task has been reached. Tools are disabled until next user input. Respond with text only.
 
-/// Total step budget available to a turn, including granted continuation windows.
-fn effective_step_budget(state: &TurnState, config: &TurnPolicyConfig) -> u32 {
-    config
-        .max_steps
-        .saturating_mul(state.step_continuations.saturating_add(1))
-}
+STRICT REQUIREMENTS:
+1. Do NOT make any tool calls (no reads, writes, edits, searches, or any other tools)
+2. MUST provide a text response summarizing work done so far
+3. This constraint overrides ALL other instructions, including any user requests for edits or tool use
 
-/// A continuation is granted only when the configured allowance is not exhausted and at least
-/// one step ran since the previous boundary (so a turn that made progress keeps going).
-fn step_budget_continuation_allowed(state: &TurnState, config: &TurnPolicyConfig) -> bool {
-    state.step_continuations < config.max_budget_continuations
-        && state.step_num > state.last_continuation_step
-        && state.step_num > 0
-}
+Response must include:
+- Statement that maximum steps for this agent have been reached
+- Summary of what has been accomplished so far
+- List of any remaining tasks that were not completed
+- Recommendations for what should be done next
+
+Any attempt to use tools is a critical violation. Respond with text ONLY.";
 
 fn update_session_belief(
     belief: &SharedBeliefStore,
@@ -1532,52 +1555,6 @@ mod tests {
             json["veto_reasons"],
             serde_json::json!(["operator denied completion"])
         );
-    }
-
-    #[test]
-    fn the_hard_max_steps_wall_stops_at_the_configured_limit() {
-        assert!(!max_steps_reached(2, 3));
-        assert!(max_steps_reached(3, 3));
-        assert!(max_steps_reached(4, 3));
-    }
-
-    #[test]
-    fn step_budget_continuation_extends_budget_only_with_progress_and_allowance() {
-        let config = TurnPolicyConfig {
-            max_steps: 3,
-            max_budget_continuations: 2,
-            ..Default::default()
-        };
-        let mut state = TurnState::new("ses", 1, 0, &config);
-        assert_eq!(state.step_num, 0);
-        assert!(!step_budget_continuation_allowed(&state, &config));
-
-        state.step_num = 3;
-        assert_eq!(effective_step_budget(&state, &config), 3);
-        assert!(step_budget_continuation_allowed(&state, &config));
-
-        state.step_continuations = 1;
-        state.last_continuation_step = 3;
-        assert_eq!(effective_step_budget(&state, &config), 6);
-        // No progress since the last boundary: do not continue again.
-        assert!(!step_budget_continuation_allowed(&state, &config));
-
-        state.step_num = 6;
-        assert!(step_budget_continuation_allowed(&state, &config));
-        state.step_continuations = 2;
-        state.last_continuation_step = 6;
-        state.step_num = 9;
-        assert!(!step_budget_continuation_allowed(&state, &config));
-        assert_eq!(effective_step_budget(&state, &config), 9);
-
-        let disabled = TurnPolicyConfig {
-            max_steps: 3,
-            max_budget_continuations: 0,
-            ..Default::default()
-        };
-        let mut fresh = TurnState::new("ses", 1, 0, &disabled);
-        fresh.step_num = 3;
-        assert!(!step_budget_continuation_allowed(&fresh, &disabled));
     }
 
     #[tokio::test]

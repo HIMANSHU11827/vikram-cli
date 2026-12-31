@@ -4,16 +4,27 @@ use std::sync::LazyLock;
 static REDACTION_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     // Patterns: key=value, password, token, api_key, secret, bearer, sk-, ghp_, AKIA, JWT
     let patterns: &[(&str, &str)] = &[
-        (r"(?i)(api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*\S+", "$1=[REDACTED]"),
+        (
+            r"(?i)(api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*\S+",
+            "$1=[REDACTED]",
+        ),
         (r"Bearer\s+\S+", "Bearer [REDACTED]"),
         (r"sk-[A-Za-z0-9_-]+", "[REDACTED]"),
         (r"ghp_[A-Za-z0-9_]+", "[REDACTED]"),
         (r"AKIA[A-Z0-9]+", "[REDACTED]"),
-        (r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]"),
+        (
+            r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+            "[REDACTED]",
+        ),
     ];
     patterns
         .iter()
-        .map(|(pat, repl)| (Regex::new(pat).expect("valid static redaction regex"), *repl))
+        .map(|(pat, repl)| {
+            (
+                Regex::new(pat).expect("valid static redaction regex"),
+                *repl,
+            )
+        })
         .collect()
 });
 
@@ -48,7 +59,8 @@ mod tests {
     fn bearer() {
         assert_eq!(redact_text("Bearer xyz"), "Bearer [REDACTED]");
     }
-}/// True when a memory note/line is only assistant greeting chatter (e.g. "note: Good morning,
+}
+/// True when a memory note/line is only assistant greeting chatter (e.g. "note: Good morning,
 /// sir. I am online and at your service."). Such lines are never durable memory and must not be
 /// injected into prompts, where the model otherwise copies the greeting pattern into replies.
 pub fn is_greeting_memory_line(line: &str) -> bool {
@@ -94,7 +106,6 @@ pub fn strip_greeting_memory_lines(text: &str) -> String {
         .collect();
     kept.join("\n")
 }
-
 
 #[cfg(test)]
 mod greeting_memory_tests {

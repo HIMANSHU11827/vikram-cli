@@ -76,12 +76,6 @@
 //! Nothing below is faked: every one of these is absent rather than simulated, so no caller can
 //! mistake a no-op for a delivered message.
 //!
-//! - **Media outbound from a remote URL**: `ImageUrlHandler` downloads the URL with
-//!   `yuanbao_media.download_url` (SSRF-guarded, redirect-validated, size-capped streaming GET) and
-//!   then uploads those bytes to COS. Nothing in this gateway hands a URL to the platform, and the
-//!   download side is not ported here, so [`PlatformAdapter::send_media`] refuses a
-//!   [`MediaSource::Url`] with a typed failure and issues no request at all rather than uploading
-//!   something it never saw.
 //! - **Native video / voice elements**: `TIMVideoFileElem` / `TIMSoundElem` body builders do not
 //!   exist in the reference — `send_direct` sends every non-image attachment through
 //!   `DocumentHandler` (adapter.py:2437–2439), so a video or audio payload travels as a
@@ -143,6 +137,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::md5;
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
 use crate::helpers::{codepoint_len, truncate_message};
+use crate::media_fetch::{MediaFetchLimits, fetch_media_bytes_with_content_type};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -196,7 +191,7 @@ pub const TOKEN_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
 /// Single-message character limit (`YuanbaoAdapter.MAX_TEXT_CHUNK`).
-pub const YUANBAO_MAX_MESSAGE_LENGTH: usize = 4000;
+pub const YUANBAO_MAX_MESSAGE_LENGTH: usize = 1200;
 
 /// How long an inbound message id stays "already seen" (`MessageDeduplicator(ttl_seconds=300)`).
 pub const DEDUP_TTL: Duration = Duration::from_secs(300);
@@ -270,6 +265,11 @@ pub const COS_SIGNATURE_TTL_SECONDS: i64 = 3600;
 
 /// Outbound media size cap (`YuanbaoAdapter.MEDIA_MAX_SIZE_MB`), in megabytes.
 pub const YUANBAO_MEDIA_MAX_SIZE_MB: u64 = 50;
+
+/// Outbound URL-media fetch cap, the same [`YUANBAO_MEDIA_MAX_SIZE_MB`] media ceiling the
+/// reference passes to `yuanbao_media.download_url` from `ImageUrlHandler.acquire_file`.
+pub const YUANBAO_REMOTE_MEDIA_MAX_BYTES: usize =
+    (YUANBAO_MEDIA_MAX_SIZE_MB as usize) * 1024 * 1024;
 
 /// TIM image format number for an unknown or absent MIME type (`get_image_format` → `255`).
 pub const TIM_IMAGE_FORMAT_UNKNOWN: u64 = 255;
@@ -2432,6 +2432,57 @@ pub fn media_msg_body(
     }
 }
 
+/// The reference's `download_url` keeps the response's media type up to the first `;` and trims it
+/// (`yuanbao_media.py`). Validate it as a single MIME token before it can become a COS `PUT`
+/// header, rejecting parameters, control characters and malformed values rather than forwarding
+/// them. The octet-stream default is returned as `None` so the filename fallback still applies,
+/// matching `ImageUrlHandler` / `upload_to_cos`.
+fn normalized_remote_content_type(header: Option<&str>) -> Option<String> {
+    let candidate = header?.split(';').next()?.trim();
+    if candidate.is_empty() || candidate.len() > 255 || !candidate.contains('/') {
+        return None;
+    }
+    let valid = candidate.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'/' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    });
+    if !valid || candidate.eq_ignore_ascii_case("application/octet-stream") {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+/// Typed result for a failed outbound URL-media download. The fetch helper's reasons never carry
+/// the URL or any payload; map oversized bodies to `too_long`, connection failures to retryable
+/// `transient`, and unsafe/empty/non-http targets to `bad_format`.
+fn remote_media_failure(reason: &str) -> SendFailure {
+    let message = format!("yuanbao media download failed: {reason}");
+    if reason.contains("byte limit") {
+        SendFailure::permanent(message, "too_long")
+    } else if reason == "the attachment could not be downloaded" {
+        SendFailure::transient(message)
+    } else {
+        SendFailure::permanent(message, "bad_format")
+    }
+}
+
 /// The filename a handler uses when the caller gave none: `"image.jpg"` for images,
 /// `"document"` otherwise (`_read_local_file`'s `default_name`).
 pub fn default_media_filename(kind: MediaKind) -> &'static str {
@@ -2905,6 +2956,8 @@ struct Runtime {
     dedup: Dedup,
     pending: VecDeque<MessageEvent>,
     last_error: Option<String>,
+    /// Recent non-addressed group messages, observed for context but not dispatched.
+    group_transcript: VecDeque<(String, String)>,
 }
 
 impl Runtime {
@@ -2920,6 +2973,7 @@ impl Runtime {
             dedup: Dedup::new(DEDUP_TTL, DEDUP_CAPACITY),
             pending: VecDeque::new(),
             last_error: None,
+            group_transcript: VecDeque::new(),
         }
     }
 }
@@ -3430,9 +3484,29 @@ impl YuanbaoAdapter {
             return None;
         }
         let bot_id = runtime.bot_id.clone();
+        let is_group = !push.group_code.is_empty();
+        if is_group && !push.addressed_to(&bot_id) {
+            // Group messages that do not address the bot are observed into a bounded transcript
+            // instead of dispatched (Hermes `GroupAtGuardMiddleware`).
+            runtime.group_transcript.push_back((
+                push.group_code.clone(),
+                format!(
+                    "{}: {}",
+                    if push.sender_nickname.is_empty() {
+                        push.from_account.as_str()
+                    } else {
+                        push.sender_nickname.as_str()
+                    },
+                    text
+                ),
+            ));
+            while runtime.group_transcript.len() > 200 {
+                runtime.group_transcript.pop_front();
+            }
+            return None;
+        }
         drop(runtime);
 
-        let is_group = !push.group_code.is_empty();
         let chat_id = if is_group {
             format!("group:{}", push.group_code)
         } else if !push.from_account.is_empty() {
@@ -3728,17 +3802,47 @@ impl YuanbaoAdapter {
         if !self.is_connected() {
             return Err(SendFailure::transient("Not connected"));
         }
+        let mut resolved_media;
+        let mut remote_content_type = None;
+        let media = match &media.source {
+            MediaSource::Bytes(_) => media,
+            MediaSource::Url(url) => {
+                let limits = MediaFetchLimits {
+                    max_bytes: YUANBAO_REMOTE_MEDIA_MAX_BYTES,
+                    ..MediaFetchLimits::default()
+                };
+                let fetched = match fetch_media_bytes_with_content_type(
+                    self.transport.as_ref(),
+                    url,
+                    &limits,
+                )
+                .await
+                {
+                    Ok(fetched) => fetched,
+                    Err(reason) => return Err(remote_media_failure(&reason)),
+                };
+                remote_content_type =
+                    normalized_remote_content_type(fetched.content_type.as_deref());
+                resolved_media = media.clone();
+                resolved_media.source = MediaSource::Bytes(fetched.body);
+                if resolved_media
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .is_none()
+                {
+                    let basename = basename_from_url(url);
+                    if !basename.is_empty() {
+                        resolved_media.filename = Some(basename);
+                    }
+                }
+                &resolved_media
+            }
+        };
         let bytes = match &media.source {
             MediaSource::Bytes(bytes) => bytes,
-            MediaSource::Url(url) => {
-                return Err(SendFailure::permanent(
-                    format!(
-                        "yuanbao media sends need bytes: the reference downloads {url:?} through its \
-                         SSRF-guarded fetch and re-uploads it, which this adapter does not implement"
-                    ),
-                    "bad_format",
-                ));
-            }
+            MediaSource::Url(_) => unreachable!("URL media was resolved above"),
         };
         let filename = match media.filename.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.to_string(),
@@ -3756,7 +3860,7 @@ impl YuanbaoAdapter {
         }
         let declared = media.mime.as_deref().unwrap_or_default().trim();
         let content_type = if declared.is_empty() {
-            guess_mime_type(&filename)
+            remote_content_type.unwrap_or_else(|| guess_mime_type(&filename))
         } else {
             declared.to_string()
         };
@@ -3908,22 +4012,42 @@ impl PlatformAdapter for YuanbaoAdapter {
         true
     }
 
+    /// Send an image URL through the same guarded download and COS upload path. The reference's
+    /// `ImageUrlHandler` returns a failed result on download/upload failure rather than falling
+    /// back to a text link.
+    async fn send_image(
+        &self,
+        chat_id: &str,
+        url: &str,
+        caption: Option<&str>,
+        _metadata: Option<Value>,
+    ) -> SendResult {
+        let mut media = OutboundMedia::image_url(url);
+        if let Some(caption) = caption {
+            media = media.with_caption(caption);
+        }
+        self.send_media(chat_id, &media, None).await
+    }
+
     /// Send one attachment through the reference's COS flow (`MediaSendHandler.handle`,
     /// yuanbao_media.py):
     ///
-    /// 1. **validate** — connected, bytes present, at most [`YUANBAO_MEDIA_MAX_SIZE_MB`]
-    ///    (`MessageSender.validate_media`). Nothing is requested before these hold.
-    /// 2. **credentials** — `POST {api_domain}/api/resource/genUploadInfo` for temporary COS
+    /// 1. **download** — a [`MediaSource::Url`] is fetched through [`fetch_media_bytes`] under
+    ///    [`YUANBAO_REMOTE_MEDIA_MAX_BYTES`] (SSRF/scheme/redirect/size guarded; matching
+    ///    `yuanbao_media.download_url`), and its URL basename supplies the filename when absent.
+    /// 2. **validate** — connected, bytes present, at most [`YUANBAO_MEDIA_MAX_SIZE_MB`]
+    ///    (`MessageSender.validate_media`).
+    /// 3. **credentials** — `POST {api_domain}/api/resource/genUploadInfo` for temporary COS
     ///    credentials ([`cos_credentials_request`]).
-    /// 3. **upload** — a `q-sign-algorithm=sha1` `PUT` of the bytes to
+    /// 4. **upload** — a `q-sign-algorithm=sha1` `PUT` of the bytes to
     ///    `https://{bucket}.cos.accelerate.myqcloud.com/{key}` ([`cos_upload_plan`]).
-    /// 4. **message** — the media element ([`media_msg_body`]: `TIMImageElem` for an image,
+    /// 5. **message** — the media element ([`media_msg_body`]: `TIMImageElem` for an image,
     ///    `TIMFileElem` for everything else) plus the caption as a trailing `TIMTextElem`, sent over
     ///    the existing binary socket. `reply_to` rides along as the group `ref_msg_id`.
     ///
-    /// A [`MediaSource::Url`] is refused with zero requests: the reference downloads remote URLs
-    /// itself (`download_url`, SSRF-guarded) and re-uploads the bytes, and this adapter has no such
-    /// fetch, so it will not pretend a URL it never read was delivered.
+    /// URL-media download failures are returned as typed failures (never downgraded to text,
+    /// matching the reference's `ImageUrlHandler` path): unsafe/empty targets are `bad_format`,
+    /// oversized bodies are `too_long`, and transport failures are retryable `transient`.
     ///
     /// Every failure is reported as a failure, and the message names the phase it happened in
     /// (`yuanbao media credentials:` / `upload:` / `message:`). A failed upload cannot be followed
@@ -4812,6 +4936,10 @@ mod tests {
         responses: Mutex<
             VecDeque<Result<crate::transport::HttpResponse, crate::transport::TransportError>>,
         >,
+        byte_responses: Mutex<
+            VecDeque<Result<crate::transport::BytesResponse, crate::transport::TransportError>>,
+        >,
+        byte_caps: Mutex<Vec<usize>>,
     }
 
     impl MockTransport {
@@ -4819,7 +4947,31 @@ mod tests {
             Arc::new(Self {
                 requests: Mutex::new(Vec::new()),
                 responses: Mutex::new(VecDeque::new()),
+                byte_responses: Mutex::new(VecDeque::new()),
+                byte_caps: Mutex::new(Vec::new()),
             })
+        }
+
+        fn script_bytes(&self, bytes: Vec<u8>) {
+            lock(&self.byte_responses).push_back(Ok(crate::transport::BytesResponse {
+                body: bytes,
+                content_type: None,
+            }));
+        }
+
+        fn script_bytes_with_content_type(&self, bytes: Vec<u8>, content_type: &str) {
+            lock(&self.byte_responses).push_back(Ok(crate::transport::BytesResponse {
+                body: bytes,
+                content_type: Some(content_type.to_string()),
+            }));
+        }
+
+        fn script_bytes_error(&self, error: crate::transport::TransportError) {
+            lock(&self.byte_responses).push_back(Err(error));
+        }
+
+        fn byte_caps(&self) -> Vec<usize> {
+            lock(&self.byte_caps).clone()
         }
 
         fn script(&self, response: Value) {
@@ -4860,6 +5012,29 @@ mod tests {
                 Some(response) => response,
                 None => Err(crate::transport::TransportError::Request(
                     "mock transport ran out of scripted responses".to_string(),
+                )),
+            }
+        }
+
+        async fn execute_bytes(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, crate::transport::TransportError> {
+            Ok(self.execute_bytes_response(request, max_bytes).await?.body)
+        }
+
+        async fn execute_bytes_response(
+            &self,
+            request: HttpRequest,
+            max_bytes: usize,
+        ) -> Result<crate::transport::BytesResponse, crate::transport::TransportError> {
+            lock(&self.requests).push(request);
+            lock(&self.byte_caps).push(max_bytes);
+            match lock(&self.byte_responses).pop_front() {
+                Some(response) => response,
+                None => Err(crate::transport::TransportError::Request(
+                    "mock transport ran out of scripted byte responses".to_string(),
                 )),
             }
         }
@@ -6327,27 +6502,262 @@ mod tests {
     // ---- outbound media: refusals and phase ordering ----
 
     #[tokio::test]
-    async fn send_media_refuses_a_remote_url_without_any_request() {
+    async fn send_image_downloads_the_url_under_the_cap_and_uploads_it() {
         let socket = MockSocket::new();
         let transport = MockTransport::new();
         let adapter = connected_adapter(&socket, &transport).await;
+        socket.auto_reply();
 
-        let media = OutboundMedia::image_url("https://example.test/cat.png");
+        let png = png_fixture();
+        transport.script_bytes(png.clone());
+        transport.script(cos_credentials_fixture());
+        transport.script(json!({"ETag": "\"etag-1\""}));
+
+        let url = "https://cdn.example.test/cat.png?token=secret";
+        let result = adapter
+            .send_image("direct:user-2", url, Some("look"), None)
+            .await;
+        assert!(result.success, "{result:?}");
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3, "GET, genUploadInfo, COS PUT");
+        assert_eq!(requests[0].method, crate::transport::HttpMethod::Get);
+        assert_eq!(requests[0].url, url);
+        assert!(
+            requests[0].headers.is_empty(),
+            "the media GET carries no Yuanbao token"
+        );
+        assert_eq!(transport.byte_caps(), vec![YUANBAO_REMOTE_MEDIA_MAX_BYTES]);
+        let credentials_body: Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap_or_default()).expect("json");
+        assert_eq!(credentials_body["fileName"], json!("cat.png"));
+        assert_eq!(requests[2].method, crate::transport::HttpMethod::Put);
+        assert_eq!(header(&requests[2], "Content-Type"), Some("image/png"));
+        assert_eq!(requests[2].body.as_deref(), Some(png.as_slice()));
+
+        let sent = socket.sent();
+        assert_eq!(sent.len(), 1);
+        let frame = decode_conn_msg(&sent[0]).expect("frame decodes");
+        let body = Fields::parse(&frame.data).expect("payload parses");
+        let elements = body.repeated_messages(5).expect("elements parse");
+        assert_eq!(elements.len(), 2, "media element then caption");
+        let media_element = decode_msg_body_element(&elements[0]).expect("media element");
+        assert_eq!(media_element.msg_type, TIM_IMAGE_ELEM);
+        assert_eq!(media_element.msg_content.image_format, 3);
+        let info = &media_element.msg_content.image_info_array[0];
+        assert_eq!(info.size, png.len() as u64);
+        assert_eq!(info.url, COS_RESOURCE_URL);
+        assert_eq!(
+            decode_msg_body_element(&elements[1]).expect("caption element"),
+            MsgBodyElement::text("look")
+        );
+    }
+
+    #[tokio::test]
+    async fn send_media_downloads_a_document_url_and_derives_its_name_and_mime() {
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        socket.auto_reply();
+
+        let pdf = b"%PDF-1.4 remote fixture".to_vec();
+        transport.script_bytes(pdf.clone());
+        transport.script(cos_credentials_fixture());
+        transport.script(json!({}));
+
+        let media = OutboundMedia::new(
+            MediaKind::Document,
+            MediaSource::Url("https://files.example.test/reports/final.pdf?token=secret".into()),
+        );
         let result = adapter.send_media("direct:user-2", &media, None).await;
+        assert!(result.success, "{result:?}");
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, crate::transport::HttpMethod::Get);
+        assert_eq!(transport.byte_caps(), vec![YUANBAO_REMOTE_MEDIA_MAX_BYTES]);
+        let credentials_body: Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap_or_default()).expect("json");
+        assert_eq!(credentials_body["fileName"], json!("final.pdf"));
+        assert_eq!(
+            header(&requests[2], "Content-Type"),
+            Some("application/pdf")
+        );
+        assert_eq!(requests[2].body.as_deref(), Some(pdf.as_slice()));
+
+        let sent = socket.sent();
+        assert_eq!(sent.len(), 1);
+        let frame = decode_conn_msg(&sent[0]).expect("frame decodes");
+        let body = Fields::parse(&frame.data).expect("payload parses");
+        let elements = body.repeated_messages(5).expect("elements parse");
+        let element = decode_msg_body_element(&elements[0]).expect("file element");
+        assert_eq!(element.msg_type, TIM_FILE_ELEM);
+        assert_eq!(element.msg_content.file_name, "final.pdf");
+        assert_eq!(element.msg_content.file_size, pdf.len() as u64);
+    }
+
+    #[test]
+    fn remote_content_type_normalization_strips_parameters_and_rejects_malformed_values() {
+        assert_eq!(
+            normalized_remote_content_type(Some("image/webp; charset=binary")).as_deref(),
+            Some("image/webp")
+        );
+        assert_eq!(
+            normalized_remote_content_type(Some("application/pdf")).as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            normalized_remote_content_type(Some("application/octet-stream")),
+            None
+        );
+        assert_eq!(
+            normalized_remote_content_type(Some("Application/Octet-Stream; charset=binary")),
+            None
+        );
+        assert_eq!(
+            normalized_remote_content_type(Some("image/png\r\nX-Injected: yes")),
+            None
+        );
+        assert_eq!(normalized_remote_content_type(Some("not-a-mime")), None);
+        assert_eq!(normalized_remote_content_type(Some("")), None);
+        assert_eq!(normalized_remote_content_type(None), None);
+    }
+
+    #[tokio::test]
+    async fn send_media_uses_the_response_content_type_and_falls_back_when_it_is_unusable() {
+        // A valid response Content-Type wins over the URL extension, with parameters stripped the
+        // way `download_url` does before `upload_to_cos` sees it.
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        socket.auto_reply();
+        let png = png_fixture();
+        transport.script_bytes_with_content_type(png.clone(), "image/webp; charset=binary");
+        transport.script(cos_credentials_fixture());
+        transport.script(json!({"ETag": "\"etag-1\""}));
+        let result = adapter
+            .send_image(
+                "direct:user-2",
+                "https://cdn.example.test/cat.png",
+                None,
+                None,
+            )
+            .await;
+        assert!(result.success, "{result:?}");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(header(&requests[2], "Content-Type"), Some("image/webp"));
+        assert_eq!(requests[2].body.as_deref(), Some(png.as_slice()));
+
+        // A header that tries to smuggle another header is ignored; the filename fallback is used.
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        socket.auto_reply();
+        transport.script_bytes_with_content_type(png.clone(), "image/png\r\nX-Injected: yes");
+        transport.script(cos_credentials_fixture());
+        transport.script(json!({"ETag": "\"etag-2\""}));
+        let result = adapter
+            .send_image(
+                "direct:user-2",
+                "https://cdn.example.test/fallback.png",
+                None,
+                None,
+            )
+            .await;
+        assert!(result.success, "{result:?}");
+        let requests = transport.requests();
+        assert_eq!(header(&requests[2], "Content-Type"), Some("image/png"));
+        assert!(requests.iter().all(|request| {
+            request
+                .headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("x-injected"))
+        }));
+
+        // The octet-stream default also falls back to the filename's extension.
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        socket.auto_reply();
+        transport.script_bytes_with_content_type(
+            png.clone(),
+            "application/octet-stream; charset=binary",
+        );
+        transport.script(cos_credentials_fixture());
+        transport.script(json!({"ETag": "\"etag-3\""}));
+        let result = adapter
+            .send_image(
+                "direct:user-2",
+                "https://cdn.example.test/fallback.png",
+                None,
+                None,
+            )
+            .await;
+        assert!(result.success, "{result:?}");
+        let requests = transport.requests();
+        assert_eq!(header(&requests[2], "Content-Type"), Some("image/png"));
+    }
+
+    #[tokio::test]
+    async fn url_download_refusals_and_failures_are_typed_without_any_text_fallback() {
+        // Unsafe/private targets are refused before the byte transport is called, and
+        // `send_image` must not downgrade the failure to a text link.
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        let result = adapter
+            .send_image(
+                "direct:user-2",
+                "http://127.0.0.1/cat.png",
+                Some("look"),
+                None,
+            )
+            .await;
         assert!(!result.success);
         assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
         assert!(!result.retryable);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.contains("need bytes"), "{error}");
-        assert!(
-            error.contains("cat.png"),
-            "the refused URL is named: {error}"
-        );
-        assert!(
-            transport.requests().is_empty(),
-            "a URL is never uploaded unseen"
-        );
-        assert!(socket.sent().is_empty(), "and never announced");
+        assert!(transport.requests().is_empty());
+        assert!(socket.sent().is_empty());
+
+        // A transport failure during the GET is retryable and stops before credentials/upload.
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        transport.script_bytes_error(crate::transport::TransportError::Request(
+            "reset".to_string(),
+        ));
+        let result = adapter
+            .send_media(
+                "direct:user-2",
+                &OutboundMedia::image_url("https://cdn.example.test/cat.png"),
+                None,
+            )
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("transient"));
+        assert!(result.retryable);
+        assert_eq!(transport.requests().len(), 1);
+        assert!(socket.sent().is_empty());
+
+        // A body over the 50 MiB URL cap is refused as too_long before any upload.
+        let socket = MockSocket::new();
+        let transport = MockTransport::new();
+        let adapter = connected_adapter(&socket, &transport).await;
+        transport.script_bytes_error(crate::transport::TransportError::TooLarge(
+            YUANBAO_REMOTE_MEDIA_MAX_BYTES,
+        ));
+        let result = adapter
+            .send_media(
+                "direct:user-2",
+                &OutboundMedia::image_url("https://cdn.example.test/big.png"),
+                None,
+            )
+            .await;
+        assert!(!result.success);
+        assert_eq!(result.error_kind.as_deref(), Some("too_long"));
+        assert_eq!(transport.requests().len(), 1);
+        assert!(socket.sent().is_empty());
     }
 
     #[tokio::test]

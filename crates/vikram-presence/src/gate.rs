@@ -686,7 +686,14 @@ mod tests {
             in_meeting: true,
             ..Default::default()
         };
-        let v_m_att = attention.allow("k1", AttentionSeverity::Attention, &meeting, t0, None, false);
+        let v_m_att = attention.allow(
+            "k1",
+            AttentionSeverity::Attention,
+            &meeting,
+            t0,
+            None,
+            false,
+        );
         assert!(!v_m_att.speak && !v_m_att.show);
         let v_m_urg = attention.allow("k1", AttentionSeverity::Urgent, &meeting, t0, None, false);
         assert!(!v_m_urg.speak && v_m_urg.show);
@@ -695,7 +702,11 @@ mod tests {
             in_gaming: true,
             ..Default::default()
         };
-        assert!(!attention.allow("k1", AttentionSeverity::Attention, &gaming, t0, None, false).show);
+        assert!(
+            !attention
+                .allow("k1", AttentionSeverity::Attention, &gaming, t0, None, false)
+                .show
+        );
 
         // Quiet mode suppresses speak but allows show
         let quiet = AttentionPresence {
@@ -710,18 +721,33 @@ mod tests {
         for i in 0..3 {
             let key = format!("msg-{i}");
             let ts = t0 + (i as u64) * 60_000;
-            let allowed = attention.allow(&key, AttentionSeverity::Attention, &normal, ts, None, false);
+            let allowed =
+                attention.allow(&key, AttentionSeverity::Attention, &normal, ts, None, false);
             assert!(allowed.speak && allowed.show);
             attention.record_said(key, ts);
         }
 
         // 4th non-urgent interruption within the same hour is suppressed from speaking
-        let capped = attention.allow("msg-3", AttentionSeverity::Attention, &normal, t0 + 180_000, None, false);
+        let capped = attention.allow(
+            "msg-3",
+            AttentionSeverity::Attention,
+            &normal,
+            t0 + 180_000,
+            None,
+            false,
+        );
         assert!(!capped.speak && capped.show);
         assert_eq!(capped.why, "enough interruptions this hour");
 
         // Urgent still breaks through
-        let urgent = attention.allow("msg-urg", AttentionSeverity::Urgent, &normal, t0 + 180_000, None, false);
+        let urgent = attention.allow(
+            "msg-urg",
+            AttentionSeverity::Urgent,
+            &normal,
+            t0 + 180_000,
+            None,
+            false,
+        );
         assert!(urgent.speak && urgent.show);
 
         // After 1 hour passes, sliding window opens again

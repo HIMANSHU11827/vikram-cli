@@ -48,7 +48,10 @@ pub struct PerceptionPipeline {
 
 impl PerceptionPipeline {
     pub fn new(perceiver: Box<dyn ScreenPerceiver>) -> Self {
-        Self { perceiver, last: None }
+        Self {
+            perceiver,
+            last: None,
+        }
     }
 
     pub fn diff_score(&self, a: &PerceptionResult, b: &PerceptionResult) -> f32 {
@@ -76,7 +79,15 @@ mod tests {
     #[test]
     fn basic_perceiver_returns_elements() {
         let mut t = ElementTable::new();
-        t.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        t.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let p = BasicPerceiver::new(t);
         let f = CapturedFrame::new(1, 1, vec![]);
         let r = p.perceive(&f);
@@ -88,7 +99,15 @@ mod tests {
     #[test]
     fn pipeline_stores_last_and_diff() {
         let mut t = ElementTable::new();
-        t.insert(Element { id: "1".into(), role: "button".into(), name: "OK".into(), x: 0, y: 0, width: 10, height: 10 });
+        t.insert(Element {
+            id: "1".into(),
+            role: "button".into(),
+            name: "OK".into(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
         let p = Box::new(BasicPerceiver::new(t));
         let mut pipe = PerceptionPipeline::new(p);
         let f = CapturedFrame::new(1, 1, vec![]);

@@ -113,6 +113,7 @@ async fn run_prompt_executes_streamed_tool_then_completes() {
                 usage: TokenUsage {
                     input_tokens: 10,
                     output_tokens: 5,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                 },
@@ -125,6 +126,7 @@ async fn run_prompt_executes_streamed_tool_then_completes() {
                 usage: TokenUsage {
                     input_tokens: 20,
                     output_tokens: 8,
+                    reasoning_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                 },
@@ -145,7 +147,7 @@ async fn run_prompt_executes_streamed_tool_then_completes() {
     // Guards the hang: without a working TurnFinished signal this would block for 30 minutes.
     tokio::time::timeout(
         Duration::from_secs(20),
-        vikram_os::commands::run_app_prompt(&app, "what is in main.rs?", 8, false),
+        vikram_os::commands::run_app_prompt(&app, "what is in main.rs?", Some(8), false),
     )
     .await
     .expect("run_app_prompt must return once the turn finishes")
@@ -182,7 +184,7 @@ async fn run_persists_redacted_session_report_artifact() {
             vikram_os::commands::RunOptions {
                 prompt: "say hello",
                 images: &[],
-                max_steps: 8,
+                max_steps: Some(8),
                 session_id: "run-report-1".into(),
                 output_format: vikram_os::commands::RunOutputFormat::Json,
                 verify_runner: None,
@@ -535,7 +537,7 @@ async fn run_stream_json_emits_ordered_jsonl_with_terminal_event() {
         vikram_os::commands::run_app_prompt_with_format(
             &app,
             "say hello",
-            8,
+            Some(8),
             false,
             vikram_os::commands::RunOutputFormat::StreamJson,
             &mut output,
@@ -565,10 +567,15 @@ async fn run_stream_json_emits_ordered_jsonl_with_terminal_event() {
 }
 
 #[tokio::test]
-async fn tool_registry_deferred_tools_are_opt_in() {
+async fn tool_registry_exposes_builtin_tools() {
     let registry = ToolRegistry::with_builtins();
-    assert!(registry.get("tools.search").is_some());
-    assert!(registry.get("lcm.expand").is_some());
+    let names: Vec<String> = registry
+        .active_tool_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(names.iter().any(|name| name == "tools.search"));
+    assert!(names.iter().any(|name| name == "lcm.expand"));
 }
 
 #[test]
@@ -1261,7 +1268,7 @@ async fn app_wires_ask_user_tool_and_multimodal_run() {
             &app,
             "inspect image and ask",
             &attachments,
-            6,
+            Some(6),
             false,
         ),
     )
@@ -1370,12 +1377,12 @@ fn completions_helper_writes_output_and_ignores_broken_pipe() {
 }
 
 #[tokio::test]
-async fn doctor_registers_82_core_tools_including_computer_focus_and_browser_stream() {
+async fn doctor_registers_85_core_tools_including_computer_focus_and_browser_stream() {
     let dir = tempfile::TempDir::new().unwrap();
     let empty_home = dir.path().join("empty-vikram-home");
     std::fs::create_dir_all(&empty_home).unwrap();
 
-    // Runtime check: code_mode = false registers 82 core tools including the new ones.
+    // Runtime check: code_mode = false registers 85 core tools including the new ones.
     let app = vikram_os::VikramOsApp::open_kernel_only(
         dir.path(),
         dir.path().join(".vikram-rt"),
@@ -1390,9 +1397,10 @@ async fn doctor_registers_82_core_tools_including_computer_focus_and_browser_str
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(tool_names.len(), 82, "tools: {tool_names:?}");
+    assert_eq!(tool_names.len(), 85, "tools: {tool_names:?}");
     assert!(tool_names.iter().any(|n| n == "computer.focus"));
     assert!(tool_names.iter().any(|n| n == "computer.guide"));
+    assert!(tool_names.iter().any(|n| n == "computer.elements"));
     assert!(tool_names.iter().any(|n| n == "browser.stream"));
     assert!(tool_names.iter().any(|n| n == "skill.delete"));
     assert!(tool_names.iter().any(|n| n == "ticket.delete"));
@@ -1421,7 +1429,7 @@ async fn doctor_registers_82_core_tools_including_computer_focus_and_browser_str
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("core tools    : 82 ["), "{stdout}");
+    assert!(stdout.contains("core tools    : 85 ["), "{stdout}");
     assert!(stdout.contains("computer.focus"), "{stdout}");
     assert!(stdout.contains("browser.stream"), "{stdout}");
 }
@@ -1579,4 +1587,239 @@ fn profile_flag_rejects_conflicts_and_bad_names() {
     }
     assert!(!dir.path().join("escape").exists());
     assert!(!home.join(".vikram").exists());
+}
+
+#[test]
+fn cli_mcp_add_list_trust_and_untrust_round_trip() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .env("VIKRAM_HOME", &home)
+            .env("HOME", dir.path())
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("NVIDIA_API_KEY")
+            .arg("--workspace")
+            .arg(&ws)
+            .args(args)
+            .output()
+            .expect("binary runs")
+    };
+
+    // Empty workspace: JSON list is `[]`, human list reports trust state.
+    let list = run(&[
+        "--sandbox",
+        "off",
+        "--confinement",
+        "none",
+        "mcp",
+        "list",
+        "--json",
+    ]);
+    assert!(
+        list.status.success(),
+        "mcp list failed: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&list.stdout).trim(), "[]");
+
+    let trust = run(&["mcp", "trust"]);
+    assert!(
+        trust.status.success(),
+        "mcp trust failed: {}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+    let trust_stdout = String::from_utf8_lossy(&trust.stdout);
+    assert!(trust_stdout.contains("is now trusted"), "{trust_stdout}");
+    let trust_dir = home.join("mcp-trusted-workspaces");
+    let markers: Vec<_> = std::fs::read_dir(&trust_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(std::fs::read_to_string(&markers[0]).unwrap(), "trusted\n");
+
+    let human = run(&["--sandbox", "off", "--confinement", "none", "mcp", "list"]);
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human.status.success(), "{human_stdout}");
+    assert!(
+        human_stdout.contains("no external MCP servers configured"),
+        "{human_stdout}"
+    );
+    assert!(human_stdout.contains("trusted=true"), "{human_stdout}");
+
+    // Add a local and a remote server through the CLI.
+    let add_local = run(&[
+        "mcp",
+        "add",
+        "local",
+        "--command",
+        "/bin/true",
+        "--arg",
+        "server.js",
+        "--env",
+        "TOKEN=a=b",
+        "--cwd",
+        "sub",
+        "--startup-timeout",
+        "150",
+        "--catalog-timeout",
+        "250",
+        "--execution-timeout",
+        "350",
+        "--protocol",
+        "legacy",
+        "--type",
+        "local",
+    ]);
+    let add_local_stderr = String::from_utf8_lossy(&add_local.stderr);
+    assert!(add_local.status.success(), "{add_local_stderr}");
+    assert!(
+        String::from_utf8_lossy(&add_local.stdout).contains("saved MCP server `local`"),
+        "{}",
+        String::from_utf8_lossy(&add_local.stdout)
+    );
+
+    let add_remote = run(&[
+        "mcp",
+        "add",
+        "remote",
+        "--url",
+        "http://127.0.0.1:1/mcp",
+        "--header",
+        "Authorization=Bearer token",
+        "--timeout",
+        "120",
+        "--protocol",
+        "2026-07-28",
+        "--type",
+        "http",
+    ]);
+    let add_remote_stderr = String::from_utf8_lossy(&add_remote.stderr);
+    assert!(add_remote.status.success(), "{add_remote_stderr}");
+
+    let config_path = ws.join(".vikram").join("mcp.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let local = &doc["mcpServers"]["local"];
+    assert_eq!(local["command"], "/bin/true");
+    assert_eq!(local["args"], serde_json::json!(["server.js"]));
+    assert_eq!(local["env"]["TOKEN"], "a=b");
+    assert_eq!(local["cwd"], "sub");
+    assert_eq!(
+        local["timeout"],
+        serde_json::json!({"startup": 150, "catalog": 250, "execution": 350})
+    );
+    assert_eq!(local["protocol"], "legacy");
+    assert!(local.get("type").is_none());
+    assert!(local.get("disabled").is_none());
+
+    let remote = &doc["mcpServers"]["remote"];
+    assert_eq!(remote["url"], "http://127.0.0.1:1/mcp");
+    assert_eq!(remote["headers"]["Authorization"], "Bearer token");
+    assert_eq!(remote["timeout"], 120);
+    assert_eq!(remote["protocol"], "2026-07-28");
+    assert!(remote.get("type").is_none());
+
+    // Invalid add is rejected without touching the saved file.
+    let bad_add = run(&[
+        "mcp",
+        "add",
+        "bad",
+        "--command",
+        "node",
+        "--url",
+        "http://127.0.0.1:1/mcp",
+    ]);
+    assert!(!bad_add.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_add.stderr);
+    assert!(bad_stderr.contains("not both"), "{bad_stderr}");
+    let after_bad: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(after_bad["mcpServers"].get("bad").is_none());
+
+    // Trusted list reports both servers (connection failures included) with trust state.
+    let listed = run(&[
+        "--sandbox",
+        "off",
+        "--confinement",
+        "none",
+        "mcp",
+        "list",
+        "--json",
+    ]);
+    let listed_stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(listed.status.success(), "{listed_stderr}");
+    let items: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&listed.stdout)).unwrap();
+    let items = items.as_array().expect("list JSON array");
+    assert_eq!(items.len(), 2, "{items:?}");
+    let names: Vec<&str> = items
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["local", "remote"]);
+    assert_eq!(items[0]["transport"], "stdio");
+    assert_eq!(items[1]["transport"], "http");
+    for item in items {
+        assert_eq!(item["tools"], 0);
+        assert!(item["error"].is_string(), "{item}");
+        assert_eq!(item["workspace_trusted"], true, "{item}");
+    }
+
+    let listed_human = run(&["--sandbox", "off", "--confinement", "none", "mcp", "list"]);
+    let listed_human_stdout = String::from_utf8_lossy(&listed_human.stdout);
+    assert!(listed_human.status.success(), "{listed_human_stdout}");
+    assert!(
+        listed_human_stdout.contains("trusted=true"),
+        "{listed_human_stdout}"
+    );
+
+    let untrust = run(&["mcp", "untrust"]);
+    let untrust_stderr = String::from_utf8_lossy(&untrust.stderr);
+    assert!(untrust.status.success(), "{untrust_stderr}");
+    assert!(
+        String::from_utf8_lossy(&untrust.stdout).contains("is now untrusted"),
+        "{}",
+        String::from_utf8_lossy(&untrust.stdout)
+    );
+    assert!(!markers[0].exists());
+
+    let untrusted_list = run(&[
+        "--sandbox",
+        "off",
+        "--confinement",
+        "none",
+        "mcp",
+        "list",
+        "--json",
+    ]);
+    assert!(
+        untrusted_list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&untrusted_list.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&untrusted_list.stdout).trim(), "[]");
+
+    let missing = dir.path().join("missing-workspace");
+    let missing_trust = Command::new(BIN)
+        .env("VIKRAM_HOME", &home)
+        .env("HOME", dir.path())
+        .arg("--workspace")
+        .arg(&ws)
+        .args(["mcp", "trust"])
+        .arg(&missing)
+        .output()
+        .expect("binary runs");
+    assert!(!missing_trust.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_trust.stderr);
+    assert!(
+        missing_stderr.contains("cannot resolve workspace path"),
+        "{missing_stderr}"
+    );
 }

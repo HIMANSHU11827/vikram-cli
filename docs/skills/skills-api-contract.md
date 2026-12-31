@@ -510,3 +510,27 @@ records what the code actually does, so the two cannot be read as contradictory.
 | R7 `Yaml::strings` map arm | true |
 | R8 warnings for non-scalar `metadata`, unknown `vikram:` keys, tag union | **not implemented**. No warnings, no union; the explicit `vikram:` field wins |
 | R9 code changes to match | partly; the four gaps are R3's wording, R5, R8 |
+
+
+## Unified OS skill service (v2 path)
+
+`crates/vikram-os/src/skills_service.rs` is the single active skill service.
+It merges filesystem discovery (workspace and home skill directories, using the
+`vikram-skills` catalog/trust/budgets) with plugin-registered skills from v2
+plugins (`SkillService::new(workspace, home, plugin_host)`).
+
+- Refresh and file watching: `SkillService::refresh` rescans; `spawn_watcher`
+  polls file fingerprints and refreshes on change. `SkillsDiffHook` (a
+  `LoopHook`) injects a compact available-skills list on the first step of a
+  session and afterwards only added/changed/removed entries.
+- Skill loading is fail-closed: quarantined or untrusted skills never appear in
+  prompt notes or tool output. `SkillService::load` applies the
+  `vikram_skills::Budget` byte cap and returns content plus the skill's file
+  list.
+- `skill` tool (`crates/vikram-os/src/skills_service.rs::SkillTool`): input
+  `id` (or alias `name`), optional `file`, or `uri: skill://<id>/<file>`.
+  Address resolution is path-safe (no `..`/absolute escapes, must stay inside
+  the skill directory). Returns JSON `{id, content, files}`. It is registered
+  deferred with source tag `Skill`; `skills.list` / `skills.read` keep working
+  for filesystem skills as aliases.
+- MCP-served skills are not bridged yet (documented gap).

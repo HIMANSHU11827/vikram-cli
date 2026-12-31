@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 pub struct HermesBackend {
     pub info: Value,
+    pub ui_url: String,
     _tokio: tokio::runtime::Runtime,
     _gateway: Option<vikram_gateway_v2::GatewayHandle>,
     _app: Option<vikram_os::VikramOsApp>,
@@ -27,6 +28,8 @@ struct Shared0 {
     gateway_base: String,
     gateway_token: String,
     ws_token: String,
+    ui_session_token: String,
+    pending_tickets: Mutex<HashMap<String, Instant>>,
     replay_epoch: String,
     seq: AtomicU64,
     shutdown: Arc<AtomicBool>,
@@ -52,6 +55,7 @@ pub fn start(workspace_root: PathBuf) -> Result<Arc<HermesBackend>, String> {
         .map_err(|e| format!("hermes gateway: {e}"))?;
 
     let ws_token = format!("vikram-hermes-{}", uuid::Uuid::new_v4());
+    let ui_session_token = format!("vikram-ui-{}", uuid::Uuid::new_v4());
     // Fixed loopback port: the renderer learns it via index.html bootstrap.
     let base_port: u16 = std::env::var("VIKRAM_HERMES_UI_PORT")
         .ok()
@@ -77,6 +81,8 @@ pub fn start(workspace_root: PathBuf) -> Result<Arc<HermesBackend>, String> {
         gateway_base,
         gateway_token,
         ws_token: ws_token.clone(),
+        ui_session_token: ui_session_token.clone(),
+        pending_tickets: Mutex::new(HashMap::new()),
         replay_epoch: uuid::Uuid::new_v4().to_string(),
         seq: AtomicU64::new(0),
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -115,9 +121,14 @@ pub fn start(workspace_root: PathBuf) -> Result<Arc<HermesBackend>, String> {
         "mode": "local",
         "profile": "default",
     });
+    // One-time bootstrap URL used only by the native window navigation below.
+    // The server exchanges ?session= for an HttpOnly SameSite cookie and
+    // redirects so the secret never stays in the address bar.
+    let ui_url = format!("http://127.0.0.1:{ui_port}/?session={ui_session_token}");
 
     Ok(Arc::new(HermesBackend {
         info,
+        ui_url,
         _tokio: rt,
         _gateway: Some(gateway_handle),
         _app: Some(app),
@@ -127,7 +138,15 @@ pub fn start(workspace_root: PathBuf) -> Result<Arc<HermesBackend>, String> {
 
 async fn start_gateway(
     workspace_root: &std::path::Path,
-) -> Result<(String, String, vikram_gateway_v2::GatewayHandle, vikram_os::VikramOsApp), String> {
+) -> Result<
+    (
+        String,
+        String,
+        vikram_gateway_v2::GatewayHandle,
+        vikram_os::VikramOsApp,
+    ),
+    String,
+> {
     use vikram_os::runtime::resolve_provider;
     use vikram_sandbox::SandboxProfile;
 
@@ -153,12 +172,19 @@ async fn start_gateway(
     let token = format!("vikram-{}", uuid::Uuid::new_v4());
     let (state, _) = vikram_os::commands::gateway_state_with_token(&app, Some(token.clone()));
     let handle = vikram_gateway_v2::GatewayServer::bind(
-        "127.0.0.1:0".parse::<std::net::SocketAddr>().map_err(|e| e.to_string())?,
+        "127.0.0.1:0"
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| e.to_string())?,
         state,
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok((format!("http://{}", handle.local_addr()), token, handle, app))
+    Ok((
+        format!("http://{}", handle.local_addr()),
+        token,
+        handle,
+        app,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -188,7 +214,11 @@ struct HttpRequest {
 
 fn read_http_request(reader: &mut BufReader<TcpStream>) -> Result<HttpRequest, String> {
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).map_err(|e| e.to_string())? == 0 {
+    if reader
+        .read_line(&mut request_line)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
         return Err("eof".into());
     }
     let mut parts = request_line.split_whitespace();
@@ -220,7 +250,13 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> Result<HttpRequest, S
     }
     let mut body = vec![0u8; content_length.min(64 * 1024 * 1024)];
     reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    Ok(HttpRequest { method, path, query, headers, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
 }
 
 fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
@@ -228,6 +264,153 @@ fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(n, _)| n == name)
         .map(|(_, v)| v.as_str())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn host_is_loopback(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim) else {
+        return false;
+    };
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or(host)
+    } else {
+        host
+    };
+    hostname.eq_ignore_ascii_case("localhost")
+        || hostname
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Reject browser requests originating from any origin other than this
+/// loopback server (or a Tauri app origin). Non-browser clients omit Origin.
+fn origin_allowed(req: &HttpRequest) -> bool {
+    let Some(origin) = header(req, "origin") else {
+        return true;
+    };
+    let Some(host) = header(req, "host") else {
+        return false;
+    };
+    let origin = origin.trim().to_ascii_lowercase();
+    if matches!(
+        origin.as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let origin_host = rest.split('/').next().unwrap_or("");
+    origin_host.eq_ignore_ascii_case(host.trim())
+}
+
+fn http_request_authorized(req: &HttpRequest, shared: &Shared0) -> bool {
+    if let Some(cookie) = header(req, "cookie") {
+        for pair in cookie.split(';') {
+            if let Some(value) = pair.trim().strip_prefix("vikram_ui_session=")
+                && constant_time_eq(value.as_bytes(), shared.ui_session_token.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(auth) = header(req, "authorization")
+        && auth
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
+        && let Some(token) = auth.get(7..)
+        && constant_time_eq(token.trim().as_bytes(), shared.ui_session_token.as_bytes())
+    {
+        return true;
+    }
+    false
+}
+
+/// One-use WS tickets stay valid for 60 seconds; a ticket is removed whether or
+/// not it is still fresh, so a replay can never succeed.
+const TICKET_TTL: Duration = Duration::from_secs(60);
+/// Upper bound on outstanding tickets so an authenticated caller cannot grow the
+/// set without limit. Oldest tickets are evicted first.
+const MAX_PENDING_TICKETS: usize = 256;
+
+fn prune_pending_tickets(tickets: &mut HashMap<String, Instant>, now: Instant) {
+    tickets.retain(|_, issued| now.duration_since(*issued) <= TICKET_TTL);
+    while tickets.len() >= MAX_PENDING_TICKETS {
+        let Some(oldest) = tickets
+            .iter()
+            .min_by_key(|(_, issued)| **issued)
+            .map(|(ticket, _)| ticket.clone())
+        else {
+            break;
+        };
+        tickets.remove(&oldest);
+    }
+}
+
+fn consume_pending_ticket(ticket: &str, shared: &Shared0) -> bool {
+    let mut tickets = shared
+        .pending_tickets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match tickets.remove(ticket) {
+        Some(issued) => issued.elapsed() <= TICKET_TTL,
+        None => false,
+    }
+}
+
+fn ws_request_authorized(req: &HttpRequest, shared: &Shared0) -> bool {
+    if http_request_authorized(req, shared) {
+        return true;
+    }
+    if let Some(token) = query_param(&req.query, "token")
+        && constant_time_eq(token.as_bytes(), shared.ws_token.as_bytes())
+    {
+        return true;
+    }
+    if let Some(ticket) = query_param(&req.query, "ticket")
+        && consume_pending_ticket(&ticket, shared)
+    {
+        return true;
+    }
+    if let Some(protocols) = header(req, "sec-websocket-protocol") {
+        for protocol in protocols.split(',') {
+            if let Some(ticket) = protocol.trim().strip_prefix("hermes-gateway-ticket.") {
+                if constant_time_eq(ticket.as_bytes(), shared.ws_token.as_bytes())
+                    || consume_pending_ticket(ticket, shared)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_index_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html" | "/web" | "/web/" | "/web/index.html"
+    )
 }
 
 fn handle_conn(stream: TcpStream, shared: Arc<Shared0>) -> Result<(), String> {
@@ -240,10 +423,17 @@ fn handle_conn(stream: TcpStream, shared: Arc<Shared0>) -> Result<(), String> {
     drop(reader);
     eprintln!("[hermes-http] {} {}", req.method, req.path);
 
-    let is_ws = header(&req, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    if req.path == "/api/ws" {
-        eprintln!("[hermes-http] /api/ws is_ws={is_ws} query={} headers={:?}", req.query, req.headers);
+    let mut out = stream.try_clone().map_err(|e| e.to_string())?;
+    if !host_is_loopback(header(&req, "host")) {
+        write_http_response(&mut out, 403, "text/plain", b"forbidden host", &[]);
+        return Ok(());
     }
+    if !origin_allowed(&req) {
+        write_http_response(&mut out, 403, "text/plain", b"forbidden origin", &[]);
+        return Ok(());
+    }
+
+    let is_ws = header(&req, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if is_ws
         && (req.path == "/api/ws"
             || req.path == "/api/audio/speak-stream"
@@ -252,11 +442,53 @@ fn handle_conn(stream: TcpStream, shared: Arc<Shared0>) -> Result<(), String> {
         return handle_ws_upgrade(stream, &req, shared);
     }
 
-    let mut out = stream.try_clone().map_err(|e| e.to_string())?;
+    let is_protected_api = req.path == "/api"
+        || req.path.starts_with("/api/")
+        || req.path == "/v2"
+        || req.path.starts_with("/v2/");
+    if is_protected_api && !http_request_authorized(&req, &shared) {
+        write_http_response(&mut out, 401, "text/plain", b"unauthorized", &[]);
+        return Ok(());
+    }
+
+    // Exchange the native window's one-time bootstrap secret for an HttpOnly
+    // session cookie, then redirect so the secret is not left in the URL.
+    if req.method == "GET"
+        && is_index_path(&req.path)
+        && query_param(&req.query, "session").is_some_and(|token| {
+            constant_time_eq(token.as_bytes(), shared.ui_session_token.as_bytes())
+        })
+    {
+        let cookie = format!(
+            "vikram_ui_session={}; HttpOnly; SameSite=Strict; Path=/",
+            shared.ui_session_token
+        );
+        let extra = vec![
+            ("set-cookie".to_string(), cookie),
+            ("location".to_string(), "/".to_string()),
+            ("cache-control".to_string(), "no-store".to_string()),
+        ];
+        write_http_response(&mut out, 302, "text/plain", b"", &extra);
+        return Ok(());
+    }
+
     if req.path == "/api/webapp/socket-ticket" {
         let ticket = format!("vikram-{}", uuid::Uuid::new_v4().simple());
+        let now = Instant::now();
+        let mut tickets = shared
+            .pending_tickets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_pending_tickets(&mut tickets, now);
+        tickets.insert(ticket.clone(), now);
         let body = json!({ "ticket": ticket }).to_string();
-        write_http_response(&mut out, 200, "application/json", body.as_bytes(), &cors_headers());
+        write_http_response(
+            &mut out,
+            200,
+            "application/json",
+            body.as_bytes(),
+            &cors_headers(),
+        );
         return Ok(());
     }
     if req.path.starts_with("/api/") || req.path == "/api" {
@@ -342,17 +574,6 @@ fn content_type_for_ui_path(path: &Path) -> &'static str {
     }
 }
 
-fn inject_ui_token(html: &str, token: &str) -> String {
-    let script = format!(
-        "<script>try{{localStorage.setItem('vikram.gateway.token',{})}}catch(e){{}}</script>",
-        serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_owned())
-    );
-    match html.find("</head>") {
-        Some(idx) => format!("{}{}{}", &html[..idx], script, &html[idx..]),
-        None => format!("{script}{html}"),
-    }
-}
-
 fn percent_decode_path(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -383,7 +604,10 @@ fn serve_ui(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) -> bool {
         return false;
     };
     let raw_path = req.path.as_str();
-    let is_index = matches!(raw_path, "/" | "/index.html" | "/web" | "/web/" | "/web/index.html");
+    let is_index = matches!(
+        raw_path,
+        "/" | "/index.html" | "/web" | "/web/" | "/web/index.html"
+    );
     let Ok(canon_root) = ui_root.canonicalize() else {
         return false;
     };
@@ -392,12 +616,19 @@ fn serve_ui(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) -> bool {
         let Ok(html) = std::fs::read_to_string(&index_path) else {
             return false;
         };
-        let html = inject_ui_token(&html, &shared.gateway_token);
+        // Never embed the gateway bearer token in HTML; API/SSE/WS auth is via
+        // the HttpOnly session cookie set at bootstrap.
         let extra = vec![
             ("cache-control".to_string(), "no-store".to_string()),
-            ("access-control-allow-origin".to_string(), "*".to_string()),
+            ("x-frame-options".to_string(), "DENY".to_string()),
         ];
-        write_http_response(out, 200, "text/html; charset=utf-8", html.as_bytes(), &extra);
+        write_http_response(
+            out,
+            200,
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            &extra,
+        );
         return true;
     }
     let rel = if let Some(rest) = raw_path.strip_prefix("/web/") {
@@ -410,7 +641,9 @@ fn serve_ui(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) -> bool {
         || rel.starts_with('\\')
         || rel.contains('\0')
         || rel.contains("..")
-        || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || rel
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return false;
     }
@@ -428,10 +661,7 @@ fn serve_ui(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) -> bool {
     } else {
         "no-cache"
     };
-    let extra = vec![
-        ("cache-control".to_string(), cache.to_string()),
-        ("access-control-allow-origin".to_string(), "*".to_string()),
-    ];
+    let extra = vec![("cache-control".to_string(), cache.to_string())];
     write_http_response(
         out,
         200,
@@ -472,19 +702,22 @@ fn proxy_v2(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) {
     let client = match client {
         Ok(c) => c,
         Err(e) => {
-            write_http_response(out, 500, "text/plain", e.to_string().as_bytes(), &cors_headers());
+            write_http_response(
+                out,
+                500,
+                "text/plain",
+                e.to_string().as_bytes(),
+                &cors_headers(),
+            );
             return;
         }
     };
 
     if is_sse {
-        let mut builder = client
-            .get(&url)
-            .bearer_auth(&shared.gateway_token)
-            .header(
-                "accept",
-                header(req, "accept").unwrap_or("text/event-stream"),
-            );
+        let mut builder = client.get(&url).bearer_auth(&shared.gateway_token).header(
+            "accept",
+            header(req, "accept").unwrap_or("text/event-stream"),
+        );
         if let Some(last) = header(req, "last-event-id") {
             builder = builder.header("last-event-id", last);
         }
@@ -520,7 +753,13 @@ fn proxy_v2(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) {
                 }
             }
             Err(e) => {
-                write_http_response(out, 502, "text/plain", e.to_string().as_bytes(), &cors_headers());
+                write_http_response(
+                    out,
+                    502,
+                    "text/plain",
+                    e.to_string().as_bytes(),
+                    &cors_headers(),
+                );
             }
         }
         return;
@@ -569,17 +808,21 @@ fn proxy_v2(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) {
             write_http_response(out, status, &ctype, &bytes, &extra);
         }
         Err(e) => {
-            write_http_response(out, 502, "text/plain", e.to_string().as_bytes(), &cors_headers());
+            write_http_response(
+                out,
+                502,
+                "text/plain",
+                e.to_string().as_bytes(),
+                &cors_headers(),
+            );
         }
     }
 }
 
 fn cors_headers() -> Vec<(String, String)> {
-    vec![
-        ("access-control-allow-origin".into(), "*".into()),
-        ("access-control-allow-methods".into(), "GET,POST,PUT,PATCH,DELETE,OPTIONS".into()),
-        ("access-control-allow-headers".into(), "*".into()),
-    ]
+    // The UI is served from this same origin; cross-origin browser access is
+    // neither needed nor safe.
+    Vec::new()
 }
 
 fn write_http_response(
@@ -591,6 +834,7 @@ fn write_http_response(
 ) {
     let reason = match status {
         200 => "OK",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -653,7 +897,13 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn write_json(out: &mut TcpStream, status: u16, value: &Value) {
-    write_http_response(out, status, "application/json", value.to_string().as_bytes(), &cors_headers());
+    write_http_response(
+        out,
+        status,
+        "application/json",
+        value.to_string().as_bytes(),
+        &cors_headers(),
+    );
 }
 
 fn dev_error(status: u16, message: &str) -> Value {
@@ -712,7 +962,14 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
                     return true;
                 }
             };
-            let mut cur = if resolved.is_dir() { resolved } else { resolved.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| shared.workspace.clone()) };
+            let mut cur = if resolved.is_dir() {
+                resolved
+            } else {
+                resolved
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| shared.workspace.clone())
+            };
             let mut root = None;
             loop {
                 if cur.join(".git").exists() {
@@ -729,7 +986,8 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
         }
         "read-text" => {
             let path = query_param(&req.query, "path").unwrap_or_default();
-            let full = query_param(&req.query, "full").as_deref() == Some("1") || query_param(&req.query, "full_html").is_some();
+            let full = query_param(&req.query, "full").as_deref() == Some("1")
+                || query_param(&req.query, "full_html").is_some();
             let resolved = match resolve_workspace_path(shared, &path) {
                 Ok(p) => p,
                 Err(e) => {
@@ -751,8 +1009,16 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
                     let truncated = byte_size > cap;
                     let slice = &bytes[..byte_size.min(cap) as usize];
                     let is_binary = slice[..slice.len().min(4096)].iter().any(|b| *b == 0);
-                    let text = if is_binary { String::new() } else { String::from_utf8_lossy(slice).to_string() };
-                    let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+                    let text = if is_binary {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(slice).to_string()
+                    };
+                    let ext = resolved
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_string();
                     let mime = match ext.as_str() {
                         "md" | "markdown" => "text/markdown",
                         "rs" => "text/x-rust",
@@ -809,7 +1075,11 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
                 return true;
             }
             match std::fs::write(&resolved, content.as_bytes()) {
-                Ok(()) => write_json(out, 200, &json!({ "ok": true, "path": resolved.to_string_lossy() })),
+                Ok(()) => write_json(
+                    out,
+                    200,
+                    &json!({ "ok": true, "path": resolved.to_string_lossy() }),
+                ),
                 Err(e) => write_json(out, 500, &dev_error(500, &e.to_string())),
             }
             true
@@ -843,7 +1113,11 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
                         }),
                     );
                 }
-                Err(_) => write_json(out, 200, &json!({ "path": resolved.to_string_lossy(), "exists": false })),
+                Err(_) => write_json(
+                    out,
+                    200,
+                    &json!({ "path": resolved.to_string_lossy(), "exists": false }),
+                ),
             }
             true
         }
@@ -881,7 +1155,11 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
                     json!({ "name": name, "path": full.to_string_lossy(), "isDirectory": is_dir })
                 })
                 .collect();
-            write_json(out, 200, &json!({ "entries": list, "path": resolved.to_string_lossy() }));
+            write_json(
+                out,
+                200,
+                &json!({ "entries": list, "path": resolved.to_string_lossy() }),
+            );
             true
         }
         "mkdir" => {
@@ -898,7 +1176,11 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
                 }
             };
             match std::fs::create_dir_all(&resolved) {
-                Ok(()) => write_json(out, 200, &json!({ "ok": true, "path": resolved.to_string_lossy() })),
+                Ok(()) => write_json(
+                    out,
+                    200,
+                    &json!({ "ok": true, "path": resolved.to_string_lossy() }),
+                ),
                 Err(e) => write_json(out, 500, &dev_error(500, &e.to_string())),
             }
             true
@@ -910,7 +1192,12 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
             };
             let path = body.get("path").and_then(Value::as_str).unwrap_or("");
             let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+            {
                 write_json(out, 400, &dev_error(400, "invalid name"));
                 return true;
             }
@@ -923,7 +1210,11 @@ fn handle_fs_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, op: &
             };
             let target = resolved.parent().unwrap_or(&shared.workspace).join(name);
             match std::fs::rename(&resolved, &target) {
-                Ok(()) => write_json(out, 200, &json!({ "ok": true, "path": target.to_string_lossy() })),
+                Ok(()) => write_json(
+                    out,
+                    200,
+                    &json!({ "ok": true, "path": target.to_string_lossy() }),
+                ),
                 Err(e) => write_json(out, 500, &dev_error(500, &e.to_string())),
             }
             true
@@ -970,7 +1261,11 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
         return true;
     }
     if req.method == "GET" && (path == "/api/profiles/active" || path == "/api/profiles/current") {
-        write_json(out, 200, &json!({ "current": "default", "profile": "default" }));
+        write_json(
+            out,
+            200,
+            &json!({ "current": "default", "profile": "default" }),
+        );
         return true;
     }
     if req.method == "GET" && path == "/api/profiles/sessions/sidebar" {
@@ -991,8 +1286,12 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
         return true;
     }
     if req.method == "GET" && (path == "/api/profiles/sessions" || path == "/api/sessions") {
-        let limit = query_param(&req.query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(40);
-        let offset = query_param(&req.query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let limit = query_param(&req.query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(40);
+        let offset = query_param(&req.query, "offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
         let rows = gateway_session_list(shared).unwrap_or_default();
         let total = rows.len();
         let page: Vec<Value> = rows.into_iter().skip(offset).take(limit).collect();
@@ -1004,12 +1303,18 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
         return true;
     }
     if req.method == "GET" && path == "/api/sessions/search" {
-        let q = query_param(&req.query, "q").unwrap_or_default().to_lowercase();
+        let q = query_param(&req.query, "q")
+            .unwrap_or_default()
+            .to_lowercase();
         let rows: Vec<Value> = gateway_session_list(shared)
             .unwrap_or_default()
             .into_iter()
             .filter(|r| {
-                let title = r.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                let title = r
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
                 title.contains(&q)
             })
             .collect();
@@ -1025,7 +1330,8 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
         }
         out_cfg["model"] = json!(model);
         out_cfg["provider"] = json!(provider);
-        out_cfg["display"] = json!({ "timestamps": true, "tool_progress": true, "show_reasoning": true });
+        out_cfg["display"] =
+            json!({ "timestamps": true, "tool_progress": true, "show_reasoning": true });
         out_cfg["agent"] = json!({ "reasoning_effort": "medium" });
         let voice = gateway_request(shared, "GET", "/v2/voice/status", None).unwrap_or(json!({}));
         out_cfg["stt"] = json!({
@@ -1106,11 +1412,18 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
             .ok()
             .and_then(|v| v.get("models").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        write_json(out, 200, &json!({ "models": models, "model": model, "provider": provider }));
+        write_json(
+            out,
+            200,
+            &json!({ "models": models, "model": model, "provider": provider }),
+        );
         return true;
     }
     if req.method == "GET" && path == "/api/ui-preferences" {
-        let prefs_path = shared.workspace.join(".vikram").join("desktop-ui-preferences.json");
+        let prefs_path = shared
+            .workspace
+            .join(".vikram")
+            .join("desktop-ui-preferences.json");
         let snapshot = std::fs::read(&prefs_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -1119,7 +1432,10 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
         return true;
     }
     if (req.method == "PATCH" || req.method == "POST") && path == "/api/ui-preferences" {
-        let prefs_path = shared.workspace.join(".vikram").join("desktop-ui-preferences.json");
+        let prefs_path = shared
+            .workspace
+            .join(".vikram")
+            .join("desktop-ui-preferences.json");
         let mut current = std::fs::read(&prefs_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -1235,7 +1551,9 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
                 let name = entry.file_name().to_string_lossy().to_string();
                 let full = entry.path();
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                entries.push(json!({ "name": name, "path": full.to_string_lossy(), "isDirectory": is_dir }));
+                entries.push(
+                    json!({ "name": name, "path": full.to_string_lossy(), "isDirectory": is_dir }),
+                );
             }
         }
         entries.sort_by(|a, b| {
@@ -1243,7 +1561,11 @@ fn handle_local_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) ->
             let b_name = b.get("name").and_then(Value::as_str).unwrap_or("");
             a_name.cmp(b_name)
         });
-        write_json(out, 200, &json!({ "entries": entries, "path": root.to_string_lossy() }));
+        write_json(
+            out,
+            200,
+            &json!({ "entries": entries, "path": root.to_string_lossy() }),
+        );
         return true;
     }
     if req.method == "GET" && path == "/api/git/status" {
@@ -1417,7 +1739,16 @@ fn proxy_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) {
     } else {
         format!("/v2/{rest}")
     };
-    let url = format!("{}{}{}", shared.gateway_base, mapped, if req.query.is_empty() { String::new() } else { format!("?{}", req.query) });
+    let url = format!(
+        "{}{}{}",
+        shared.gateway_base,
+        mapped,
+        if req.query.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", req.query)
+        }
+    );
 
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -1425,7 +1756,13 @@ fn proxy_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) {
     {
         Ok(c) => c,
         Err(e) => {
-            write_http_response(out, 500, "text/plain", e.to_string().as_bytes(), &cors_headers());
+            write_http_response(
+                out,
+                500,
+                "text/plain",
+                e.to_string().as_bytes(),
+                &cors_headers(),
+            );
             return;
         }
     };
@@ -1463,25 +1800,35 @@ fn proxy_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0) {
             write_http_response(out, status, &ctype, &bytes, &cors_headers());
         }
         Err(e) => {
-            write_http_response(out, 502, "text/plain", e.to_string().as_bytes(), &cors_headers());
+            write_http_response(
+                out,
+                502,
+                "text/plain",
+                e.to_string().as_bytes(),
+                &cors_headers(),
+            );
         }
     }
 }
 
-fn handle_ws_upgrade(mut stream: TcpStream, req: &HttpRequest, shared: Arc<Shared0>) -> Result<(), String> {
-    // Credentials arrive either as ?ticket=/?token= or inside the offered
-    // `hermes-gateway-ticket.<ticket>` subprotocol (native_dial dials).
-    let proto = header(req, "sec-websocket-protocol").unwrap_or("");
-    let offered: Vec<&str> = proto.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
-    let ticket_proto = offered.iter().find(|p| p.starts_with("hermes-gateway-ticket."));
-    let authed = req.query.split('&').any(|p| {
-        p.starts_with("ticket=") || p.starts_with("token=") || p == format!("token={}", shared.ws_token)
-    }) || ticket_proto.is_some();
-    if !authed {
+fn handle_ws_upgrade(
+    mut stream: TcpStream,
+    req: &HttpRequest,
+    shared: Arc<Shared0>,
+) -> Result<(), String> {
+    // Same-origin session cookie, an exact ws token, or a minted one-use
+    // ticket are the only accepted credentials.
+    if !ws_request_authorized(req, &shared) {
         let mut out = stream.try_clone().map_err(|e| e.to_string())?;
         write_http_response(&mut out, 403, "text/plain", b"forbidden", &[]);
         return Ok(());
     }
+    let proto = header(req, "sec-websocket-protocol").unwrap_or("");
+    let offered: Vec<&str> = proto
+        .split(',')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
     let key = header(req, "sec-websocket-key").ok_or("missing Sec-WebSocket-Key")?;
     if header(req, "sec-websocket-version") != Some("13") {
         return Err("bad websocket version".into());
@@ -1504,7 +1851,8 @@ fn handle_ws_upgrade(mut stream: TcpStream, req: &HttpRequest, shared: Arc<Share
     write!(stream, "{handshake}")
         .and_then(|()| stream.flush())
         .map_err(|e| e.to_string())?;
-    eprintln!("[hermes-ws] upgrade ok {} {}", req.path, req.query);
+    // Never log the query string: it carries the long-lived WS token or a ticket.
+    eprintln!("[hermes-ws] upgrade ok {}", req.path);
     match req.path.as_str() {
         "/api/audio/speak-stream" => ws_audio_speak(stream),
         "/api/audio/transcribe-stream" => ws_audio_transcribe(stream),
@@ -1518,7 +1866,9 @@ fn ws_session(stream: TcpStream, shared: Arc<Shared0>) -> Result<(), String> {
         tungstenite::protocol::Role::Server,
         Some(tungstenite::protocol::WebSocketConfig::default()),
     );
-    let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = ws
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(100)));
 
     let (event_tx, event_rx) = std::sync::mpsc::channel::<String>();
     let event_tx = Arc::new(event_tx);
@@ -1568,7 +1918,10 @@ fn ws_session(stream: TcpStream, shared: Arc<Shared0>) -> Result<(), String> {
             }
             Ok(tungstenite::Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed) => break,
             Err(tungstenite::Error::Io(ref e))
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(_) => break,
             _ => {}
         }
@@ -1587,7 +1940,9 @@ fn ws_audio_speak(stream: TcpStream) -> Result<(), String> {
         tungstenite::protocol::Role::Server,
         Some(tungstenite::protocol::WebSocketConfig::default()),
     );
-    let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = ws
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(80)));
     let config = vikram_voice::VoiceConfig::load().map_err(|e| format!("voice config: {e}"))?;
     let synth = vikram_voice::HelperSynth::new(&config);
     let mut pending = String::new();
@@ -1643,7 +1998,10 @@ fn ws_audio_speak(stream: TcpStream) -> Result<(), String> {
                 return Ok(());
             }
             Err(tungstenite::Error::Io(ref e))
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(_) => return Ok(()),
             _ => {}
         }
@@ -1656,8 +2014,16 @@ fn take_complete_sentences(pending: &mut String) -> Vec<String> {
         let Some(end) = pending.find(['.', '!', '?', '\n']) else {
             break;
         };
-        let cut = end + pending[end..].chars().next().map(char::len_utf8).unwrap_or(1);
-        if cut < pending.len() && pending.as_bytes().get(end) == Some(&b'.') && pending.as_bytes().get(cut) == Some(&b'.') {
+        let cut = end
+            + pending[end..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+        if cut < pending.len()
+            && pending.as_bytes().get(end) == Some(&b'.')
+            && pending.as_bytes().get(cut) == Some(&b'.')
+        {
             break;
         }
         let sentence = pending[..cut].trim().to_owned();
@@ -1707,8 +2073,8 @@ fn audio_speak_sentence(
 }
 
 fn decode_wav_mono(wav: &[u8]) -> Result<(Vec<i16>, u32), String> {
-    let reader = hound::WavReader::new(std::io::Cursor::new(wav))
-        .map_err(|e| format!("wav decode: {e}"))?;
+    let reader =
+        hound::WavReader::new(std::io::Cursor::new(wav)).map_err(|e| format!("wav decode: {e}"))?;
     let spec = reader.spec();
     let samples: Vec<i16> = match spec.sample_format {
         hound::SampleFormat::Int => reader
@@ -1758,7 +2124,9 @@ fn ws_audio_transcribe(stream: TcpStream) -> Result<(), String> {
         tungstenite::protocol::Role::Server,
         Some(tungstenite::protocol::WebSocketConfig::default()),
     );
-    let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = ws
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(80)));
     let config = vikram_voice::VoiceConfig::load().map_err(|e| format!("voice config: {e}"))?;
     let target_rate = config.sample_rate.max(1) as u32;
     let mut recognizer = vikram_voice::VoiceRecognizer::new(&config);
@@ -1812,7 +2180,10 @@ fn ws_audio_transcribe(stream: TcpStream) -> Result<(), String> {
                 return Ok(());
             }
             Err(tungstenite::Error::Io(ref e))
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(_) => return Ok(()),
             _ => {}
         }
@@ -1831,7 +2202,10 @@ fn ws_audio_transcribe(stream: TcpStream) -> Result<(), String> {
                 let text = text.trim().to_owned();
                 if !text.is_empty() && text != last_partial_text {
                     last_partial_text = text.clone();
-                    let _ = send_text(&mut ws, &json!({"type": "partial", "text": text}).to_string());
+                    let _ = send_text(
+                        &mut ws,
+                        &json!({"type": "partial", "text": text}).to_string(),
+                    );
                 }
             }
         }
@@ -1931,7 +2305,11 @@ fn model_provider(shared: &Shared0) -> (String, String) {
 fn workspace_cwd(shared: &Shared0) -> String {
     gateway_request(shared, "GET", "/v2/status", None)
         .ok()
-        .and_then(|s| s.get("workspace").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|s| {
+            s.get("workspace")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| ".".to_string())
 }
 
@@ -2016,7 +2394,11 @@ fn complete_path_items(shared: &Shared0, word: &str, cwd: Option<&str>) -> Vec<V
                 continue;
             }
         }
-        let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let value = if is_dir { format!("{rel}/") } else { rel };
         let text = format!("@{kind}:{value}");
         rows.push(json!({
@@ -2099,7 +2481,10 @@ fn messages_from_rows(rows: &[Value]) -> Vec<Value> {
 }
 
 fn session_records_path(shared: &Shared0) -> PathBuf {
-    shared.workspace.join(".vikram").join("desktop-sessions.json")
+    shared
+        .workspace
+        .join(".vikram")
+        .join("desktop-sessions.json")
 }
 
 fn save_session_records(shared: &Shared0) {
@@ -2131,9 +2516,15 @@ fn save_session_records(shared: &Shared0) {
 
 fn load_session_records(shared: &Shared0) {
     let path = session_records_path(shared);
-    let Ok(bytes) = std::fs::read(path) else { return };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return };
-    let Some(sessions) = value.get("sessions").and_then(Value::as_object) else { return };
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let Some(sessions) = value.get("sessions").and_then(Value::as_object) else {
+        return;
+    };
     for (sid, data) in sessions {
         if let Ok(mut known) = shared.known_sessions.lock() {
             known.insert(sid.clone());
@@ -2155,7 +2546,10 @@ fn load_session_records(shared: &Shared0) {
 
 fn append_transcript_message(shared: &Shared0, sid: &str, message: Value) {
     if let Ok(mut transcripts) = shared.transcripts.lock() {
-        transcripts.entry(sid.to_string()).or_default().push(message);
+        transcripts
+            .entry(sid.to_string())
+            .or_default()
+            .push(message);
     }
     save_session_records(shared);
 }
@@ -2183,11 +2577,20 @@ fn record_user_prompt(shared: &Shared0, sid: &str, text: &str) {
     }
     if !had_title {
         let auto: String = text.trim().chars().take(60).collect();
-        let title = if auto.is_empty() { "New chat".to_string() } else { auto };
+        let title = if auto.is_empty() {
+            "New chat".to_string()
+        } else {
+            auto
+        };
         if let Ok(mut titles) = shared.titles.lock() {
             titles.insert(sid.to_string(), title.clone());
         }
-        send_hermes_event(shared, "session.title", sid, json!({ "session_id": sid, "title": title }));
+        send_hermes_event(
+            shared,
+            "session.title",
+            sid,
+            json!({ "session_id": sid, "title": title }),
+        );
     }
     save_session_records(shared);
 }
@@ -2220,7 +2623,13 @@ fn gateway_session_rows(shared: &Shared0, sid: &str) -> Result<(Vec<Value>, Stri
     Ok((messages_from_rows(&rows), title))
 }
 
-fn canonical_snapshot(shared: &Shared0, sid: &str, messages: Vec<Value>, running: bool, omit_messages: bool) -> Value {
+fn canonical_snapshot(
+    shared: &Shared0,
+    sid: &str,
+    messages: Vec<Value>,
+    running: bool,
+    omit_messages: bool,
+) -> Value {
     let seq = shared.seq.load(Ordering::Relaxed);
     let count = messages.len();
     let revision = session_revision(shared, sid);
@@ -2280,8 +2689,16 @@ fn hermes_session_row(r: &Value, shared: &Shared0) -> Value {
         .or_else(|| r.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let ts = r.get("last_ts_ms").or_else(|| r.get("started_at")).cloned().unwrap_or(Value::Null);
-    let count = r.get("event_count").or_else(|| r.get("message_count")).cloned().unwrap_or(json!(0));
+    let ts = r
+        .get("last_ts_ms")
+        .or_else(|| r.get("started_at"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let count = r
+        .get("event_count")
+        .or_else(|| r.get("message_count"))
+        .cloned()
+        .unwrap_or(json!(0));
     let title = shared
         .titles
         .lock()
@@ -2317,8 +2734,14 @@ fn gateway_session_list(shared: &Shared0) -> Result<Vec<Value>, String> {
     let mut out: Vec<Value> = rows.iter().map(|r| hermes_session_row(r, shared)).collect();
     if let Ok(known) = shared.known_sessions.lock() {
         for sid in known.iter() {
-            if !out.iter().any(|r| r.get("session_id").and_then(Value::as_str) == Some(sid.as_str())) {
-                out.push(hermes_session_row(&json!({ "session_id": sid, "event_count": 0 }), shared));
+            if !out
+                .iter()
+                .any(|r| r.get("session_id").and_then(Value::as_str) == Some(sid.as_str()))
+            {
+                out.push(hermes_session_row(
+                    &json!({ "session_id": sid, "event_count": 0 }),
+                    shared,
+                ));
             }
         }
     }
@@ -2334,7 +2757,11 @@ fn projects_tree_value(shared: &Shared0, preview_limit: usize) -> Value {
     let preview: Vec<Value> = rows.iter().take(preview_limit.max(1)).cloned().collect();
     let last_active = preview
         .first()
-        .and_then(|row| row.get("last_active").or_else(|| row.get("updated_at")).and_then(Value::as_f64))
+        .and_then(|row| {
+            row.get("last_active")
+                .or_else(|| row.get("updated_at"))
+                .and_then(Value::as_f64)
+        })
         .unwrap_or(0.0);
     json!({
         "projects": [{
@@ -2368,7 +2795,10 @@ fn session_message_rows(shared: &Shared0, sid: &str) -> Vec<Value> {
     let mut rows = Vec::new();
     for (idx, msg) in messages.iter().enumerate() {
         let row_id = idx + 1;
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or("assistant");
+        let role = msg
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("assistant");
         let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
         let mut row = json!({
             "id": row_id,
@@ -2457,7 +2887,12 @@ fn session_timeline_value(shared: &Shared0, sid: &str) -> Value {
     })
 }
 
-fn handle_session_read_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shared0, rest: &str) -> bool {
+fn handle_session_read_api(
+    out: &mut TcpStream,
+    req: &HttpRequest,
+    shared: &Shared0,
+    rest: &str,
+) -> bool {
     if req.method != "GET" {
         return false;
     }
@@ -2479,9 +2914,16 @@ fn handle_session_read_api(out: &mut TcpStream, req: &HttpRequest, shared: &Shar
         "messages" if parts.len() == 3 => {
             let row_id = parts[2].parse::<u64>().ok();
             let rows = session_message_rows(shared, &sid);
-            match row_id.and_then(|id| rows.into_iter().find(|r| r.get("row_id").and_then(Value::as_u64) == Some(id))) {
+            match row_id.and_then(|id| {
+                rows.into_iter()
+                    .find(|r| r.get("row_id").and_then(Value::as_u64) == Some(id))
+            }) {
                 Some(message) => {
-                    write_json(out, 200, &json!({ "message": message, "session_id": sid, "profile": "default" }));
+                    write_json(
+                        out,
+                        200,
+                        &json!({ "message": message, "session_id": sid, "profile": "default" }),
+                    );
                 }
                 None => write_json(out, 404, &dev_error(404, "message not found")),
             }
@@ -2506,6 +2948,7 @@ fn gateway_status_value(shared: &Shared0) -> Value {
         "mode": status.get("mode").cloned().unwrap_or(json!("code")),
         "workspace": status.get("workspace").cloned().unwrap_or(Value::Null),
         "active_session_count": status.get("active_session_count").cloned().unwrap_or(json!(0)),
+        "config_unset": status.get("config_unset").cloned().unwrap_or(json!(["personalities", "agent.personalities"])),
     })
 }
 
@@ -2515,7 +2958,13 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
         Err(_) => return Some(rpc_error(&Value::Null, -32700, "parse error")),
     };
     let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-    eprintln!("[hermes-ws] rpc {method} id={}", frame.get("id").map(|v| v.to_string()).unwrap_or_else(|| "notify".into()));
+    eprintln!(
+        "[hermes-ws] rpc {method} id={}",
+        frame
+            .get("id")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "notify".into())
+    );
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
     let params = frame.get("params").cloned().unwrap_or(Value::Null);
 
@@ -2546,13 +2995,18 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }),
         ),
         "plugins.manage" => {
-            let action = params.get("action").and_then(Value::as_str).unwrap_or("list");
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list");
             let result = match action {
                 "list" => json!({ "plugins": [], "user_count": 0, "bundled_count": 0 }),
                 "check" => json!({ "ok": true, "current": 0, "check_results": [] }),
                 "auto_update" => json!({ "ok": true, "auto_apply": false, "check_hours": 24 }),
                 "update_all" => json!({ "ok": true, "results": [], "skipped": [] }),
-                _ => json!({ "ok": false, "error": "Plugin management is not available in Vikram Desktop." }),
+                _ => {
+                    json!({ "ok": false, "error": "Plugin management is not available in Vikram Desktop." })
+                }
             };
             rpc_result(&id, result)
         }
@@ -2582,7 +3036,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
         "projects.discover_repos" => rpc_result(&id, json!({ "accepted": true, "repos": [] })),
         "session.list" | "sessions.list" => match gateway_session_list(shared) {
             Ok(rows) => {
-                let scope = params.get("scope").and_then(Value::as_str).unwrap_or("stored");
+                let scope = params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stored");
                 rpc_result(&id, json!({ "sessions": rows, "scope": scope }))
             }
             Err(e) => rpc_error(&id, -32000, &e),
@@ -2650,11 +3107,18 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             rpc_result(&id, snap)
         }
         "session.resume" | "session.activate" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if sid.is_empty() {
                 rpc_error(&id, -32602, "session_id required")
             } else {
-                let omit = params.get("omit_messages").and_then(Value::as_bool).unwrap_or(false);
+                let omit = params
+                    .get("omit_messages")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let running = session_is_running(shared, &sid);
                 match gateway_session_rows(shared, &sid) {
                     Ok((messages, title)) => {
@@ -2666,7 +3130,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
                         if let Ok(mut known) = shared.known_sessions.lock() {
                             known.insert(sid.clone());
                         }
-                        rpc_result(&id, canonical_snapshot(shared, &sid, messages, running, omit))
+                        rpc_result(
+                            &id,
+                            canonical_snapshot(shared, &sid, messages, running, omit),
+                        )
                     }
                     Err(e) => {
                         let known = shared
@@ -2675,7 +3142,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
                             .map(|k| k.contains(&sid))
                             .unwrap_or(false);
                         if known || e.contains("404") || e.contains("not found") {
-                            rpc_result(&id, canonical_snapshot(shared, &sid, Vec::new(), running, omit))
+                            rpc_result(
+                                &id,
+                                canonical_snapshot(shared, &sid, Vec::new(), running, omit),
+                            )
                         } else {
                             rpc_error(&id, -32000, &e)
                         }
@@ -2684,7 +3154,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }
         }
         "session.info" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if sid.is_empty() {
                 rpc_error(&id, -32602, "session_id required")
             } else {
@@ -2706,15 +3179,26 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }),
         ),
         "session.history" | "session.transcript" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match gateway_request(shared, "GET", &format!("/v2/sessions/{sid}"), None) {
                 Ok(v) => rpc_result(&id, v),
                 Err(e) => rpc_error(&id, -32000, &e),
             }
         }
         "prompt.submit" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let text = params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let submission_id = params
                 .get("submission_id")
                 .or_else(|| params.get("input_id"))
@@ -2779,7 +3263,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }
         }
         "session.interrupt" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if sid.is_empty() {
                 rpc_error(&id, -32602, "session_id required")
             } else {
@@ -2809,8 +3296,14 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }
         }
         "session.mutate" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
-            let operation = params.get("operation").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let operation = params
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if sid.is_empty() {
                 rpc_error(&id, -32602, "session_id required")
             } else {
@@ -2842,7 +3335,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }
         }
         "session.title" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let title = params.get("title").and_then(Value::as_str).unwrap_or("");
             if !sid.is_empty() {
                 if let Ok(mut titles) = shared.titles.lock() {
@@ -2858,13 +3354,19 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             rpc_result(&id, json!({ "session_id": sid, "title": title }))
         }
         "approval.respond" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let prompt_id = params
                 .get("prompt_id")
                 .or_else(|| params.get("request_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let choice = params.get("choice").and_then(Value::as_str).unwrap_or("deny");
+            let choice = params
+                .get("choice")
+                .and_then(Value::as_str)
+                .unwrap_or("deny");
             let decision = match choice {
                 "once" => json!("AllowOnce"),
                 "session" => json!("AllowSession"),
@@ -2883,7 +3385,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             }
         }
         "clarify.respond" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let request_id = params
                 .get("request_id")
                 .or_else(|| params.get("prompt_id"))
@@ -2897,7 +3402,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
                 "op": { "op": "answer_ask_user", "request_id": request_id, "answer": answer }
             });
             match gateway_request(shared, "POST", "/v2/approvals/resolve", Some(body)) {
-                Ok(_) => rpc_result(&id, json!({ "status": "resolved", "prompt_id": request_id })),
+                Ok(_) => rpc_result(
+                    &id,
+                    json!({ "status": "resolved", "prompt_id": request_id }),
+                ),
                 Err(e) => rpc_error(&id, -32000, &e),
             }
         }
@@ -2998,9 +3506,7 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             )
         }
         "inbox.list" => rpc_result(&id, json!({ "items": [], "unread_count": 0 })),
-        "mcp.servers.status" => {
-            rpc_result(&id, json!({ "servers": [], "checked_at": 0 }))
-        }
+        "mcp.servers.status" => rpc_result(&id, json!({ "servers": [], "checked_at": 0 })),
         "subagent.roster" => rpc_result(&id, json!({ "sessions": [] })),
         "pet.info" | "pet.info.meta" => rpc_result(&id, json!({ "enabled": false })),
         "i18n.languages" => rpc_result(&id, json!({ "languages": [] })),
@@ -3028,7 +3534,11 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
             rpc_result(&id, json!({ "status": "ok" }))
         }
         "prompt.history.list" => {
-            let entries = shared.prompt_history.lock().map(|h| h.clone()).unwrap_or_default();
+            let entries = shared
+                .prompt_history
+                .lock()
+                .map(|h| h.clone())
+                .unwrap_or_default();
             rpc_result(&id, json!({ "entries": entries }))
         }
         "prompt.history.add" => {
@@ -3041,7 +3551,10 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
         "approval.pending" => rpc_result(&id, json!({ "approvals": [] })),
         "approval.received" => rpc_result(&id, json!({ "received": true })),
         "session.control.read" => {
-            let sid = params.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let sid = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let revision = session_revision(shared, sid).max(1).to_string();
             rpc_result(
                 &id,
@@ -3100,7 +3613,12 @@ fn handle_rpc(shared: &Shared0, text: &str) -> Option<String> {
 // Gateway HTTP helpers (blocking reqwest)
 // ---------------------------------------------------------------------------
 
-fn gateway_request(shared: &Shared0, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+fn gateway_request(
+    shared: &Shared0,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
@@ -3138,10 +3656,7 @@ fn sse_forward_loop(shared: Arc<Shared0>) {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
         }
-        let resp = client
-            .get(&url)
-            .bearer_auth(&shared.gateway_token)
-            .send();
+        let resp = client.get(&url).bearer_auth(&shared.gateway_token).send();
         let Ok(resp) = resp else {
             std::thread::sleep(Duration::from_secs(2));
             continue;
@@ -3205,7 +3720,12 @@ fn broadcast_event(shared: &Shared0, event: &Value) {
                 &sid,
                 json!({ "display_kind": null, "display_text": null }),
             );
-            send_hermes_event(shared, "session.info", &sid, live_info(shared, &sid, running));
+            send_hermes_event(
+                shared,
+                "session.info",
+                &sid,
+                live_info(shared, &sid, running),
+            );
         }
         "text_delta" => {
             let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
@@ -3259,7 +3779,10 @@ fn broadcast_event(shared: &Shared0, event: &Value) {
             let name = msg.get("tool").and_then(Value::as_str).unwrap_or("tool");
             let ok = msg.get("ok").and_then(Value::as_bool).unwrap_or(true);
             let duration_ms = msg.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
-            let output = msg.get("output_preview").and_then(Value::as_str).unwrap_or("");
+            let output = msg
+                .get("output_preview")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             append_transcript_message(
                 shared,
                 &sid,
@@ -3396,22 +3919,42 @@ fn broadcast_event(shared: &Shared0, event: &Value) {
                 "partial": status != "complete",
             });
             if status == "error" && payload["text"].as_str().unwrap_or("").is_empty() {
-                payload["text"] = json!(error.clone().unwrap_or_else(|| "The turn failed.".to_string()));
+                payload["text"] = json!(
+                    error
+                        .clone()
+                        .unwrap_or_else(|| "The turn failed.".to_string())
+                );
             }
             let final_text = payload["text"].as_str().unwrap_or("").to_string();
             if !final_text.is_empty() {
                 if status == "complete" {
-                    append_transcript_message(shared, &sid, json!({ "role": "assistant", "text": final_text }));
+                    append_transcript_message(
+                        shared,
+                        &sid,
+                        json!({ "role": "assistant", "text": final_text }),
+                    );
                 } else if status == "error" {
-                    append_transcript_message(shared, &sid, json!({ "role": "assistant", "text": final_text }));
+                    append_transcript_message(
+                        shared,
+                        &sid,
+                        json!({ "role": "assistant", "text": final_text }),
+                    );
                 }
             }
             send_hermes_event(shared, "message.complete", &sid, payload);
             send_hermes_event(shared, "session.info", &sid, live_info(shared, &sid, false));
         }
         "error" => {
-            let message = msg.get("message").and_then(Value::as_str).unwrap_or("error");
-            send_hermes_event(shared, "status.update", &sid, json!({ "kind": "error", "text": message }));
+            let message = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            send_hermes_event(
+                shared,
+                "status.update",
+                &sid,
+                json!({ "kind": "error", "text": message }),
+            );
         }
         _ => {}
     }
@@ -3433,10 +3976,7 @@ pub async fn api_call(info: &Value, request: &Value) -> Result<Value, String> {
         .get("gatewayToken")
         .and_then(Value::as_str)
         .ok_or("hermes backend not started")?;
-    let path = request
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("/");
+    let path = request.get("path").and_then(Value::as_str).unwrap_or("/");
     let method = request
         .get("method")
         .and_then(Value::as_str)
@@ -3492,13 +4032,19 @@ pub fn ui_prefs_read() -> Value {
 }
 
 pub fn ui_prefs_write(payload: &Value) -> Result<(), String> {
-    let prefs = payload.get("prefs").cloned().unwrap_or_else(|| payload.clone());
+    let prefs = payload
+        .get("prefs")
+        .cloned()
+        .unwrap_or_else(|| payload.clone());
     let path = ui_prefs_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&json!({ "prefs": prefs })).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&json!({ "prefs": prefs })).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Freedesktop trash: move `path` into ~/.local/share/Trash (files + info).
@@ -3663,7 +4209,10 @@ pub fn hermes_dir_list(path: String) -> Result<Value, String> {
         let ad = a["isDir"].as_bool().unwrap_or(false);
         let bd = b["isDir"].as_bool().unwrap_or(false);
         bd.cmp(&ad).then_with(|| {
-            a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or(""))
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
         })
     });
     Ok(json!({ "entries": entries }))
@@ -3704,7 +4253,9 @@ pub fn hermes_window(
         "focus" => window.set_focus().map_err(|e| e.to_string()),
         "hide" => window.hide().map_err(|e| e.to_string()),
         "show" => window.show().map_err(|e| e.to_string()),
-        "setTitle" => window.set_title(title.as_deref().unwrap_or("")).map_err(|e| e.to_string()),
+        "setTitle" => window
+            .set_title(title.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string()),
         "isMaximized" => Ok(()),
         _ => Err(format!("unsupported window action: {action}")),
     }
@@ -3764,5 +4315,157 @@ mod audio_relay_tests {
         let (pcm, rate) = decode_wav_mono(cursor.get_ref()).unwrap();
         assert_eq!(rate, 22_050);
         assert_eq!(pcm, vec![1500, -1500]);
+    }
+}
+
+#[cfg(test)]
+mod request_auth_tests {
+    use super::*;
+
+    fn test_shared() -> Shared0 {
+        Shared0 {
+            workspace: PathBuf::from("."),
+            ui_root: None,
+            gateway_base: String::new(),
+            gateway_token: "gateway-secret".into(),
+            ws_token: "ws-secret".into(),
+            ui_session_token: "ui-session-secret".into(),
+            pending_tickets: Mutex::new(HashMap::new()),
+            replay_epoch: "epoch".into(),
+            seq: AtomicU64::new(0),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            clients: Mutex::new(Vec::new()),
+            turn_text: Mutex::new(HashMap::new()),
+            titles: Mutex::new(HashMap::new()),
+            known_sessions: Mutex::new(HashSet::new()),
+            revisions: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashSet::new()),
+            transcripts: Mutex::new(HashMap::new()),
+            prompt_history: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn req(path: &str, query: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn loopback_host_validation_rejects_foreign_hosts() {
+        assert!(host_is_loopback(Some("127.0.0.1:18793")));
+        assert!(host_is_loopback(Some("localhost:18793")));
+        assert!(host_is_loopback(Some("[::1]:18793")));
+        assert!(!host_is_loopback(Some("attacker.example:18793")));
+        assert!(!host_is_loopback(None));
+    }
+
+    #[test]
+    fn origin_validation_only_allows_same_origin_or_tauri() {
+        let same = req(
+            "/api/status",
+            "",
+            &[
+                ("host", "127.0.0.1:18793"),
+                ("origin", "http://127.0.0.1:18793"),
+            ],
+        );
+        assert!(origin_allowed(&same));
+        let foreign = req(
+            "/api/status",
+            "",
+            &[
+                ("host", "127.0.0.1:18793"),
+                ("origin", "https://attacker.example"),
+            ],
+        );
+        assert!(!origin_allowed(&foreign));
+        let none = req("/api/status", "", &[("host", "127.0.0.1:18793")]);
+        assert!(origin_allowed(&none));
+    }
+
+    #[test]
+    fn api_requires_session_cookie_or_bearer() {
+        let shared = test_shared();
+        let anon = req("/api/status", "", &[("host", "127.0.0.1:18793")]);
+        assert!(!http_request_authorized(&anon, &shared));
+        let cookie = req(
+            "/api/status",
+            "",
+            &[
+                ("host", "127.0.0.1:18793"),
+                ("cookie", "foo=bar; vikram_ui_session=ui-session-secret"),
+            ],
+        );
+        assert!(http_request_authorized(&cookie, &shared));
+        let bad_cookie = req(
+            "/api/status",
+            "",
+            &[
+                ("host", "127.0.0.1:18793"),
+                ("cookie", "vikram_ui_session=wrong"),
+            ],
+        );
+        assert!(!http_request_authorized(&bad_cookie, &shared));
+        let bearer = req(
+            "/api/status",
+            "",
+            &[
+                ("host", "127.0.0.1:18793"),
+                ("authorization", "Bearer ui-session-secret"),
+            ],
+        );
+        assert!(http_request_authorized(&bearer, &shared));
+        // A multi-byte character spanning byte index 7 must not panic the parser.
+        let multibyte = req(
+            "/api/status",
+            "",
+            &[
+                ("host", "127.0.0.1:18793"),
+                ("authorization", "Béarer-nope"),
+            ],
+        );
+        assert!(!http_request_authorized(&multibyte, &shared));
+    }
+
+    #[test]
+    fn websocket_auth_requires_exact_token_or_minted_ticket() {
+        let shared = test_shared();
+        let wrong = req(
+            "/api/ws",
+            "token=not-the-token",
+            &[("host", "127.0.0.1:18793")],
+        );
+        assert!(!ws_request_authorized(&wrong, &shared));
+        let exact = req("/api/ws", "token=ws-secret", &[("host", "127.0.0.1:18793")]);
+        assert!(ws_request_authorized(&exact, &shared));
+
+        shared
+            .pending_tickets
+            .lock()
+            .unwrap()
+            .insert("ticket-1".into(), Instant::now());
+        let ticketed = req("/api/ws", "ticket=ticket-1", &[("host", "127.0.0.1:18793")]);
+        assert!(ws_request_authorized(&ticketed, &shared));
+        // One-use: replaying the same ticket fails.
+        assert!(!ws_request_authorized(&ticketed, &shared));
+        // Expired tickets are rejected.
+        shared.pending_tickets.lock().unwrap().insert(
+            "ticket-old".into(),
+            Instant::now() - TICKET_TTL - Duration::from_secs(1),
+        );
+        let expired = req(
+            "/api/ws",
+            "ticket=ticket-old",
+            &[("host", "127.0.0.1:18793")],
+        );
+        assert!(!ws_request_authorized(&expired, &shared));
     }
 }

@@ -11,44 +11,54 @@
 //!
 //! Fidelity notes and simplifications:
 //!
-//! - **FETCH literals.** The literal after a `* N FETCH (UID n BODY[] {len}` line is consumed as
-//!   the *single* line the transport hands over next. The scripted test transport delivers a whole
-//!   multi-line body as one line, which is what the parser assumes; a real IMAP transport must be
-//!   byte-aware (read exactly `{len}` octets) and hand that over as one line.
-//! - **Outbound headers.** A text message carries only `Subject: vikram` and
-//!   `Content-Type: text/plain; charset=utf-8`, per the hermes wire shape. No `From:`/`To:`,
-//!   `Date:`, `Message-ID:` or `MIME-Version:` headers are invented here; the SMTP envelope
-//!   (`MAIL FROM` / `RCPT TO`) already addresses the message. A media message additionally needs
-//!   the MIME envelope (`MIME-Version: 1.0`, `Content-Type: multipart/mixed; boundary=…`) and,
-//!   when `reply_to` names a parent, the `In-Reply-To` / `References` pair the reference emits in
-//!   `_new_reply` (adapter.py:870). `send`'s wire shape stays exactly as it was: only the media
-//!   path threads.
+//! - **Sender authentication.** Inbound `From:` drives authorization, so it is verified against the
+//!   receiving MTA's topmost `Authentication-Results` header pinned to `EMAIL_AUTHSERV_ID` (or
+//!   [`EmailAdapter::with_authserv_id`]): aligned DMARC pass, aligned SPF pass, or aligned DKIM
+//!   pass. Automated senders (`Auto-Submitted`, bulk `Precedence`, `List-Unsubscribe`, noreply
+//!   local parts) are dropped. Authentication is required by default and fails closed when no
+//!   pinned verdict exists; `EMAIL_REQUIRE_AUTHENTICATED_SENDER=false` or
+//!   `EMAIL_TRUST_FROM_HEADER=true` (or [`EmailAdapter::with_require_authenticated_sender`]) opts
+//!   out explicitly.
+//! - **FETCH literals.** A `BODY[] {len}` literal is reassembled across as many transport lines as
+//!   needed until exactly `len` octets have been read, with a bounded size cap. The older scripted
+//!   shape without `{len}` is still accepted as one line.
+//! - **Outbound headers.** Text and media paths share one RFC 5322 builder emitting `From`, `To`,
+//!   `Subject`, optional `In-Reply-To` / `References`, `Date`, `Message-ID` and `MIME-Version`.
+//!   The subject is taken from the last inbound message from that peer (`Re: …`) when known.
 //! - **Outbound media.** [`send_media`](PlatformAdapter::send_media) submits one `multipart/mixed`
-//!   message per call: a `text/plain` part carrying the caption (or a line naming the attachment
-//!   when the caption is blank) followed by one base64 attachment part — the shape `_new_reply`
-//!   and `_attach_file` produce (adapter.py:862-877, 440-447). Attachments must arrive as
-//!   [`MediaSource::Bytes`]; a URL is refused truthfully because this adapter owns no fetcher.
+//!   message per call with a `text/plain` caption/detail part and one base64 attachment part.
+//!   [`MediaSource::Url`] degrades to a link in the plain-text body (the reference links URL
+//!   images instead of downloading them).
 //! - **Message ids.** SMTP assigns no id to a plain `250`, so `send` returns a locally generated
 //!   `vikram-{counter}` (`vikram-1`, `vikram-2`, …) and never claims a server-assigned one.
 //!   `send_media` reports the queue id a `250` after `DATA` actually names (`queued as …`,
 //!   `id=…`) because that id is real, and falls back to the local counter when it names none.
-//! - **Inbound shape.** One event per unseen message: `text` is `Subject` + a blank line + body,
-//!   trimmed; the conversation is always a `dm` with the sender's address. Messages without a
-//!   `From:` are skipped (a reply could not be addressed) but still marked `\Seen`.
+//! - **Inbound shape.** One event per unseen message: decoded RFC 2047 subject (prefixed
+//!   `[Subject: …]` unless it starts with `Re:`), decoded text/plain or stripped text/html body,
+//!   attachments cached locally and reported in `media_urls`/`media_types`/`media_filenames`; the
+//!   conversation is always a `dm` with the sender's address. A UID is flagged `\Seen` only after
+//!   the message parses, authenticates, and becomes an event; rejected or unparseable UIDs stay
+//!   unseen.
 //! - **IMAP status words.** SMTP replies are numeric (`250`, `354`); IMAP answers with a tag and a
 //!   status word (`a1 OK`). Both parsers live here because they are different grammars.
 //!
-//! Deliberately not ported: STARTTLS / implicit TLS, inbound attachment extraction, HTML bodies,
-//! threading on the text path, base64 / quoted-printable *decoding*, SMTP extensions beyond
+//! Deliberately not ported: STARTTLS / implicit TLS (host-terminated), SMTP extensions beyond
 //! `AUTH LOGIN` (PIPELINING, SIZE, 8BITMIME), IMAP `IDLE` (polling is the ingress), and
 //! UIDVALIDITY bookkeeping.
 
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::event::{MessageEvent, Platform, SessionSource, platform_names};
-use crate::media_fetch::base64_encode;
+use crate::event::{
+    MessageEvent, MessageType, Platform, SessionSource, clean_attachment_filename, platform_names,
+};
+use crate::media_fetch::{base64_decode, base64_encode};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -79,10 +89,50 @@ const MAX_FILENAME_CHARS: usize = 200;
 /// Longest MIME type kept from a caller value.
 const MAX_MIME_CHARS: usize = 100;
 
+/// Largest inbound message literal this adapter will buffer.
+const MAX_INBOUND_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Largest decoded inbound attachment cached to disk.
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Deepest MIME nesting walked before treating the remainder as opaque.
+const MAX_MIME_DEPTH: usize = 16;
+
+/// Most MIME parts inspected in one message.
+const MAX_MIME_PARTS: usize = 200;
+
+/// Longest `From:` value parsed; hostile superlinear inputs are dropped.
+const MAX_FROM_LEN: usize = 2048;
+
+/// Address substrings that mark automated/bulk senders (matches the reference).
+const NOREPLY_PATTERNS: &[&str] = &[
+    "noreply",
+    "no-reply",
+    "no_reply",
+    "donotreply",
+    "do-not-reply",
+    "mailer-daemon",
+    "postmaster",
+    "bounce",
+    "notifications@",
+    "automated@",
+    "auto-confirm",
+    "auto-reply",
+    "automailer",
+];
+
+/// Per-peer reply context remembered from the last accepted inbound message.
+#[derive(Debug, Clone, Default)]
+struct ThreadContext {
+    subject: String,
+    message_id: String,
+}
+
 /// SMTP + IMAP email adapter.
 ///
-/// Holds no conversation state: an e-mail chat id *is* the peer's address, and every reply leaves
-/// from the one configured `from` address through the same SMTP session.
+/// An e-mail chat id *is* the peer's address, and every reply leaves from the one configured
+/// `from` address through the same SMTP session. Thread context is kept per peer so replies carry
+/// `Re: <subject>` and thread on the last inbound id.
 pub struct EmailAdapter {
     smtp: SharedLineSocket,
     imap: Option<SharedLineSocket>,
@@ -94,18 +144,30 @@ pub struct EmailAdapter {
     counter: AtomicU64,
     /// `LOGIN`/`SELECT` already ran; later polls reuse the same IMAP session.
     imap_ready: AtomicBool,
+    /// Require a pinned, aligned Authentication-Results verdict on inbound mail.
+    require_authenticated_sender: bool,
+    /// Receiving MTA's exact authserv-id (`EMAIL_AUTHSERV_ID`).
+    authserv_id: Option<String>,
+    /// Last inbound subject + message-id per peer address.
+    thread_context: Mutex<HashMap<String, ThreadContext>>,
 }
 
 impl EmailAdapter {
     /// Build an adapter over an SMTP socket and an optional IMAP socket (`None` = send-only).
     ///
     /// `from` is the SMTP envelope sender, `mailbox` the IMAP mailbox to select (`"INBOX"`).
+    /// Sender authentication defaults on (fail closed) and reads `EMAIL_AUTHSERV_ID`; explicit
+    /// builder methods override both.
     pub fn new(
         smtp: SharedLineSocket,
         imap: Option<SharedLineSocket>,
         from: impl Into<String>,
         mailbox: impl Into<String>,
     ) -> Self {
+        let authserv_id = std::env::var("EMAIL_AUTHSERV_ID")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
         Self {
             smtp,
             imap,
@@ -115,6 +177,9 @@ impl EmailAdapter {
             password: None,
             counter: AtomicU64::new(0),
             imap_ready: AtomicBool::new(false),
+            require_authenticated_sender: default_require_authenticated_sender(),
+            authserv_id,
+            thread_context: Mutex::new(HashMap::new()),
         }
     }
 
@@ -126,6 +191,19 @@ impl EmailAdapter {
     ) -> Self {
         self.username = Some(username.into());
         self.password = Some(password.into());
+        self
+    }
+
+    /// Override whether inbound mail must carry an aligned authenticated-sender verdict.
+    pub fn with_require_authenticated_sender(mut self, require: bool) -> Self {
+        self.require_authenticated_sender = require;
+        self
+    }
+
+    /// Pin the `Authentication-Results` authserv-id to the operator's receiving MTA.
+    pub fn with_authserv_id(mut self, authserv_id: impl Into<String>) -> Self {
+        let normalized = authserv_id.into().trim().to_ascii_lowercase();
+        self.authserv_id = (!normalized.is_empty()).then_some(normalized);
         self
     }
 
@@ -145,8 +223,9 @@ impl EmailAdapter {
     /// adapter keeps one IMAP session. Returns `Ok([])` when no IMAP socket was configured.
     ///
     /// Every failure — a closed socket, a `NO`/`BAD` status, a `FETCH` that carried no `BODY[]`
-    /// literal — is an `Err(String)`. A message the parser cannot address (no `From:`) is not an
-    /// error: it is skipped, but still flagged `\Seen` so the next poll does not re-read it.
+    /// literal — is an `Err(String)`. A message that fails to parse, fails sender authentication,
+    /// or is automated is skipped **without** being flagged `\Seen`; only a message that becomes an
+    /// event is marked seen.
     pub async fn poll_once(&self) -> Result<Vec<MessageEvent>, String> {
         let Some(imap) = self.imap.as_ref() else {
             return Ok(Vec::new());
@@ -163,19 +242,52 @@ impl EmailAdapter {
         }
 
         let mut events = Vec::with_capacity(uids.len());
+        let mut seen_uids = Vec::new();
         for uid in &uids {
             let literal = imap_fetch(imap, "a4", *uid).await?;
-            if let Some(event) = parse_imap_message(*uid, &literal) {
+            if let Some(event) = parse_imap_message(
+                *uid,
+                &literal,
+                &self.from,
+                self.require_authenticated_sender,
+                self.authserv_id.as_deref(),
+            ) {
+                self.remember_thread_context(&event);
                 events.push(event);
+                seen_uids.push(*uid);
             }
         }
 
-        for uid in &uids {
+        for uid in &seen_uids {
             // Best effort: a refused STORE must not discard the events already parsed.
             let command = format!("UID STORE {uid} +FLAGS (\\Seen)");
             let _ = imap_expect_ok(imap, "a5", "UID STORE", &command).await;
         }
         Ok(events)
+    }
+
+    /// Remember the peer's subject and message id for reply threading.
+    fn remember_thread_context(&self, event: &MessageEvent) {
+        let subject = event
+            .raw_message
+            .as_ref()
+            .and_then(|raw| raw.get("subject"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let message_id = event.message_id.clone().unwrap_or_default();
+        let key = event.source.chat_id.to_ascii_lowercase();
+        self.thread_context_lock().insert(
+            key,
+            ThreadContext {
+                subject,
+                message_id,
+            },
+        );
+    }
+
+    fn thread_context_lock(&self) -> MutexGuard<'_, HashMap<String, ThreadContext>> {
+        lock_or_recover(&self.thread_context)
     }
 
     /// The opening SMTP session: greeting, `EHLO`, and `AUTH LOGIN` when credentials are set.
@@ -310,16 +422,74 @@ impl EmailAdapter {
         let counter = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
         format!("vikram-{counter}")
     }
+
+    /// A fresh RFC 5322 `Message-ID` header value for the configured sender's domain.
+    fn next_header_message_id(&self) -> String {
+        static HEADER_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let sequence = HEADER_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        format!(
+            "<vikram-{nanos:x}-{sequence}@{}>",
+            message_id_domain(&self.from)
+        )
+    }
+
+    /// Build the shared RFC 5322 envelope for a reply to `recipient`.
+    fn build_envelope(&self, recipient: &str, reply_to: Option<&str>) -> OutboundEnvelope {
+        let key = recipient.trim().to_ascii_lowercase();
+        let context = self.thread_context_lock().get(&key).cloned();
+        let subject = match context
+            .as_ref()
+            .map(|ctx| ctx.subject.trim())
+            .filter(|subject| !subject.is_empty())
+        {
+            Some(subject) => {
+                if subject.to_ascii_lowercase().starts_with("re:") {
+                    subject.to_string()
+                } else {
+                    format!("Re: {subject}")
+                }
+            }
+            None => "vikram".to_string(),
+        };
+        let parent_id = reply_to.and_then(thread_message_id).or_else(|| {
+            context
+                .as_ref()
+                .and_then(|ctx| thread_message_id(&ctx.message_id))
+        });
+        OutboundEnvelope {
+            from: self.from.clone(),
+            to: recipient.to_string(),
+            subject,
+            parent_id,
+            date: rfc5322_date(SystemTime::now()),
+            message_id: self.next_header_message_id(),
+        }
+    }
 }
 
 #[async_trait]
 impl PlatformAdapter for EmailAdapter {
-    /// The SMTP session opening; `false` on any unexpected status or transport failure.
+    /// Open the SMTP session and, when configured, log in and select the IMAP mailbox.
     ///
     /// `is_reconnect` changes nothing: the adapter keeps no server-side queue, so a reconnect is
     /// the same handshake as a first connect.
     async fn connect(&mut self, _is_reconnect: bool) -> bool {
-        self.smtp_handshake().await.is_ok()
+        if self.smtp_handshake().await.is_err() {
+            return false;
+        }
+        if let Some(imap) = self.imap.clone()
+            && !self.imap_ready.load(Ordering::SeqCst)
+        {
+            if self.imap_login(&imap).await.is_err() {
+                return false;
+            }
+            self.imap_ready.store(true, Ordering::SeqCst);
+        }
+        true
     }
 
     /// Best effort: close the SMTP session politely and drop the cached IMAP login.
@@ -330,31 +500,33 @@ impl PlatformAdapter for EmailAdapter {
         self.imap_ready.store(false, Ordering::SeqCst);
     }
 
-    /// Submit `content` as one plain-text message: `MAIL FROM`, `RCPT TO`, `DATA`, body, `.`.
+    /// Submit `content` as one plain-text RFC 5322 message.
     ///
     /// Blank content and a blank recipient are rejected as `bad_format` without a single byte on
     /// the wire. A `5xx` refusal is `bad_format` (permanent), a `4xx` refusal or a transport error
-    /// is `transient` and retryable. `reply_to` and `metadata` are unused: SMTP submission has no
-    /// threading parameter in this port, and the text wire shape is pinned as-is.
+    /// is `transient` and retryable. `reply_to` adds `In-Reply-To` / `References`; the shared
+    /// builder adds `From`/`To`/`Subject`/`Date`/`Message-ID`/`MIME-Version`.
     async fn send(
         &self,
         chat_id: &str,
         content: &str,
-        _reply_to: Option<&str>,
+        reply_to: Option<&str>,
         _metadata: Option<Value>,
     ) -> SendResult {
         if content.trim().is_empty() {
             return SendResult::failed("email send skipped: content is empty", Some("bad_format"));
         }
         let recipient = chat_id.trim();
-        if recipient.is_empty() {
+        if recipient.is_empty() || recipient.contains(['\r', '\n']) {
             return SendResult::failed(
-                "email send skipped: no recipient address",
+                "email send skipped: invalid or empty recipient address",
                 Some("bad_format"),
             );
         }
 
-        match self.submit(recipient, &message_lines(content)).await {
+        let envelope = self.build_envelope(recipient, reply_to);
+        let lines = plain_message_lines(&envelope, content);
+        match self.submit(recipient, &lines).await {
             Ok(_) => SendResult::ok(self.next_message_id()),
             Err(failure) => *failure,
         }
@@ -376,50 +548,62 @@ impl PlatformAdapter for EmailAdapter {
 
     /// Submit one attachment as a `multipart/mixed` MIME message.
     ///
-    /// The message mirrors the reference's shape (`_new_reply` + `_attach_file`, adapter.py:862-877
-    /// and 440-447): `MIME-Version: 1.0`, `Content-Type: multipart/mixed; boundary=…`, a
+    /// The message mirrors the reference's shape (`_new_reply` + `_attach_file`): shared RFC 5322
+    /// envelope headers (`From`, `To`, `Subject`, optional `In-Reply-To` / `References`, `Date`,
+    /// `Message-ID`, `MIME-Version: 1.0`), `Content-Type: multipart/mixed; boundary=…`, a
     /// `text/plain; charset=utf-8` part whose body is the caption — or, when the caption is blank,
-    /// a line naming the attachment, because hermes always attaches a text part to a media mail
-    /// (`attach_empty_body`, adapter.py:875) and an empty body would render as a blank mail — then
-    /// one part per call carrying `Content-Type` (caller value, else the per-kind default),
-    /// `Content-Transfer-Encoding: base64` and `Content-Disposition: attachment; filename=…`, with
-    /// the payload wrapped at [`BASE64_LINE_CHARS`] (RFC 2045 §2.7). `reply_to`, when it names a
-    /// parent, adds the reference's `In-Reply-To` / `References` pair (adapter.py:870).
+    /// a line naming the attachment — then one base64 attachment part wrapped at
+    /// [`BASE64_LINE_CHARS`] with `Content-Disposition: attachment; filename=…`.
     ///
-    /// Bytes only: [`MediaSource::Url`] is a typed refusal with zero bytes on the wire, because
-    /// hermes downloads URL media before attaching it (`send_multiple_images` links URL images in
-    /// the body instead, adapter.py:918-941) and this adapter has no fetcher. Acceptance follows
-    /// SMTP: only a `250` after `DATA` is success, reported with the queue id that reply names when
-    /// it names one; `5xx` is `bad_format`, `4xx` is `transient`, socket errors are `transient`.
+    /// [`MediaSource::Url`] degrades to a link in a plain-text message (the reference links URL
+    /// images instead of downloading them), honoring `reply_to` through the same builder.
+    /// Acceptance follows SMTP: only a `250` after `DATA` is success, reported with the queue id
+    /// that reply names when it names one; `5xx` is `bad_format`, `4xx` is `transient`, socket
+    /// errors are `transient`.
     async fn send_media(
         &self,
         chat_id: &str,
         media: &OutboundMedia,
         reply_to: Option<&str>,
     ) -> SendResult {
+        let recipient = chat_id.trim();
+        if recipient.is_empty() || recipient.contains(['\r', '\n']) {
+            return SendResult::failed(
+                "email media send skipped: invalid or empty recipient address",
+                Some("bad_format"),
+            );
+        }
         let bytes = match &media.source {
             MediaSource::Bytes(bytes) => bytes,
             MediaSource::Url(url) => {
-                return SendResult::failed(
-                    format!(
-                        "email media send needs bytes: refusing MediaSource::Url({url}) because \
-                         this adapter has no fetcher — the reference downloads URL media before \
-                         attaching it (adapter.py:918-941) — pass MediaSource::Bytes"
-                    ),
-                    Some("bad_format"),
-                );
+                let url = url.trim();
+                if url.is_empty() {
+                    return SendResult::failed(
+                        "email media send skipped: empty media URL",
+                        Some("bad_format"),
+                    );
+                }
+                let label = match media.kind {
+                    MediaKind::Image => "Image",
+                    MediaKind::Video => "Video",
+                    MediaKind::Audio => "Audio",
+                    MediaKind::Document => "File",
+                };
+                let body = match media
+                    .caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|caption| !caption.is_empty())
+                {
+                    Some(caption) => format!("{caption}\n\n{label}: {url}"),
+                    None => format!("{label}: {url}"),
+                };
+                return self.send(recipient, &body, reply_to, None).await;
             }
         };
         if bytes.is_empty() {
             return SendResult::failed(
                 "email media send skipped: attachment bytes are empty",
-                Some("bad_format"),
-            );
-        }
-        let recipient = chat_id.trim();
-        if recipient.is_empty() {
-            return SendResult::failed(
-                "email media send skipped: no recipient address",
                 Some("bad_format"),
             );
         }
@@ -429,7 +613,8 @@ impl PlatformAdapter for EmailAdapter {
         let mime = attachment_mime(media.mime.as_deref(), default_mime);
         let body = media_body(media, &filename, &mime);
         let boundary = multipart_boundary(&body, bytes);
-        let lines = multipart_message_lines(&boundary, reply_to, &body, &filename, &mime, bytes);
+        let envelope = self.build_envelope(recipient, reply_to);
+        let lines = multipart_message_lines(&boundary, &envelope, &body, &filename, &mime, bytes);
 
         match self.submit(recipient, &lines).await {
             Ok(reply) => {
@@ -551,13 +736,109 @@ fn transient_failure(command: &str, detail: &str) -> SendResult {
     .retryable(None)
 }
 
-/// The DATA payload of a plain-text message: two headers, the blank separator, the dot-stuffed
-/// content, `.`.
-fn message_lines(content: &str) -> Vec<String> {
-    let headers = [
-        "Subject: vikram".to_string(),
-        "Content-Type: text/plain; charset=utf-8".to_string(),
+/// The shared RFC 5322 envelope of one outbound message.
+struct OutboundEnvelope {
+    from: String,
+    to: String,
+    subject: String,
+    parent_id: Option<String>,
+    date: String,
+    message_id: String,
+}
+
+impl OutboundEnvelope {
+    /// Top-level header lines shared by the plain-text and multipart paths.
+    fn header_lines(&self) -> Vec<String> {
+        let mut headers = vec![
+            format!("From: {}", sanitize_header_value(&self.from)),
+            format!("To: {}", sanitize_header_value(&self.to)),
+            format!("Subject: {}", sanitize_header_value(&self.subject)),
+        ];
+        if let Some(parent_id) = self.parent_id.as_deref() {
+            headers.push(format!("In-Reply-To: {parent_id}"));
+            headers.push(format!("References: {parent_id}"));
+        }
+        headers.push(format!("Date: {}", self.date));
+        headers.push(format!("Message-ID: {}", self.message_id));
+        headers.push("MIME-Version: 1.0".to_string());
+        headers
+    }
+}
+
+/// Strip CR/LF and other controls from a top-level header value so caller data cannot inject one.
+fn sanitize_header_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The domain used in generated `Message-ID`s, `localhost` when the sender has none.
+fn message_id_domain(from: &str) -> String {
+    let domain = from
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !domain.is_empty()
+        && domain.len() <= 255
+        && domain
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        domain
+    } else {
+        "localhost".to_string()
+    }
+}
+
+/// RFC 5322 `Date` header value for `time`, in UTC (`Mon, 1 Jan 2024 00:00:00 +0000`).
+fn rfc5322_date(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let secs_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let weekday = ((days + 4).rem_euclid(7)) as usize;
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    let month_name = MONTHS
+        .get((month.saturating_sub(1)) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    format!(
+        "{}, {day} {month_name} {year} {hour:02}:{minute:02}:{second:02} +0000",
+        WEEKDAYS[weekday]
+    )
+}
+
+/// Gregorian `(year, month, day)` from days since the Unix epoch (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// The DATA payload of a plain-text RFC 5322 message: shared headers, the blank separator, the
+/// dot-stuffed content, `.`.
+fn plain_message_lines(envelope: &OutboundEnvelope, content: &str) -> Vec<String> {
+    let mut headers = envelope.header_lines();
+    headers.push("Content-Type: text/plain; charset=utf-8".to_string());
     let body: Vec<String> = content.lines().map(str::to_string).collect();
     envelope_lines(&headers, &body)
 }
@@ -725,27 +1006,21 @@ fn base64_lines(data: &[u8]) -> Vec<String> {
 
 /// The DATA payload lines of a one-attachment `multipart/mixed` message.
 ///
-/// Shape: a `text/plain` part carrying `text_body`, then one base64 attachment part, closed by the
-/// `--boundary--` delimiter. `MIME-Version` appears once, at the top, as RFC 2045 requires; the
-/// part headers are the reference's (`_attach_file`, adapter.py:440-447) minus the redundant
-/// per-part `MIME-Version`.
+/// Shape: the shared RFC 5322 envelope headers, a `text/plain` part carrying `text_body`, then one
+/// base64 attachment part, closed by the `--boundary--` delimiter. `MIME-Version` appears once, at
+/// the top, as RFC 2045 requires.
 fn multipart_message_lines(
     boundary: &str,
-    reply_to: Option<&str>,
+    envelope: &OutboundEnvelope,
     text_body: &str,
     filename: &str,
     mime: &str,
     data: &[u8],
 ) -> Vec<String> {
-    let mut headers = vec![
-        "Subject: vikram".to_string(),
-        "MIME-Version: 1.0".to_string(),
-        format!("Content-Type: multipart/mixed; boundary=\"{boundary}\""),
-    ];
-    if let Some(message_id) = reply_to.and_then(thread_message_id) {
-        headers.push(format!("In-Reply-To: {message_id}"));
-        headers.push(format!("References: {message_id}"));
-    }
+    let mut headers = envelope.header_lines();
+    headers.push(format!(
+        "Content-Type: multipart/mixed; boundary=\"{boundary}\""
+    ));
 
     let mut body: Vec<String> = Vec::with_capacity(text_body.lines().count() + data.len() / 57 + 9);
     // Part 1: the caption/body, as raw UTF-8 text (this port has no quoted-printable).
@@ -877,8 +1152,10 @@ fn strip_tag<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 
 /// Fetch one message body with `UID FETCH … (BODY.PEEK[])` and return its literal.
 ///
-/// The literal is the line the transport hands over right after the `… BODY[] {len}` header (see
-/// the module note: a byte-aware transport must deliver the literal as one line).
+/// A `BODY[] {len}` header announces exactly `len` octets on the wire; this reads transport lines
+/// until that many octets are reassembled (restoring CRLF line endings the line socket stripped),
+/// bounded by [`MAX_INBOUND_MESSAGE_BYTES`]. The older scripted shape without `{len}` is accepted
+/// as one line for compatibility.
 async fn imap_fetch(imap: &SharedLineSocket, tag: &str, uid: u32) -> Result<String, String> {
     imap.send_line(&format!("{tag} UID FETCH {uid} (BODY.PEEK[])"))
         .await
@@ -911,15 +1188,86 @@ async fn imap_fetch(imap: &SharedLineSocket, tag: &str, uid: u32) -> Result<Stri
                 .ok_or_else(|| format!("imap UID FETCH {uid} answered without a BODY[] literal"));
         }
         if is_fetch_literal_header(&line) {
-            let next = imap
-                .next_line()
-                .await
-                .map_err(|err| format!("imap transport error during UID FETCH {uid}: {err}"))?;
-            literal = Some(next.ok_or_else(|| {
-                format!("imap connection closed inside the literal of UID FETCH {uid}")
-            })?);
+            literal = Some(match parse_literal_size(&line) {
+                Some(len) => {
+                    if len > MAX_INBOUND_MESSAGE_BYTES {
+                        return Err(format!(
+                            "imap UID FETCH {uid} literal is {len} bytes, above the \
+                             {MAX_INBOUND_MESSAGE_BYTES}-byte cap"
+                        ));
+                    }
+                    read_imap_literal(imap, uid, len).await?
+                }
+                None => {
+                    let next = imap.next_line().await.map_err(|err| {
+                        format!("imap transport error during UID FETCH {uid}: {err}")
+                    })?;
+                    let payload = next.ok_or_else(|| {
+                        format!("imap connection closed inside the literal of UID FETCH {uid}")
+                    })?;
+                    if payload.len() > MAX_INBOUND_MESSAGE_BYTES {
+                        return Err(format!(
+                            "imap UID FETCH {uid} literal is {} bytes, above the \
+                             {MAX_INBOUND_MESSAGE_BYTES}-byte cap",
+                            payload.len()
+                        ));
+                    }
+                    payload
+                }
+            });
         }
     }
+}
+
+/// Parse the `{len}` (or `{len+}`) literal announcement from a FETCH response line.
+fn parse_literal_size(line: &str) -> Option<usize> {
+    let close = line.rfind('}')?;
+    let open = line.get(..close)?.rfind('{')?;
+    let inner = line.get(open + 1..close)?.trim().trim_end_matches('+');
+    inner.parse::<usize>().ok()
+}
+
+/// Read exactly `len` octets of an IMAP literal across the transport's lines.
+///
+/// `LineSocket::next_line` strips each line terminator, so a full continuation line contributes
+/// its bytes plus the CRLF that terminated it on the wire; the final line may share the wire with
+/// the closing `)` and is truncated to the announced byte count.
+async fn read_imap_literal(
+    imap: &SharedLineSocket,
+    uid: u32,
+    len: usize,
+) -> Result<String, String> {
+    if len == 0 {
+        return Ok(String::new());
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(len.min(64 * 1024));
+    while bytes.len() < len {
+        let Some(line) = imap
+            .next_line()
+            .await
+            .map_err(|err| format!("imap transport error during UID FETCH {uid}: {err}"))?
+        else {
+            return Err(format!(
+                "imap connection closed inside the literal of UID FETCH {uid}"
+            ));
+        };
+        let chunk = line.into_bytes();
+        let remaining = len - bytes.len();
+        if chunk.len() + 2 <= remaining {
+            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(b"\r\n");
+        } else if chunk.len() <= remaining {
+            bytes.extend_from_slice(&chunk);
+            // A single trailing LF byte the line socket stripped.
+            if remaining - chunk.len() == 1 {
+                bytes.push(b'\n');
+            }
+        } else {
+            bytes.extend_from_slice(&chunk[..remaining]);
+        }
+    }
+    bytes.truncate(len);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Is this the untagged `* n FETCH (… BODY[] {len}` line whose next line is the literal?
@@ -956,37 +1304,766 @@ fn parse_search_uids(lines: &[String]) -> Vec<u32> {
     uids
 }
 
-/// Build the gateway event for one fetched message, or `None` when it has no usable sender.
-fn parse_imap_message(uid: u32, literal: &str) -> Option<MessageEvent> {
-    let (header_block, body) = split_headers(literal);
+/// Sender authentication is fail-closed unless the operator explicitly opts out.
+fn default_require_authenticated_sender() -> bool {
+    let truthy = |value: &str| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    };
+    if std::env::var("EMAIL_TRUST_FROM_HEADER")
+        .map(|value| truthy(&value))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match std::env::var("EMAIL_REQUIRE_AUTHENTICATED_SENDER") {
+        Ok(value) if !value.trim().is_empty() => truthy(&value),
+        _ => true,
+    }
+}
+
+/// Recover a poisoned lock instead of turning one panic into a permanently broken adapter.
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Build the gateway event for one fetched message, or `None` when it must be dropped.
+#[allow(clippy::too_many_arguments)]
+fn parse_imap_message(
+    uid: u32,
+    literal: &str,
+    own_address: &str,
+    require_authenticated_sender: bool,
+    authserv_id: Option<&str>,
+) -> Option<MessageEvent> {
+    let (header_block, raw_body) = split_headers(literal);
     let headers = parse_headers(header_block);
 
     let sender = sender_address(header(&headers, "From")?)?;
-    let subject = header(&headers, "Subject").unwrap_or_default();
-    let date = header(&headers, "Date").unwrap_or_default();
-    let message_id = header(&headers, "Message-ID")
-        .map(str::to_string)
-        .unwrap_or_else(|| uid.to_string());
+    if sender == own_address.trim().to_ascii_lowercase() {
+        return None;
+    }
+    if is_automated_sender(&sender, &headers) {
+        return None;
+    }
+    let sender_authenticated = authserv_id
+        .map(|authserv_id| verify_sender_authentication(&headers, &sender, authserv_id))
+        .unwrap_or(false);
+    if require_authenticated_sender && !sender_authenticated {
+        return None;
+    }
 
-    let text = format!("{subject}\n\n{body}").trim().to_string();
+    let raw_subject = header(&headers, "Subject").unwrap_or("(no subject)");
+    let subject = decode_header_value(raw_subject);
+    let date = header(&headers, "Date").unwrap_or_default();
+    let in_reply_to = header(&headers, "In-Reply-To")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let message_id = header(&headers, "Message-ID")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("<uid-{uid}@local>"));
+
+    let mut plain = None;
+    let mut html = None;
+    let mut attachments: Vec<MimeAttachment> = Vec::new();
+    let mut parts_seen = 0usize;
+    let root_headers = headers.clone();
+    collect_mime_part(
+        &root_headers,
+        raw_body,
+        0,
+        &mut parts_seen,
+        &mut plain,
+        &mut html,
+        &mut attachments,
+    );
+    let mut body = plain
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| html.map(|text| strip_html(&text)))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let text = if subject.is_empty() || subject.starts_with("Re:") {
+        body.clone()
+    } else {
+        format!("[Subject: {subject}]\n\n{body}")
+    };
+    if text.trim().is_empty() {
+        body = "(empty email)".to_string();
+    }
+    let final_text = if text.trim().is_empty() { body } else { text };
+
+    let sender_name = display_name(header(&headers, "From").unwrap_or_default(), &sender);
+    let mut media_urls = Vec::new();
+    let mut media_types = Vec::new();
+    let mut media_filenames = Vec::new();
+    for attachment in attachments {
+        if let Some(path) = cache_email_attachment(&attachment.filename, &attachment.bytes) {
+            media_urls.push(path);
+            media_types.push(attachment.content_type);
+            media_filenames.push(attachment.filename);
+        }
+    }
+    let message_type = if media_urls.iter().zip(media_types.iter()).any(|(_, mime)| {
+        !(mime.starts_with("image/") || media_types.iter().any(|mime| mime.starts_with("image/")))
+    }) {
+        MessageType::Document
+    } else if media_types.iter().any(|mime| mime.starts_with("image/")) {
+        MessageType::Photo
+    } else {
+        MessageType::Text
+    };
 
     let mut source = SessionSource::new(email_platform(), sender.clone());
-    source.chat_name = Some(sender.clone());
+    source.chat_name = Some(sender_name.clone());
     source.chat_type = "dm".to_string();
     source.user_id = Some(sender.clone());
-    source.user_name = Some(sender.clone());
+    source.user_name = Some(sender_name.clone());
     source.message_id = Some(message_id.clone());
 
-    let mut event = MessageEvent::new(text, source);
+    let mut event = MessageEvent::new(final_text, source);
+    event.message_type = message_type;
     event.user_id = Some(sender.clone());
-    event.user_name = Some(sender);
+    event.user_name = Some(sender_name);
     event.message_id = Some(message_id);
+    event.reply_to_message_id = in_reply_to;
+    event.media_urls = media_urls;
+    event.media_types = media_types;
+    event.media_filenames = media_filenames;
+    event.metadata.insert(
+        "sender_authenticated".to_string(),
+        serde_json::Value::Bool(sender_authenticated),
+    );
     event.raw_message = Some(serde_json::json!({
         "uid": uid,
         "date": date,
+        "subject": subject,
         "literal": literal,
     }));
     Some(event)
+}
+
+/// An attachment extracted from a MIME entity and cached to a local file.
+struct MimeAttachment {
+    filename: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+/// True for bulk/automated senders: address markers or automated headers.
+fn is_automated_sender(address: &str, headers: &[(String, String)]) -> bool {
+    let lower = address.to_ascii_lowercase();
+    if NOREPLY_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return true;
+    }
+    if let Some(value) = header(headers, "Auto-Submitted") {
+        if !value.trim().eq_ignore_ascii_case("no") {
+            return true;
+        }
+    }
+    if let Some(value) = header(headers, "Precedence") {
+        if matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "bulk" | "list" | "junk"
+        ) {
+            return true;
+        }
+    }
+    for name in ["X-Auto-Response-Suppress", "List-Unsubscribe"] {
+        if header(headers, name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify `From:` against the receiving MTA's topmost `Authentication-Results` header, pinned to
+/// `authserv_id`. Accepts DMARC pass, aligned SPF pass, or aligned DKIM pass; fails closed on
+/// missing/untrusted headers, ambiguous DMARC/SPF, or domains that do not align.
+fn verify_sender_authentication(
+    headers: &[(String, String)],
+    from_addr: &str,
+    authserv_id: &str,
+) -> bool {
+    let from_domain = domain_of(from_addr);
+    let pin = authserv_id.trim().to_ascii_lowercase();
+    if from_domain.is_empty() || pin.is_empty() {
+        return false;
+    }
+    let Some(raw) = header(headers, "Authentication-Results") else {
+        return false;
+    };
+    let trusted = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some(clauses) = split_auth_clauses(&trusted) else {
+        return false;
+    };
+    if clauses
+        .first()
+        .map(|clause| clause.trim().to_ascii_lowercase())
+        .as_deref()
+        != Some(pin.as_str())
+    {
+        return false;
+    }
+
+    let mut dmarc = Vec::new();
+    let mut spf = Vec::new();
+    let mut dkim = Vec::new();
+    for clause in clauses.iter().skip(1) {
+        let trimmed = clause.trim_start();
+        let Some((method, verdict)) = parse_auth_method(trimmed) else {
+            continue;
+        };
+        let props = auth_properties(trimmed);
+        let entry = (verdict, props);
+        match method.as_str() {
+            "dmarc" => dmarc.push(entry),
+            "spf" => spf.push(entry),
+            "dkim" => dkim.push(entry),
+            _ => {}
+        }
+    }
+    let aligned = |props: &[(String, String)], names: &[&str], required: bool| {
+        let domains: Vec<String> = props
+            .iter()
+            .filter(|(name, _)| names.contains(&name.as_str()))
+            .map(|(_, value)| domain_of(value))
+            .collect();
+        (bool::from(!domains.is_empty()) || !required)
+            && domains
+                .iter()
+                .all(|domain| domains_aligned(domain, &from_domain))
+    };
+
+    if dmarc.len() > 1 {
+        return false;
+    }
+    if dmarc
+        .iter()
+        .any(|(verdict, props)| verdict == "pass" && aligned(props, &["header.from"], false))
+    {
+        return true;
+    }
+    if spf.len() == 1 {
+        let (verdict, props) = &spf[0];
+        if verdict == "pass"
+            && aligned(
+                props,
+                &["smtp.mailfrom", "smtp.from", "envelope-from"],
+                true,
+            )
+        {
+            return true;
+        }
+    }
+    dkim.iter().any(|(verdict, props)| {
+        if verdict != "pass" {
+            return false;
+        }
+        let names: &[&str] = if props.iter().any(|(name, _)| name == "header.d") {
+            &["header.d"]
+        } else {
+            &["header.from"]
+        };
+        aligned(props, names, true)
+    })
+}
+
+/// Split an `Authentication-Results` value on `;` outside quotes and (nested) comments.
+fn split_auth_clauses(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut clauses = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut quoted = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && (quoted || depth > 0) {
+            if quoted && i + 1 < chars.len() {
+                current.push(chars[i + 1]);
+            }
+            i += 2;
+            continue;
+        }
+        if quoted {
+            quoted = c != '"';
+            current.push(c);
+        } else if depth > 0 {
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    current.push(' ');
+                }
+            }
+        } else if c == '(' {
+            depth = 1;
+        } else if c == '"' {
+            quoted = true;
+            current.push(c);
+        } else if c == ')' {
+            return None;
+        } else if c == ';' {
+            clauses.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+        i += 1;
+    }
+    if quoted || depth != 0 {
+        return None;
+    }
+    clauses.push(current);
+    Some(clauses)
+}
+
+fn parse_auth_method(clause: &str) -> Option<(String, String)> {
+    let token: String = clause
+        .chars()
+        .take_while(|ch| !ch.is_whitespace() && *ch != ';')
+        .collect();
+    let (method, verdict) = token.split_once('=')?;
+    let method = method.trim().to_ascii_lowercase();
+    let verdict = verdict.trim().to_ascii_lowercase();
+    matches!(method.as_str(), "dmarc" | "spf" | "dkim").then_some((method, verdict))
+}
+
+/// Extract `property=value` pairs from one comment-free clause, ignoring values inside quoted
+/// strings so they cannot smuggle another property.
+fn auth_properties(clause: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = clause.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if quoted {
+            current.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                current.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+            current.push(c);
+        } else if c.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(c);
+        }
+        i += 1;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut props = Vec::new();
+    for token in tokens {
+        let Some((name, value)) = token.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "header.from" | "header.d" | "smtp.mailfrom" | "smtp.from" | "envelope-from"
+        ) {
+            continue;
+        }
+        let value = value.trim().trim_matches('"').to_string();
+        props.push((name, value));
+    }
+    props
+}
+
+/// Lowercased domain part of an address/property value, ASCII folding only.
+fn domain_of(address: &str) -> String {
+    let value = address.trim().trim_matches('"');
+    value
+        .rsplit_once('@')
+        .map(|(_, domain)| domain)
+        .unwrap_or(value)
+        .trim()
+        .chars()
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn domains_aligned(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('.').to_ascii_lowercase();
+    let b = b.trim_end_matches('.').to_ascii_lowercase();
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}")))
+}
+
+/// Decode RFC 2047 encoded words in a header into plain UTF-8, degrading malformed input.
+fn decode_header_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("=?") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("?=") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let encoded = &after[..end];
+        let decoded = encoded.splitn(3, '?').collect::<Vec<_>>();
+        let parsed = if decoded.len() == 3 {
+            let charset = decoded[0].trim();
+            let encoding = decoded[1].trim().to_ascii_uppercase();
+            let payload = decoded[2];
+            let bytes = match encoding.as_str() {
+                "B" => {
+                    let compact: String =
+                        payload.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    let padded = match compact.len() % 4 {
+                        2 => format!("{compact}=="),
+                        3 => format!("{compact}="),
+                        _ => compact,
+                    };
+                    base64_decode(&padded).ok()
+                }
+                "Q" => {
+                    let mut bytes = Vec::new();
+                    let chars: Vec<char> = payload.chars().collect();
+                    let mut idx = 0;
+                    while idx < chars.len() {
+                        match chars[idx] {
+                            '_' => bytes.push(b' '),
+                            '=' if idx + 2 < chars.len() => {
+                                let hex: String = chars[idx + 1..=idx + 2].iter().collect();
+                                if let Ok(value) = u8::from_str_radix(&hex, 16) {
+                                    bytes.push(value);
+                                    idx += 2;
+                                } else {
+                                    bytes.push(b'=');
+                                }
+                            }
+                            ch => bytes.push(ch as u8),
+                        }
+                        idx += 1;
+                    }
+                    Some(bytes)
+                }
+                _ => None,
+            };
+            bytes.map(|bytes| decode_bytes(&bytes, charset))
+        } else {
+            None
+        };
+        match parsed {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_bytes(bytes: &[u8], charset: &str) -> String {
+    let label = charset.trim().trim_matches('"').to_ascii_lowercase();
+    if matches!(
+        label.as_str(),
+        "latin-1" | "latin1" | "iso-8859-1" | "windows-1252" | "cp1252" | "ansi_x3.110-1983"
+    ) {
+        return bytes.iter().map(|&byte| byte as char).collect();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Decode a MIME entity's transfer encoding to raw bytes.
+fn decode_transfer(body: &str, encoding: &str) -> Vec<u8> {
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "base64" => {
+            let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let padded = match compact.len() % 4 {
+                0 => compact,
+                2 => format!("{compact}=="),
+                3 => format!("{compact}="),
+                _ => return Vec::new(),
+            };
+            base64_decode(&padded).unwrap_or_default()
+        }
+        "quoted-printable" => {
+            let bytes = body.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'=' {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < bytes.len() {
+                        if let (Some(high), Some(low)) =
+                            (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+                        {
+                            out.push((high << 4) | low);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    out.push(b'=');
+                    i += 1;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            out
+        }
+        _ => body.as_bytes().to_vec(),
+    }
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// A header parameter, e.g. `boundary="x"` or `charset=utf-8`.
+fn header_param(headers: &[(String, String)], header_name: &str, param: &str) -> Option<String> {
+    let value = header(headers, header_name)?;
+    let mut rest = value;
+    // Skip the main value up to the first semicolon.
+    rest = rest.split_once(';').map(|(_, tail)| tail)?;
+    for segment in rest.split(';') {
+        let Some((name, val)) = segment.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(param) {
+            return Some(val.trim().trim_matches('"').trim().to_string());
+        }
+    }
+    None
+}
+
+fn header_content_type(headers: &[(String, String)]) -> String {
+    header(headers, "Content-Type")
+        .unwrap_or("text/plain")
+        .split(';')
+        .next()
+        .unwrap_or("text/plain")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn mime_boundary<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
+    let marker = format!("--{boundary}");
+    let mut parts = Vec::new();
+    for segment in body.split(&marker).skip(1) {
+        if segment.starts_with("--") {
+            break;
+        }
+        let segment = segment
+            .strip_prefix("\r\n")
+            .or_else(|| segment.strip_prefix('\n'))
+            .unwrap_or(segment);
+        let segment = segment
+            .strip_suffix("\r\n")
+            .or_else(|| segment.strip_suffix('\n'))
+            .unwrap_or(segment);
+        parts.push(segment);
+    }
+    parts
+}
+
+/// Walk a MIME tree: capture the first plain/HTML body and cache attachment payloads.
+#[allow(clippy::too_many_arguments)]
+fn collect_mime_part(
+    headers: &[(String, String)],
+    body: &str,
+    depth: usize,
+    parts_seen: &mut usize,
+    plain: &mut Option<String>,
+    html: &mut Option<String>,
+    attachments: &mut Vec<MimeAttachment>,
+) {
+    if *parts_seen >= MAX_MIME_PARTS {
+        return;
+    }
+    *parts_seen += 1;
+    let content_type = header_content_type(headers);
+    if content_type.starts_with("multipart/") {
+        if depth >= MAX_MIME_DEPTH {
+            return;
+        }
+        let Some(boundary) = header_param(headers, "Content-Type", "boundary") else {
+            return;
+        };
+        if boundary.is_empty() || boundary.len() > 200 {
+            return;
+        }
+        for part in mime_boundary(body, &boundary) {
+            let (part_headers, part_body) = split_headers(part);
+            let part_headers = parse_headers(part_headers);
+            collect_mime_part(
+                &part_headers,
+                part_body,
+                depth + 1,
+                parts_seen,
+                plain,
+                html,
+                attachments,
+            );
+        }
+        return;
+    }
+
+    let disposition = header(headers, "Content-Disposition")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_text_body = content_type == "text/plain" || content_type == "text/html";
+    let is_attachment =
+        disposition.contains("attachment") || (disposition.contains("inline") && !is_text_body);
+    let encoding = header(headers, "Content-Transfer-Encoding").unwrap_or("7bit");
+    if is_attachment {
+        let bytes = decode_transfer(body, encoding);
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            return;
+        }
+        let raw_name = header_param(headers, "Content-Disposition", "filename")
+            .or_else(|| header_param(headers, "Content-Type", "name"))
+            .map(|name| decode_header_value(&name))
+            .unwrap_or_default();
+        let filename = clean_attachment_filename(&raw_name);
+        let filename = if filename.is_empty() {
+            format!(
+                "attachment.{}",
+                content_type.split('/').nth(1).unwrap_or("bin")
+            )
+        } else {
+            filename
+        };
+        let content_type = if content_type.is_empty() || !content_type.contains('/') {
+            "application/octet-stream".to_string()
+        } else {
+            content_type
+        };
+        attachments.push(MimeAttachment {
+            filename,
+            content_type,
+            bytes,
+        });
+        return;
+    }
+    if !is_text_body {
+        return;
+    }
+    let bytes = decode_transfer(body, encoding);
+    let charset =
+        header_param(headers, "Content-Type", "charset").unwrap_or_else(|| "utf-8".to_string());
+    let decoded = decode_bytes(&bytes, &charset);
+    match content_type.as_str() {
+        "text/plain" if plain.is_none() => *plain = Some(decoded),
+        "text/html" if html.is_none() => *html = Some(decoded),
+        _ => {}
+    }
+}
+
+fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut chars = html.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                let lower: String = chars
+                    .clone()
+                    .take(3)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if lower.starts_with("br") || lower.starts_with("p") {
+                    out.push('\n');
+                }
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+        .to_string()
+}
+
+/// A display name for the sender: the From header before `<addr>`, decoded, falling back to the
+/// address itself.
+fn display_name(from_header: &str, address: &str) -> String {
+    let decoded = decode_header_value(from_header);
+    if let Some((name, _)) = decoded.split_once('<') {
+        let name = name.trim().trim_matches('"').trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    address.to_string()
+}
+
+/// Cache one inbound attachment under the process temp dir with a unique, sanitized name.
+fn cache_email_attachment(filename: &str, bytes: &[u8]) -> Option<String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let safe_name = clean_attachment_filename(filename);
+    let safe_name = if safe_name.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        safe_name
+    };
+    let dir: PathBuf = std::env::temp_dir().join("vikram-email-media");
+    std::fs::create_dir_all(&dir).ok()?;
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = dir.join(format!("{}-{seq}-{safe_name}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes).ok()?;
+                return Some(path.to_string_lossy().into_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Split an RFC 5322 message at the first blank line into `(headers, body)`.
@@ -1029,22 +2106,65 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-/// The bare address of a `From:` value: `Alice <alice@example.com>` → `alice@example.com`.
+/// The bare, ASCII-lowercased address from a `From:` value: `Alice <alice@example.com>` →
+/// `alice@example.com`. Rejects control characters, folded/multi-mailbox values and values that
+/// do not re-parse as exactly one `local@domain` mailbox (GHSA-rxqh-5572-8m77).
 fn sender_address(value: &str) -> Option<String> {
-    let trimmed = value.trim();
+    if value.len() > MAX_FROM_LEN {
+        return None;
+    }
+    let unfolded = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if unfolded.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    let mut trimmed = unfolded.trim();
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.chars().filter(|&ch| ch == '(').count() > 64 {
+        return None;
+    }
+    // Remove simple comments before reading the mailbox.
+    while let Some(start) = trimmed.rfind('(') {
+        let Some(relative_end) = trimmed[start..].find(')') else {
+            return None;
+        };
+        let end = start + relative_end;
+        trimmed = &trimmed[..start];
+        let _ = end;
+    }
     let address = match (trimmed.rfind('<'), trimmed.rfind('>')) {
-        (Some(start), Some(end)) if start < end => trimmed.get(start + 1..end).unwrap_or(trimmed),
-        _ => trimmed,
+        (Some(start), Some(end)) if start < end => {
+            let display = trimmed[..start].trim();
+            if display.contains(['@', ';', ':', '(']) {
+                return None;
+            }
+            &trimmed[start + 1..end]
+        }
+        (None, None) => trimmed,
+        _ => return None,
     };
     let address = address.trim().trim_matches('"').trim();
-    if address.is_empty() {
-        None
-    } else {
-        Some(address.to_string())
+    if address.is_empty()
+        || address.contains(',')
+        || address.contains(';')
+        || address.contains(':')
+        || address
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\\'))
+    {
+        return None;
     }
+    let (local, domain) = address.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let lowered = format!(
+        "{}@{}",
+        local.to_ascii_lowercase(),
+        domain.to_ascii_lowercase()
+    );
+    Some(lowered)
 }
 
 /// An IMAP quoted string (RFC 3501 `quoted`): `"` and `\` escaped, control characters dropped.
@@ -1176,6 +2296,18 @@ mod tests {
 
     fn adapter(smtp: &Arc<MockSocket>, imap: Option<&Arc<MockSocket>>) -> EmailAdapter {
         EmailAdapter::new(shared(smtp), imap.map(shared), FROM, "INBOX")
+            .with_require_authenticated_sender(false)
+    }
+
+    fn envelope(reply_to: Option<&str>) -> OutboundEnvelope {
+        OutboundEnvelope {
+            from: FROM.to_string(),
+            to: RECIPIENT.to_string(),
+            subject: "vikram".to_string(),
+            parent_id: reply_to.and_then(thread_message_id),
+            date: "Mon, 1 Jan 2024 00:00:00 +0000".to_string(),
+            message_id: "<test@example.com>".to_string(),
+        }
     }
 
     /// Greeting, EHLO, AUTH LOGIN and one accepted message.
@@ -1219,11 +2351,11 @@ mod tests {
             "a2 OK [READ-WRITE] SELECT completed",
             "* SEARCH 7 11",
             "a3 OK SEARCH completed",
-            "* 1 FETCH (UID 7 BODY[] 120)",
+            "* 1 FETCH (UID 7 BODY[] 147)",
             MESSAGE_ONE,
             ")",
             "a4 OK FETCH completed",
-            "* 2 FETCH (UID 11 BODY[] 90)",
+            "* 2 FETCH (UID 11 BODY[] 122)",
             MESSAGE_TWO,
             ")",
             "a4 OK FETCH completed",
@@ -1289,9 +2421,10 @@ mod tests {
         assert_eq!(result.error_kind, None);
         assert!(!result.retryable);
 
+        let sent = smtp.sent();
         assert_eq!(
-            smtp.sent(),
-            vec![
+            &sent[..9],
+            &[
                 "EHLO vikram",
                 "AUTH LOGIN",
                 "YWxpY2U=",
@@ -1299,14 +2432,27 @@ mod tests {
                 "MAIL FROM:<bot@example.com>",
                 "RCPT TO:<bob@example.com>",
                 "DATA",
-                "Subject: vikram",
-                "Content-Type: text/plain; charset=utf-8",
-                "",
-                "hello",
-                "..leading dot",
-                "bye",
-                ".",
+                "From: bot@example.com",
+                "To: bob@example.com",
             ]
+        );
+        assert!(sent.contains(&"Subject: vikram".to_string()), "{sent:?}");
+        assert!(
+            sent.iter().any(|line| line.starts_with("Date: ")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|line| line.starts_with("Message-ID: ")),
+            "{sent:?}"
+        );
+        let content_type = sent
+            .iter()
+            .position(|line| line == "Content-Type: text/plain; charset=utf-8")
+            .expect("content type header");
+        assert_eq!(sent[content_type + 1], "");
+        assert_eq!(
+            &sent[content_type + 2..],
+            &["hello", "..leading dot", "bye", "."]
         );
     }
 
@@ -1467,14 +2613,17 @@ mod tests {
         assert_eq!(events.len(), 2);
 
         let first = &events[0];
-        assert_eq!(first.text, "Hello there\n\nBody line one\nBody line two");
+        assert_eq!(
+            first.text,
+            "[Subject: Hello there]\n\nBody line one\nBody line two"
+        );
         assert_eq!(first.source.platform.as_str(), "email");
         assert_eq!(first.source.chat_id, "alice@example.com");
-        assert_eq!(first.source.chat_name.as_deref(), Some("alice@example.com"));
+        assert_eq!(first.source.chat_name.as_deref(), Some("Alice"));
         assert_eq!(first.source.chat_type, "dm");
         assert_eq!(first.source.user_id.as_deref(), Some("alice@example.com"));
         assert_eq!(first.user_id.as_deref(), Some("alice@example.com"));
-        assert_eq!(first.user_name.as_deref(), Some("alice@example.com"));
+        assert_eq!(first.user_name.as_deref(), Some("Alice"));
         assert_eq!(first.message_id.as_deref(), Some("<m1@example.com>"));
         assert_eq!(first.source.message_id, first.message_id);
         match first.raw_message.as_ref() {
@@ -1490,7 +2639,7 @@ mod tests {
 
         // Headers are matched case-insensitively and the bare address is the chat id.
         let second = &events[1];
-        assert_eq!(second.text, "Re: hello\n\n  reply body");
+        assert_eq!(second.text, "reply body");
         assert_eq!(second.source.chat_id, "bob@example.com");
         assert_eq!(second.message_id.as_deref(), Some("<m2@example.com>"));
 
@@ -1578,14 +2727,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_without_a_sender_is_skipped_but_still_marked_seen() {
+    async fn a_message_without_a_sender_is_skipped_and_not_marked_seen() {
         let smtp = MockSocket::new(vec![]);
         let imap = MockSocket::new(vec![
             "a1 OK LOGIN completed",
             "a2 OK SELECT completed",
             "* SEARCH 9",
             "a3 OK SEARCH completed",
-            "* 1 FETCH (UID 9 BODY[] 40)",
+            "* 1 FETCH (UID 9 BODY[] 42)",
             "Subject: anonymous\n\nno sender here",
             ")",
             "a4 OK FETCH completed",
@@ -1598,9 +2747,10 @@ mod tests {
             "a message with no From cannot be answered"
         );
         assert!(
-            imap.sent()
+            !imap
+                .sent()
                 .contains(&"a5 UID STORE 9 +FLAGS (\\Seen)".to_string()),
-            "an unanswerable message is still consumed"
+            "a rejected message stays unseen"
         );
     }
 
@@ -1661,30 +2811,51 @@ mod tests {
         assert_eq!(encoded.len(), 80);
         let (first, second) = encoded.split_at(BASE64_LINE_CHARS);
 
-        let expected = vec![
-            "MAIL FROM:<bot@example.com>".to_string(),
-            "RCPT TO:<bob@example.com>".to_string(),
-            "DATA".to_string(),
-            "Subject: vikram".to_string(),
-            "MIME-Version: 1.0".to_string(),
-            format!("Content-Type: multipart/mixed; boundary=\"{boundary}\""),
-            String::new(),
-            format!("--{boundary}"),
-            "Content-Type: text/plain; charset=utf-8".to_string(),
-            "Content-Transfer-Encoding: 8bit".to_string(),
-            String::new(),
-            "quarterly numbers".to_string(),
-            format!("--{boundary}"),
-            "Content-Type: application/octet-stream".to_string(),
-            "Content-Transfer-Encoding: base64".to_string(),
-            "Content-Disposition: attachment; filename=\"attachment.bin\"".to_string(),
-            String::new(),
-            first.to_string(),
-            second.to_string(),
-            format!("--{boundary}--"),
-            ".".to_string(),
-        ];
-        assert_eq!(sent, expected);
+        assert_eq!(
+            &sent[..4],
+            &[
+                "MAIL FROM:<bot@example.com>",
+                "RCPT TO:<bob@example.com>",
+                "DATA",
+                "From: bot@example.com",
+            ]
+        );
+        assert!(
+            sent.contains(&"To: bob@example.com".to_string()),
+            "{sent:?}"
+        );
+        assert!(sent.contains(&"Subject: vikram".to_string()), "{sent:?}");
+        assert!(sent.contains(&"MIME-Version: 1.0".to_string()), "{sent:?}");
+        assert!(
+            sent.contains(&format!(
+                "Content-Type: multipart/mixed; boundary=\"{boundary}\""
+            )),
+            "{sent:?}"
+        );
+        assert!(sent.contains(&format!("--{boundary}")), "{sent:?}");
+        assert!(
+            sent.contains(&"Content-Transfer-Encoding: 8bit".to_string()),
+            "{sent:?}"
+        );
+        assert!(sent.contains(&"quarterly numbers".to_string()), "{sent:?}");
+        assert!(
+            sent.contains(&"Content-Type: application/octet-stream".to_string()),
+            "{sent:?}"
+        );
+        assert!(
+            sent.contains(&"Content-Transfer-Encoding: base64".to_string()),
+            "{sent:?}"
+        );
+        assert!(
+            sent.contains(
+                &"Content-Disposition: attachment; filename=\"attachment.bin\"".to_string()
+            ),
+            "{sent:?}"
+        );
+        assert!(sent.contains(&first.to_string()), "{sent:?}");
+        assert!(sent.contains(&second.to_string()), "{sent:?}");
+        assert!(sent.contains(&format!("--{boundary}--")), "{sent:?}");
+        assert_eq!(sent.last().map(String::as_str), Some("."));
     }
 
     #[tokio::test]
@@ -1925,19 +3096,23 @@ mod tests {
 
     #[tokio::test]
     async fn media_url_empty_bytes_and_blank_recipient_never_touch_the_wire() {
-        // A URL cannot be fetched here: refused with the reason, zero SMTP writes.
-        let smtp = MockSocket::new(vec![]);
+        // A URL is linked in a plain-text mail (the reference never downloads arbitrary URLs).
+        let smtp = MockSocket::new(media_session("250 ok"));
         let media = OutboundMedia::image_url("https://example.test/a.png");
         let result = adapter(&smtp, None)
             .send_media(RECIPIENT, &media, None)
             .await;
-        assert!(!result.success);
-        assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
-        assert!(result.message_id.is_none());
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.contains("https://example.test/a.png"), "{error}");
-        assert!(error.contains("Bytes"), "the fix must be named: {error}");
-        assert!(smtp.sent().is_empty());
+        assert!(result.success, "{result:?}");
+        let sent = smtp.sent();
+        assert!(
+            sent.iter()
+                .any(|line| line.contains("Image: https://example.test/a.png"))
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|line| line.starts_with("Content-Type: multipart/"))
+        );
 
         // Empty bytes are not a zero-byte attachment.
         let smtp = MockSocket::new(vec![]);
@@ -2107,7 +3282,7 @@ mod tests {
             let _ = header(&parsed, "Subject");
             let _ = sender_address(&line);
             let uid = rng.next() as u32;
-            let _ = parse_imap_message(uid, &format!("{headers}\n\n{body}"));
+            let _ = parse_imap_message(uid, &format!("{headers}\n\n{body}"), FROM, false, None);
             let _ = shortened(&line, 16);
             let _ = thread_message_id(&line);
         }
@@ -2151,14 +3326,9 @@ mod tests {
                 None
             };
             let boundary = multipart_boundary(&text_body, &data);
-            let headers = multipart_message_lines(
-                &boundary,
-                reply_to.as_deref(),
-                &text_body,
-                &filename,
-                &mime,
-                &data,
-            );
+            let envelope = envelope(reply_to.as_deref());
+            let headers =
+                multipart_message_lines(&boundary, &envelope, &text_body, &filename, &mime, &data);
             assert!(
                 headers
                     .iter()
@@ -2174,7 +3344,8 @@ mod tests {
         }
         // Edge shapes: empty body/data, boundary colliding with the caption.
         let boundary = multipart_boundary("", &[]);
-        let lines = multipart_message_lines(&boundary, None, "", "", "", &[]);
+        let envelope = envelope(None);
+        let lines = multipart_message_lines(&boundary, &envelope, "", "", "", &[]);
         assert!(!lines.is_empty());
         let tricky = format!("----VIKRAMMediaBoundary{}", "x".repeat(60));
         let _ = multipart_boundary(&tricky, &[0u8; 8]);

@@ -133,7 +133,8 @@ impl ChangeGate {
         height: u32,
         now_ms: u64,
     ) -> FrameGateVerdict {
-        let luma = downsample_rgba_to_luma(rgba, width, height, self.thumb_width, self.thumb_height);
+        let luma =
+            downsample_rgba_to_luma(rgba, width, height, self.thumb_width, self.thumb_height);
         self.check(&luma, now_ms)
     }
 }
@@ -185,7 +186,13 @@ pub fn downsample_rgba_to_luma(
 /// pixels into a `96x60` grayscale luma buffer (`5760` bytes).
 /// Returns an empty `Vec` if dimensions are zero or `rgba.len()` does not match.
 pub fn downsample_rgba_to_luma_96x60(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    downsample_rgba_to_luma(rgba, width, height, DEFAULT_THUMB_WIDTH, DEFAULT_THUMB_HEIGHT)
+    downsample_rgba_to_luma(
+        rgba,
+        width,
+        height,
+        DEFAULT_THUMB_WIDTH,
+        DEFAULT_THUMB_HEIGHT,
+    )
 }
 
 /// Computes mean absolute luma difference (`0.0..=255.0`) between `prev` and `curr`.

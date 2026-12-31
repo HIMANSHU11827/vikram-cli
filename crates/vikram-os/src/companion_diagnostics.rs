@@ -22,7 +22,9 @@ pub fn redact_keys(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        let prefixes = ["sk-", "rk-", "pk-", "xai-", "AIza", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "eyJ"];
+        let prefixes = [
+            "sk-", "rk-", "pk-", "xai-", "AIza", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "eyJ",
+        ];
         let mut found: Option<(usize, &str)> = None;
         for p in prefixes {
             if let Some(idx) = rest.find(p) {
@@ -51,7 +53,12 @@ pub fn redact_keys(text: &str) -> String {
     out
 }
 
-pub fn build_report(version: &str, sections: &[(&str, &str)], home: Option<&str>, user: Option<&str>) -> String {
+pub fn build_report(
+    version: &str,
+    sections: &[(&str, &str)],
+    home: Option<&str>,
+    user: Option<&str>,
+) -> String {
     let mut out = format!(
         "Vikram Companion diagnostics\nVersion: {version}\n\
          Keys, tokens, home folder, and username have been scrubbed.\n"
@@ -59,7 +66,11 @@ pub fn build_report(version: &str, sections: &[(&str, &str)], home: Option<&str>
     for (title, body) in sections {
         out.push_str(&format!("\n-------- {title} --------\n"));
         let trimmed = body.trim();
-        out.push_str(if trimmed.is_empty() { "(none)" } else { trimmed });
+        out.push_str(if trimmed.is_empty() {
+            "(none)"
+        } else {
+            trimmed
+        });
         out.push('\n');
     }
     redact(&out, home, user)

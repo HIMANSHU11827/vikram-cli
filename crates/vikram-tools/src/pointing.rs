@@ -103,7 +103,12 @@ mod tests {
 
     #[test]
     fn norm1000_maps_to_screen_points() {
-        let m = ShotMap::new([100.0, 200.0, 1920.0, 1080.0], 1280, 720, PointScale::Norm1000);
+        let m = ShotMap::new(
+            [100.0, 200.0, 1920.0, 1080.0],
+            1280,
+            720,
+            PointScale::Norm1000,
+        );
         assert_eq!(m.to_screen(500.0, 500.0), [1060, 740]);
         assert!(shot_fits([0.0, 0.0, 1920.0, 1080.0], 1280, 720));
         assert!(!shot_fits([0.0, 0.0, 800.0, 800.0], 1280, 720));

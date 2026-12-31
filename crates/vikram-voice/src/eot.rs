@@ -179,9 +179,16 @@ fn is_incomplete_trailing_word(text: &str) -> bool {
 fn trailing_hesitation_phrase(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let trimmed = lower.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
-    ["let me think", "you know", "i mean", "hold on", "no wait", "no, wait"]
-        .iter()
-        .any(|phrase| trimmed.ends_with(phrase))
+    [
+        "let me think",
+        "you know",
+        "i mean",
+        "hold on",
+        "no wait",
+        "no, wait",
+    ]
+    .iter()
+    .any(|phrase| trimmed.ends_with(phrase))
 }
 
 fn has_terminal_punctuation(text: &str) -> bool {
@@ -200,11 +207,17 @@ mod tests {
         assert!(patient.config().normal_silence_ms > balanced.config().normal_silence_ms);
         assert!(balanced.config().normal_silence_ms > responsive.config().normal_silence_ms);
         assert!(patient.config().max_hold_silence_ms > responsive.config().max_hold_silence_ms);
-        assert_eq!(EotEagerness::parse(" Patient "), Some(EotEagerness::Patient));
+        assert_eq!(
+            EotEagerness::parse(" Patient "),
+            Some(EotEagerness::Patient)
+        );
         assert_eq!(EotEagerness::parse(""), Some(EotEagerness::Balanced));
         assert_eq!(EotEagerness::parse("fast"), None);
         assert_eq!(EotEagerness::default(), EotEagerness::Balanced);
-        assert_eq!(responsive.evaluate("What time is it?", 400, 170), EotVerdict::FastEndpointReady);
+        assert_eq!(
+            responsive.evaluate("What time is it?", 400, 170),
+            EotVerdict::FastEndpointReady
+        );
     }
 
     #[test]

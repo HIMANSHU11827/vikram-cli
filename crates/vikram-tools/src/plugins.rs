@@ -23,6 +23,18 @@ use wasmi::{Caller, Config, Engine, Linker, Module, Store};
 
 const MAX_LOG_LEN: usize = 4096;
 const MAX_LOGS_PER_CALL: usize = 32;
+const MAX_FUEL_LIMIT: u64 = 1_000_000_000;
+
+/// Validates the manifest plugin name. Restricted to a safe identifier subset so
+/// the name can be embedded in qualified tool keys (`plugin.<name>.<tool>`)
+/// without introducing separator collisions or path traversal.
+pub fn is_valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
 
 /// Strict 6-hook plugin lifecycle surface (no `StagePoint`, no capability bypass).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -272,8 +284,65 @@ pub enum PluginError {
     #[error("skill error: {0}")]
     Skill(String),
 
+    #[error("plugin v2 registration failed: {0}")]
+    Registration(String),
+
+    #[error("plugin capability denied: {0}")]
+    CapabilityDenied(String),
+
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Capabilities a plugin declares. Booleans gate registration kinds; `host`
+/// gates host-mediated capability calls (`fs.read`, `fs.list`, `fs.write`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCapabilities {
+    #[serde(default)]
+    pub tools: bool,
+    #[serde(default)]
+    pub skills: bool,
+    #[serde(default)]
+    pub commands: bool,
+    #[serde(default)]
+    pub agents: bool,
+    #[serde(default)]
+    pub config: bool,
+    #[serde(default)]
+    pub events: bool,
+    #[serde(default)]
+    pub host: Vec<String>,
+}
+
+impl PluginCapabilities {
+    /// Canonical sorted list of declared host capability names.
+    pub fn canonical_host(&self) -> Vec<String> {
+        let mut host = self.host.clone();
+        host.sort();
+        host.dedup();
+        host
+    }
+
+    /// True when the declared host calls include a workspace mutator.
+    pub fn has_mutating_host_capabilities(&self) -> bool {
+        self.host
+            .iter()
+            .any(|cap| matches!(cap.as_str(), "fs.write" | "fs.delete" | "shell.run"))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.tools
+            && !self.skills
+            && !self.commands
+            && !self.agents
+            && !self.config
+            && !self.events
+            && self.host.is_empty()
+    }
+}
+
+fn default_api_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +355,15 @@ pub struct PluginManifest {
     pub fuel_limit: u64,
     pub sha256: String,
     pub signature_hex: String,
+    /// Plugin ABI version: `1` (legacy hook plugins) when absent, `2` for the
+    /// registration/capability-call ABI.
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
+    #[serde(default)]
+    pub capabilities: PluginCapabilities,
+    /// Optional bounded linear-memory limit (bytes) for v2 invocations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<usize>,
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.
@@ -314,6 +392,29 @@ pub fn canonical_signing_bytes(manifest: &PluginManifest) -> Vec<u8> {
         let hooks_27_str: Vec<&str> = manifest.hooks_27.iter().map(|h| h.as_str()).collect();
         obj.insert("hooks_27".to_owned(), serde_json::json!(hooks_27_str));
     }
+    if manifest.api_version >= 2
+        && let Some(obj) = canonical.as_object_mut()
+    {
+        obj.insert(
+            "api_version".to_owned(),
+            serde_json::json!(manifest.api_version),
+        );
+        obj.insert(
+            "capabilities".to_owned(),
+            serde_json::json!({
+                "tools": manifest.capabilities.tools,
+                "skills": manifest.capabilities.skills,
+                "commands": manifest.capabilities.commands,
+                "agents": manifest.capabilities.agents,
+                "config": manifest.capabilities.config,
+                "events": manifest.capabilities.events,
+                "host": manifest.capabilities.canonical_host(),
+            }),
+        );
+        if let Some(limit) = manifest.memory_limit_bytes {
+            obj.insert("memory_limit_bytes".to_owned(), serde_json::json!(limit));
+        }
+    }
     serde_json::to_vec(&canonical).unwrap_or_default()
 }
 
@@ -331,14 +432,35 @@ pub fn verify_manifest(
     wasm_bytes: &[u8],
     verifying_key: &VerifyingKey,
 ) -> Result<(), PluginError> {
-    if manifest.name.trim().is_empty() {
-        return Err(PluginError::InvalidManifest(
-            "plugin `name` must not be empty".to_owned(),
-        ));
+    if !is_valid_plugin_name(&manifest.name) {
+        return Err(PluginError::InvalidManifest(format!(
+            "plugin `name` must match [A-Za-z0-9_-]{{1,64}}, got `{}`",
+            manifest.name
+        )));
     }
     if manifest.fuel_limit == 0 {
         return Err(PluginError::InvalidManifest(
             "plugin `fuel_limit` must be > 0".to_owned(),
+        ));
+    }
+    if manifest.fuel_limit > MAX_FUEL_LIMIT {
+        return Err(PluginError::InvalidManifest(format!(
+            "plugin `fuel_limit` {} exceeds maximum {MAX_FUEL_LIMIT}",
+            manifest.fuel_limit
+        )));
+    }
+    if manifest.api_version == 0 || manifest.api_version > 2 {
+        return Err(PluginError::InvalidManifest(format!(
+            "unsupported plugin api_version `{}`",
+            manifest.api_version
+        )));
+    }
+    if manifest.api_version < 2
+        && (manifest.capabilities != PluginCapabilities::default()
+            || manifest.memory_limit_bytes.is_some())
+    {
+        return Err(PluginError::InvalidManifest(
+            "v1 plugin manifests must not set v2-only `capabilities` or `memory_limit_bytes` (not covered by v1 signature)".to_owned(),
         ));
     }
 
@@ -410,7 +532,8 @@ struct PluginHostState {
 #[derive(Clone)]
 pub struct LoadedPlugin {
     pub manifest: PluginManifest,
-    module: Arc<Module>,
+    pub(crate) module: Arc<Module>,
+    pub(crate) v2: Option<Arc<crate::plugin_v2::PluginV2>>,
 }
 
 impl std::fmt::Debug for LoadedPlugin {
@@ -467,16 +590,41 @@ impl WasmPluginHost {
         hook: HookPoint6,
         payload: &str,
     ) -> Result<vikram_loop::HookDecision, LoopError> {
+        self.run_hook_skipping(hook, payload, &HashSet::new())
+    }
+
+    fn run_hook_skipping(
+        &self,
+        hook: HookPoint6,
+        payload: &str,
+        skip: &HashSet<String>,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
         let plugins = self.catalog.plugins_for_hook(hook);
         let mut annotations = Vec::new();
         for plugin in plugins {
-            let result = self.execute_hook(&plugin, hook, payload).map_err(|err| {
-                LoopError::InvalidState(format!(
-                    "wasm plugin `{}` failed on hook `{}`: {err}",
-                    plugin.manifest.name,
-                    hook.as_str()
-                ))
-            })?;
+            if skip.contains(&plugin.manifest.name) {
+                continue;
+            }
+            let result = if plugin.v2.is_some() {
+                let payload_json: serde_json::Value = serde_json::from_str(payload)
+                    .unwrap_or_else(|_| serde_json::json!({"raw": payload}));
+                self.invoke_v2_event(&plugin, hook.as_str(), &payload_json, None)
+                    .map_err(|err| {
+                        LoopError::InvalidState(format!(
+                            "wasm v2 plugin `{}` failed on hook `{}`: {err}",
+                            plugin.manifest.name,
+                            hook.as_str()
+                        ))
+                    })?
+            } else {
+                self.execute_hook(&plugin, hook, payload).map_err(|err| {
+                    LoopError::InvalidState(format!(
+                        "wasm plugin `{}` failed on hook `{}`: {err}",
+                        plugin.manifest.name,
+                        hook.as_str()
+                    ))
+                })?
+            };
             match result.decision {
                 HookDecision::Allow => {}
                 HookDecision::Deny { reason } => {
@@ -507,16 +655,28 @@ impl WasmPluginHost {
     ) -> Result<vikram_loop::HookDecision, LoopError> {
         let payload_str = payload.to_string();
         let mut annotations = Vec::new();
+        let mut handled: HashSet<String> = HashSet::new();
         for plugin in self.catalog.plugins_for_hook_27(hook) {
-            let result = self
-                .execute_hook_27(&plugin, hook, &payload_str)
-                .map_err(|err| {
-                    LoopError::InvalidState(format!(
-                        "wasm plugin `{}` failed on hook_27 `{}`: {err}",
-                        plugin.manifest.name,
-                        hook.as_str()
-                    ))
-                })?;
+            handled.insert(plugin.manifest.name.clone());
+            let result = if plugin.v2.is_some() {
+                self.invoke_v2_event(&plugin, hook.as_str(), payload, None)
+                    .map_err(|err| {
+                        LoopError::InvalidState(format!(
+                            "wasm v2 plugin `{}` failed on event `{}`: {err}",
+                            plugin.manifest.name,
+                            hook.as_str()
+                        ))
+                    })?
+            } else {
+                self.execute_hook_27(&plugin, hook, &payload_str)
+                    .map_err(|err| {
+                        LoopError::InvalidState(format!(
+                            "wasm plugin `{}` failed on hook_27 `{}`: {err}",
+                            plugin.manifest.name,
+                            hook.as_str()
+                        ))
+                    })?
+            };
             match result.decision {
                 HookDecision::Allow => {}
                 HookDecision::Deny { reason } => {
@@ -531,7 +691,7 @@ impl WasmPluginHost {
         }
 
         if let Some(legacy) = hook.to_legacy_6() {
-            match self.run_hook(legacy, &payload_str)? {
+            match self.run_hook_skipping(legacy, &payload_str, &handled)? {
                 vikram_loop::HookDecision::Continue => {}
                 vikram_loop::HookDecision::ModifyText(text) => annotations.push(text),
                 deny @ vikram_loop::HookDecision::Deny(_) => return Ok(deny),
@@ -556,10 +716,81 @@ impl WasmPluginHost {
     ) -> Result<LoadedPlugin, PluginError> {
         verify_manifest(&manifest, wasm_or_wat_bytes, verifying_key)?;
         let module = Module::new(&self.engine, wasm_or_wat_bytes)?;
+        let module = Arc::new(module);
+        let v2 = if manifest.api_version >= 2 {
+            Some(Arc::new(self.handshake_v2(&manifest, &module)?))
+        } else {
+            None
+        };
         Ok(LoadedPlugin {
             manifest,
-            module: Arc::new(module),
+            module,
+            v2,
         })
+    }
+
+    fn handshake_v2(
+        &self,
+        manifest: &PluginManifest,
+        module: &Arc<Module>,
+    ) -> Result<crate::plugin_v2::PluginV2, PluginError> {
+        crate::plugin_v2::handshake_v2(self, manifest, module)
+    }
+
+    /// Invokes a v2 plugin event/hook entry point and maps the JSON decision.
+    pub fn invoke_v2_event(
+        &self,
+        plugin: &LoadedPlugin,
+        event: &str,
+        payload: &serde_json::Value,
+        ctx: Option<&vikram_loop::ToolContext>,
+    ) -> Result<HookExecutionResult, PluginError> {
+        crate::plugin_v2::invoke_v2_event(self, plugin, event, payload, ctx)
+    }
+
+    /// Dispatches a named bus event to v2 plugins subscribed to it.
+    pub fn dispatch_event(
+        &self,
+        event: &str,
+        payload: &serde_json::Value,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let mut annotations = Vec::new();
+        for plugin in self.catalog.v2_plugins() {
+            let should_run = plugin
+                .v2
+                .as_ref()
+                .is_some_and(|v2| v2.subscribes_to_event(event));
+            if !should_run {
+                continue;
+            }
+            let name = plugin.manifest.name.clone();
+            let result = self
+                .invoke_v2_event(&plugin, event, payload, None)
+                .map_err(|err| {
+                    LoopError::InvalidState(format!(
+                        "wasm v2 plugin `{name}` failed on event `{event}`: {err}"
+                    ))
+                })?;
+            match result.decision {
+                HookDecision::Allow => {}
+                HookDecision::Deny { reason } => {
+                    return Ok(vikram_loop::HookDecision::Deny(reason));
+                }
+                HookDecision::Annotate => annotations.extend(result.logs),
+            }
+        }
+        if annotations.is_empty() {
+            Ok(vikram_loop::HookDecision::Continue)
+        } else {
+            Ok(vikram_loop::HookDecision::ModifyText(
+                annotations.join("\n"),
+            ))
+        }
+    }
+
+    /// Returns the guest engine for v2 plugin tool wrappers.
+    pub(crate) fn engine(&self) -> &Engine {
+        &self.engine
     }
 
     pub fn execute_hook(
@@ -796,15 +1027,15 @@ impl LoopHook for WasmPluginHost {
     ) -> Result<vikram_loop::HookDecision, LoopError> {
         let payload = serde_json::json!({
             "hook": HookPoint6::Stop.as_str(),
+            "hook_27": HookPoint27::PostTurn.as_str(),
             "session_id": session_id,
             "assistant_text_len": assistant_text.len(),
             "unverified_edits": state.unverified_edits.len(),
             "has_verified_pass": state.has_verified_pass,
             "veto_count": state.veto_count,
             "stop_hook_active": stop_hook_active,
-        })
-        .to_string();
-        self.run_hook(HookPoint6::Stop, &payload)
+        });
+        self.dispatch_hook_27(HookPoint27::PostTurn, &payload)
     }
 
     async fn on_post_model(
@@ -952,21 +1183,67 @@ impl PluginCatalog {
     }
 
     pub fn plugins_for_hook(&self, hook: HookPoint6) -> Vec<LoadedPlugin> {
-        self.plugins
-            .load()
+        let snapshot = self.plugins.load();
+        snapshot
             .iter()
-            .filter(|p| p.manifest.hooks.contains(&hook))
+            .filter(|p| {
+                if let Some(v2) = p.v2.as_ref() {
+                    p.manifest.hooks.contains(&hook) && v2.subscribes_to_event(hook.as_str())
+                } else {
+                    p.manifest.hooks.contains(&hook)
+                }
+            })
             .cloned()
             .collect()
     }
 
     pub fn plugins_for_hook_27(&self, hook: HookPoint27) -> Vec<LoadedPlugin> {
+        let snapshot = self.plugins.load();
+        snapshot
+            .iter()
+            .filter(|p| {
+                if let Some(v2) = p.v2.as_ref() {
+                    v2.subscribes_to_event(hook.as_str())
+                } else {
+                    p.manifest.hooks_27.contains(&hook)
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns a consistent snapshot of every loaded v2 plugin.
+    pub fn v2_plugins(&self) -> Vec<LoadedPlugin> {
+        let snapshot = self.plugins.load();
+        snapshot
+            .iter()
+            .filter(|p| p.v2.is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// Returns every loaded v2 plugin registration snapshot.
+    pub fn v2_registrations(&self) -> Vec<(String, Arc<crate::plugin_v2::PluginV2>)> {
         self.plugins
             .load()
             .iter()
-            .filter(|p| p.manifest.hooks_27.contains(&hook))
-            .cloned()
+            .filter_map(|p| {
+                p.v2.as_ref()
+                    .map(|v2| (p.manifest.name.clone(), Arc::clone(v2)))
+            })
             .collect()
+    }
+
+    pub fn plugins(&self) -> Vec<LoadedPlugin> {
+        self.plugins.load().iter().cloned().collect()
+    }
+
+    pub fn plugin_by_name(&self, name: &str) -> Option<LoadedPlugin> {
+        self.plugins
+            .load()
+            .iter()
+            .find(|p| p.manifest.name == name)
+            .cloned()
     }
 
     pub fn manifests(&self) -> Vec<PluginManifest> {
@@ -1350,6 +1627,9 @@ mod tests {
             fuel_limit: 10_000,
             sha256: String::new(),
             signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
         };
         sign_manifest(&mut manifest, &signing_key, wat);
         host.load_and_verify(manifest, wat, &verifying_key).unwrap();
@@ -1396,6 +1676,9 @@ mod tests {
             fuel_limit: 10_000,
             sha256: String::new(),
             signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
         };
         sign_manifest(&mut manifest, &signing_key, wat);
         host.load_and_verify(manifest, wat, &verifying_key).unwrap();
@@ -1438,6 +1721,9 @@ mod tests {
             fuel_limit: 10_000,
             sha256: String::new(),
             signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
         };
         sign_manifest(&mut manifest, &signing_key, wat);
         host.load_and_verify(manifest, wat, &verifying_key).unwrap();
@@ -1463,5 +1749,232 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decision, vikram_loop::HookDecision::Continue);
+    }
+
+    #[test]
+    fn verify_manifest_rejects_invalid_names_v1_v2_fields_and_extreme_fuel() {
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let wat = b"(module)";
+        let base_manifest = || PluginManifest {
+            name: "good-name_1".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: Vec::new(),
+            hooks_27: Vec::new(),
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
+        };
+
+        // Valid names pass the shared validator.
+        assert!(is_valid_plugin_name("good-name_1"));
+        for bad in ["", "bad.name", "bad/name", "bad name", &"a".repeat(65)] {
+            assert!(!is_valid_plugin_name(bad), "name `{bad}` must be rejected");
+        }
+
+        // Invalid plugin name is rejected by verify_manifest.
+        let mut manifest = base_manifest();
+        manifest.name = "bad.name".to_owned();
+        sign_manifest(&mut manifest, &signing_key, wat);
+        match verify_manifest(&manifest, wat, &verifying_key).unwrap_err() {
+            PluginError::InvalidManifest(msg) => {
+                assert!(msg.contains("[A-Za-z0-9_-]"), "{msg}");
+            }
+            other => panic!("expected InvalidManifest, got {other:?}"),
+        }
+
+        // v1 manifests carrying v2-only fields are rejected.
+        let mut manifest = base_manifest();
+        sign_manifest(&mut manifest, &signing_key, wat);
+        manifest.capabilities.events = true;
+        match verify_manifest(&manifest, wat, &verifying_key).unwrap_err() {
+            PluginError::InvalidManifest(msg) => {
+                assert!(msg.contains("v2-only"), "{msg}");
+            }
+            other => panic!("expected InvalidManifest, got {other:?}"),
+        }
+        let mut manifest = base_manifest();
+        sign_manifest(&mut manifest, &signing_key, wat);
+        manifest.memory_limit_bytes = Some(1024);
+        match verify_manifest(&manifest, wat, &verifying_key).unwrap_err() {
+            PluginError::InvalidManifest(msg) => {
+                assert!(msg.contains("v2-only"), "{msg}");
+            }
+            other => panic!("expected InvalidManifest, got {other:?}"),
+        }
+
+        // Fuel limit above the hard maximum is rejected.
+        let mut manifest = base_manifest();
+        manifest.fuel_limit = MAX_FUEL_LIMIT + 1;
+        sign_manifest(&mut manifest, &signing_key, wat);
+        match verify_manifest(&manifest, wat, &verifying_key).unwrap_err() {
+            PluginError::InvalidManifest(msg) => {
+                assert!(msg.contains("exceeds maximum"), "{msg}");
+            }
+            other => panic!("expected InvalidManifest, got {other:?}"),
+        }
+
+        // A valid v1 manifest still verifies.
+        let mut manifest = base_manifest();
+        sign_manifest(&mut manifest, &signing_key, wat);
+        assert!(verify_manifest(&manifest, wat, &verifying_key).is_ok());
+    }
+
+    #[test]
+    fn dispatch_hook_27_does_not_double_invoke_plugin_with_legacy_hook() {
+        let signing_key = SigningKey::from_bytes(&[22u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let host = WasmPluginHost::new();
+
+        // `on_hook_27` allows, while legacy `on_hook` denies. If dispatch_hook_27
+        // invoked the legacy pass for the same plugin, it would return Deny.
+        let wat = br#"
+            (module
+                (func (export "on_hook") (param i32) (result i32) (i32.const 1))
+                (func (export "on_hook_27") (param i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let mut manifest = PluginManifest {
+            name: "dedupe-hook".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: vec![HookPoint6::Stop],
+            hooks_27: vec![HookPoint27::PostTurn],
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        host.load_and_verify(manifest, wat, &verifying_key).unwrap();
+
+        let decision = host
+            .dispatch_hook_27(HookPoint27::PostTurn, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(decision, vikram_loop::HookDecision::Continue);
+
+        // Legacy direct dispatch still reaches `on_hook` and denies.
+        let legacy = host.run_hook(HookPoint6::Stop, "{}").unwrap();
+        assert!(matches!(legacy, vikram_loop::HookDecision::Deny(_)));
+    }
+
+    fn load_v2_event_plugin(
+        host: &WasmPluginHost,
+        name: &str,
+        events: &[&str],
+        hooks: &[HookPoint6],
+        hooks_27: &[HookPoint27],
+        response: &str,
+    ) {
+        let signing_key = SigningKey::from_bytes(&[23u8; 32]);
+        let describe = serde_json::json!({ "events": events }).to_string();
+        let wat = format!(
+            r#"(module
+  (memory (export "memory") 2)
+  (data (i32.const 0) "{desc_wat}")
+  (data (i32.const 1024) "{out_wat}")
+  (func (export "alloc") (param i32) (result i32) i32.const 4096)
+  (func (export "describe") (result i64) (i64.const {desc_packed}))
+  (func (export "invoke") (param i32 i32 i32) (result i64) (i64.const {out_packed}))
+)"#,
+            desc_wat = describe.replace('"', "\\\""),
+            out_wat = response.replace('"', "\\\""),
+            desc_packed = describe.len() as i64,
+            out_packed = ((1024u64 << 32) | response.len() as u64) as i64,
+        );
+        let mut manifest = PluginManifest {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: hooks.to_vec(),
+            hooks_27: hooks_27.to_vec(),
+            fuel_limit: 50_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+            api_version: 2,
+            capabilities: PluginCapabilities {
+                events: true,
+                ..Default::default()
+            },
+            memory_limit_bytes: None,
+        };
+        let bytes = wat.as_bytes();
+        sign_manifest(&mut manifest, &signing_key, bytes);
+        host.load_and_verify(manifest, bytes, &signing_key.verifying_key())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_stop_dispatch_requires_event_subscription_and_legacy_stop_still_works() {
+        let host = WasmPluginHost::new();
+        load_v2_event_plugin(
+            &host,
+            "v2stop",
+            &["post_turn"],
+            &[],
+            &[],
+            r#"{"decision":"deny","reason":"v2 stop"}"#,
+        );
+        // Declares the hook point but never subscribes to the event: must not run.
+        load_v2_event_plugin(
+            &host,
+            "v2unsubscribed",
+            &[],
+            &[HookPoint6::Stop],
+            &[HookPoint27::PostTurn],
+            r#"{"decision":"deny","reason":"should not run"}"#,
+        );
+
+        let matching: Vec<String> = host
+            .catalog()
+            .plugins_for_hook_27(HookPoint27::PostTurn)
+            .into_iter()
+            .map(|p| p.manifest.name)
+            .collect();
+        assert_eq!(matching, vec!["v2stop".to_owned()]);
+        assert!(host.catalog().plugins_for_hook(HookPoint6::Stop).is_empty());
+
+        let decision = host
+            .dispatch_hook_27(HookPoint27::PostTurn, &serde_json::json!({}))
+            .unwrap();
+        match decision {
+            vikram_loop::HookDecision::Deny(reason) => assert_eq!(reason, "v2 stop"),
+            other => panic!("expected Deny from v2 stop plugin, got {other:?}"),
+        }
+
+        let state = TurnPolicyState::from_config(&vikram_loop::TurnPolicyConfig::default());
+        let stop = host.on_stop("s1", "done", &state).await.unwrap();
+        match stop {
+            vikram_loop::HookDecision::Deny(reason) => assert_eq!(reason, "v2 stop"),
+            other => panic!("expected Deny from on_stop, got {other:?}"),
+        }
+
+        // Legacy v1 Stop hook remains functional through on_stop.
+        let legacy_host = WasmPluginHost::new();
+        let signing_key = SigningKey::from_bytes(&[24u8; 32]);
+        let wat = br#"(module
+            (func (export "on_hook") (param i32) (result i32) (i32.const 1))
+        )"#;
+        let mut manifest = PluginManifest {
+            name: "legacy-stop".to_owned(),
+            version: "0.1.0".to_owned(),
+            hooks: vec![HookPoint6::Stop],
+            hooks_27: Vec::new(),
+            fuel_limit: 10_000,
+            sha256: String::new(),
+            signature_hex: String::new(),
+            api_version: 1,
+            capabilities: Default::default(),
+            memory_limit_bytes: None,
+        };
+        sign_manifest(&mut manifest, &signing_key, wat);
+        legacy_host
+            .load_and_verify(manifest, wat, &signing_key.verifying_key())
+            .unwrap();
+        let legacy = legacy_host.on_stop("s1", "done", &state).await.unwrap();
+        assert!(matches!(legacy, vikram_loop::HookDecision::Deny(_)));
     }
 }

@@ -2,6 +2,7 @@
 //! `wasmi` 6-hook plugins for Vikram.
 
 pub mod approved_targets;
+pub mod atspi_elements;
 pub mod bash_ast;
 pub mod browser;
 pub mod checkpoint;
@@ -20,6 +21,8 @@ pub mod lsp;
 pub mod marks;
 pub mod media;
 pub mod output;
+pub mod pilot;
+pub mod plugin_v2;
 pub mod plugins;
 pub mod pointing;
 pub mod process;
@@ -38,6 +41,11 @@ pub mod viewport;
 pub mod web;
 
 pub use approved_targets::ApprovedWriteTarget;
+pub use atspi_elements::{
+    CachedElementSnapshot, ELEMENT_SNAPSHOT_MAX_AGE_MS, ElementError, ElementInfo,
+    ElementResolveError, ElementSnapshot, FetchOptions, LookupOutcome, MAX_ITEMS_CAP,
+    MAX_TOTAL_TEXT_CHARS, MAX_TREE_NODES,
+};
 pub use bash_ast::{
     BashVerdict, PROTECTED_SUBPATHS, analyze_command, is_protected_path,
     looks_like_passing_test_command,
@@ -55,24 +63,20 @@ pub use checkpoint::{
 pub use codeindex::{CodeOutlineTool, CodeReferencesTool, CodeRepoMapTool, CodeSymbolsTool};
 pub use codemode::{CodeCallSpec, CodeExecuteTool, TransformSpec};
 pub use computer::{
-    CalmClickGuard, ComputerClickTool, ComputerControlMode, ComputerController,
-    ComputerFocusTool, ComputerGuideTool, ComputerKeyTool, ComputerScreenshotTool,
-    ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool, DEFAULT_CALM_PRE_CLICK_MS,
-    GuideOverlayShape, GuideOverlayState,
+    CalmClickGuard, ComputerClickTool, ComputerControlMode, ComputerControlTool,
+    ComputerController, ComputerElementsTool, ComputerFocusTool, ComputerGuideTool,
+    ComputerKeyTool, ComputerPilotTool, ComputerScreenshotTool, ComputerScrollTool,
+    ComputerTypeTool, ComputerWindowsTool, DEFAULT_CALM_PRE_CLICK_MS, GuideOverlayShape,
+    GuideOverlayState, MAX_CALM_WAIT_MS,
 };
+pub use db::{DbQueryTool, DbTablesTool};
+pub use doc::DocReadTool;
+pub use ed25519_dalek::{SigningKey, VerifyingKey};
 pub use frame_ring::{
     ChangeGate, DEFAULT_CHANGE_GATE_THRESHOLD, DEFAULT_FRAME_RING_CAPACITY, DEFAULT_HEARTBEAT_MS,
     DEFAULT_THUMB_HEIGHT, DEFAULT_THUMB_WIDTH, FrameGateVerdict, FrameRing, ScreenFrame,
     diff_score_luma, downsample_rgba_to_luma, downsample_rgba_to_luma_96x60,
 };
-pub use instant::{
-    DEFAULT_SCROLL_NOTCHES, InstantAction, MAX_OPEN_APP_CHARS, MAX_OPEN_URL_CHARS,
-    MAX_SCROLL_NOTCHES, MAX_SCROLL_PAGES, OpenTarget, ScrollAmount, ScrollDirection,
-    execute_instant_action, parse_instant_command,
-};
-pub use db::{DbQueryTool, DbTablesTool};
-pub use doc::DocReadTool;
-pub use ed25519_dalek::{SigningKey, VerifyingKey};
 pub use fs::{
     FsCopyTool, FsDeleteTool, FsEditTool, FsListTool, FsMoveTool, FsPatchTool, FsReadTool,
     FsStatTool, FsWriteTool,
@@ -81,19 +85,36 @@ pub use git::{
     GitBranchTool, GitCheckoutTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
 };
 pub use git_snapshot::{capture_workspace_tree, diff_workspace_trees, restore_workspace_tree};
-pub use hands_guard::{hands_off_app, is_risky_click_label};
-pub use marks::{MarkShape, describe_marks, place_of, shape_of};
-pub use pointing::{PointScale, ShotMap, shot_fits, shot_units, snap_rect};
+pub use hands_guard::{
+    credential_field_hint, credential_input_context_reason, hands_off_app, is_risky_click_label,
+    sensitive_app_window_reason,
+};
+pub use instant::{
+    DEFAULT_SCROLL_NOTCHES, InstantAction, InstantOutcome, MAX_OPEN_APP_CHARS, MAX_OPEN_URL_CHARS,
+    MAX_SCROLL_NOTCHES, MAX_SCROLL_PAGES, OpenTarget, ScrollAmount, ScrollDirection,
+    execute_instant_action, execute_instant_reply, instant_dispatch_target, parse_instant_command,
+};
 pub use lsp::{LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspManager, LspReferencesTool};
+pub use marks::{MarkShape, describe_marks, place_of, shape_of};
 pub use media::{
     MediaPlayTool, MediaPlayerManager, MediaProbeTool, MediaStatusTool, MediaStopTool,
 };
 pub use output::{OutputReadTool, PlanStepInput, PlanUpdateTool};
-pub use plugins::{
-    HookDecision, HookExecutionResult, HookPoint6, HookPoint27, LoadedPlugin, PluginCatalog,
-    PluginError, PluginManifest, SkillDocument, SkillLoader, SkillSummary, WasmPluginHost,
-    canonical_signing_bytes, sha256_hex, sign_manifest, verify_manifest,
+pub use pilot::{
+    ACTION_AUDIT_CAP, ActionAuditEntry, DEFAULT_PILOT_MAX_STEPS, MAX_IDENTICAL_ACTIONS,
+    MAX_PILOT_STEPS, PilotError, PilotSession, PilotStatus, PilotStatusView,
 };
+pub use plugin_v2::{
+    AgentRegistration, CommandRegistration, ConfigKeyRegistration, PluginRegistrations, PluginTool,
+    PluginV2, SkillRegistration, ToolRegistration, collect_plugin_tools,
+};
+pub use plugins::{
+    HookDecision, HookExecutionResult, HookPoint6, HookPoint27, LoadedPlugin, PluginCapabilities,
+    PluginCatalog, PluginError, PluginManifest, SkillDocument, SkillLoader, SkillSummary,
+    WasmPluginHost, canonical_signing_bytes, is_valid_plugin_name, sha256_hex, sign_manifest,
+    verify_manifest,
+};
+pub use pointing::{PointScale, ShotMap, shot_fits, shot_units, snap_rect};
 pub use process::{
     ProcessKillTool, ProcessListTool, ProcessManager, ProcessReadTool, ProcessSpawnTool,
     ProcessWriteTool,
@@ -215,11 +236,18 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(ComputerWindowsTool::new(Arc::clone(
         &computer_ctrl,
     ))));
+    registry.register_core(Arc::new(ComputerElementsTool::new(Arc::clone(
+        &computer_ctrl,
+    ))));
     registry.register_core(Arc::new(ComputerFocusTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerClickTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerTypeTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerKeyTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerGuideTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerControlTool::new(Arc::clone(
+        &computer_ctrl,
+    ))));
+    registry.register_core(Arc::new(ComputerPilotTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerScrollTool::new(computer_ctrl)));
 
     let lsp_mgr = Arc::new(LspManager::new(sandbox_profile));
@@ -262,13 +290,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_core_tools_registers_all_77_tools() {
+    fn register_core_tools_registers_all_80_tools() {
         let registry = ToolRegistry::new();
         let _proc_mgr =
             register_core_tools_with_handles(&registry, true, SandboxProfile::Off, None);
 
         let specs = registry.core_tool_specs();
-        assert_eq!(specs.len(), 77);
+        assert_eq!(specs.len(), 80);
 
         for name in [
             "browser.scroll",
@@ -278,8 +306,11 @@ mod tests {
             "browser.dom",
             "browser.tabs",
             "browser.console",
+            "computer.elements",
             "computer.focus",
             "computer.guide",
+            "computer.control",
+            "computer.pilot",
             "fs.copy",
             "fs.stat",
             "git.checkout",

@@ -16,7 +16,10 @@ pub struct SessionConfig {
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { provider: "local".into(), endpoint: String::new() }
+        Self {
+            provider: "local".into(),
+            endpoint: String::new(),
+        }
     }
 }
 
@@ -33,7 +36,10 @@ impl RealtimeProviderSession {
         Self {
             provider: p.clone(),
             state: ConnectionState::Disconnected,
-            config: SessionConfig { provider: p, endpoint: String::new() },
+            config: SessionConfig {
+                provider: p,
+                endpoint: String::new(),
+            },
         }
     }
 
@@ -78,7 +84,10 @@ mod tests {
     #[test]
     fn config_update() {
         let mut s = RealtimeProviderSession::new("local");
-        s.update_config(SessionConfig { provider: "openai".into(), endpoint: "x".into() });
+        s.update_config(SessionConfig {
+            provider: "openai".into(),
+            endpoint: "x".into(),
+        });
         assert_eq!(s.provider, "openai");
     }
 }
